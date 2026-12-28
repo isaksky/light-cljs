@@ -1,0 +1,319 @@
+namespace light_cljs.stage10_dod_perf_tests
+
+// Wave 2 Track 3 tests: frontend fast paths, BitSet parallel helpers,
+// serial vs parallel optimizer parity, and fast emitter byte-exactness.
+
+priv fn emitted_to_str(e: light_cljs.emitter.EmittedCode) -> str {
+    match e {
+        .Single(s) => s.clone()
+        .Pieces { pieces, total_len, .. } => {
+            let b = std.bytes.Bytes.with_capacity(total_len)
+            for p in pieces { b.push_str(p) }
+            std.bytes.Bytes.into_str(move b) ?? ""
+        }
+    }
+}
+
+priv fn make_large_cljs_src(num_defs: u64) -> str {
+    let b = std.bytes.Bytes.with_capacity(num_defs * 128 + 512)
+    b.push_str("(defprotocol PWork (step [this x]))\n")
+    b.push_str("(deftype Worker [base] PWork (step [this x] (+ base x)))\n")
+    for i in 0..num_defs {
+        b.push_str("(defn helper-")
+        b.push_u64(i)
+        b.push_str(" [x] (let [a (+ x ")
+        b.push_u64(i + 1)
+        b.push_str(") m {:k a :v (* a 2)} w (->Worker a)] (assoc (dissoc m :v) :z (+ (step w 1) (:k m)))))\n")
+    }
+    b.push_str("(defn unused-dead [y] (+ y 999))\n")
+    b.push_str("(def entry-res (+ ")
+    for i in 0..16 {
+        if i > 0 { b.push_byte(' ') }
+        b.push_str("(:z (helper-")
+        b.push_u64(i * 4)
+        b.push_str(" ")
+        b.push_u64(i)
+        b.push_str("))")
+    }
+    b.push_str("))\nentry-res\n")
+    std.bytes.Bytes.into_str(move b) ?? ""
+}
+
+test "stage10 frontend fast paths preserve exact UTF-16, parser, reader, name_index, and munge semantics" {
+    let ascii = light_cljs.compiler_data.utf8_to_utf16("hello_world")
+    assert light_cljs.compiler_data.u16_eq_ascii(ascii.view_of(), "hello_world")
+    assert !light_cljs.compiler_data.u16_eq_ascii(ascii.view_of(), "hello_worl")
+    assert !light_cljs.compiler_data.u16_eq_ascii(ascii.view_of(), "hello_world!")
+    assert !light_cljs.compiler_data.has_lone_surrogate(ascii.view_of())
+
+    let cloned = light_cljs.compiler_data.u16_slice_clone(ascii.view_of())
+    assert light_cljs.compiler_data.u16_slice_eq(ascii.view_of(), cloned.view_of())
+
+    // Surrogate pair (U+1F600) is valid; lone high surrogate (0xD800) is flagged.
+    let emoji = light_cljs.compiler_data.utf8_to_utf16("a😀b")
+    assert emoji.len() == 4
+    assert !light_cljs.compiler_data.has_lone_surrogate(emoji.view_of())
+    let lone: Vec<u16> = [0x0061u16, 0xD800u16, 0x0062u16]
+    assert light_cljs.compiler_data.has_lone_surrogate(lone.view_of())
+
+    // StringValue.to_utf16 ASCII and non-ASCII fast paths.
+    let src_bytes: [u8] = "abc😀xyz"
+    let sv_ascii = light_cljs.literals.StringValue.Source(light_cljs.tokenizer.Span { start: 0, end: 3 })
+    let u_ascii = sv_ascii.to_utf16(src_bytes)
+    assert light_cljs.compiler_data.u16_eq_ascii(u_ascii.view_of(), "abc")
+    let sv_full = light_cljs.literals.StringValue.Source(light_cljs.tokenizer.Span { start: 0, end: src_bytes.len() })
+    let u_full = sv_full.to_utf16(src_bytes)
+    assert u_full.len() == 8
+    assert !light_cljs.compiler_data.has_lone_surrogate(u_full.view_of())
+
+    // Parser.with_capacity and LineIndex.
+    let p_src = "(def a 1)\n(def b \"hi\")\n(+ a 2)"
+    let p = light_cljs.parser.Parser.with_capacity(p_src.len())
+    let pbytes: [u8] = p_src
+    let n_read: u64 = 0
+    while (p.read_form(pbytes)?) is .Some(_) { n_read += 1 }
+    assert n_read == 3
+    let li = light_cljs.parser.LineIndex.new(p_src)
+    assert li.line_column(0) == .Some((1, 1))
+    assert li.line_column(10) == .Some((2, 1))
+    assert li.line_column(23) == .Some((3, 1))
+
+    // select_cljs_with_warnings fast skip when no reader conditionals or discards.
+    let tree = light_cljs.parser.parse(p_src)?
+    let discards: Vec<light_cljs.parser.NodeId> = []
+    let warnings: Vec<light_cljs.compiler_reader.ReaderWarning> = []
+    light_cljs.compiler_reader.select_cljs_with_warnings(p_src, mut tree, mut discards, mut warnings)?
+    assert tree.roots.len() == 3
+    assert warnings.is_empty()
+
+    // NameIndexStore insert / lookup.
+    let store = light_cljs.name_index.NameIndexStore.new()
+    let idx = light_cljs.name_index.NameIndex.new()
+    idx = store.insert(idx, "cljs.core", "map", light_cljs.ir.GlobalId { index: 42 }).index
+    idx = store.insert(idx, "cljs.core", "filter", light_cljs.ir.GlobalId { index: 43 }).index
+    idx = store.insert(idx, "my.ns", "foo-bar", light_cljs.ir.GlobalId { index: 7 }).index
+    assert store.get_str(idx, "cljs.core", "map") == .Some(light_cljs.ir.GlobalId { index: 42 })
+    assert store.get_str(idx, "cljs.core", "filter") == .Some(light_cljs.ir.GlobalId { index: 43 })
+    assert store.get_str(idx, "my.ns", "foo-bar") == .Some(light_cljs.ir.GlobalId { index: 7 })
+    assert store.get_str(idx, "my.ns", "missing").is_none()
+
+    // munge_js_member ASCII fast path + special chars.
+    assert light_cljs.analyzer.munge_js_member("simple_Name$$1.x") == "simple_Name$$1.x"
+    assert light_cljs.analyzer.munge_js_member("foo-bar?") == "foo_bar_QMARK_"
+}
+
+test "stage10 prepare_owned_application parallel parity and fast emitter byte-exactness" {
+    let src = make_large_cljs_src(80)
+    let tree = light_cljs.parser.parse(src)?
+    let ctx = light_cljs.application.PrepareContext.embedded()
+
+    provide { std.tasks.PoolTasks } {
+        let s1 = light_cljs.scheduler.SLOTS_ONE
+        let s4 = light_cljs.scheduler.Slots { count: 4 }
+
+        let p_adv_1 = light_cljs.application.prepare_owned_application_with_slots(
+            light_cljs.analyzer.analyze(src, tree)?,
+            light_cljs.application.ApplicationOptions.new(.Advanced),
+            ctx,
+            s1
+        )
+        let p_adv_4 = light_cljs.application.prepare_owned_application_with_slots(
+            light_cljs.analyzer.analyze(src, tree)?,
+            light_cljs.application.ApplicationOptions.new(.Advanced),
+            ctx,
+            s4
+        )
+        assert p_adv_1.stats == p_adv_4.stats
+
+        let js1 = p_adv_1.emit_js_with_slots(ctx, s1)
+        let js4 = p_adv_4.emit_js_with_slots(ctx, s4)
+        assert js1 == js4
+
+        // Direct byte-exact check: emit_application_fast_with_slots == emit_application_parallel_with_slots
+        // across script/module, unmapped/mapped, and terse/non-terse modes.
+        let modes: [(bool, bool, bool); 4] = [
+            (false, false, false),
+            (true, false, false),
+            (false, true, false),
+            (true, true, true)
+        ]
+        for mi in 0..4 {
+            let (is_mod, is_map, count_lk) = modes[mi]
+            let opts = light_cljs.emitter.EmitOptions {
+                module: is_mod
+                mapped: is_map
+                count_lkeys: count_lk
+                force: true
+            }
+            let (ec_ref, rt_ref, mp_ref) = light_cljs.emitter.emit_application_parallel_with_slots(
+                p_adv_4.program, ctx.manifest, ctx.tr, p_adv_4.app, opts, s4
+            )
+            let (ec_fast, rt_fast, mp_fast) = light_cljs.emitter.emit_application_fast_with_slots(
+                p_adv_4.program, ctx.manifest, ctx.tr, p_adv_4.app, opts, s4
+            )
+            assert emitted_to_str(ec_ref) == emitted_to_str(ec_fast)
+            assert rt_ref.bytes == rt_fast.bytes
+            assert rt_ref.constants.entries == rt_fast.constants.entries
+            assert mp_ref.is_some() == mp_fast.is_some()
+        }
+
+        // Non-terse (Prepare) parity as well.
+        let p_prep_1 = light_cljs.application.prepare_owned_application_with_slots(
+            light_cljs.analyzer.analyze(src, tree)?,
+            light_cljs.application.ApplicationOptions.new(.Prepare),
+            ctx,
+            s1
+        )
+        let p_prep_4 = light_cljs.application.prepare_owned_application_with_slots(
+            light_cljs.analyzer.analyze(src, tree)?,
+            light_cljs.application.ApplicationOptions.new(.Prepare),
+            ctx,
+            s4
+        )
+        assert p_prep_1.emit_js_with_slots(ctx, s1) == p_prep_4.emit_js_with_slots(ctx, s4)
+    }
+}
+
+test "stage10 apply_pieces_with_slots >64 KiB boundary split matches j=1" {
+    let b = std.bytes.Bytes.with_capacity(110000)
+    for i in 0..1100 {
+        b.push_str("(defn f")
+        b.push_u64(i)
+        b.push_str(" [x] (str \"payload-padding-segment-")
+        b.push_u64(i)
+        b.push_str("-0123456789abcdef\" x))\n")
+    }
+    b.push_str("(def out-val (str (f0 1) (f450 2) (f899 3)))\nout-val\n")
+    let src = std.bytes.Bytes.into_str(move b) ?? ""
+    assert src.len() > 65536
+    let tree = light_cljs.parser.parse(src)?
+    let ctx = light_cljs.application.PrepareContext.embedded()
+
+    provide { std.tasks.PoolTasks } {
+        let p1 = light_cljs.application.prepare_owned_application_with_slots(
+            light_cljs.analyzer.analyze(src, tree)?,
+            light_cljs.application.ApplicationOptions.new(.Advanced),
+            ctx,
+            light_cljs.scheduler.SLOTS_ONE
+        )
+        let p4 = light_cljs.application.prepare_owned_application_with_slots(
+            light_cljs.analyzer.analyze(src, tree)?,
+            light_cljs.application.ApplicationOptions.new(.Advanced),
+            ctx,
+            light_cljs.scheduler.Slots { count: 4 }
+        )
+        let js1 = p1.emit_js_with_slots(ctx, light_cljs.scheduler.SLOTS_ONE)
+        let js4 = p4.emit_js_with_slots(ctx, light_cljs.scheduler.Slots { count: 4 })
+        assert js1 == js4
+    }
+}
+
+test "stage10 parallel terse keeps canon_k covering inlined lazy literals" {
+    let b = std.bytes.Bytes.with_capacity(32000)
+    b.push_str("(def big-tbl {\n")
+    for i in 0..160 {
+        b.push_str("  :k")
+        b.push_u64(i)
+        b.push_str(" {:v ")
+        b.push_u64(i * 17 + 3)
+        b.push_str(" :tags [:t")
+        b.push_u64(i % 7)
+        b.push_str(" :g")
+        b.push_u64(i % 5)
+        b.push_str("] :xs [")
+        b.push_u64(i)
+        b.push_str(" ")
+        b.push_u64(i + 1)
+        b.push_str(" ")
+        b.push_u64(i + 2)
+        b.push_str(" ")
+        b.push_u64(i + 3)
+        b.push_str("]}\n")
+    }
+    b.push_str("})\n")
+    for i in 0..40 {
+        b.push_str("(defn use")
+        b.push_u64(i)
+        b.push_str(" [x] (+ x (get-in big-tbl [:k")
+        b.push_u64(i)
+        b.push_str(" :v] 0) (count [:tail-kw-")
+        b.push_u64(i)
+        b.push_str(" :extra-")
+        b.push_u64(i)
+        b.push_str("])))\n")
+    }
+    b.push_str("(def result (+ (use0 1) (use20 2) (use39 3)))\nresult\n")
+    let src = std.bytes.Bytes.into_str(move b) ?? ""
+    let tree = light_cljs.parser.parse(src)?
+    let ctx = light_cljs.application.PrepareContext.embedded()
+    let s4 = light_cljs.scheduler.Slots { count: 4 }
+
+    provide { std.tasks.PoolTasks } {
+        let p = light_cljs.application.prepare_owned_application_with_slots(
+            light_cljs.analyzer.analyze(src, tree)?,
+            light_cljs.application.ApplicationOptions.new(.Advanced),
+            ctx,
+            s4
+        )
+        let opts = light_cljs.emitter.EmitOptions {
+            module: false
+            mapped: false
+            count_lkeys: false
+            force: true
+        }
+        let (ec_ref, rt_ref, _) = light_cljs.emitter.emit_application_parallel_with_slots(
+            p.program, ctx.manifest, ctx.tr, p.app, opts, s4
+        )
+        let (ec_fast, rt_fast, _) = light_cljs.emitter.emit_application_fast_with_slots(
+            p.program, ctx.manifest, ctx.tr, p.app, opts, s4
+        )
+        let js_ref = emitted_to_str(ec_ref)
+        let js_fast = emitted_to_str(ec_fast)
+        assert js_ref == js_fast
+        assert rt_ref.constants.entries == rt_fast.constants.entries
+        assert rt_fast.constants.lazy > 0
+        // Every slice-local constant reference (k<slice>_<n>) must have been
+        // canonicalized even for IDs >= pool.entries after inline_lazy_literals.
+        assert !js_fast.contains("k0_")
+        assert !js_fast.contains("k1_")
+        assert !js_fast.contains("k2_")
+        assert !js_fast.contains("k3_")
+    }
+}
+
+test "stage10 interactive dev unit gives each reify site a fresh Symbol" {
+    let src = "(defprotocol P (m [this]))\n(defn mk [] (reify P (m [_] 42)))\n"
+    let tree = light_cljs.parser.parse(src)?
+    let prog = light_cljs.analyzer.analyze(src, tree)?
+    let ctx = light_cljs.application.PrepareContext.embedded()
+    let js = light_cljs.emitter.emit_interactive_unit(prog, ctx.manifest, ctx.tr)
+    assert js.contains("const __lightUnitReify0 = Symbol();")
+    assert js.contains("rt.reify(__lightUnitReify0, [")
+}
+
+test "stage10 release reify sites follow form order across arena offsets and slices" {
+    let ctx = light_cljs.application.PrepareContext.embedded()
+    let opts = light_cljs.emitter.EmitOptions {
+        module: false
+        mapped: false
+        count_lkeys: false
+        force: true
+    }
+    for prefix in ["", "1 2 3 4\n"] {
+        let src = "${prefix}(defprotocol P (m [this]))\n(defn a [] (reify P (m [_] 1)))\n(defn b [] (reify P (m [_] 2)))\n"
+        let tree = light_cljs.parser.parse(src)?
+        let prog = light_cljs.analyzer.analyze(src, tree)?
+        let app = light_cljs.emitter.Application.empty(prog)
+        let (js, _, _) = light_cljs.emitter.emit_application(prog, ctx.manifest, ctx.tr, app, opts)
+        let first = js.find("rt.reify(0, [")?
+        assert first < js.find("rt.reify(1, [")?
+        provide { std.tasks.PoolTasks } {
+            let (fast, _, _) = light_cljs.emitter.emit_application_fast_with_slots(
+                prog, ctx.manifest, ctx.tr, app, opts, light_cljs.scheduler.Slots { count: 4 }
+            )
+            let parallel = emitted_to_str(fast)
+            let parallel_first = parallel.find("rt.reify(0, [")?
+            assert parallel_first < parallel.find("rt.reify(1, [")?
+        }
+    }
+}

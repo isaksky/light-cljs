@@ -1,0 +1,109 @@
+namespace light_cljs.stage6p_tests
+
+priv fn compile_and_run_test(root: str, ns_name: str, runner_root: str) -> Result<light_cljs.test_runner.RunResult, str> needs { std.sys.Fs, std.tasks.Tasks } {
+    let srcs = light_cljs.test_runner.runner_sources([ns_name.clone()])
+    for i in 0..srcs.len() {
+        let p = std.path.join_in(std.path.host_flavor(), runner_root, srcs[i].0)
+        match light_cljs.test_runner.write_if_changed(p, srcs[i].1) {
+            .Ok(_) => ()
+            .Err(e) => return .Err(move e)
+        }
+    }
+    let m = light_cljs.module.Module {
+        entries: [light_cljs.test_runner.RUNNER_NAMESPACE]
+        has_init_fn: false
+        init_fn: ""
+        exports: []
+    }
+    let cfg = light_cljs.compiler.CompileConfig {
+        options: light_cljs.analyzer.default_options()
+        slots: light_cljs.scheduler.SLOTS_ONE
+        assertions_enabled: true
+        scope_override: .None
+    }
+    let compiled = match try light_cljs.compiler.analyze_module_from_roots(m, [root.clone(), runner_root.clone()], cfg) {
+        .Ok(c) => move c
+        .Err(e) => return .Err(e.format())
+    }
+    let ctx = light_cljs.application.PrepareContext.embedded()
+    let js = light_cljs.application.prepare_owned_application_ctx(
+        move compiled.program, light_cljs.application.ApplicationOptions.new(.Prepare), ctx
+    ).emit_js_ctx(ctx)
+    light_cljs.test_runner.run_script(js)
+}
+
+priv fn bytes_to_str(bs: [u8]) -> str {
+    let b = std.bytes.Bytes.with_capacity(bs.len())
+    b.push_bytes(bs)
+    b.to_str() ?? ""
+}
+
+priv fn run_pass_and_fail() -> Result<(), str> needs { std.sys.Env, std.sys.Fs, std.tasks.Tasks } {
+    let tmp = std.r#test.TempDir.with_prefix("s6p-tf-") catch {
+        std.sys.IoError { kind, .. } => return .Err("tempdir: ${kind.message()}")
+    }
+    let base = tmp.path()
+    let src_dir = "$base/src"
+    let demo_dir = "$src_dir/demo"
+    let runner_dir = "$base/runner"
+    try {
+        std.sys.Fs.make_dir_all(demo_dir)?
+        std.sys.write_text("$demo_dir/pass_test.cljs", "(ns demo.pass-test (:require [cljs.test :refer [deftest is testing]]))\n(deftest math-ok (testing \"add\" (is (= 4 (+ 2 2)))) (is (= [1 2] (conj [1] 2))))\n")?
+        std.sys.write_text("$demo_dir/fail_test.cljs", "(ns demo.fail-test (:require [cljs.test :refer [deftest is]]))\n(deftest math-bad (is (= 5 (+ 2 2))))\n")?
+    } catch {
+        std.sys.IoError { kind, .. } => { tmp.close_quiet(); return .Err("write: ${kind.message()}") }
+    }
+    let r_pass = match compile_and_run_test(src_dir, "demo.pass-test", runner_dir) {
+        .Ok(r) => move r
+        .Err(e) => { tmp.close_quiet(); return .Err("pass: $e") }
+    }
+    let out_pass = bytes_to_str(r_pass.stdout.view_of())
+    if !(r_pass.outcome is .Passed) || !out_pass.contains("Ran 1 tests containing 2 assertions.") || !out_pass.contains("0 failures, 0 errors.") {
+        tmp.close_quiet()
+        return .Err("unexpected pass outcome=${r_pass.outcome} out=$out_pass")
+    }
+    let r_fail = match compile_and_run_test(src_dir, "demo.fail-test", runner_dir) {
+        .Ok(r) => move r
+        .Err(e) => { tmp.close_quiet(); return .Err("fail: $e") }
+    }
+    let out_fail = bytes_to_str(r_fail.stdout.view_of())
+    tmp.close_quiet()
+    if !(r_fail.outcome is .Failed) || !out_fail.contains("FAIL in (math-bad)") || !out_fail.contains("1 failures, 0 errors.") {
+        return .Err("unexpected fail outcome=${r_fail.outcome} out=$out_fail")
+    }
+    .Ok(())
+}
+
+test "test_runner run_script executes passing and failing cljs.test suites" {
+    let r = provide { std.sys.Host } {
+        provide { std.tasks.PoolTasks } {
+            run_pass_and_fail()
+        }
+    }
+    assert r is .Ok(_)
+}
+
+priv fn run_write_if_changed_check() -> Result<(), str> needs { std.sys.Env, std.sys.Fs } {
+    let tmp = std.r#test.TempDir.with_prefix("s6p-wic-") catch {
+        std.sys.IoError { kind, .. } => return .Err("tempdir: ${kind.message()}")
+    }
+    let p = "${tmp.path()}/nested/runner.cljs"
+    let r1 = light_cljs.test_runner.write_if_changed(p, "(ns a)")
+    let r2 = light_cljs.test_runner.write_if_changed(p, "(ns a)")
+    let r3 = light_cljs.test_runner.write_if_changed(p, "(ns b)")
+    let txt = std.sys.Fs.read_text(p) catch {
+        _ => { tmp.close_quiet(); return .Err("read failed") }
+    }
+    tmp.close_quiet()
+    if r1.is_err() || r2.is_err() || r3.is_err() || txt != "(ns b)" {
+        return .Err("write_if_changed mismatch: $txt")
+    }
+    .Ok(())
+}
+
+test "test_runner write_if_changed creates parent and updates content" {
+    let r = provide { std.sys.Host } {
+        run_write_if_changed_check()
+    }
+    assert r is .Ok(_)
+}

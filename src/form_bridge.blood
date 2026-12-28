@@ -1,0 +1,82 @@
+namespace light_cljs.form_bridge
+
+// Port of `src/form_bridge.rs`: structured compiler/engine descriptor ABI
+// version, conversion limits, and exact datum equality (preserving NaN bits,
+// -0.0 vs +0.0, collection kinds, compiler literals, and metadata).
+
+pub const FORM_BRIDGE_VERSION: u32 = 5
+
+@derive(Copy, Eq, Show)
+pub struct ConversionLimits {
+    pub nodes: u64
+    pub depth: u64
+}
+
+pub fn ConversionLimits.default() -> ConversionLimits {
+    ConversionLimits { nodes: 100_000, depth: 128 }
+}
+
+priv fn exact_children(
+    a_arena: light_cljs.compiler_data.DatumArena,
+    ac: [light_cljs.compiler_data.DatumId],
+    b_arena: light_cljs.compiler_data.DatumArena,
+    bc: [light_cljs.compiler_data.DatumId]
+) -> bool {
+    if ac.len() != bc.len() {
+        return false
+    }
+    for i in 0..ac.len() {
+        if !exact_cross(a_arena, ac[i], b_arena, bc[i]) {
+            return false
+        }
+    }
+    true
+}
+
+pub fn exact_cross(
+    a_arena: light_cljs.compiler_data.DatumArena,
+    a: light_cljs.compiler_data.DatumId,
+    b_arena: light_cljs.compiler_data.DatumArena,
+    b: light_cljs.compiler_data.DatumId
+) -> bool {
+    let ae = a_arena.entries[a.index]
+    let be = b_arena.entries[b.index]
+    let data = match (ae.kind, be.kind) {
+        (.Nil, .Nil) => true
+        (.Boolean(av), .Boolean(bv)) => av == bv
+        (.Integer(av), .Integer(bv)) => av == bv
+        (.Double(av), .Double(bv)) => av.to_bits() == bv.to_bits()
+        (.Ratio { numerator: an, denominator: ad }, .Ratio { numerator: bn, denominator: bd }) => an == bn && ad == bd
+        (.Character(av), .Character(bv)) => av == bv
+        (.String(av), .String(bv)) => light_cljs.compiler_data.u16_slice_eq(av, bv)
+        (.Symbol(av), .Symbol(bv)) => light_cljs.compiler_data.Name.eq_name(av, bv)
+        (.Keyword(av), .Keyword(bv)) => light_cljs.compiler_data.Name.eq_name(av, bv)
+        (.List(ac), .List(bc)) => exact_children(a_arena, ac, b_arena, bc)
+        (.Vector(ac), .Vector(bc)) => exact_children(a_arena, ac, b_arena, bc)
+        (.Map(ac), .Map(bc)) => exact_children(a_arena, ac, b_arena, bc)
+        (.Set(ac), .Set(bc)) => exact_children(a_arena, ac, b_arena, bc)
+        (.CompilerLiteral { kind: ak, payload: ap }, .CompilerLiteral { kind: bk, payload: bp }) => {
+            ak == bk && exact_cross(a_arena, ap, b_arena, bp)
+        }
+        _ => false
+    }
+    if !data {
+        return false
+    }
+    match (ae.metadata, be.metadata) {
+        (.None, .None) => true
+        (.Some(am), .Some(bm)) => exact_cross(a_arena, am, b_arena, bm)
+        _ => false
+    }
+}
+
+pub fn exact(
+    arena: light_cljs.compiler_data.DatumArena,
+    a: light_cljs.compiler_data.DatumId,
+    b: light_cljs.compiler_data.DatumId
+) -> bool {
+    if a.index == b.index {
+        return true
+    }
+    exact_cross(arena, a, arena, b)
+}

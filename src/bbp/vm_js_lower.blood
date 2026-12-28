@@ -1,0 +1,665 @@
+namespace bbp.vm.js_lower
+
+priv fn eq_str(a: [u8], b: str) -> bool {
+    let bs: [u8] = b
+    bbp.vm.js_syntax.bytes_eq(a, bs)
+}
+
+pub fn compile_runtime(mut out: Vec<u8>, units: [u16], mode: bbp.vm.js_syntax.Mode, strict: bool, parameter_units: i64, site: [u8]) -> (bool, bool) {
+    let p = bbp.vm.js_syntax.Tree.new()
+    p.mode = mode
+    p.inherited_strict = strict
+    p.site.reserve(site.len())
+    for b in site {
+        p.site.push(b)
+    }
+    let bytes: Vec<u8> = []
+    if mode == .DynamicFunction {
+        if parameter_units > units.len().to_i64() || parameter_units < 1 {
+            let msg: [u8] = "Invalid parameter boundary"
+            for b in msg {
+                out.push(b)
+            }
+            return (false, false)
+        }
+        let pu = parameter_units.to_u64()
+        bbp.vm.js_lexer.encode_source(mut bytes, units[0..pu])
+        p.parameter_end = bytes.len().to_i64()
+        bbp.vm.js_lexer.encode_source(mut bytes, units[pu..units.len()])
+    } else {
+        bbp.vm.js_lexer.encode_source(mut bytes, units)
+    }
+    if !compile(mut p, bytes.view_of(), mut out) {
+        out.clear()
+        out.reserve(p.message.len())
+        for b in p.message {
+            out.push(b)
+        }
+        return (false, p.refused)
+    }
+    (true, false)
+}
+
+pub fn compile(mut p: bbp.vm.js_syntax.Tree, source: [u8], mut out: Vec<u8>) -> bool {
+    if p.mode == .DirectEval {
+        if p.site.len() < 8 || !eq_str(p.site.view_of()[0..4], "GSE1") {
+            bbp.vm.js_syntax.fail_at(mut p, bbp.vm.js_lexer.Token.empty(), "Unknown direct eval site", true)
+            return false
+        }
+        p.inherited_strict = bbp.vm.program.word(p.site.view_of(), 4) != 0
+    }
+    if !bbp.vm.js_parser.parse(mut p, source) {
+        return false
+    }
+    if p.mode == .DynamicFunction {
+        let first = p.nodes[p.root.to_u64()].a
+        let fu = first.to_u64()
+        let f_kind = p.nodes[fu].kind
+        let f_next = p.nodes[fu].next
+        let f_c = p.nodes[fu].c
+        let f_tok = p.nodes[fu].tok
+        if f_kind != .Function || f_next != 0 || p.nodes[f_c.to_u64()].tok.start != p.parameter_end + 1 {
+            bbp.vm.js_syntax.fail_at(mut p, f_tok, "Invalid function parameters", false)
+            return false
+        }
+        p.nodes[fu].flags &= -3
+        p.root = first
+    }
+    bbp.vm.js_eval.bind(mut p) && lower(mut p, mut out)
+}
+
+pub fn lower(mut p: bbp.vm.js_syntax.Tree, mut out: Vec<u8>) -> bool {
+    let o = bbp.vm.js_image.Output.new()
+    let fn_count = p.functions.len().to_i64()
+    for id in 0..fn_count {
+        lower_function(mut p, mut o, id)
+        if p.message.len() != 0 {
+            return false
+        }
+    }
+    bbp.vm.js_image.write_image(mut out, p, o)
+    true
+}
+
+priv fn lower_function(mut p: bbp.vm.js_syntax.Tree, mut o: bbp.vm.js_image.Output, id: i64) {
+    bbp.vm.js_image.begin_function(p, mut o, id)
+    let fu = id.to_u64()
+    let f_node = p.functions[fu].node
+    let f_fields = p.functions[fu].fields
+    let f_scope = p.functions[fu].scope
+    let f_simple = p.functions[fu].simple
+    let f_body = p.functions[fu].body
+    let f_result = p.functions[fu].result
+    let xu = f_node.to_u64()
+    let x_flags = p.nodes[xu].flags
+    let x_b = p.nodes[xu].b
+    let gen = (x_flags & 8) != 0
+    let asynchronous = (x_flags & 16) != 0
+    if asynchronous {
+        let _ = bbp.vm.js_image.emit(mut o, if gen { 181 } else { 131 }, 0)
+    } else if gen {
+        let _ = bbp.vm.js_image.emit(mut o, 123, 0)
+    }
+    if (x_flags & 131072) != 0 {
+        if (x_flags & 262144) == 0 {
+            let _ = bbp.vm.js_image.emit(mut o, 145, 0)
+            bbp.vm.js_expr.initialize_instance(mut p, mut o, f_fields)
+        } else if (x_flags & 8388608) != 0 {
+            let _ = bbp.vm.js_image.emit(mut o, 145, 0)
+            let _ = bbp.vm.js_image.emit(mut o, 45, 0)
+            let _ = bbp.vm.js_image.emit(mut o, 157, 0)
+            let _ = bbp.vm.js_image.emit(mut o, 154, 0)
+            let _ = bbp.vm.js_image.emit(mut o, 162, 0)
+            let _ = bbp.vm.js_image.emit(mut o, 159, 0)
+            let _ = bbp.vm.js_image.emit(mut o, 160, 0)
+            bbp.vm.js_expr.initialize_instance(mut p, mut o, f_fields)
+        }
+    }
+    bbp.vm.js_ops.init_scope(mut p, mut o, f_scope)
+    if (x_flags & 16777216) != 0 {
+        init_class_elements(mut p, mut o, id, x_flags)
+    }
+    if !f_simple {
+        let i = x_b
+        let slot: i64 = 0
+        while i != 0 {
+            let iu = i.to_u64()
+            let i_kind = p.nodes[iu].kind
+            let i_next = p.nodes[iu].next
+            let _ = bbp.vm.js_image.emit(mut o, if i_kind == .Spread { 179 } else { 3 }, slot)
+            bbp.vm.js_expr.pattern_store(mut p, mut o, i, true)
+            i = i_next
+            slot += 1
+        }
+    }
+    if gen {
+        let _ = bbp.vm.js_image.emit(mut o, 125, 0)
+    }
+    if (x_flags & 524288) != 0 {
+        bbp.vm.js_expr.value(mut p, mut o, f_body)
+    } else {
+        let first = p.nodes[f_body.to_u64()].a
+        statements(mut p, mut o, first)
+        if f_result >= 0 {
+            let _ = bbp.vm.js_image.emit(mut o, 3, f_result)
+        } else {
+            let _ = bbp.vm.js_image.emit(mut o, 2, 0)
+        }
+    }
+    let _ = bbp.vm.js_image.emit(mut o, 15, 0)
+    bbp.vm.js_image.finish_function(mut p, mut o)
+}
+
+priv fn init_class_elements(mut p: bbp.vm.js_syntax.Tree, mut o: bbp.vm.js_image.Output, fn_id: i64, flags: i64) {
+    let class_node = p.functions[fn_id.to_u64()].class_node
+    for pass in 0..2 {
+        let i = p.nodes[class_node.to_u64()].c
+        while i != 0 && p.message.len() == 0 {
+            let eu = i.to_u64()
+            let e_kind = p.nodes[eu].kind
+            let e_a = p.nodes[eu].a
+            let e_b = p.nodes[eu].b
+            let e_flags = p.nodes[eu].flags
+            let e_ref_slot = p.nodes[eu].ref_slot
+            i = p.nodes[eu].next
+            if e_kind == .StaticBlock {
+                if pass != 0 && (flags & 2048) != 0 {
+                    emit_statement(mut p, mut o, e_a, bbp.vm.js_lexer.Token.empty())
+                }
+                continue
+            }
+            if (e_flags & 2048) != (flags & 2048) {
+                continue
+            }
+            let field = e_kind == .Field
+            if (pass == 0 && (field || (e_flags & 4096) == 0)) || (pass != 0 && !field) {
+                continue
+            }
+            let key_u = e_a.to_u64()
+            let key_binding = p.nodes[key_u].binding
+            let key_tok = p.nodes[key_u].tok
+            let _ = bbp.vm.js_image.emit(mut o, 145, 0)
+            if (e_flags & 4096) != 0 {
+                bbp.vm.js_ops.place(mut p, mut o, key_binding)
+                if field {
+                    bbp.vm.js_expr.value(mut p, mut o, e_b)
+                    let _ = bbp.vm.js_image.emit(mut o, 186, 0)
+                } else {
+                    bbp.vm.js_ops.place(mut p, mut o, e_ref_slot)
+                    let _ = bbp.vm.js_image.emit(mut o, if (e_flags & 32) != 0 { 188 } else if (e_flags & 64) != 0 { 189 } else { 187 }, 0)
+                }
+            } else {
+                if (e_flags & 128) != 0 {
+                    bbp.vm.js_ops.place(mut p, mut o, e_ref_slot)
+                } else {
+                    bbp.vm.js_image.name_op(mut p, mut o, 1, key_tok)
+                }
+                bbp.vm.js_expr.value(mut p, mut o, e_b)
+                let _ = bbp.vm.js_image.emit(mut o, 130, 0)
+            }
+            let _ = bbp.vm.js_image.emit(mut o, 5, 0)
+        }
+    }
+}
+
+priv fn emit_statement(mut p: bbp.vm.js_syntax.Tree, mut o: bbp.vm.js_image.Output, n: i64, label: bbp.vm.js_lexer.Token) {
+    if n == 0 || p.message.len() != 0 {
+        return
+    }
+    let nu = n.to_u64()
+    let x_kind = p.nodes[nu].kind
+    let x_tok = p.nodes[nu].tok
+    let x_a = p.nodes[nu].a
+    let x_b = p.nodes[nu].b
+    let x_c = p.nodes[nu].c
+    let x_scope = p.nodes[nu].scope
+    let x_binding = p.nodes[nu].binding
+    let token = o.token
+    o.token = x_tok
+    let labelled = label.end > label.start && x_kind != .While && x_kind != .DoWhile && x_kind != .For && x_kind != .ForEach && x_kind != .Switch
+    if labelled {
+        control(mut o, false, false, label)
+    }
+    match x_kind {
+        .Empty | .Function | .Debugger => {}
+        .Expression => {
+            bbp.vm.js_expr.value(mut p, mut o, x_a)
+            let result = p.functions[o.id.to_u64()].result
+            if result >= 0 {
+                let _ = bbp.vm.js_image.emit(mut o, 4, result)
+            } else {
+                let _ = bbp.vm.js_image.emit(mut o, 5, 0)
+            }
+        }
+        .Block => {
+            bbp.vm.js_ops.init_scope(mut p, mut o, x_scope)
+            statements(mut p, mut o, x_a)
+        }
+        .With => {
+            reset_result(p, mut o)
+            bbp.vm.js_expr.value(mut p, mut o, x_a)
+            let _ = bbp.vm.js_image.emit(mut o, 176, 0)
+            let slot = p.bindings[x_binding.to_u64()].slot
+            let _ = bbp.vm.js_image.emit(mut o, 4, slot)
+            emit_statement(mut p, mut o, x_b, bbp.vm.js_lexer.Token.empty())
+            let _ = bbp.vm.js_image.emit(mut o, 2, 0)
+            let _ = bbp.vm.js_image.emit(mut o, 4, slot)
+        }
+        .Return | .Throw => {
+            bbp.vm.js_expr.value(mut p, mut o, x_a)
+            let fn_node = p.functions[o.id.to_u64()].node
+            if x_kind == .Return && x_a != 0 && (p.nodes[fn_node.to_u64()].flags & 24) == 24 {
+                let _ = bbp.vm.js_image.emit(mut o, 132, 0)
+            }
+            let _ = bbp.vm.js_image.emit(mut o, if x_kind == .Return { 15 } else { 55 }, 0)
+        }
+        .Declaration => {
+            emit_declaration(mut p, mut o, n)
+        }
+        .Class => {
+            bbp.vm.js_expr.class_value(mut p, mut o, n)
+            let nu_a = x_a.to_u64()
+            let name_tok = p.nodes[nu_a].tok
+            let name_binding = p.nodes[nu_a].binding
+            bbp.vm.js_ops.store_name(mut p, mut o, name_tok, name_binding, .Init)
+        }
+        .If => {
+            reset_result(p, mut o)
+            bbp.vm.js_expr.value(mut p, mut o, x_a)
+            let alt = bbp.vm.js_image.emit(mut o, 14, 0)
+            emit_statement(mut p, mut o, x_b, bbp.vm.js_lexer.Token.empty())
+            if x_c == 0 {
+                bbp.vm.js_image.patch(mut o, alt, -1)
+            } else {
+                let end = bbp.vm.js_image.emit(mut o, 13, 0)
+                bbp.vm.js_image.patch(mut o, alt, -1)
+                emit_statement(mut p, mut o, x_c, bbp.vm.js_lexer.Token.empty())
+                bbp.vm.js_image.patch(mut o, end, -1)
+            }
+        }
+        .While | .DoWhile | .For => {
+            loop_statement(mut p, mut o, n, label)
+        }
+        .ForEach => {
+            each_statement(mut p, mut o, n, label)
+        }
+        .Label => {
+            let lbl_tok = p.nodes[x_a.to_u64()].tok
+            emit_statement(mut p, mut o, x_b, lbl_tok)
+        }
+        .Break | .Continue => {
+            exit_control(mut p, mut o, n)
+        }
+        .Switch => {
+            select_statement(mut p, mut o, n, label)
+        }
+        .Try => {
+            protect(mut p, mut o, n)
+        }
+        _ => {
+            let msg: Vec<u8> = []
+            let prefix: [u8] = "Unsupported JavaScript statement "
+            for b in prefix {
+                msg.push(b)
+            }
+            let kname: [u8] = bbp.vm.js_syntax.kind_name(x_kind)
+            for b in kname {
+                msg.push(b)
+            }
+            bbp.vm.js_syntax.fail_at(mut p, x_tok, msg.view_of(), true)
+        }
+    }
+    if labelled {
+        end_control(mut o, -1)
+    }
+    o.token = token
+}
+
+priv fn control(mut o: bbp.vm.js_image.Output, looping: bool, selection: bool, label: bbp.vm.js_lexer.Token) {
+    o.controls.push(bbp.vm.js_image.Control {
+        loop_body: looping
+        switch_body: selection
+        label
+        handlers: o.handlers.len().to_i64()
+        iterator: false
+    })
+}
+
+priv fn statements(mut p: bbp.vm.js_syntax.Tree, mut o: bbp.vm.js_image.Output, first: i64) {
+    let i = first
+    while i != 0 && p.message.len() == 0 {
+        emit_statement(mut p, mut o, i, bbp.vm.js_lexer.Token.empty())
+        i = p.nodes[i.to_u64()].next
+    }
+}
+
+priv fn reset_result(p: bbp.vm.js_syntax.Tree, mut o: bbp.vm.js_image.Output) {
+    let slot = p.functions[o.id.to_u64()].result
+    if slot >= 0 {
+        let _ = bbp.vm.js_image.emit(mut o, 2, 0)
+        let _ = bbp.vm.js_image.emit(mut o, 4, slot)
+    }
+}
+
+priv fn emit_declaration(mut p: bbp.vm.js_syntax.Tree, mut o: bbp.vm.js_image.Output, node_idx: i64) {
+    let nu = node_idx.to_u64()
+    let x_a = p.nodes[nu].a
+    let x_tok = p.nodes[nu].tok
+    let is_var = eq_str(bbp.vm.js_syntax.text(p, x_tok), "var")
+    let i = x_a
+    while i != 0 {
+        let iu = i.to_u64()
+        let item_a = p.nodes[iu].a
+        let item_b = p.nodes[iu].b
+        let item_next = p.nodes[iu].next
+        if item_b != 0 || !is_var {
+            if (p.nodes[item_a.to_u64()].flags & 33554432) != 0 {
+                bbp.vm.js_ops.select_environment(mut p, mut o, item_a)
+                bbp.vm.js_expr.value(mut p, mut o, item_b)
+                bbp.vm.js_ops.store_selected(mut p, mut o, item_a, false)
+            } else {
+                bbp.vm.js_expr.value(mut p, mut o, item_b)
+                bbp.vm.js_expr.pattern_store(mut p, mut o, item_a, true)
+            }
+        }
+        i = item_next
+    }
+}
+
+priv fn loop_statement(mut p: bbp.vm.js_syntax.Tree, mut o: bbp.vm.js_image.Output, node_idx: i64, label: bbp.vm.js_lexer.Token) {
+    let nu = node_idx.to_u64()
+    let x_kind = p.nodes[nu].kind
+    let x_scope = p.nodes[nu].scope
+    let x_a = p.nodes[nu].a
+    let x_b = p.nodes[nu].b
+    let x_c = p.nodes[nu].c
+    let x_d = p.nodes[nu].d
+    reset_result(p, mut o)
+    control(mut o, true, false, label)
+    if x_kind == .For {
+        bbp.vm.js_ops.init_scope(mut p, mut o, x_scope)
+        if x_a != 0 {
+            if p.nodes[x_a.to_u64()].kind == .Declaration {
+                emit_declaration(mut p, mut o, x_a)
+            } else {
+                bbp.vm.js_expr.value(mut p, mut o, x_a)
+                let _ = bbp.vm.js_image.emit(mut o, 5, 0)
+            }
+        }
+        iteration_bindings(p, mut o, x_scope)
+    }
+    let start = o.pc
+    let finish: i64 = -1
+    if x_kind == .While || (x_kind == .For && x_b != 0) {
+        bbp.vm.js_expr.value(mut p, mut o, if x_kind == .For { x_b } else { x_a })
+        finish = bbp.vm.js_image.emit(mut o, 14, 0)
+    }
+    emit_statement(mut p, mut o, if x_kind == .For { x_d } else { x_b }, bbp.vm.js_lexer.Token.empty())
+    let next = o.pc
+    if x_kind == .DoWhile {
+        bbp.vm.js_expr.value(mut p, mut o, x_a)
+        finish = bbp.vm.js_image.emit(mut o, 14, 0)
+    }
+    if x_kind == .For {
+        iteration_bindings(p, mut o, x_scope)
+        if x_c != 0 {
+            bbp.vm.js_expr.value(mut p, mut o, x_c)
+            let _ = bbp.vm.js_image.emit(mut o, 5, 0)
+        }
+    }
+    let _ = bbp.vm.js_image.emit(mut o, 13, start)
+    bbp.vm.js_image.patch(mut o, finish, -1)
+    end_control(mut o, next)
+}
+
+priv fn iteration_bindings(p: bbp.vm.js_syntax.Tree, mut o: bbp.vm.js_image.Output, scope: i64) {
+    let i = p.scopes[scope.to_u64()].head
+    while i != 0 {
+        let bu = i.to_u64()
+        let b_cell = p.bindings[bu].cell
+        let b_kind = p.bindings[bu].kind
+        let b_slot = p.bindings[bu].slot
+        if b_cell && b_kind == .Let {
+            let _ = bbp.vm.js_image.emit(mut o, 47, 0)
+            let _ = bbp.vm.js_image.emit(mut o, 6, 0)
+            let _ = bbp.vm.js_image.emit(mut o, 3, b_slot)
+            let _ = bbp.vm.js_image.emit(mut o, 49, 0)
+            let _ = bbp.vm.js_image.emit(mut o, 48, 0)
+            let _ = bbp.vm.js_image.emit(mut o, 4, b_slot)
+        }
+        i = p.bindings[bu].next
+    }
+}
+
+priv fn end_control(mut o: bbp.vm.js_image.Output, next: i64) {
+    let level = o.controls.len().to_i64() - 1
+    let _ = o.controls.pop() catch { std.NotFound { .. } => bbp.vm.js_image.Control { loop_body: false, switch_body: false, label: bbp.vm.js_lexer.Token.empty(), handlers: 0, iterator: false } }
+    let kept: u64 = 0
+    let j_len = o.jumps.len()
+    for j in 0..j_len {
+        let item = o.jumps[j]
+        if item.level == level {
+            let target = if item.continuing { next } else { o.pc }
+            bbp.vm.js_image.patch(mut o, item.instruction, target)
+        } else {
+            o.jumps[kept] = item
+            kept += 1
+        }
+    }
+    while o.jumps.len() > kept {
+        let _ = o.jumps.pop() catch { std.NotFound { .. } => break }
+    }
+}
+
+priv fn each_statement(mut p: bbp.vm.js_syntax.Tree, mut o: bbp.vm.js_image.Output, node_idx: i64, label: bbp.vm.js_lexer.Token) {
+    let nu = node_idx.to_u64()
+    let x_flags = p.nodes[nu].flags
+    let x_scope = p.nodes[nu].scope
+    let x_a = p.nodes[nu].a
+    let x_b = p.nodes[nu].b
+    let x_c = p.nodes[nu].c
+    let of_loop = (x_flags & 32768) != 0
+    reset_result(p, mut o)
+    control(mut o, true, false, label)
+    bbp.vm.js_ops.init_scope(mut p, mut o, x_scope)
+    bbp.vm.js_expr.value(mut p, mut o, x_b)
+    let it = bbp.vm.js_expr.Iterator.default()
+    let close: i64 = -1
+    let start: i64 = 0
+    let finish: i64 = -1
+    if of_loop {
+        it = bbp.vm.js_expr.iterator(mut o, (x_flags & 16) != 0)
+        start = o.pc
+        finish = bbp.vm.js_expr.step(mut o, it, true)
+        let _ = bbp.vm.js_image.emit(mut o, 4, it.result)
+        close = bbp.vm.js_image.emit(mut o, 57, 0)
+        o.handlers.push(.Finally)
+        o.controls[o.controls.len() - 1].iterator = true
+        let _ = bbp.vm.js_image.emit(mut o, 3, it.result)
+    } else {
+        let keys = bbp.vm.js_image.temp(mut o)
+        let _ = bbp.vm.js_image.emit(mut o, 99, 0)
+        let _ = bbp.vm.js_image.emit(mut o, 4, keys)
+        start = o.pc
+        let _ = bbp.vm.js_image.emit(mut o, 3, keys)
+        let _ = bbp.vm.js_image.emit(mut o, 100, 0)
+        finish = bbp.vm.js_image.emit(mut o, 14, 0)
+    }
+    bbp.vm.js_ops.init_scope(mut p, mut o, x_scope)
+    let init_u = x_a.to_u64()
+    if p.nodes[init_u].kind == .Declaration {
+        let init_tok = p.nodes[init_u].tok
+        let decl_u = p.nodes[init_u].a.to_u64()
+        let decl_a = p.nodes[decl_u].a
+        let decl_b = p.nodes[decl_u].b
+        let decl_next = p.nodes[decl_u].next
+        if decl_next != 0 || decl_b != 0 {
+            bbp.vm.js_syntax.fail_at(mut p, init_tok, "Invalid loop declaration", false)
+            return
+        }
+        bbp.vm.js_expr.pattern_store(mut p, mut o, decl_a, true)
+    } else {
+        bbp.vm.js_expr.pattern_store(mut p, mut o, x_a, false)
+    }
+    emit_statement(mut p, mut o, x_c, bbp.vm.js_lexer.Token.empty())
+    let next = o.pc
+    if of_loop {
+        let _ = o.handlers.pop() catch { std.NotFound { .. } => .Catch }
+        let _ = bbp.vm.js_image.emit(mut o, 59, 0)
+        let _ = bbp.vm.js_image.emit(mut o, 60, 0)
+    }
+    let _ = bbp.vm.js_image.emit(mut o, 13, start)
+    if of_loop {
+        bbp.vm.js_image.patch(mut o, close, -1)
+        bbp.vm.js_expr.close_pending(mut o, it)
+        let _ = bbp.vm.js_image.emit(mut o, 60, 0)
+    }
+    bbp.vm.js_image.patch(mut o, finish, -1)
+    if !of_loop {
+        let _ = bbp.vm.js_image.emit(mut o, 5, 0)
+    }
+    end_control(mut o, next)
+}
+
+priv fn exit_control(mut p: bbp.vm.js_syntax.Tree, mut o: bbp.vm.js_image.Output, node_idx: i64) {
+    let nu = node_idx.to_u64()
+    let x_kind = p.nodes[nu].kind
+    let x_a = p.nodes[nu].a
+    let x_tok = p.nodes[nu].tok
+    let cont = x_kind == .Continue
+    let level = o.controls.len().to_i64()
+    while level > 0 {
+        level -= 1
+        let c = o.controls[level.to_u64()]
+        if x_a != 0 {
+            let lbl_tok = p.nodes[x_a.to_u64()].tok
+            if !bbp.vm.js_bind.same_identifier(p, c.label, lbl_tok) {
+                continue
+            }
+            if cont && !c.loop_body {
+                break
+            }
+        } else if !c.loop_body && (cont || !c.switch_body) {
+            continue
+        }
+        let h = o.handlers.len().to_i64()
+        let keep = c.handlers + (if cont && c.iterator { 1 } else { 0 })
+        while h > keep {
+            h -= 1
+            let op: i64 = match o.handlers[h.to_u64()] {
+                .Catch => 58
+                .Finally => 71
+                .Pending => 72
+            }
+            let _ = bbp.vm.js_image.emit(mut o, op, 0)
+        }
+        let j = bbp.vm.js_image.emit(mut o, 13, 0)
+        o.jumps.push(bbp.vm.js_image.Jump { instruction: j, level, continuing: cont })
+        return
+    }
+    bbp.vm.js_syntax.fail_at(mut p, x_tok, "Invalid break or continue target", false)
+}
+
+priv fn select_statement(mut p: bbp.vm.js_syntax.Tree, mut o: bbp.vm.js_image.Output, node_idx: i64, label: bbp.vm.js_lexer.Token) {
+    let nu = node_idx.to_u64()
+    let x_a = p.nodes[nu].a
+    let x_b = p.nodes[nu].b
+    let x_scope = p.nodes[nu].scope
+    reset_result(p, mut o)
+    control(mut o, false, true, label)
+    bbp.vm.js_expr.value(mut p, mut o, x_a)
+    let slot = bbp.vm.js_image.temp(mut o)
+    let _ = bbp.vm.js_image.emit(mut o, 4, slot)
+    bbp.vm.js_ops.init_scope(mut p, mut o, x_scope)
+    let i = x_b
+    while i != 0 {
+        let iu = i.to_u64()
+        let c_a = p.nodes[iu].a
+        let c_next = p.nodes[iu].next
+        let target: i64 = -1
+        if c_a != 0 {
+            let _ = bbp.vm.js_image.emit(mut o, 3, slot)
+            bbp.vm.js_expr.value(mut p, mut o, c_a)
+            let _ = bbp.vm.js_image.emit(mut o, 11, 0)
+            let _ = bbp.vm.js_image.emit(mut o, 12, 0)
+            target = bbp.vm.js_image.emit(mut o, 14, 0)
+        }
+        p.nodes[iu].ref_slot = target
+        i = c_next
+    }
+    let other = bbp.vm.js_image.emit(mut o, 13, 0)
+    let fallback = false
+    i = x_b
+    while i != 0 {
+        let iu = i.to_u64()
+        let branch = p.nodes[iu].ref_slot
+        let c_b = p.nodes[iu].b
+        let c_next = p.nodes[iu].next
+        if branch < 0 {
+            bbp.vm.js_image.patch(mut o, other, -1)
+            fallback = true
+        } else {
+            bbp.vm.js_image.patch(mut o, branch, -1)
+        }
+        statements(mut p, mut o, c_b)
+        i = c_next
+    }
+    if !fallback {
+        bbp.vm.js_image.patch(mut o, other, -1)
+    }
+    end_control(mut o, -1)
+}
+
+priv fn protect(mut p: bbp.vm.js_syntax.Tree, mut o: bbp.vm.js_image.Output, node_idx: i64) {
+    let nu = node_idx.to_u64()
+    let x_a = p.nodes[nu].a
+    let x_b = p.nodes[nu].b
+    let x_c = p.nodes[nu].c
+    reset_result(p, mut o)
+    let cleanup: i64 = -1
+    let handler: i64 = -1
+    if x_c != 0 {
+        cleanup = bbp.vm.js_image.emit(mut o, 57, 0)
+        o.handlers.push(.Finally)
+    }
+    if x_b != 0 {
+        handler = bbp.vm.js_image.emit(mut o, 56, 0)
+        o.handlers.push(.Catch)
+    }
+    emit_statement(mut p, mut o, x_a, bbp.vm.js_lexer.Token.empty())
+    if x_b != 0 {
+        let _ = o.handlers.pop() catch { std.NotFound { .. } => .Catch }
+        let _ = bbp.vm.js_image.emit(mut o, 58, 0)
+        let end = bbp.vm.js_image.emit(mut o, 13, 0)
+        bbp.vm.js_image.patch(mut o, handler, -1)
+        reset_result(p, mut o)
+        let cu = x_b.to_u64()
+        let c_scope = p.nodes[cu].scope
+        let c_a = p.nodes[cu].a
+        let c_b = p.nodes[cu].b
+        bbp.vm.js_ops.init_scope(mut p, mut o, c_scope)
+        bbp.vm.js_expr.pattern_store(mut p, mut o, c_a, true)
+        emit_statement(mut p, mut o, c_b, bbp.vm.js_lexer.Token.empty())
+        bbp.vm.js_image.patch(mut o, end, -1)
+    }
+    if x_c != 0 {
+        let _ = bbp.vm.js_image.emit(mut o, 59, 0)
+        bbp.vm.js_image.patch(mut o, cleanup, -1)
+        o.handlers[o.handlers.len() - 1] = .Pending
+        let result = p.functions[o.id.to_u64()].result
+        let saved: i64 = -1
+        if result >= 0 {
+            saved = bbp.vm.js_image.temp(mut o)
+            let _ = bbp.vm.js_image.emit(mut o, 3, result)
+            let _ = bbp.vm.js_image.emit(mut o, 4, saved)
+            reset_result(p, mut o)
+        }
+        emit_statement(mut p, mut o, x_c, bbp.vm.js_lexer.Token.empty())
+        if saved >= 0 {
+            let _ = bbp.vm.js_image.emit(mut o, 3, saved)
+            let _ = bbp.vm.js_image.emit(mut o, 4, result)
+        }
+        let _ = o.handlers.pop() catch { std.NotFound { .. } => .Pending }
+        let _ = bbp.vm.js_image.emit(mut o, 60, 0)
+    }
+}

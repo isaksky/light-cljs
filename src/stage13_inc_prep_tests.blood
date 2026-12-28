@@ -1,0 +1,1070 @@
+namespace light_cljs.stage13_inc_prep_tests
+
+// Unit, soundness, and fallback tests for `light_cljs.incremental_prepare` (`BIP3`).
+
+priv fn make_lib_source(extra_suffix: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(16384)
+    b.push_str("(ns app.lib)\n")
+    b.push_str("(defn base-scale [x] (+ (* x 3) 1))\n")
+    b.push_str("(defn use-extra [x] (+ (* x 5) 7))\n")
+    for i in 0..72u64 {
+        b.push_str("(defn w")
+        b.push_u64(i)
+        b.push_str(" [x] (let [a (+ x ")
+        b.push_u64(i + 1)
+        b.push_str(") b (+ a ")
+        b.push_u64((i * 7) % 13 + 2)
+        b.push_str(") c (* b 2) d (if (> c 10) (+ c a) (- c b))] (+ d (base-scale a))))\n")
+    }
+    b.push_str("(defn combine [x] (+ (base-scale x) (w0 x) (w1 x) (w2 x) (w3 x) (w4 x) (w5 x) (w6 x) (w7 x) (w8 x) (w9 x) (w10 x) (w11 x) (w12 x) (w13 x) (w14 x) (w15 x) (w16 x) (w17 x) (w18 x) (w19 x) (w20 x) (w21 x) (w22 x) (w23 x) (w24 x) (w25 x) (w26 x) (w27 x) (w28 x) (w29 x) (w30 x) (w31 x) (w32 x) (w33 x) (w34 x) (w35 x) (w36 x) (w37 x) (w38 x) (w39 x) (w40 x) (w41 x) (w42 x) (w43 x) (w44 x) (w45 x) (w46 x) (w47 x) (w48 x) (w49 x) (w50 x) (w51 x) (w52 x) (w53 x) (w54 x) (w55 x) (w56 x) (w57 x) (w58 x) (w59 x) (w60 x) (w61 x) (w62 x) (w63 x) (w64 x) (w65 x) (w66 x) (w67 x) (w68 x) (w69 x) (w70 x) (w71 x)))\n")
+    b.push_str(extra_suffix)
+    std.bytes.Bytes.into_str(move b) ?? ""
+}
+
+priv fn base_main_source() -> str {
+    "(ns app.main (:require [app.lib :as lib]))\n(defn compute [x] (+ (lib/combine x) (lib/use-extra x)))\n(defn main [x] (let [v (or (compute x) 0)] (+ v 0)))\n"
+}
+
+priv fn make_module() -> light_cljs.module.Module {
+    light_cljs.module.Module {
+        entries: ["app.main"]
+        has_init_fn: false
+        init_fn: ""
+        exports: [("default", "app.main/main")]
+    }
+}
+
+priv fn write_project(base: str, lib_src: str, main_src: str) -> Result<(str, str), str> needs { std.sys.Fs } {
+    let src_dir = "$base/src"
+    let app_dir = "$src_dir/app"
+    let cache_dir = "$base/cache"
+    try {
+        std.sys.Fs.make_dir_all(app_dir)?
+        std.sys.write_text("$app_dir/lib.cljs", lib_src)?
+        std.sys.write_text("$app_dir/main.cljs", main_src)?
+    } catch {
+        std.sys.IoError { kind, .. } => return .Err("write proj: ${kind.message()}")
+    }
+    .Ok((src_dir, cache_dir))
+}
+
+priv struct BuildStep {
+    hit: bool
+    kind: u8
+    prepare_ns: u64
+    js: str
+    chunks_json: str
+    build_key: str
+}
+
+priv fn run_step(
+    src_dir: str
+    cache_dir: str
+    defines: [light_cljs.defines.Define]
+    save_on_miss: bool
+) -> Result<BuildStep, str> needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    run_step_full(src_dir, cache_dir, defines, false, .None, .None, save_on_miss, light_cljs.scheduler.SLOTS_ONE)
+}
+
+priv fn run_step_asserts(
+    src_dir: str
+    cache_dir: str
+    defines: [light_cljs.defines.Define]
+    assertions_enabled: bool
+    save_on_miss: bool
+) -> Result<BuildStep, str> needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    run_step_full(src_dir, cache_dir, defines, assertions_enabled, .None, .None, save_on_miss, light_cljs.scheduler.SLOTS_ONE)
+}
+
+priv fn run_step_full(
+    src_dir: str
+    cache_dir: str
+    defines: [light_cljs.defines.Define]
+    assertions_enabled: bool
+    runtime_key: Option<str>
+    retention_override: Option<u64>
+    save_on_miss: bool
+    slots: light_cljs.scheduler.Slots
+) -> Result<BuildStep, str> needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    let m = make_module()
+    let cfg = light_cljs.compiler.CompileConfig {
+        options: light_cljs.analyzer.default_options()
+        slots
+        assertions_enabled
+        scope_override: .None
+    }
+    let ret = light_cljs.artifact_store.Retention.default_retention()
+    if retention_override is .Some(n) {
+        ret.per_namespace = n
+    }
+    let copts = light_cljs.compile_cache.CacheOptions {
+        dir: cache_dir.clone()
+        blockers: []
+        retention: ret
+        compiler_build_id: .None
+    }
+    let cc = match try light_cljs.compiler.analyze_module_from_roots_cached(m, [src_dir.clone()], cfg, copts) {
+        .Ok(r) => move r
+        .Err(e) => return .Err(e.format())
+    }
+    let app_opts = light_cljs.application.ApplicationOptions.new(.Advanced)
+    app_opts.runtime_key = match runtime_key {
+        .Some(rk) => .Some(rk.clone())
+        .None => .None
+    }
+    for di in 0..defines.len() {
+        let dv = match defines[di].value {
+            .Boolean(bv) => light_cljs.defines.DefineValue.Boolean(bv)
+            .Number(nv) => light_cljs.defines.DefineValue.Number(nv)
+            .String(sv) => light_cljs.defines.DefineValue.String(sv.clone())
+        }
+        app_opts.defines.push(light_cljs.defines.Define { name: defines[di].name.clone(), value: move dv })
+    }
+    let inc_key = light_cljs.incremental_prepare.compute_build_key(
+        light_cljs.compile_cache.blood_compiler_id(.None),
+        app_opts.optimize,
+        light_cljs.incremental_prepare.BuildKeyFlags { pseudo_names: app_opts.pseudo_names, assertions_enabled },
+        app_opts.runtime_key,
+        app_opts.defines.view_of(), cc.compiled.program, m.fingerprint()
+    )
+    let miss_names: Vec<str> = []
+    for mi in 0..cc.cache_counts.misses.len() {
+        miss_names.push(cc.cache_counts.misses[mi].ns_name.clone())
+    }
+    let prefix_digest = cc.output_cache.prefix_artifact_digest()
+    let prefix_leaf = cc.output_cache.prefix_leaf()
+    let inc_ret = cc.output_cache.retention()
+    let inc_out = light_cljs.incremental_prepare.try_incremental_release(
+        cache_dir, inc_key, cc.compiled.program, cc.compiled.files.view_of(),
+        light_cljs.incremental_prepare.IncCacheHint {
+            has_counts: true
+            bypasses_empty: cc.cache_counts.bypasses.is_empty()
+            miss_names
+            prefix_artifact_digest: prefix_digest
+            prefix_leaf
+        },
+        app_opts,
+        slots
+    )
+    if inc_out.hit {
+        let js = ""
+        let cjson = ""
+        for fi in 0..inc_out.files.len() {
+            if inc_out.files[fi].0.ends_with(".js") {
+                js = inc_out.files[fi].1.clone()
+            } else if inc_out.files[fi].0 == "chunks.json" {
+                cjson = inc_out.files[fi].1.clone()
+            }
+        }
+        return .Ok(BuildStep { hit: true, kind: inc_out.kind, prepare_ns: inc_out.prepare_ns, js, chunks_json: cjson, build_key: inc_key })
+    }
+    let pre_opt = light_cljs.incremental_prepare.capture_pre_snapshot(
+        inc_key, cc.compiled.program, cc.compiled.files.view_of(), app_opts, prefix_digest, slots
+    )
+    let ctx = light_cljs.application.PrepareContext.for_level_with_slots(.Advanced, false, slots)
+    let prepared = light_cljs.application.prepare_owned_application_with_slots(
+        move cc.compiled.program, app_opts, ctx, slots
+    )
+    let split_form: Option<light_cljs.ir.ExprId> = match pre_opt {
+        .Some(pre) => light_cljs.incremental_prepare.find_leaf_split_form(prepared.program, pre.leaf_ns)
+        .None => .None
+    }
+    let (chunks, _, cap_opt, rk_opt, prefix_keyed) = prepared.emit_chunks_with_inc_capture_with_slots(
+        ctx, split_form, slots
+    )
+    let manifest = chunks.manifest()
+    let files: Vec<(str, str)> = Vec.with_capacity(chunks.files.len() + 1)
+    let js = ""
+    for ci in 0..chunks.files.len() {
+        if chunks.files[ci].name.ends_with(".js") {
+            js = chunks.files[ci].source.clone()
+        }
+        files.push((chunks.files[ci].name.clone(), chunks.files[ci].source.clone()))
+    }
+    files.push(("chunks.json", manifest.clone()))
+    if save_on_miss {
+        if pre_opt is .Some(pre) {
+            if cap_opt is .Some(cap) {
+                if rk_opt is .Some(rk) {
+                    if cap.valid {
+                        light_cljs.incremental_prepare.save_incremental_snapshot(
+                            cache_dir, move pre, prepared, move cap, rk, prefix_keyed, files.view_of(), inc_ret
+                        )
+                    }
+                }
+            }
+        }
+    }
+    .Ok(BuildStep { hit: false, kind: 0, prepare_ns: 0, js, chunks_json: manifest, build_key: inc_key })
+}
+
+priv fn run_fast_path_a() -> Result<(), str> needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    let tmp = std.r#test.TempDir.with_prefix("s13-inc-a-") catch {
+        std.sys.IoError { kind, .. } => return .Err(kind.message())
+    }
+    let base = tmp.path()
+    let (src_dir, cache_dir) = match write_project(base, make_lib_source(""), base_main_source()) {
+        .Ok(p) => p
+        .Err(e) => { tmp.close_quiet(); return .Err(move e) }
+    }
+    let s0 = match run_step(src_dir, cache_dir, [], true) {
+        .Ok(s) => move s
+        .Err(e) => { tmp.close_quiet(); return .Err(move e) }
+    }
+    if s0.hit { tmp.close_quiet(); return .Err("expected cold miss") }
+    let inc_dir = "$cache_dir/v1/inc-prep"
+    if !(std.sys.Fs.exists("$inc_dir/${s0.build_key}.state.bin") ?? false)
+        || !(std.sys.Fs.exists("$inc_dir/${s0.build_key}.ext.bin") ?? false)
+        || !(std.sys.Fs.exists("$inc_dir/${s0.build_key}.prefix.bin") ?? false)
+    {
+        tmp.close_quiet()
+        return .Err("expected BIP3 cache files (.state.bin, .ext.bin, .prefix.bin)")
+    }
+    std.sys.write_text("$src_dir/app/main.cljs", "${base_main_source()}\n;; comment-only leaf edit\n") catch {
+        std.sys.IoError { kind, .. } => { tmp.close_quiet(); return .Err(kind.message()) }
+    }
+    let s1 = match run_step(src_dir, cache_dir, [], true) {
+        .Ok(s) => move s
+        .Err(e) => { tmp.close_quiet(); return .Err(move e) }
+    }
+    tmp.close_quiet()
+    if !s1.hit || s1.kind != 1 || s1.prepare_ns != 0 {
+        return .Err("expected Fast Path A (hit=true, kind=1, prepare_ns=0), got hit=${s1.hit} kind=${s1.kind}")
+    }
+    if s1.js != s0.js {
+        return .Err("comment-only Fast Path A JS differed from initial build")
+    }
+    .Ok(())
+}
+
+priv fn run_fast_path_b() -> Result<(), str> needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    let tmp = std.r#test.TempDir.with_prefix("s13-inc-b-") catch {
+        std.sys.IoError { kind, .. } => return .Err(kind.message())
+    }
+    let base = tmp.path()
+    let (src_dir, cache_dir) = match write_project(base, make_lib_source(""), base_main_source()) {
+        .Ok(p) => p
+        .Err(e) => { tmp.close_quiet(); return .Err(move e) }
+    }
+    let s0 = match run_step(src_dir, cache_dir, [], true) {
+        .Ok(s) => move s
+        .Err(e) => { tmp.close_quiet(); return .Err(move e) }
+    }
+    if s0.hit { tmp.close_quiet(); return .Err("expected cold miss") }
+
+    let ed1 = "(ns app.main (:require [app.lib :as lib]))\n(defn dead-leaf-helper [] 987654321)\n(defn compute [x] (+ (lib/combine x) (lib/use-extra x)))\n(defn main [x] (let [v (or (compute x) 0)] (+ v 424242)))\n"
+    std.sys.write_text("$src_dir/app/main.cljs", ed1) catch {
+        std.sys.IoError { kind, .. } => { tmp.close_quiet(); return .Err(kind.message()) }
+    }
+    let s1 = match run_step(src_dir, cache_dir, [], true) {
+        .Ok(s) => move s
+        .Err(e) => { tmp.close_quiet(); return .Err(move e) }
+    }
+    if !s1.hit || s1.kind != 2 {
+        tmp.close_quiet()
+        return .Err("expected Fast Path B on edit1, got hit=${s1.hit} kind=${s1.kind}")
+    }
+    if !s1.js.contains("424242") {
+        tmp.close_quiet()
+        return .Err("edit1 output missing new constant 424242")
+    }
+    if s1.js.contains("987654321") || s1.js.contains("dead-leaf-helper") {
+        tmp.close_quiet()
+        return .Err("edit1 output retained dead helper")
+    }
+
+    let ed2 = "(ns app.main (:require [app.lib :as lib]))\n(defn dead-leaf-helper [] 987654321)\n(defn compute [x] (+ (lib/combine x) (lib/use-extra x)))\n(defn main [x] (let [v (or (compute x) 0)] (+ v 737373)))\n"
+    std.sys.write_text("$src_dir/app/main.cljs", ed2) catch {
+        std.sys.IoError { kind, .. } => { tmp.close_quiet(); return .Err(kind.message()) }
+    }
+    let s2 = match run_step(src_dir, cache_dir, [], true) {
+        .Ok(s) => move s
+        .Err(e) => { tmp.close_quiet(); return .Err(move e) }
+    }
+    if !s2.hit || s2.kind != 2 {
+        tmp.close_quiet()
+        return .Err("expected Fast Path B on edit2, got hit=${s2.hit} kind=${s2.kind}")
+    }
+    if !s2.js.contains("737373") || s2.js.contains("424242") || s2.js.contains("987654321") {
+        tmp.close_quiet()
+        return .Err("edit2 output did not update cleanly")
+    }
+    // P2-1: verify chunks.json `"bytes"` reflects the spliced output length.
+    let expected_bytes = "\"bytes\": ${s2.js.len()}"
+    let expected_bytes_compact = "\"bytes\":${s2.js.len()}"
+    if !s2.chunks_json.contains(expected_bytes) && !s2.chunks_json.contains(expected_bytes_compact) {
+        tmp.close_quiet()
+        return .Err("chunks.json bytes mismatch on B: expected ${s2.js.len()}, got ${s2.chunks_json}")
+    }
+    // Side review #2: re-run unchanged (Fast Path A) and comment-only (Fast Path A) after B.
+    let s3 = match run_step(src_dir, cache_dir, [], true) {
+        .Ok(s) => move s
+        .Err(e) => { tmp.close_quiet(); return .Err(move e) }
+    }
+    if !s3.hit || s3.kind != 1 || s3.js != s2.js {
+        tmp.close_quiet()
+        return .Err("expected Fast Path A unchanged after B, got hit=${s3.hit} kind=${s3.kind}")
+    }
+    if !s3.chunks_json.contains(expected_bytes) && !s3.chunks_json.contains(expected_bytes_compact) {
+        tmp.close_quiet()
+        return .Err("chunks.json bytes reverted on unchanged A: expected ${s2.js.len()}, got ${s3.chunks_json}")
+    }
+    std.sys.write_text("$src_dir/app/main.cljs", "${ed2}\n;; comment after B\n") catch {
+        std.sys.IoError { kind, .. } => { tmp.close_quiet(); return .Err(kind.message()) }
+    }
+    let s4 = match run_step(src_dir, cache_dir, [], true) {
+        .Ok(s) => move s
+        .Err(e) => { tmp.close_quiet(); return .Err(move e) }
+    }
+    tmp.close_quiet()
+    if !s4.hit || s4.kind != 1 || s4.js != s2.js {
+        return .Err("expected Fast Path A comment after B, got hit=${s4.hit} kind=${s4.kind}")
+    }
+    if !s4.chunks_json.contains(expected_bytes) && !s4.chunks_json.contains(expected_bytes_compact) {
+        return .Err("chunks.json bytes reverted on comment A: expected ${s2.js.len()}, got ${s4.chunks_json}")
+    }
+    .Ok(())
+}
+
+priv fn run_fallbacks() -> Result<(), str> needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    let tmp = std.r#test.TempDir.with_prefix("s13-inc-fb-") catch {
+        std.sys.IoError { kind, .. } => return .Err(kind.message())
+    }
+    let base = tmp.path()
+    let (src_dir, cache_dir) = match write_project(base, make_lib_source(""), base_main_source()) {
+        .Ok(p) => p
+        .Err(e) => { tmp.close_quiet(); return .Err(move e) }
+    }
+    let s0 = match run_step(src_dir, cache_dir, [], true) {
+        .Ok(s) => move s
+        .Err(e) => { tmp.close_quiet(); return .Err(move e) }
+    }
+    if s0.hit { tmp.close_quiet(); return .Err("expected cold miss") }
+
+    let ed_rt = "(ns app.main (:require [app.lib :as lib]))\n(defn compute [x] (+ (lib/combine x) (lib/use-extra x)))\n(defn main [x] (let [v (or (compute x) 0)] (+ v (count (pr-str [1 2])))))\n"
+    std.sys.write_text("$src_dir/app/main.cljs", ed_rt) catch {
+        std.sys.IoError { kind, .. } => { tmp.close_quiet(); return .Err(kind.message()) }
+    }
+    let s_rt = match run_step(src_dir, cache_dir, [], false) {
+        .Ok(s) => move s
+        .Err(e) => { tmp.close_quiet(); return .Err(move e) }
+    }
+    if s_rt.hit { tmp.close_quiet(); return .Err("new runtime dep must miss") }
+
+    let ed_drop = "(ns app.main (:require [app.lib :as lib]))\n(defn compute [x] (lib/use-extra x))\n(defn main [x] (let [v (or (compute x) 0)] (+ v 1)))\n"
+    std.sys.write_text("$src_dir/app/main.cljs", ed_drop) catch {
+        std.sys.IoError { kind, .. } => { tmp.close_quiet(); return .Err(kind.message()) }
+    }
+    let s_drop = match run_step(src_dir, cache_dir, [], false) {
+        .Ok(s) => move s
+        .Err(e) => { tmp.close_quiet(); return .Err(move e) }
+    }
+    if s_drop.hit { tmp.close_quiet(); return .Err("dropped ext dep must miss") }
+
+    let ed_dt = "(ns app.main (:require [app.lib :as lib]))\n(deftype Box [a])\n(defn compute [x] (+ (lib/combine x) (lib/use-extra x)))\n(defn main [x] (.-a (->Box (or (compute x) 0))))\n"
+    std.sys.write_text("$src_dir/app/main.cljs", ed_dt) catch {
+        std.sys.IoError { kind, .. } => { tmp.close_quiet(); return .Err(kind.message()) }
+    }
+    let s_dt = match run_step(src_dir, cache_dir, [], false) {
+        .Ok(s) => move s
+        .Err(e) => { tmp.close_quiet(); return .Err(move e) }
+    }
+    if s_dt.hit { tmp.close_quiet(); return .Err("deftype in leaf must miss") }
+
+    std.sys.write_text("$src_dir/app/main.cljs", base_main_source()) catch {
+        std.sys.IoError { kind, .. } => { tmp.close_quiet(); return .Err(kind.message()) }
+    }
+    std.sys.write_text("$src_dir/app/lib.cljs", make_lib_source("(defn extra-pub [x] (+ x 9))\n")) catch {
+        std.sys.IoError { kind, .. } => { tmp.close_quiet(); return .Err(kind.message()) }
+    }
+    let s_nl = match run_step(src_dir, cache_dir, [], false) {
+        .Ok(s) => move s
+        .Err(e) => { tmp.close_quiet(); return .Err(move e) }
+    }
+    if s_nl.hit { tmp.close_quiet(); return .Err("non-leaf edit must miss") }
+
+    std.sys.write_text("$src_dir/app/lib.cljs", make_lib_source("")) catch {
+        std.sys.IoError { kind, .. } => { tmp.close_quiet(); return .Err(kind.message()) }
+    }
+    let defs: Vec<light_cljs.defines.Define> = [
+        light_cljs.defines.Define { name: "app.lib/flag", value: .Boolean(true) }
+    ]
+    let s_def = match run_step(src_dir, cache_dir, defs.view_of(), false) {
+        .Ok(s) => move s
+        .Err(e) => { tmp.close_quiet(); return .Err(move e) }
+    }
+    if s_def.hit { tmp.close_quiet(); return .Err("define change must miss") }
+
+    let st_path = "$cache_dir/v1/inc-prep/${s0.build_key}.state.bin"
+    let px_path = "$cache_dir/v1/inc-prep/${s0.build_key}.prefix.bin"
+    std.sys.write_text(px_path, "CORRUPT") catch {
+        std.sys.IoError { kind, .. } => { tmp.close_quiet(); return .Err(kind.message()) }
+    }
+    let s_cp = match run_step(src_dir, cache_dir, [], false) {
+        .Ok(s) => move s
+        .Err(e) => { tmp.close_quiet(); return .Err(move e) }
+    }
+    if s_cp.hit { tmp.close_quiet(); return .Err("corrupted prefix.bin must miss") }
+    std.sys.write_text(st_path, "BAD") catch {
+        std.sys.IoError { kind, .. } => { tmp.close_quiet(); return .Err(kind.message()) }
+    }
+    let s_cs = match run_step(src_dir, cache_dir, [], false) {
+        .Ok(s) => move s
+        .Err(e) => { tmp.close_quiet(); return .Err(move e) }
+    }
+    tmp.close_quiet()
+    if s_cs.hit { return .Err("corrupted state.bin must miss") }
+    .Ok(())
+}
+
+test "inc-prep Fast Path A hits on comment-only leaf edit with byte-exact output" {
+    let res = provide { std.sys.Host, light_cljs.program_facts.SerialTasks } { run_fast_path_a() }
+    assert res is .Ok(_)
+}
+
+test "inc-prep Fast Path B handles real semantic leaf edits sequentially and eliminates dead helper" {
+    let res = provide { std.sys.Host, light_cljs.program_facts.SerialTasks } { run_fast_path_b() }
+    assert res is .Ok(_)
+}
+
+test "inc-prep falls back cleanly on runtime, dropped-dep, non-leaf, define, deftype, and corrupt cache" {
+    let res = provide { std.sys.Host, light_cljs.program_facts.SerialTasks } { run_fallbacks() }
+    assert res is .Ok(_)
+}
+
+test "PagedBitSet.drain_into_bool handles multi-page indices and resets cleanly" {
+    let n: u64 = 12346
+    let idxs: [u64; 10] = [0, 63, 64, 4095, 4096, 4097, 8191, 8192, 10000, 12345]
+    let pbs = light_cljs.bitset.PagedBitSet.new(n + 5000)
+    let expected = std.Vec.filled(n, false)
+    for k in 0..idxs.len() {
+        let i = idxs[k]
+        assert !pbs.set(i)
+        expected[i] = true
+    }
+    assert !pbs.set(n + 4096)
+    let dst = std.Vec.filled(n, false)
+    pbs.drain_into_bool(mut dst)
+    for i in 0..n {
+        assert dst[i] == expected[i]
+    }
+    assert pbs.touched.len() == 0
+    assert pbs.pages.len() == 0
+    assert !pbs.contains(4096)
+    assert !pbs.contains(12345)
+
+    // Reuse after drain should only set the newly added bit.
+    assert !pbs.set(8193)
+    let dst2 = std.Vec.filled(n, false)
+    pbs.drain_into_bool(mut dst2)
+    for i in 0..n {
+        assert dst2[i] == (i == 8193)
+    }
+}
+
+priv fn run_assert_and_side_effect_regressions() -> Result<(), str> needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    // P0-2: assertions_enabled toggle must change inc_key and miss cache.
+    let tmp = std.r#test.TempDir.with_prefix("s13-inc-p0-") catch {
+        std.sys.IoError { kind, .. } => return .Err(kind.message())
+    }
+    let base = tmp.path()
+    let lib_src = make_lib_source("(def side-val (do (js/console.log \"SIDE_ONCE\") 7))\n(def counter (atom 10))\n(defn chk-pos [x] (assert (> x 0) \"must-pos\") x)\n")
+    let main_src1 = "(ns app.main (:require [app.lib :as lib]))\n(defn compute [x] (+ (lib/combine x) (lib/use-extra x) (lib/chk-pos x)))\n(defn main [x] (let [c (if false (do (swap! lib/counter inc) (+ @lib/counter lib/side-val)) 0)] (+ (or (compute x) 0) c)))\n"
+    let (src_dir, cache_dir) = match write_project(base, lib_src, main_src1) {
+        .Ok(p) => p
+        .Err(e) => { tmp.close_quiet(); return .Err(move e) }
+    }
+    let s_elided = match run_step_asserts(src_dir, cache_dir, [], false, true) {
+        .Ok(s) => move s
+        .Err(e) => { tmp.close_quiet(); return .Err(move e) }
+    }
+    if s_elided.hit { tmp.close_quiet(); return .Err("expected cold miss") }
+    let s_asserts = match run_step_asserts(src_dir, cache_dir, [], true, false) {
+        .Ok(s) => move s
+        .Err(e) => { tmp.close_quiet(); return .Err(move e) }
+    }
+    if s_asserts.build_key == s_elided.build_key {
+        tmp.close_quiet()
+        return .Err("P0-2: build_key did not change when assertions_enabled toggled")
+    }
+    if s_asserts.hit {
+        tmp.close_quiet()
+        return .Err("P0-2: assertions_enabled toggle must miss inc-prep cache")
+    }
+    if !s_asserts.js.contains("must-pos") {
+        tmp.close_quiet()
+        return .Err("P0-2: assertions_enabled=true build missed assert text")
+    }
+
+    // P0-1: dead-branch stateful/side-effecting prefix def flipped live must NOT clone prefix def.
+    let main_src2 = "(ns app.main (:require [app.lib :as lib]))\n(defn compute [x] (+ (lib/combine x) (lib/use-extra x) (lib/chk-pos x)))\n(defn main [x] (let [c (if true (do (swap! lib/counter inc) (+ @lib/counter lib/side-val)) 0)] (+ (or (compute x) 0) c)))\n"
+    std.sys.write_text("$src_dir/app/main.cljs", main_src2) catch {
+        std.sys.IoError { kind, .. } => { tmp.close_quiet(); return .Err(kind.message()) }
+    }
+    let s_flip = match run_step_asserts(src_dir, cache_dir, [], false, false) {
+        .Ok(s) => move s
+        .Err(e) => { tmp.close_quiet(); return .Err(move e) }
+    }
+    tmp.close_quiet()
+    let count_side: u64 = 0
+    let from: u64 = 0
+    while from < s_flip.js.len() {
+        let idx = s_flip.js.find_from("SIDE_ONCE", from) catch { NotFound => break }
+        count_side += 1
+        from = idx + 9
+    }
+    if count_side != 1 {
+        return .Err("P0-1: expected SIDE_ONCE exactly once, found ${count_side}")
+    }
+    .Ok(())
+}
+
+test "inc-prep P0-1 and P0-2 regressions: assertions cache key and no cloned prefix defs" {
+    let res = provide { std.sys.Host, light_cljs.program_facts.SerialTasks } { run_assert_and_side_effect_regressions() }
+    assert res is .Ok(_)
+}
+
+priv fn emitted_code_to_str(ec: light_cljs.emitter.EmittedCode) -> str {
+    match ec {
+        .Single(s) => s.clone()
+        .Pieces { pieces, total_len, .. } => {
+            let b = std.bytes.Bytes.with_capacity(total_len)
+            for i in 0..pieces.len() { b.push_str(pieces[i]) }
+            std.bytes.Bytes.into_str(move b) ?? ""
+        }
+    }
+}
+
+test "FastResolver falls back on forward-referenced self-recursive variadic local" {
+    let src = ""
+    for i in 0..40u64 {
+        src.push("(defn pad-${i} [x] (+ x ${i}))\n")
+    }
+    src.push("(defn make-rec [k]\n")
+    src.push("  (fn self-fn [& args]\n")
+    src.push("    (if (seq args) (apply self-fn (rest args)) (+ k 42))))\n")
+    src.push("(defn run [x] (+ ((make-rec x) 1 2 3)")
+    for i in 0..40u64 {
+        src.push(" (pad-${i} x)")
+    }
+    src.push("))\n")
+    src.push("(js/console.log (run 5))\n")
+    let tree = light_cljs.parser.parse(src)?
+    let ctx = light_cljs.application.PrepareContext.embedded()
+    provide { std.tasks.PoolTasks } {
+        let s4 = light_cljs.scheduler.Slots { count: 4 }
+        let prepared = light_cljs.application.prepare_owned_application_with_slots(
+            light_cljs.analyzer.analyze(src, tree)?,
+            light_cljs.application.ApplicationOptions.new(.Advanced),
+            ctx,
+            s4
+        )
+        let opts = light_cljs.emitter.EmitOptions {
+            module: true
+            mapped: false
+            count_lkeys: false
+            force: true
+        }
+        let (ref_ec, ref_rt, _) = light_cljs.emitter.emit_application_parallel_with_slots(
+            prepared.program, ctx.manifest, ctx.tr, prepared.app, opts, s4
+        )
+        let (fast_ec, fast_rt, _) = light_cljs.emitter.emit_application_fast_with_slots(
+            prepared.program, ctx.manifest, ctx.tr, prepared.app, opts, s4
+        )
+        assert emitted_code_to_str(fast_ec) == emitted_code_to_str(ref_ec)
+        assert fast_rt.bytes == ref_rt.bytes
+    }
+}
+
+priv fn run_side_review_regressions() -> Result<(), str> needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    // Side review #1: overridden goog-define in prefix must not pull original initializer on Fast Path B.
+    let tmp1 = std.r#test.TempDir.with_prefix("s13-sr1-") catch {
+        std.sys.IoError { kind, .. } => return .Err(kind.message())
+    }
+    let b1 = tmp1.path()
+    let main_def1 = "(ns app.main (:require [app.lib :as lib]))\n(defn compute [x] (+ (lib/combine x) (lib/use-extra x)))\n(defn main [x] (let [v (or (compute x) 0)] (+ v (+ lib/SCALE 0))))\n"
+    let (src1, cache1) = match write_project(b1, make_lib_source("(goog-define SCALE 5)\n"), main_def1) {
+        .Ok(p) => p
+        .Err(e) => { tmp1.close_quiet(); return .Err(move e) }
+    }
+    let defs1: Vec<light_cljs.defines.Define> = [
+        light_cljs.defines.Define { name: "app.lib/SCALE", value: .Number(17.0) }
+    ]
+    let d0 = match run_step(src1, cache1, defs1.view_of(), true) {
+        .Ok(s) => move s
+        .Err(e) => { tmp1.close_quiet(); return .Err(move e) }
+    }
+    if d0.hit { tmp1.close_quiet(); return .Err("sr1: expected cold miss") }
+    let main_def2 = "(ns app.main (:require [app.lib :as lib]))\n(defn compute [x] (+ (lib/combine x) (lib/use-extra x)))\n(defn main [x] (let [v (or (compute x) 0)] (+ v (+ lib/SCALE 424242))))\n"
+    std.sys.write_text("$src1/app/main.cljs", main_def2) catch {
+        std.sys.IoError { kind, .. } => { tmp1.close_quiet(); return .Err(kind.message()) }
+    }
+    let d1 = match run_step(src1, cache1, defs1.view_of(), true) {
+        .Ok(s) => move s
+        .Err(e) => { tmp1.close_quiet(); return .Err(move e) }
+    }
+    tmp1.close_quiet()
+    if d1.js.contains("424247") {
+        return .Err("sr1: Fast Path B folded original goog-define 5 instead of override 17")
+    }
+    if !d1.js.contains("424259") {
+        return .Err("sr1: expected folded 424259 with override 17")
+    }
+
+    // Side review #4: swapped prefix.bin or ext.bin fails content-ID verification.
+    let tmp4 = std.r#test.TempDir.with_prefix("s13-sr4-") catch {
+        std.sys.IoError { kind, .. } => return .Err(kind.message())
+    }
+    let b4 = tmp4.path()
+    let (src4, cache4) = match write_project(b4, make_lib_source(""), base_main_source()) {
+        .Ok(p) => p
+        .Err(e) => { tmp4.close_quiet(); return .Err(move e) }
+    }
+    let s4a = match run_step(src4, cache4, [], true) {
+        .Ok(s) => move s
+        .Err(e) => { tmp4.close_quiet(); return .Err(move e) }
+    }
+    let (src4b, cache4b) = match write_project("$b4/alt", make_lib_source("(js/console.log \"ALT_PREFIX\")\n"), base_main_source()) {
+        .Ok(p) => p
+        .Err(e) => { tmp4.close_quiet(); return .Err(move e) }
+    }
+    let _ = match run_step(src4b, cache4b, [], true) {
+        .Ok(s) => move s
+        .Err(e) => { tmp4.close_quiet(); return .Err(move e) }
+    }
+    let alt_prefix = std.sys.Fs.read("$cache4b/v1/inc-prep/${s4a.build_key}.prefix.bin") catch {
+        std.sys.IoError { kind, .. } => { tmp4.close_quiet(); return .Err(kind.message()) }
+    }
+    std.sys.Fs.write("$cache4/v1/inc-prep/${s4a.build_key}.prefix.bin", alt_prefix) catch {
+        std.sys.IoError { kind, .. } => { tmp4.close_quiet(); return .Err(kind.message()) }
+    }
+    let s4_chk = match run_step(src4, cache4, [], false) {
+        .Ok(s) => move s
+        .Err(e) => { tmp4.close_quiet(); return .Err(move e) }
+    }
+    tmp4.close_quiet()
+    if s4_chk.hit {
+        return .Err("sr4: swapped prefix.bin with valid framing must miss on content-ID mismatch")
+    }
+
+    // Side review #6: retention pruning keeps only N inc-prep snapshots (3 files each).
+    let tmp6 = std.r#test.TempDir.with_prefix("s13-sr6-") catch {
+        std.sys.IoError { kind, .. } => return .Err(kind.message())
+    }
+    let b6 = tmp6.path()
+    let (src6, cache6) = match write_project(b6, make_lib_source(""), base_main_source()) {
+        .Ok(p) => p
+        .Err(e) => { tmp6.close_quiet(); return .Err(move e) }
+    }
+    for ri in 0..5u64 {
+        let rstep = run_step_full(src6, cache6, [], false, .Some("build-$ri"), .Some(1), true, light_cljs.scheduler.SLOTS_ONE)
+        if rstep is .Err(e) { tmp6.close_quiet(); return .Err(move e) }
+    }
+    let inc_entries = std.sys.Fs.list("$cache6/v1/inc-prep") catch {
+        std.sys.IoError { kind, .. } => { tmp6.close_quiet(); return .Err(kind.message()) }
+    }
+    tmp6.close_quiet()
+    if inc_entries.len() != 3 {
+        return .Err("sr6: expected 3 files in v1/inc-prep with retention=1, got ${inc_entries.len()}")
+    }
+
+    // Side review #7: prefix/leaf shared composite constant must fall back so identical? is preserved.
+    let tmp7 = std.r#test.TempDir.with_prefix("s13-sr7-") catch {
+        std.sys.IoError { kind, .. } => return .Err(kind.message())
+    }
+    let b7 = tmp7.path()
+    let main_c0 = "(ns app.main (:require [app.lib :as lib]))\n(defn compute [x] (+ (lib/combine x) (lib/use-extra x)))\n(defn main [x] (let [v (or (compute x) 0)] #js [(+ v 0) (identical? lib/shared-vec lib/shared-vec)]))\n"
+    let (src7, cache7) = match write_project(b7, make_lib_source("(def shared-vec [1 2])\n"), main_c0) {
+        .Ok(p) => p
+        .Err(e) => { tmp7.close_quiet(); return .Err(move e) }
+    }
+    let c0 = match run_step(src7, cache7, [], true) {
+        .Ok(s) => move s
+        .Err(e) => { tmp7.close_quiet(); return .Err(move e) }
+    }
+    if c0.hit { tmp7.close_quiet(); return .Err("sr7: expected cold miss") }
+    let main_c1 = "(ns app.main (:require [app.lib :as lib]))\n(defn compute [x] (+ (lib/combine x) (lib/use-extra x)))\n(defn main [x] (let [v (or (compute x) 0)] #js [(+ v 11111) (identical? lib/shared-vec [1 2])]))\n"
+    std.sys.write_text("$src7/app/main.cljs", main_c1) catch {
+        std.sys.IoError { kind, .. } => { tmp7.close_quiet(); return .Err(kind.message()) }
+    }
+    let c1 = match run_step(src7, cache7, [], false) {
+        .Ok(s) => move s
+        .Err(e) => { tmp7.close_quiet(); return .Err(move e) }
+    }
+    tmp7.close_quiet()
+    if c1.hit {
+        return .Err("sr7: shared composite constant between prefix and leaf must fall back to full build")
+    }
+    .Ok(())
+}
+
+test "inc-prep side-review regressions: defines, content-id swap, retention, and shared constants" {
+    let res = provide { std.sys.Host, light_cljs.program_facts.SerialTasks } { run_side_review_regressions() }
+    assert res is .Ok(_)
+}
+
+priv fn run_batch1_regressions() -> Result<(), str> needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    // Cross-namespace with-redefs & set! on cljs.core/inc in prefix must propagate via GlobalFactsMask.
+    let tmp1 = std.r#test.TempDir.with_prefix("s13-b1-redef-") catch {
+        std.sys.IoError { kind, .. } => return .Err(kind.message())
+    }
+    let b1 = tmp1.path()
+    let lib_redef = make_lib_source("(defn run [f x] (with-redefs [cljs.core/inc (fn [n] (- n 1))] (f x)))\n")
+    let main_redef0 = "(ns app.main (:require [app.lib :as lib]))\n(defn compute [x] (+ (lib/combine x) (lib/use-extra x)))\n(defn main [x] (let [v (or (compute x) 0)] #js [(+ v 0) (lib/run (fn [y] (inc y)) x)]))\n"
+    let (src1, cache1) = match write_project(b1, lib_redef, main_redef0) {
+        .Ok(p) => p
+        .Err(e) => { tmp1.close_quiet(); return .Err(move e) }
+    }
+    let r0 = match run_step(src1, cache1, [], true) {
+        .Ok(s) => move s
+        .Err(e) => { tmp1.close_quiet(); return .Err(move e) }
+    }
+    if r0.hit { tmp1.close_quiet(); return .Err("b1-redef: expected cold miss") }
+    let main_redef1 = "(ns app.main (:require [app.lib :as lib]))\n(defn compute [x] (+ (lib/combine x) (lib/use-extra x)))\n(defn main [x] (let [v (or (compute x) 0)] #js [(+ v 11111) (lib/run (fn [y] (inc y)) x)]))\n"
+    std.sys.write_text("$src1/app/main.cljs", main_redef1) catch {
+        std.sys.IoError { kind, .. } => { tmp1.close_quiet(); return .Err(kind.message()) }
+    }
+    let r1 = match run_step(src1, cache1, [], false) {
+        .Ok(s) => move s
+        .Err(e) => { tmp1.close_quiet(); return .Err(move e) }
+    }
+    tmp1.close_quiet()
+    if r1.hit && r1.js.contains("+1]") {
+        return .Err("b1-redef: inc was folded to +1 instead of calling replaced core fn: ${r1.js}")
+    }
+    if r1.js.contains("+1]") {
+        return .Err("b1-redef: full rebuild folded inc to +1: ${r1.js}")
+    }
+
+    // Direct (set! cljs.core/inc ...) in prefix.
+    let tmp2 = std.r#test.TempDir.with_prefix("s13-b1-set-") catch {
+        std.sys.IoError { kind, .. } => return .Err(kind.message())
+    }
+    let b2 = tmp2.path()
+    let lib_set = make_lib_source("(set! cljs.core/inc (fn [x] (- x 1)))\n")
+    let main_set0 = "(ns app.main (:require [app.lib :as lib]))\n(defn compute [x] (+ (lib/combine x) (lib/use-extra x)))\n(defn main [x] (let [v (or (compute x) 0)] #js [(+ v 0) (inc x)]))\n"
+    let (src2, cache2) = match write_project(b2, lib_set, main_set0) {
+        .Ok(p) => p
+        .Err(e) => { tmp2.close_quiet(); return .Err(move e) }
+    }
+    let s0 = match run_step(src2, cache2, [], true) {
+        .Ok(s) => move s
+        .Err(e) => { tmp2.close_quiet(); return .Err(move e) }
+    }
+    if s0.hit { tmp2.close_quiet(); return .Err("b1-set: expected cold miss") }
+    let main_set1 = "(ns app.main (:require [app.lib :as lib]))\n(defn compute [x] (+ (lib/combine x) (lib/use-extra x)))\n(defn main [x] (let [v (or (compute x) 0)] #js [(+ v 11111) (inc x)]))\n"
+    std.sys.write_text("$src2/app/main.cljs", main_set1) catch {
+        std.sys.IoError { kind, .. } => { tmp2.close_quiet(); return .Err(kind.message()) }
+    }
+    let s1 = match run_step(src2, cache2, [], false) {
+        .Ok(s) => move s
+        .Err(e) => { tmp2.close_quiet(); return .Err(move e) }
+    }
+    tmp2.close_quiet()
+    if s1.hit && s1.js.contains("+1]") {
+        return .Err("b1-set: inc was folded to +1 instead of calling replaced core fn: ${s1.js}")
+    }
+    if s1.js.contains("+1]") {
+        return .Err("b1-set: full rebuild folded inc to +1: ${s1.js}")
+    }
+
+    // GlobalFactsMask preserves custom IEquiv flag (bit 3).
+    let eq_src = "(deftype AlwaysEq [v] IEquiv (-equiv [_ _] true))\n(defn chk [a] (= (->AlwaysEq a) 999))\n"
+    let eq_tree = match try light_cljs.parser.parse(eq_src) {
+        .Ok(t) => move t
+        .Err(_) => return .Err("b1-eq: parse failed")
+    }
+    let eq_prog = match try light_cljs.analyzer.analyze(eq_src, eq_tree) {
+        .Ok(p) => move p
+        .Err(_) => return .Err("b1-eq: analyze failed")
+    }
+    let top: Vec<light_cljs.ir.ExprId> = []
+    light_cljs.ir.flatten_top_level(eq_prog, eq_prog.root, mut top)
+    let facts = light_cljs.program_facts.ProgramFacts.new(eq_prog, top)
+    let mask = facts.export_global_mask()
+    if (mask.flags & (1u32 << 3)) == 0 {
+        return .Err("b1-eq: expected IEquiv flag bit 3 in GlobalFactsMask")
+    }
+    .Ok(())
+}
+
+test "inc-prep GlobalFactsMask preserves cross-namespace with-redefs, set!, and IEquiv" {
+    let res = provide { std.sys.Host, light_cljs.program_facts.SerialTasks } { run_batch1_regressions() }
+    assert res is .Ok(_)
+}
+
+test "protocol method named slash analyzes cleanly" {
+    let src = "(defprotocol Slashy (/ [_]))\n(extend-type string Slashy (/ [_] \"result\"))\n(defn main [] (/ \"\"))\n"
+    let tree = light_cljs.parser.parse(src)?
+    let prog = light_cljs.analyzer.analyze(src, tree)?
+    assert prog.exprs.len() > 0
+}
+
+priv fn run_inc_leaf_binding_isolation() -> Result<(), str> needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    let tmp = std.r#test.TempDir.with_prefix("s13-inc-bind-") catch {
+        std.sys.IoError { kind, .. } => return .Err(kind.message())
+    }
+    let b = tmp.path()
+    let lib_src = "(ns app.lib)\n(defn op ([x] (+ x 1)) ([x y] (+ x y)))\n(js/Math.random)\n(js/Math.random)\n(js/Math.random)\n(js/Math.random)\n(js/Math.random)\n(js/Math.random)\n(js/Math.random)\n(js/Math.random)\n(js/Math.random)\n(js/Math.random)\n"
+    let main_v0 = "(ns app.main (:require [app.lib :as lib]))\n(defn g ([x] (* x 2)) ([x y] (* x y)))\n(defn main [x] #js [(+ x 0) (let [t (if (> x 1) lib/op g)] #js [(t x) (t x 5)])])\n"
+    let (src_dir, cache_dir) = match write_project(b, lib_src, main_v0) {
+        .Ok(p) => p
+        .Err(e) => { tmp.close_quiet(); return .Err(move e) }
+    }
+    let s0 = match run_step(src_dir, cache_dir, [], true) {
+        .Ok(s) => move s
+        .Err(e) => { tmp.close_quiet(); return .Err(move e) }
+    }
+    if s0.hit { tmp.close_quiet(); return .Err("expected cold miss") }
+    let main_v1 = "(ns app.main (:require [app.lib :as lib]))\n(defn g ([x] (* x 2)) ([x y] (* x y)))\n(defn main [x] #js [(+ x 1) (let [t (if (> x 1) lib/op g)] #js [(t x) (t x 5)])])\n"
+    std.sys.write_text("$src_dir/app/main.cljs", main_v1) catch {
+        std.sys.IoError { kind, .. } => { tmp.close_quiet(); return .Err(kind.message()) }
+    }
+    let s1 = match run_step(src_dir, cache_dir, [], true) {
+        .Ok(s) => move s
+        .Err(e) => { tmp.close_quiet(); return .Err(move e) }
+    }
+    tmp.close_quiet()
+    // Ensure leaf-local multi-arity names never redeclare prefix var names.
+    if s1.hit && s1.js.contains("var k=") && s1.js.contains("let r,k,l,s;") {
+        return .Err("inc-prep leaf collided with prefix var k/l: ${s1.js}")
+    }
+    if s1.js.is_empty() {
+        return .Err("inc-prep emitted empty JS")
+    }
+    .Ok(())
+}
+
+test "inc-prep isolates leaf-local multi-arity compiler bindings from prefix names" {
+    let res = provide { std.sys.Host, light_cljs.program_facts.SerialTasks } { run_inc_leaf_binding_isolation() }
+    assert res is .Ok(_)
+}
+
+priv fn compile_emit_cached(
+    src_dir: str
+    cache_dir: str
+    entry: str
+    build_id_opt: Option<light_cljs.sha256.Digest>
+    jobs: u64
+) -> Result<(str, light_cljs.compile_stats.CacheCounts, Option<light_cljs.sha256.Digest>, str), str> needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    let m = light_cljs.module.Module { entries: [entry.clone()], has_init_fn: false, init_fn: "", exports: [] }
+    let cfg = light_cljs.compiler.CompileConfig {
+        options: light_cljs.analyzer.default_options()
+        slots: light_cljs.scheduler.Slots { count: jobs }
+        assertions_enabled: false
+        scope_override: .None
+    }
+    let copts = light_cljs.compile_cache.CacheOptions {
+        dir: cache_dir.clone()
+        blockers: []
+        retention: light_cljs.artifact_store.Retention.default_retention()
+        compiler_build_id: build_id_opt
+    }
+    let cc = match try light_cljs.compiler.analyze_module_from_roots_cached(m, [src_dir.clone()], cfg, copts) {
+        .Ok(r) => move r
+        .Err(e) => return .Err(e.format())
+    }
+    let app_opts = light_cljs.application.ApplicationOptions.new(.Advanced)
+    let eopts = light_cljs.cache_key.EmissionOptions {
+        application: app_opts
+        layout: .Chunks
+        source_map: .None
+        include_sources: false
+        modules: .Some(m.fingerprint())
+    }
+    let out_key = cc.output_cache.key(eopts)
+    let inc_key = light_cljs.incremental_prepare.compute_build_key(
+        light_cljs.compile_cache.blood_compiler_id(build_id_opt),
+        .Advanced,
+        light_cljs.incremental_prepare.BuildKeyFlags { pseudo_names: false, assertions_enabled: false },
+        .None, [], cc.compiled.program, m.fingerprint()
+    )
+    let ctx = light_cljs.application.PrepareContext.embedded()
+    let js = light_cljs.application.prepare_owned_application_ctx(
+        move cc.compiled.program,
+        light_cljs.application.ApplicationOptions.new(.Advanced),
+        ctx
+    ).emit_js_ctx(ctx)
+    .Ok((move js, move cc.cache_counts, out_key, move inc_key))
+}
+
+priv fn run_batch4e_compiler_identity() -> Result<(), str> needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, bbp.host.sys.BbpHostSys, std.Unsafe } {
+    if std.os.macos() {
+        let uuid = bbp.host.sys.read_macho_uuid()
+        if uuid.is_none() { return .Err("expected read_macho_uuid() = Some on macOS") }
+    }
+    let d1 = light_cljs.compile_cache.detect_binary_build_id()
+    let d2 = light_cljs.compile_cache.detect_binary_build_id()
+    if d1 != d2 { return .Err("detect_binary_build_id() is not deterministic") }
+    if (std.os.macos() || std.os.linux()) && d1 == light_cljs.compile_cache.default_compiler_build_id() {
+        return .Err("detect_binary_build_id() fell back to default_compiler_build_id()")
+    }
+    if d1 == light_cljs.sha256.digest("light-cljs-blood-stage6s") {
+        return .Err("detect_binary_build_id() matched legacy stage6s id")
+    }
+    let tmp = std.r#test.TempDir.with_prefix("b4e-cid-") catch {
+        std.sys.IoError { kind, .. } => return .Err(kind.message())
+    }
+    let base = tmp.path()
+    let src_dir = "$base/src"
+    let cache_dir = "$base/cache"
+    std.sys.Fs.make_dir_all(src_dir) catch { std.sys.IoError { kind, .. } => { tmp.close_quiet(); return .Err(kind.message()) } }
+    std.sys.write_text("$src_dir/main.cljs", "(ns main)\n(js/console.log 42)\n") catch { std.sys.IoError { kind, .. } => { tmp.close_quiet(); return .Err(kind.message()) } }
+    let id_a = light_cljs.sha256.digest("batch4e-compiler-build-a")
+    let id_b = light_cljs.sha256.digest("batch4e-compiler-build-b")
+    let r1 = compile_emit_cached(src_dir, cache_dir, "main", .Some(id_a), 1)
+    let (_, _, ok1, ik1) = match r1 { .Ok(v) => move v, .Err(e) => { tmp.close_quiet(); return .Err(move e) } }
+    let r2 = compile_emit_cached(src_dir, cache_dir, "main", .Some(id_b), 1)
+    let (_, cnt2, ok2, ik2) = match r2 { .Ok(v) => move v, .Err(e) => { tmp.close_quiet(); return .Err(move e) } }
+    tmp.close_quiet()
+    if cnt2.hits != 0 { return .Err("expected 0 hits across distinct compiler build IDs, got ${cnt2.hits}") }
+    if cnt2.misses.is_empty() || cnt2.misses[0].kind != "compiler" {
+        return .Err("expected miss kind 'compiler' across distinct compiler build IDs")
+    }
+    if ok1 == ok2 { return .Err("expected distinct OutputCache keys across compiler build IDs") }
+    if ik1 == ik2 { return .Err("expected distinct incremental_prepare keys across compiler build IDs") }
+    .Ok(())
+}
+
+priv fn run_batch4e_unaliased_require_replay() -> Result<(), str> needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    for kind in 0..2u64 {
+        let tmp = std.r#test.TempDir.with_prefix("b4e-unaliased-") catch {
+            std.sys.IoError { kind, .. } => return .Err(kind.message())
+        }
+        let base = tmp.path()
+        let src_dir = "$base/src"
+        let cache_dir = "$base/cache"
+        std.sys.Fs.make_dir_all("$src_dir/vendor") catch { std.sys.IoError { kind, .. } => { tmp.close_quiet(); return .Err(kind.message()) } }
+        let util_src: str = if kind == 0 {
+            "(ns vendor.util)\n(def word \"hey\")\n"
+        } else {
+            "(ns vendor.util)\n(defn helper [x] (str \"hey\" x))\n"
+        }
+        let mac_src: str = if kind == 0 {
+            "(ns macros (:require [vendor.util]))\n(defmacro shout [x] (str vendor.util/word x))\n"
+        } else {
+            "(ns macros (:require [vendor.util]))\n(defmacro shout [x] (vendor.util/helper x))\n"
+        }
+        std.sys.write_text("$src_dir/vendor/util.cljs", util_src) catch { std.sys.IoError { kind, .. } => { tmp.close_quiet(); return .Err(kind.message()) } }
+        std.sys.write_text("$src_dir/macros.cljs", mac_src) catch { std.sys.IoError { kind, .. } => { tmp.close_quiet(); return .Err(kind.message()) } }
+        std.sys.write_text("$src_dir/main.cljs", "(ns main (:require [macros :refer [shout]]))\n(js/console.log (shout 1))\n") catch { std.sys.IoError { kind, .. } => { tmp.close_quiet(); return .Err(kind.message()) } }
+        let r1 = compile_emit_cached(src_dir, cache_dir, "main", .None, 1)
+        let (js1, _, _, _) = match r1 { .Ok(v) => move v, .Err(e) => { tmp.close_quiet(); return .Err(move e) } }
+        if !js1.contains("hey1") { tmp.close_quiet(); return .Err("cold unaliased build missing hey1") }
+        std.sys.write_text("$src_dir/main.cljs", "(ns main (:require [macros :refer [shout]]))\n(js/console.log (shout 2))\n") catch { std.sys.IoError { kind, .. } => { tmp.close_quiet(); return .Err(kind.message()) } }
+        let r2 = compile_emit_cached(src_dir, cache_dir, "main", .None, 1)
+        let (js2, _, _, _) = match r2 { .Ok(v) => move v, .Err(e) => { tmp.close_quiet(); return .Err(move e) } }
+        tmp.close_quiet()
+        if !js2.contains("hey2") { return .Err("warm unaliased replay (kind=$kind) missing hey2") }
+    }
+    .Ok(())
+}
+
+priv fn run_batch4e_helper_init_resource() -> Result<(), str> needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    let tmp = std.r#test.TempDir.with_prefix("b4e-hres-") catch {
+        std.sys.IoError { kind, .. } => return .Err(kind.message())
+    }
+    let base = tmp.path()
+    let src_dir = "$base/src"
+    let cache_dir = "$base/cache"
+    std.sys.Fs.make_dir_all(src_dir) catch { std.sys.IoError { kind, .. } => { tmp.close_quiet(); return .Err(kind.message()) } }
+    std.sys.write_text("$src_dir/mac.cljs", "(ns mac (:require [light.build :as lb]))\n(def text (when (exists? js/lightCljsBuild) (lb/resource \"msg.txt\")))\n(defmacro table [] text)\n") catch { std.sys.IoError { kind, .. } => { tmp.close_quiet(); return .Err(kind.message()) } }
+    std.sys.write_text("$src_dir/a.cljs", "(ns a (:require [mac :refer [table]]))\n(def value (table))\n") catch { std.sys.IoError { kind, .. } => { tmp.close_quiet(); return .Err(kind.message()) } }
+    std.sys.write_text("$src_dir/b.cljs", "(ns b (:require [mac :refer [table]]))\n(def value (table))\n") catch { std.sys.IoError { kind, .. } => { tmp.close_quiet(); return .Err(kind.message()) } }
+    std.sys.write_text("$src_dir/main.cljs", "(ns main (:require [a :as a] [b :as b]))\n(js/console.log a/value b/value)\n") catch { std.sys.IoError { kind, .. } => { tmp.close_quiet(); return .Err(kind.message()) } }
+    std.sys.write_text("$src_dir/msg.txt", "one") catch { std.sys.IoError { kind, .. } => { tmp.close_quiet(); return .Err(kind.message()) } }
+
+    let r1 = compile_emit_cached(src_dir, cache_dir, "main", .None, 1)
+    let (js1, _, _, _) = match r1 { .Ok(v) => move v, .Err(e) => { tmp.close_quiet(); return .Err(move e) } }
+    if !js1.contains("\"one\"") { tmp.close_quiet(); return .Err("expected initial helper resource 'one'") }
+    std.sys.write_text("$src_dir/msg.txt", "two") catch { std.sys.IoError { kind, .. } => { tmp.close_quiet(); return .Err(kind.message()) } }
+    let r2 = compile_emit_cached(src_dir, cache_dir, "main", .None, 1)
+    let (js2, cnt2, _, _) = match r2 { .Ok(v) => move v, .Err(e) => { tmp.close_quiet(); return .Err(move e) } }
+    tmp.close_quiet()
+    let saw_a_inp = false
+    let saw_b_inp = false
+    for i in 0..cnt2.misses.len() {
+        if cnt2.misses[i].ns_name == "a" && cnt2.misses[i].kind == "inputs" { saw_a_inp = true }
+        if cnt2.misses[i].ns_name == "b" && cnt2.misses[i].kind == "inputs" { saw_b_inp = true }
+    }
+    if !saw_a_inp || !saw_b_inp {
+        return .Err("expected both a and b to miss on 'inputs' after helper resource edit")
+    }
+    if !js2.contains("\"two\"") || js2.contains("\"one\"") {
+        return .Err("expected updated helper resource 'two' without stale 'one'")
+    }
+    .Ok(())
+}
+
+priv fn run_batch4e_ns_reg_frontier() -> Result<(), str> needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    // 1. (all-ns) ordering: m before u on --jobs 1 cached.
+    let tmp1 = std.r#test.TempDir.with_prefix("b4e-allns-") catch {
+        std.sys.IoError { kind, .. } => return .Err(kind.message())
+    }
+    let b1 = tmp1.path()
+    let s1 = "$b1/src"
+    let c1 = "$b1/cache"
+    std.sys.Fs.make_dir_all(s1) catch { std.sys.IoError { kind, .. } => { tmp1.close_quiet(); return .Err(kind.message()) } }
+    std.sys.write_text("$s1/m.cljs", "(ns m) (defmacro a [] 1)\n") catch { std.sys.IoError { kind, .. } => { tmp1.close_quiet(); return .Err(kind.message()) } }
+    std.sys.write_text("$s1/u.cljs", "(ns u (:require [m :refer [a]])) (def value (a))\n") catch { std.sys.IoError { kind, .. } => { tmp1.close_quiet(); return .Err(kind.message()) } }
+    std.sys.write_text("$s1/n.cljs", "(ns n) (defmacro which [] (pr-str (map str (all-ns))))\n") catch { std.sys.IoError { kind, .. } => { tmp1.close_quiet(); return .Err(kind.message()) } }
+    std.sys.write_text("$s1/main.cljs", "(ns main (:require [u] [n :refer [which]])) (js/console.log (which))\n") catch { std.sys.IoError { kind, .. } => { tmp1.close_quiet(); return .Err(kind.message()) } }
+    let r1 = compile_emit_cached(s1, c1, "main", .None, 1)
+    let (js1, _, _, _) = match r1 { .Ok(v) => move v, .Err(e) => { tmp1.close_quiet(); return .Err(move e) } }
+    tmp1.close_quiet()
+    let im = js1.find("\\\"m\\\"") catch { std.NotFound { .. } => std.u64.MAX }
+    let iu = js1.find("\\\"u\\\"") catch { std.NotFound { .. } => std.u64.MAX }
+    if im == std.u64.MAX || iu == std.u64.MAX || im >= iu {
+        return .Err("expected m before u in cached (all-ns) output")
+    }
+
+    // 2. Frontier visibility: [p] [mac] [user] -> [true ...], [mac] [p] [user] -> [false ...] without "p".
+    let tmp2 = std.r#test.TempDir.with_prefix("b4e-front-") catch {
+        std.sys.IoError { kind, .. } => return .Err(kind.message())
+    }
+    let b2 = tmp2.path()
+    let s2 = "$b2/src"
+    let c2 = "$b2/cache"
+    std.sys.Fs.make_dir_all(s2) catch { std.sys.IoError { kind, .. } => { tmp2.close_quiet(); return .Err(kind.message()) } }
+    std.sys.write_text("$s2/p.cljs", "(ns p) (def x 1)\n") catch { std.sys.IoError { kind, .. } => { tmp2.close_quiet(); return .Err(kind.message()) } }
+    std.sys.write_text("$s2/mac.cljs", "(ns mac) (defmacro listed [] (pr-str [(boolean (find-ns 'p)) (map str (all-ns))]))\n") catch { std.sys.IoError { kind, .. } => { tmp2.close_quiet(); return .Err(kind.message()) } }
+    std.sys.write_text("$s2/user.cljs", "(ns user (:require [mac :refer [listed]])) (defn f [] (listed))\n") catch { std.sys.IoError { kind, .. } => { tmp2.close_quiet(); return .Err(kind.message()) } }
+    std.sys.write_text("$s2/main.cljs", "(ns main (:require [p] [mac] [user])) (js/console.log (user/f))\n") catch { std.sys.IoError { kind, .. } => { tmp2.close_quiet(); return .Err(kind.message()) } }
+    let rf1 = compile_emit_cached(s2, c2, "main", .None, 1)
+    let (jsf1, _, _, _) = match rf1 { .Ok(v) => move v, .Err(e) => { tmp2.close_quiet(); return .Err(move e) } }
+    if !jsf1.contains("[true ") { tmp2.close_quiet(); return .Err("expected [true ...] when p precedes mac") }
+    std.sys.write_text("$s2/main.cljs", "(ns main (:require [mac] [p] [user])) (js/console.log (user/f))\n") catch { std.sys.IoError { kind, .. } => { tmp2.close_quiet(); return .Err(kind.message()) } }
+    let rf2 = compile_emit_cached(s2, c2, "main", .None, 1)
+    let (jsf2, _, _, _) = match rf2 { .Ok(v) => move v, .Err(e) => { tmp2.close_quiet(); return .Err(move e) } }
+    tmp2.close_quiet()
+    if !jsf2.contains("[false ") || jsf2.contains("\\\"p\\\"") {
+        return .Err("expected [false ...] without \"p\" when p follows mac")
+    }
+    .Ok(())
+}
+
+test "batch4e binary build id invalidates namespace, output, and inc-prep caches" {
+    let res = provide { std.sys.Host, light_cljs.program_facts.SerialTasks } {
+        provide { std.Unsafe } {
+            provide { bbp.host.sys.BbpHostSys } {
+                run_batch4e_compiler_identity()
+            }
+        }
+    }
+    assert res is .Ok(_)
+}
+
+test "batch4e unaliased require survives macro provider cache replay" {
+    let res = provide { std.sys.Host, light_cljs.program_facts.SerialTasks } { run_batch4e_unaliased_require_replay() }
+    assert res is .Ok(_)
+}
+
+test "batch4e helper initializer resource propagates to sibling macro consumers" {
+    let res = provide { std.sys.Host, light_cljs.program_facts.SerialTasks } { run_batch4e_helper_init_resource() }
+    assert res is .Ok(_)
+}
+
+test "batch4e all-ns order and macro registration frontier match Rust" {
+    let res = provide { std.sys.Host, light_cljs.program_facts.SerialTasks } { run_batch4e_ns_reg_frontier() }
+    assert res is .Ok(_)
+}

@@ -1,0 +1,2152 @@
+namespace light_cljs.application
+
+pub const SIMPLIFY_ROUNDS: u64 = 4
+
+pub struct PrepareContext {
+    pub ops: Vec<light_cljs.core_operations.Operation>
+    pub manifest: light_cljs.runtime_manifest.RuntimeManifest
+    pub tr: light_cljs.terse.TerseRuntime
+    pub vary_meta: VaryMetaManifestInfo
+}
+
+priv enum CtxPart {
+    Ops(Vec<light_cljs.core_operations.Operation>)
+    Manifest(light_cljs.runtime_manifest.RuntimeManifest)
+    Terse(light_cljs.terse.TerseRuntime)
+}
+
+priv fn load_ops_checked() -> Vec<light_cljs.core_operations.Operation> {
+    light_cljs.core_operations.load_operations() catch {
+        light_cljs.core_operations.TableError { .. } => {
+            assert false
+            let empty_ops: Vec<light_cljs.core_operations.Operation> = []
+            empty_ops
+        }
+    }
+}
+
+pub fn PrepareContext.for_level_with_slots(
+    level: light_cljs.opt_level.OptimizationLevel
+    need_report: bool
+    slots: light_cljs.scheduler.Slots
+) -> PrepareContext needs { std.tasks.Tasks } {
+    if level.is_advanced() && slots.count > 1 {
+        let parts = std.tasks.for_n_bounded(3, slots.count) { i =>
+            if i == 0 {
+                CtxPart.Ops(load_ops_checked())
+            } else if i == 1 {
+                CtxPart.Manifest(light_cljs.runtime_manifest.RuntimeManifest.embedded_slim())
+            } else {
+                CtxPart.Terse(light_cljs.terse.TerseRuntime.embedded())
+            }
+        }
+        let ops: Vec<light_cljs.core_operations.Operation> = match std.mem.replace(mut parts[0], CtxPart.Ops([])) {
+            .Ops(v) => move v
+            _ => []
+        }
+        let manifest: light_cljs.runtime_manifest.RuntimeManifest = match std.mem.replace(mut parts[1], CtxPart.Ops([])) {
+            .Manifest(m) => move m
+            _ => light_cljs.runtime_manifest.RuntimeManifest.empty()
+        }
+        let tr: light_cljs.terse.TerseRuntime = match std.mem.replace(mut parts[2], CtxPart.Ops([])) {
+            .Terse(t) => move t
+            _ => light_cljs.terse.TerseRuntime.empty()
+        }
+        return PrepareContext { ops, manifest, tr, vary_meta: VaryMetaManifestInfo.empty() }
+    }
+    PrepareContext.for_level(level, need_report)
+}
+
+pub fn PrepareContext.for_inc_leaf_with_slots(
+    slots: light_cljs.scheduler.Slots
+) -> PrepareContext needs { std.tasks.Tasks } {
+    if slots.count > 1 {
+        let parts = std.tasks.for_n_bounded(3, slots.count) { i =>
+            if i == 0 {
+                CtxPart.Ops(load_ops_checked())
+            } else if i == 1 {
+                CtxPart.Manifest(light_cljs.runtime_manifest.RuntimeManifest.embedded_slim())
+            } else {
+                CtxPart.Terse(light_cljs.terse.TerseRuntime.embedded_light())
+            }
+        }
+        let ops: Vec<light_cljs.core_operations.Operation> = match std.mem.replace(mut parts[0], CtxPart.Ops([])) {
+            .Ops(v) => move v
+            _ => []
+        }
+        let manifest: light_cljs.runtime_manifest.RuntimeManifest = match std.mem.replace(mut parts[1], CtxPart.Ops([])) {
+            .Manifest(m) => move m
+            _ => light_cljs.runtime_manifest.RuntimeManifest.empty()
+        }
+        let tr: light_cljs.terse.TerseRuntime = match std.mem.replace(mut parts[2], CtxPart.Ops([])) {
+            .Terse(t) => move t
+            _ => light_cljs.terse.TerseRuntime.empty()
+        }
+        return PrepareContext { ops, manifest, tr, vary_meta: VaryMetaManifestInfo.empty() }
+    }
+    let ops = load_ops_checked()
+    let manifest = light_cljs.runtime_manifest.RuntimeManifest.embedded_slim()
+    let tr = light_cljs.terse.TerseRuntime.embedded_light()
+    PrepareContext { ops, manifest, tr, vary_meta: VaryMetaManifestInfo.empty() }
+}
+
+pub fn PrepareContext.for_level(level: light_cljs.opt_level.OptimizationLevel, need_report: bool) -> PrepareContext {
+    let ops: Vec<light_cljs.core_operations.Operation> = if level.is_prepared() {
+        light_cljs.core_operations.load_operations() catch {
+            light_cljs.core_operations.TableError { .. } => {
+                assert false
+                let empty_ops: Vec<light_cljs.core_operations.Operation> = []
+                empty_ops
+            }
+        }
+    } else {
+        []
+    }
+    if level.is_advanced() {
+        let manifest = light_cljs.runtime_manifest.RuntimeManifest.embedded_slim()
+        let tr = light_cljs.terse.TerseRuntime.embedded()
+        let vary_meta = VaryMetaManifestInfo.empty()
+        PrepareContext { ops, manifest, tr, vary_meta }
+    } else if need_report {
+        let manifest = light_cljs.runtime_manifest.RuntimeManifest.embedded_slim()
+        let tr = light_cljs.terse.TerseRuntime.empty()
+        let vary_meta = VaryMetaManifestInfo.empty()
+        PrepareContext { ops, manifest, tr, vary_meta }
+    } else {
+        let manifest = light_cljs.runtime_manifest.RuntimeManifest.empty()
+        let tr = light_cljs.terse.TerseRuntime.empty()
+        let vary_meta = VaryMetaManifestInfo.empty()
+        PrepareContext { ops, manifest, tr, vary_meta }
+    }
+}
+
+pub fn PrepareContext.embedded() -> PrepareContext {
+    PrepareContext.for_level(.Advanced, true)
+}
+
+pub struct ApplicationOptions {
+    pub optimize: light_cljs.opt_level.OptimizationLevel
+    pub exports: Vec<light_cljs.ir.GlobalId>
+    pub defines: Vec<light_cljs.defines.Define>
+    pub no_inlining: bool
+    pub no_folding: bool
+    pub pseudo_names: bool
+    pub runtime_key: Option<str>
+}
+
+pub fn ApplicationOptions.new(optimize: light_cljs.opt_level.OptimizationLevel) -> ApplicationOptions {
+    ApplicationOptions {
+        optimize
+        exports: []
+        defines: []
+        no_inlining: false
+        no_folding: false
+        pseudo_names: false
+        runtime_key: .None
+    }
+}
+
+pub fn ApplicationOptions.default_opts() -> ApplicationOptions {
+    ApplicationOptions.new(.Prepare)
+}
+
+@derive(Eq, Show)
+pub struct ApplicationStats {
+    pub removed_definitions: u64
+    pub specialized_calls: u64
+    pub retained_globals: u64
+    pub uninstantiated_types: u64
+    pub dropped_methods: u64
+    pub devirtualized_calls: u64
+    pub direct_calls: u64
+    pub dispatchers_removed: u64
+    pub hoisted_methods: u64
+    pub typed_parameters: u64
+    pub inlined_calls: u64
+    pub folded_expressions: u64
+}
+
+pub fn ApplicationStats.empty() -> ApplicationStats {
+    ApplicationStats {
+        removed_definitions: 0
+        specialized_calls: 0
+        retained_globals: 0
+        uninstantiated_types: 0
+        dropped_methods: 0
+        devirtualized_calls: 0
+        direct_calls: 0
+        dispatchers_removed: 0
+        hoisted_methods: 0
+        typed_parameters: 0
+        inlined_calls: 0
+        folded_expressions: 0
+    }
+}
+
+pub struct PreparedApplication {
+    pub level: light_cljs.opt_level.OptimizationLevel
+    pub terse: bool
+    pub short_names: bool
+    pub program: light_cljs.ir.Program
+    pub app: light_cljs.emitter.Application
+    pub movable: Vec<bool>
+    pub rejected_defines: Vec<light_cljs.defines.DefineError>
+    pub runtime_key: Option<str>
+    pub stats: ApplicationStats
+}
+
+priv struct Retained {
+    top: Vec<(light_cljs.ir.ExprId, bool)>
+    candidates: Vec<bool>
+    pinned: Vec<bool>
+    raw: bool
+    removed: u64
+    facts: Option<light_cljs.program_facts.ProgramFacts>
+    live: Option<light_cljs.bitset.BitSet>
+}
+
+priv fn top_expr_ids(top: [(light_cljs.ir.ExprId, bool)]) -> Vec<light_cljs.ir.ExprId> {
+    let out: Vec<light_cljs.ir.ExprId> = Vec.with_capacity(top.len())
+    for i in 0..top.len() { out.push(top[i].0) }
+    out
+}
+
+priv fn can_use_short_names_with_slots(
+    prog: light_cljs.ir.Program,
+    level: light_cljs.opt_level.OptimizationLevel,
+    pseudo_names: bool,
+    slots: light_cljs.scheduler.Slots
+) -> bool needs { std.tasks.Tasks } {
+    if !level.is_advanced() || pseudo_names {
+        return false
+    }
+    let n = prog.exprs.len()
+    if slots.count <= 1 || n < 16384 {
+        for i in 0..n {
+            if prog.exprs[i].kind is .JsTemplate(tid) {
+                let segments = prog.js_template_data(tid).segments
+                for si in 0..segments.len() {
+                    if !light_cljs.runtime_key.keyed_by_member(segments[si]) {
+                        return false
+                    }
+                }
+            }
+        }
+        return true
+    }
+    let chunk = light_cljs.scheduler.uniform_chunk_size(slots, n, 4096)
+    let actual = (n + chunk - 1) / chunk
+    let oks = std.tasks.for_n_bounded(actual, slots.count) { ci =>
+        let st = ci * chunk
+        let en = st + chunk
+        if en > n { en = n }
+        for i in st..en {
+            if prog.exprs[i].kind is .JsTemplate(tid) {
+                let segments = prog.js_template_data(tid).segments
+                for si in 0..segments.len() {
+                    if !light_cljs.runtime_key.keyed_by_member(segments[si]) {
+                        return false
+                    }
+                }
+            }
+        }
+        true
+    }
+    for ok in oks { if !ok { return false } }
+    true
+}
+
+priv fn push_def_expr(
+    g: light_cljs.ir.GlobalId,
+    id: light_cljs.ir.ExprId,
+    mut first_def: Vec<u32>,
+    mut extra_defs: Map<u64, Vec<light_cljs.ir.ExprId>>
+) {
+    let gi = g.index
+    if first_def[gi] == 0xFFFFFFFFu32 {
+        first_def[gi] = id.index.to_u32()
+    } else {
+        match extra_defs.get_view(gi) {
+            .Some(_) => {
+                let list = extra_defs.get(gi) catch { std.NotFound { .. } => [] }
+                list.push(id)
+                extra_defs.insert(gi, move list)
+            }
+            .None => extra_defs.insert(gi, [id])
+        }
+    }
+}
+
+priv fn push_children_retain(prog: light_cljs.ir.Program, kind: light_cljs.ir.ExprKind, mut visited: light_cljs.bitset.BitSet, mut pending: Vec<light_cljs.ir.ExprId>) {
+    light_cljs.program_fragment.push_children_bitset(prog, kind, mut visited, mut pending)
+}
+
+priv fn mark_retained_global_sparse(
+    g: light_cljs.ir.GlobalId
+    first_def: [u32]
+    extra_defs: Map<u64, Vec<light_cljs.ir.ExprId>>
+    methods_map: Map<u64, Vec<light_cljs.ir.ExprId>>
+    mut retained_g: Vec<bool>
+    mut visited: light_cljs.bitset.BitSet
+    mut pending: Vec<light_cljs.ir.ExprId>
+) {
+    let gi = g.index
+    if !retained_g[gi] {
+        retained_g[gi] = true
+        let fd = first_def[gi]
+        if fd != 0xFFFFFFFFu32 {
+            let fid = light_cljs.ir.ExprId { index: fd.to_u64() }
+            if !visited.set(fid.index) { pending.push(fid) }
+        }
+        if extra_defs.get_view(gi) is .Some(defs) {
+            for di in 0..defs.len() {
+                let did = defs[di]
+                if !visited.set(did.index) { pending.push(did) }
+            }
+        }
+        if methods_map.get_view(gi) is .Some(ms) {
+            for mi in 0..ms.len() {
+                let mid = ms[mi]
+                if !visited.set(mid.index) { pending.push(mid) }
+            }
+        }
+    }
+}
+
+priv fn retain_collect_global_hits(prog: light_cljs.ir.Program, kind: light_cljs.ir.ExprKind, mut hits: Vec<u32>) {
+    match kind {
+        .Global(g) | .Def { global: g, .. } => hits.push(g.index.to_u32())
+        .DefProtocol(dpid) => {
+            let d = prog.def_protocol_data(dpid)
+            hits.push(d.global.index.to_u32())
+            for pmi in 0..d.methods.len() {
+                hits.push(d.methods[pmi].global.index.to_u32())
+            }
+        }
+        .DefType(dtid) => {
+            let d = prog.def_type_data(dtid)
+            hits.push(d.global.index.to_u32())
+            let lv = d.layout.view()
+            if lv.constructor is .Some(c) { hits.push(c.index.to_u32()) }
+            if lv.map_constructor is .Some(mc) { hits.push(mc.index.to_u32()) }
+        }
+        _ => ()
+    }
+}
+
+pub struct PrepareScratch {
+    pub u32_a: Vec<u32>
+    pub u32_b: Vec<u32>
+    pub prev_top: Vec<u32>
+    pub prev_top_valid: bool
+    pub prev_candidate_ids: Vec<u32>
+    pub prev_cands_valid: bool
+    pub prev_spine_dos: Vec<u32>
+    pub bool_a: Vec<bool>
+    pub bool_b: Vec<bool>
+    pub bs_a: light_cljs.bitset.BitSet
+    pub bs_b: light_cljs.bitset.BitSet
+    pub bs_c: light_cljs.bitset.BitSet
+    pub bs_d: light_cljs.bitset.BitSet
+    pub bs_e: light_cljs.bitset.BitSet
+    pub bs_f: light_cljs.bitset.BitSet
+    pub wave_slots: Vec<RetainWaveSlot>
+    pub sweep_slots: Vec<light_cljs.folding.SweepReachSlot>
+    pub fold_reach_slots: Vec<light_cljs.folding.FoldReachSlice>
+    pub inline_scratch: light_cljs.inlining.InlineScratch
+}
+
+pub fn PrepareScratch.new() -> PrepareScratch {
+    PrepareScratch {
+        u32_a: []
+        u32_b: []
+        prev_top: []
+        prev_top_valid: false
+        prev_candidate_ids: []
+        prev_cands_valid: false
+        prev_spine_dos: []
+        bool_a: []
+        bool_b: []
+        bs_a: light_cljs.bitset.BitSet.new(0)
+        bs_b: light_cljs.bitset.BitSet.new(0)
+        bs_c: light_cljs.bitset.BitSet.new(0)
+        bs_d: light_cljs.bitset.BitSet.new(0)
+        bs_e: light_cljs.bitset.BitSet.new(0)
+        bs_f: light_cljs.bitset.BitSet.new(0)
+        wave_slots: []
+        sweep_slots: []
+        fold_reach_slots: []
+        inline_scratch: light_cljs.inlining.InlineScratch.new()
+    }
+}
+
+priv fn record_prev_top(mut prev_top: Vec<u32>, top_ids: [light_cljs.ir.ExprId]) {
+    prev_top.clear()
+    prev_top.reserve(top_ids.len())
+    for i in 0..top_ids.len() { prev_top.push(top_ids[i].index.to_u32()) }
+}
+
+priv fn reset_bool_vec_with_slots(mut v: Vec<bool>, n: u64, val: bool, slots: light_cljs.scheduler.Slots) needs { std.tasks.Tasks } {
+    if v.len() < n {
+        v.reserve(n - v.len())
+        while v.len() < n { v.push(val) }
+    } else if v.len() > n {
+        v.truncate(n)
+    }
+    if slots.count > 1 && n >= 1048576 {
+        let chunk = light_cljs.scheduler.uniform_chunk_size(slots, n, 32768)
+        std.tasks.par_for_chunks_mut(mut v.items.slice_mut(0, n), chunk) { _, mut ch =>
+            for elem in mut ch { elem = val }
+        }
+    } else {
+        for i in 0..n { v[i] = val }
+    }
+}
+
+priv struct RetainWaveSlot {
+    saw_jt: bool
+    dirty: light_cljs.bitset.PagedBitSet
+    seen_g: Vec<bool>
+    hit_globals: Vec<u32>
+    work: Vec<light_cljs.ir.ExprId>
+    kids: Vec<light_cljs.ir.ExprId>
+    tmp_hits: Vec<u32>
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn retain_run_wave_with_slots(
+    prog: light_cljs.ir.Program
+    top: [(light_cljs.ir.ExprId, bool)]
+    first_def: [u32]
+    extra_defs: Map<u64, Vec<light_cljs.ir.ExprId>>
+    methods_map: Map<u64, Vec<light_cljs.ir.ExprId>>
+    check_raw: bool
+    raw: bool
+    mut retained_g: Vec<bool>
+    mut visited: light_cljs.bitset.BitSet
+    mut pending: Vec<light_cljs.ir.ExprId>
+    mut wave_slots: Vec<RetainWaveSlot>
+    slots: light_cljs.scheduler.Slots
+) -> bool needs { std.tasks.Tasks } {
+    let e_len = prog.exprs.len()
+    let g_len = prog.globals.len()
+    let wave = std.mem.replace(mut pending, [])
+    let num_s = light_cljs.scheduler.slice_count(slots, wave.len(), 128, slots.count)
+    let chunk = (wave.len() + num_s - 1) / num_s
+    let actual = (wave.len() + chunk - 1) / chunk
+    while wave_slots.len() < actual {
+        wave_slots.push(RetainWaveSlot {
+            saw_jt: false,
+            dirty: light_cljs.bitset.PagedBitSet.empty(),
+            seen_g: [],
+            hit_globals: [],
+            work: Vec.with_capacity(64),
+            kids: Vec.with_capacity(16),
+            tmp_hits: Vec.with_capacity(8)
+        })
+    }
+    let raw_now = raw
+    let raw_out = raw
+    let ws_slice = wave_slots.items.slice_mut(0, actual)
+    std.tasks.par_for_chunks_mut(mut ws_slice, 1) { sidx, mut chunk_ws =>
+        let st = sidx * chunk
+        let en = st + chunk
+        if en > wave.len() { en = wave.len() }
+        let dirty = std.mem.replace(mut chunk_ws[0].dirty, light_cljs.bitset.PagedBitSet.empty())
+        let seen_g = std.mem.replace(mut chunk_ws[0].seen_g, [])
+        let hit_globals = std.mem.replace(mut chunk_ws[0].hit_globals, [])
+        let work = std.mem.replace(mut chunk_ws[0].work, [])
+        let kids = std.mem.replace(mut chunk_ws[0].kids, [])
+        let tmp_hits = std.mem.replace(mut chunk_ws[0].tmp_hits, [])
+        dirty.reset_for(e_len)
+        let prev_hg = hit_globals.len()
+        if seen_g.len() < g_len {
+            let old_len = seen_g.len()
+            for hi in 0..prev_hg {
+                let gi = hit_globals[hi].to_u64()
+                if gi < old_len { seen_g[gi] = false }
+            }
+            seen_g.reserve(g_len - old_len)
+            while seen_g.len() < g_len { seen_g.push(false) }
+        } else {
+            for hi in 0..prev_hg {
+                let gi = hit_globals[hi].to_u64()
+                if gi < g_len { seen_g[gi] = false }
+            }
+        }
+        let saw_jt = false
+        hit_globals.clear()
+        work.clear()
+        for wi in st..en { work.push(wave[wi]) }
+        while work.len() > 0 {
+            let id = work.pop() catch { std.NotFound { .. } => break }
+            let kind = prog.exprs[id.index].kind
+            if check_raw && !raw_now && (kind is .JsTemplate(_)) {
+                saw_jt = true
+            }
+            tmp_hits.clear()
+            retain_collect_global_hits(prog, kind, mut tmp_hits)
+            for ti in 0..tmp_hits.len() {
+                let gu = tmp_hits[ti]
+                let gi = gu.to_u64()
+                if !seen_g[gi] {
+                    seen_g[gi] = true
+                    hit_globals.push(gu)
+                }
+            }
+            kids.clear()
+            light_cljs.program_fragment.push_children_fast(prog, kind, mut kids)
+            for ki in 0..kids.len() {
+                let cid = kids[ki]
+                if !visited.contains(cid.index) && !dirty.set(cid.index) {
+                    work.push(cid)
+                }
+            }
+        }
+        chunk_ws[0].saw_jt = saw_jt
+        chunk_ws[0].dirty = move dirty
+        chunk_ws[0].seen_g = move seen_g
+        chunk_ws[0].hit_globals = move hit_globals
+        chunk_ws[0].work = move work
+        chunk_ws[0].kids = move kids
+        chunk_ws[0].tmp_hits = move tmp_hits
+    }
+    for oi in 0..actual {
+        wave_slots[oi].dirty.drain_into(mut visited)
+        if check_raw && !raw_out && wave_slots[oi].saw_jt {
+            raw_out = true
+            for ti in 0..top.len() {
+                let tid = top[ti].0
+                if !visited.set(tid.index) { pending.push(tid) }
+            }
+        }
+        let hg = wave_slots[oi].hit_globals
+        for hi in 0..hg.len() {
+            let gi = hg[hi].to_u64()
+            if !retained_g[gi] {
+                mark_retained_global_sparse(
+                    light_cljs.ir.GlobalId { index: gi },
+                    first_def, extra_defs, methods_map,
+                    mut retained_g, mut visited, mut pending
+                )
+            }
+        }
+    }
+    raw_out
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn retain_finalize_removed_with_slots(
+    mut prog: light_cljs.ir.Program
+    candidate_ids: [u32]
+    visited: light_cljs.bitset.BitSet
+    methods_map: Map<u64, Vec<light_cljs.ir.ExprId>>
+    mut stats: ApplicationStats
+) -> u64 {
+    let removed: u64 = 0
+    for i in 0..candidate_ids.len() {
+        let idx = candidate_ids[i].to_u64()
+        if !visited.contains(idx) {
+            prog.exprs[idx].kind = .Nil
+            removed += 1
+        }
+    }
+    if removed > 0 {
+        stats.removed_definitions += removed
+    }
+    let m_keys = methods_map.keys_view()
+    for mki in 0..m_keys.len() {
+        let gi = m_keys[mki]
+        if methods_map.get_view(gi) is .Some(ms) {
+            for mi in 0..ms.len() {
+                let id = ms[mi]
+                if !visited.contains(id.index) {
+                    prog.exprs[id.index].kind = .Nil
+                    stats.removed_definitions += 1
+                    removed += 1
+                }
+            }
+        }
+    }
+    removed
+}
+
+@overflow(wrap)
+priv fn retain_with_slots(
+    mut prog: light_cljs.ir.Program
+    level: light_cljs.opt_level.OptimizationLevel
+    exports: [light_cljs.ir.GlobalId]
+    ops: [light_cljs.core_operations.Operation]
+    move pre_emitted: Option<light_cljs.bitset.BitSet>
+    prefix_facts: Option<light_cljs.program_facts.GlobalFactsMask>
+    mut stats: ApplicationStats
+    mut scratch: PrepareScratch
+    slots: light_cljs.scheduler.Slots
+) -> (Retained, Vec<bool>) needs { std.tasks.Tasks } {
+    let e_len = prog.exprs.len()
+    let g_len = prog.globals.len()
+    let top: Vec<(light_cljs.ir.ExprId, bool)> = Vec.with_capacity(e_len / 32 + 64)
+    flatten(prog, prog.root, true, mut top)
+    let candidates = std.mem.replace(mut scratch.bool_a, [])
+    let pinned = std.mem.replace(mut scratch.bool_b, [])
+    if scratch.prev_cands_valid && candidates.len() <= e_len && pinned.len() <= e_len {
+        for ci in 0..scratch.prev_candidate_ids.len() {
+            let idx = scratch.prev_candidate_ids[ci].to_u64()
+            if idx < candidates.len() { candidates[idx] = false }
+            if idx < pinned.len() { pinned[idx] = false }
+        }
+        if candidates.len() < e_len {
+            candidates.reserve(e_len - candidates.len())
+            while candidates.len() < e_len { candidates.push(false) }
+        }
+        if pinned.len() < e_len {
+            pinned.reserve(e_len - pinned.len())
+            while pinned.len() < e_len { pinned.push(false) }
+        }
+    } else if candidates.is_empty() && pinned.is_empty() {
+        candidates = std.Vec.filled(e_len, false)
+        pinned = std.Vec.filled(e_len, false)
+    } else {
+        reset_bool_vec_with_slots(mut candidates, e_len, false, slots)
+        reset_bool_vec_with_slots(mut pinned, e_len, false, slots)
+    }
+    let first_def = std.Vec.filled(g_len, 0xFFFFFFFFu32)
+    let extra_defs: Map<u64, Vec<light_cljs.ir.ExprId>> = Map.new()
+    let methods_map: Map<u64, Vec<light_cljs.ir.ExprId>> = Map.new()
+    let pending: Vec<light_cljs.ir.ExprId> = Vec.with_capacity(top.len() / 2 + 64)
+    let visited = std.mem.replace(mut scratch.bs_a, light_cljs.bitset.BitSet.new(0))
+    visited.reset_or_resize(e_len)
+
+    let facts_opt: Option<light_cljs.program_facts.ProgramFacts> = if level.is_advanced() {
+        let top_ids = top_expr_ids(top.view_of())
+        let tp = std.mem.replace(mut scratch.u32_b, [])
+        let f_built = light_cljs.program_facts.ProgramFacts.new_light_with_emitted_scratch(
+            prog, top_ids.view_of(), move pre_emitted, move tp, scratch.prev_top_valid, scratch.prev_top.view_of(), slots
+        )
+        if prefix_facts is .Some(pf) {
+            f_built.merge_global_mask(pf)
+        }
+        record_prev_top(mut scratch.prev_top, top_ids.view_of())
+        scratch.prev_top_valid = true
+        .Some(move f_built)
+    } else {
+        .None
+    }
+    let inert: Inert = match std.mem.replace(mut facts_opt, .None) {
+        .Some(f) => {
+            let built = Inert.new_with_slots(prog, true, f, slots)
+            scratch.u32_b = f.discard_top_table()
+            facts_opt = .Some(move f)
+            move built
+        }
+        .None => {
+            let dummy = light_cljs.program_facts.ProgramFacts.empty()
+            Inert.new(prog, false, dummy)
+        }
+    }
+
+    let candidate_ids: Vec<u32> = Vec.with_capacity(top.len())
+    for pos in 0..top.len() {
+        let (id, result) = top[pos]
+        let handled = false
+        if prog.exprs[id.index].kind is .Def { global, init, test_expr, .. } {
+            push_def_expr(global, id, mut first_def, mut extra_defs)
+            let inert_init: Option<(Shape, bool)> = if !level.is_prepared() || result || test_expr.is_some() {
+                .None
+            } else {
+                match init.to_opt() {
+                    .None => .Some((Shape.of_const(light_cljs.core_operations.NIL, .Nil), false))
+                    .Some(init_id) => inert.initializer(prog, ops, init_id, pos)
+                }
+            }
+            if inert_init is .Some((shape, changeable)) {
+                if init.is_some() {
+                    inert.record_scalar_def(id, global, pos, shape, changeable)
+                }
+                candidates[id.index] = true
+                candidate_ids.push(id.index.to_u32())
+                pinned[id.index] = changeable
+                handled = true
+            }
+        }
+        if handled { continue }
+        if !result && level.is_prepared() {
+            if inert.method(prog, ops, id, pos) is .Some(g) {
+                let fd = first_def[g.index]
+                if fd != 0xFFFFFFFFu32 && !extra_defs.contains(g.index) {
+                    let def_id = light_cljs.ir.ExprId { index: fd.to_u64() }
+                    if candidates[def_id.index] && builds_multimethod(prog, def_id) {
+                        methods_map.push_entry(g.index, id)
+                        continue
+                    }
+                }
+            }
+        }
+        if !visited.set(id.index) { pending.push(id) }
+    }
+
+    let extra_keys = extra_defs.keys_view()
+    for eki in 0..extra_keys.len() {
+        let gi = extra_keys[eki]
+        if methods_map.remove(gi) is .Some(ms) {
+            for mi in 0..ms.len() {
+                let mid = ms[mi]
+                if !visited.set(mid.index) { pending.push(mid) }
+            }
+        }
+    }
+    for ei in 0..exports.len() {
+        let eg = exports[ei]
+        if eg.index < g_len {
+            let fd = first_def[eg.index]
+            if fd != 0xFFFFFFFFu32 {
+                let fid = light_cljs.ir.ExprId { index: fd.to_u64() }
+                if !visited.set(fid.index) { pending.push(fid) }
+            }
+            if extra_defs.get_view(eg.index) is .Some(defs) {
+                for di in 0..defs.len() {
+                    let did = defs[di]
+                    if !visited.set(did.index) { pending.push(did) }
+                }
+            }
+        }
+    }
+
+    let retained_g = std.Vec.filled(g_len, false)
+    let raw = false
+    let can_par = slots.count > 1 && e_len >= 8192
+    let check_raw = !level.is_advanced()
+    let wave_slots = std.mem.replace(mut scratch.wave_slots, [])
+    while pending.len() > 0 {
+        if can_par && pending.len() >= 1024 {
+            raw = retain_run_wave_with_slots(
+                prog, top.view_of(), first_def.view_of(), extra_defs, methods_map,
+                check_raw, raw, mut retained_g, mut visited, mut pending, mut wave_slots, slots
+            )
+        } else if can_par {
+            let layer = std.mem.replace(mut pending, [])
+            for li in 0..layer.len() {
+                let id = layer[li]
+                let kind = prog.exprs[id.index].kind
+                if check_raw && !raw && (kind is .JsTemplate(_)) {
+                    raw = true
+                    for ti in 0..top.len() {
+                        let tid = top[ti].0
+                        if !visited.set(tid.index) { pending.push(tid) }
+                    }
+                }
+                match kind {
+                    .Global(g) | .Def { global: g, .. } => {
+                        mark_retained_global_sparse(g, first_def.view_of(), extra_defs, methods_map, mut retained_g, mut visited, mut pending)
+                    }
+                    .DefProtocol(dpid) => {
+                        let d = prog.def_protocol_data(dpid)
+                        mark_retained_global_sparse(d.global, first_def.view_of(), extra_defs, methods_map, mut retained_g, mut visited, mut pending)
+                        for pmi in 0..d.methods.len() {
+                            mark_retained_global_sparse(d.methods[pmi].global, first_def.view_of(), extra_defs, methods_map, mut retained_g, mut visited, mut pending)
+                        }
+                    }
+                    .DefType(dtid) => {
+                        let d = prog.def_type_data(dtid)
+                        mark_retained_global_sparse(d.global, first_def.view_of(), extra_defs, methods_map, mut retained_g, mut visited, mut pending)
+                        let lv = d.layout.view()
+                        if lv.constructor is .Some(c) {
+                            mark_retained_global_sparse(c, first_def.view_of(), extra_defs, methods_map, mut retained_g, mut visited, mut pending)
+                        }
+                        if lv.map_constructor is .Some(mc) {
+                            mark_retained_global_sparse(mc, first_def.view_of(), extra_defs, methods_map, mut retained_g, mut visited, mut pending)
+                        }
+                    }
+                    _ => ()
+                }
+                push_children_retain(prog, kind, mut visited, mut pending)
+            }
+        } else {
+            let id = pending.pop() catch { std.NotFound { .. } => break }
+            let kind = prog.exprs[id.index].kind
+            if check_raw && !raw && (kind is .JsTemplate(_)) {
+                raw = true
+                for ti in 0..top.len() {
+                    let tid = top[ti].0
+                    if !visited.set(tid.index) { pending.push(tid) }
+                }
+            }
+            match kind {
+                .Global(g) | .Def { global: g, .. } => {
+                    mark_retained_global_sparse(g, first_def.view_of(), extra_defs, methods_map, mut retained_g, mut visited, mut pending)
+                }
+                .DefProtocol(dpid) => {
+                    let d = prog.def_protocol_data(dpid)
+                    mark_retained_global_sparse(d.global, first_def.view_of(), extra_defs, methods_map, mut retained_g, mut visited, mut pending)
+                    for pmi in 0..d.methods.len() {
+                        mark_retained_global_sparse(d.methods[pmi].global, first_def.view_of(), extra_defs, methods_map, mut retained_g, mut visited, mut pending)
+                    }
+                }
+                .DefType(dtid) => {
+                    let d = prog.def_type_data(dtid)
+                    mark_retained_global_sparse(d.global, first_def.view_of(), extra_defs, methods_map, mut retained_g, mut visited, mut pending)
+                    let lv = d.layout.view()
+                    if lv.constructor is .Some(c) {
+                        mark_retained_global_sparse(c, first_def.view_of(), extra_defs, methods_map, mut retained_g, mut visited, mut pending)
+                    }
+                    if lv.map_constructor is .Some(mc) {
+                        mark_retained_global_sparse(mc, first_def.view_of(), extra_defs, methods_map, mut retained_g, mut visited, mut pending)
+                    }
+                }
+                _ => ()
+            }
+            push_children_retain(prog, kind, mut visited, mut pending)
+        }
+    }
+    scratch.wave_slots = move wave_slots
+
+    let removed = retain_finalize_removed_with_slots(
+        mut prog, candidate_ids.view_of(), visited, methods_map, mut stats
+    )
+    scratch.prev_candidate_ids = move candidate_ids
+    scratch.prev_cands_valid = true
+
+    if removed > 0 {
+        let need_refresh = match facts_opt {
+            .Some(f) => !f.core_protocols_intact()
+            .None => false
+        }
+        if need_refresh {
+            let top_ids = top_expr_ids(top.view_of())
+            let tp = std.mem.replace(mut scratch.u32_b, [])
+            let refreshed = light_cljs.program_facts.ProgramFacts.new_light_with_emitted_scratch(
+                prog, top_ids.view_of(), .None, move tp, scratch.prev_top_valid, scratch.prev_top.view_of(), slots
+            )
+            if prefix_facts is .Some(pf) {
+                refreshed.merge_global_mask(pf)
+            }
+            record_prev_top(mut scratch.prev_top, top_ids.view_of())
+            scratch.prev_top_valid = true
+            scratch.u32_b = refreshed.discard_top_table()
+            facts_opt = .Some(move refreshed)
+        }
+    }
+
+    let out_live: Option<light_cljs.bitset.BitSet> = if level.is_advanced() && removed > 0 {
+        .Some(move visited)
+    } else {
+        scratch.bs_a = move visited
+        .None
+    }
+
+    (
+        Retained {
+            top
+            candidates
+            pinned
+            raw
+            removed
+            facts: move facts_opt
+            live: move out_live
+        },
+        retained_g
+    )
+}
+
+@overflow(wrap)
+priv fn specialize_with_slots(
+    mut prog: light_cljs.ir.Program
+    mut calls: Map<light_cljs.ir.ExprId, u64>
+    mut stats: ApplicationStats
+    top: [(light_cljs.ir.ExprId, bool)]
+    slots: light_cljs.scheduler.Slots
+) -> Option<light_cljs.bitset.BitSet> needs { std.tasks.Tasks } {
+    let e_len = prog.exprs.len()
+    let g_len = prog.globals.len()
+
+    let reached = light_cljs.folding.reachable_bitset_with_slots(prog, slots)
+    let callees = light_cljs.bitset.BitSet.new(e_len)
+    let def_count = std.Vec.filled(g_len, 0u32)
+    let first_def_init: Vec<Option<light_cljs.ir.ExprId>> = std.Vec.filled(g_len, .None)
+    let escaped = std.Vec.filled(g_len, false)
+    let initialized = std.Vec.filled(g_len, false)
+
+    if slots.count > 1 && e_len >= 8192 {
+        let num_s = light_cljs.scheduler.slice_count(slots, e_len, 2048, slots.count)
+        let chunk = (e_len + num_s - 1) / num_s
+        let actual = (e_len + chunk - 1) / chunk
+        let parts = std.tasks.for_n_bounded(actual, slots.count) { sidx =>
+            let st = sidx * chunk
+            let en = st + chunk
+            if en > e_len { en = e_len }
+            let cal_hits: Vec<u32> = []
+            let def_hits: Vec<(u32, Option<light_cljs.ir.ExprId>)> = []
+            let esc_hits: Vec<u32> = []
+            let greads: Vec<(u32, u32)> = []
+            for idx in st..en {
+                if !reached.contains(idx) { continue }
+                match prog.exprs[idx].kind {
+                    .Call { callee, .. } => cal_hits.push(callee.index.to_u32())
+                    .Def { global, init, once, test_expr } => {
+                        if !once && test_expr.is_none() {
+                            def_hits.push((global.index.to_u32(), init.to_opt()))
+                        } else {
+                            esc_hits.push(global.index.to_u32())
+                        }
+                    }
+                    .Global(g) => greads.push((g.index.to_u32(), idx.to_u32()))
+                    _ => ()
+                }
+            }
+            (move cal_hits, move def_hits, move esc_hits, move greads)
+        }
+        for sidx in 0..parts.len() {
+            let ch = parts[sidx].0
+            for i in 0..ch.len() { let _ = callees.set(ch[i].to_u64()) }
+        }
+        for sidx in 0..parts.len() {
+            let dh = parts[sidx].1
+            for i in 0..dh.len() {
+                let gi = dh[i].0.to_u64()
+                def_count[gi] += 1
+                if def_count[gi] == 1 {
+                    first_def_init[gi] = dh[i].1
+                }
+            }
+            let eh = parts[sidx].2
+            for i in 0..eh.len() { escaped[eh[i].to_u64()] = true }
+            let gr = parts[sidx].3
+            for i in 0..gr.len() {
+                let (gu, eu) = gr[i]
+                if !callees.contains(eu.to_u64()) { escaped[gu.to_u64()] = true }
+            }
+        }
+    } else {
+        for idx in 0..e_len {
+            if !reached.contains(idx) { continue }
+            if prog.exprs[idx].kind is .Call { callee, .. } {
+                let _ = callees.set(callee.index)
+            }
+        }
+        for idx in 0..e_len {
+            if !reached.contains(idx) { continue }
+            match prog.exprs[idx].kind {
+                .Def { global, init, once, test_expr } => {
+                    if !once && test_expr.is_none() {
+                        def_count[global.index] += 1
+                        if def_count[global.index] == 1 {
+                            first_def_init[global.index] = init.to_opt()
+                        }
+                    } else {
+                        escaped[global.index] = true
+                    }
+                }
+                .Global(g) => {
+                    if !callees.contains(idx) {
+                        escaped[g.index] = true
+                    }
+                }
+                _ => ()
+            }
+        }
+    }
+
+    let core_calls: Vec<(light_cljs.ir.ExprId, light_cljs.ir.ExprId, light_cljs.core_fn_id.CoreFnId)> = []
+    for ti in 0..top.len() {
+        let id = top[ti].0
+        if prog.exprs[id.index].kind is .Def { global, .. } {
+            initialized[global.index] = true
+        }
+        let .Call { callee, args } = prog.exprs[id.index].kind else { continue }
+        let .Global(g) = prog.exprs[callee.index].kind else { continue }
+        if escaped[g.index] || !initialized[g.index] || dynamic(prog, g) || def_count[g.index] != 1 {
+            continue
+        }
+        let .Some(init_raw) = first_def_init[g.index] else { continue }
+        let init_id = light_cljs.ir.unwrap_do(prog, init_raw)
+        match prog.exprs[init_id.index].kind {
+            .Fn(fid) => {
+                let methods = prog.fn_data(fid).methods
+                if methods.len() > 1 {
+                    let matches_n: u64 = 0
+                    for mi in 0..methods.len() {
+                        if methods[mi].rest.is_none() && methods[mi].params.len() == args.count() {
+                            matches_n += 1
+                        }
+                    }
+                    if matches_n == 1 {
+                        calls.insert(id, args.count())
+                    }
+                }
+            }
+            .CoreFn(core) => {
+                core_calls.push((id, callee, core))
+            }
+            _ => ()
+        }
+    }
+
+    for ci in 0..core_calls.len() {
+        let (id, callee, core) = core_calls[ci]
+        let orig = prog.exprs[callee.index]
+        let new_callee = light_cljs.ir.ExprId { index: prog.exprs.len() }
+        prog.exprs.push(light_cljs.ir.Expr {
+            kind: .CoreFn(core)
+            span: orig.span
+            context: orig.context
+            source_index: orig.source_index
+            compile_half: orig.compile_half
+        })
+        let prev = std.mem.replace(mut prog.exprs[id.index].kind, .Nil)
+        if prev is .Call { args, .. } {
+            prog.exprs[id.index].kind = .Call { callee: new_callee, args }
+        }
+        stats.specialized_calls += 1
+    }
+    if core_calls.is_empty() {
+        .Some(move reached)
+    } else {
+        .None
+    }
+}
+
+priv fn resize_false(mut v: Vec<bool>, target_len: u64) {
+    if v.len() < target_len {
+        v.reserve(target_len - v.len())
+        while v.len() < target_len {
+            v.push(false)
+        }
+    } else {
+        while v.len() > target_len {
+            let _ = v.pop() catch { std.NotFound { .. } => break }
+        }
+    }
+}
+
+priv fn take_facts(mut retained: Retained) -> light_cljs.program_facts.ProgramFacts {
+    let opt = std.mem.replace(mut retained.facts, .None)
+    match opt {
+        .Some(f) => f
+        .None => {
+            assert false
+            let empty = light_cljs.ir.Program.new()
+            light_cljs.program_facts.ProgramFacts.new_light(empty, [])
+        }
+    }
+}
+
+pub fn prepare_owned_application_with_slots(
+    move prog: light_cljs.ir.Program
+    options: ApplicationOptions
+    ctx: PrepareContext
+    slots: light_cljs.scheduler.Slots
+) -> PreparedApplication needs { std.tasks.Tasks } {
+    let level = options.optimize
+    let terse = level.is_advanced() && !options.pseudo_names
+    let defer_short_names = level.is_advanced() && !options.pseudo_names && options.defines.is_empty()
+    let short_names = if defer_short_names { false } else { can_use_short_names_with_slots(prog, level, options.pseudo_names, slots) }
+    let rejected_defines = light_cljs.defines.apply(mut prog, options.defines.view_of())
+
+    let exports: Vec<light_cljs.ir.GlobalId> = Vec.with_capacity(options.exports.len() + prog.lazy_targets.len() + prog.module_export_globals.len())
+    for i in 0..options.exports.len() { exports.push(options.exports[i]) }
+    for i in 0..prog.lazy_targets.len() {
+        if prog.lazy_targets[i].global is .Some(g) {
+            exports.push(g)
+        }
+    }
+    if prog.has_module {
+        for i in 0..prog.module_export_globals.len() {
+            exports.push(prog.module_export_globals[i])
+        }
+    }
+
+    let stats = ApplicationStats.empty()
+    let scratch = PrepareScratch.new()
+    let (retained, retained_globals) = retain_with_slots(mut prog, level, exports.view_of(), ctx.ops.view_of(), .None, .None, mut stats, mut scratch, slots)
+
+    if level.is_advanced() {
+        let facts = take_facts(mut retained)
+        if defer_short_names {
+            short_names = facts.short_names_ok()
+        }
+        let growth = light_cljs.inlining.growth_budget(prog.exprs.len())
+        let pre_live = std.mem.replace(mut retained.live, .None)
+        let ids_in = std.mem.replace(mut scratch.u32_a, [])
+        let cands_in = std.mem.replace(mut retained.candidates, [])
+        let pins_in = std.mem.replace(mut retained.pinned, [])
+        if light_cljs.program_fragment.compact_expressions_in_place_scratch(mut prog, mut cands_in, mut pins_in, move pre_live, move ids_in, slots) is .Some(ids_u32) {
+            scratch.prev_cands_valid = false
+            scratch.prev_candidate_ids.clear()
+            for ti in mut retained.top {
+                ti.0 = light_cljs.ir.ExprId { index: ids_u32[ti.0.index].to_u64() }
+            }
+            scratch.prev_top_valid = false
+            if facts.any_pessimistic_dropped_u32(ids_u32.view_of()) {
+                let top_ids = top_expr_ids(retained.top.view_of())
+                facts = light_cljs.program_facts.ProgramFacts.new_light_all_emitted_with_slots(prog, top_ids.view_of(), slots)
+                scratch.u32_b = facts.discard_top_table()
+            }
+            scratch.u32_a = move ids_u32
+        }
+        retained.candidates = move cands_in
+        retained.pinned = move pins_in
+        facts.clear_pessimistic()
+        let built = light_cljs.folding.built_literals_with_slots(prog, slots)
+        let prev_inlined: u64 = 0
+        let prev_removed: u64 = 0
+        for round in 0..SIMPLIFY_ROUNDS {
+            let fold_reached_exact = false
+            let folded: u64 = if options.no_folding {
+                0
+            } else {
+                let fsc = light_cljs.folding.FoldScratch {
+                    position: std.mem.replace(mut scratch.u32_a, []),
+                    multi_parent: std.mem.replace(mut scratch.bs_a, light_cljs.bitset.BitSet.new(0)),
+                    kept: std.mem.replace(mut scratch.bs_b, light_cljs.bitset.BitSet.new(0)),
+                    fenced: std.mem.replace(mut scratch.bs_c, light_cljs.bitset.BitSet.new(0)),
+                    reached: std.mem.replace(mut scratch.bs_d, light_cljs.bitset.BitSet.new(0)),
+                    reads: std.mem.replace(mut scratch.bs_e, light_cljs.bitset.BitSet.new(0)),
+                    spine_bits: std.mem.replace(mut scratch.bs_f, light_cljs.bitset.BitSet.new(0)),
+                    prev_spine_dos: std.mem.replace(mut scratch.prev_spine_dos, []),
+                    sweep_slots: std.mem.replace(mut scratch.sweep_slots, []),
+                    reach_slots: std.mem.replace(mut scratch.fold_reach_slots, []),
+                    reached_exact: false
+                }
+                let (fn_res, fsc_out) = light_cljs.folding.fold_with_facts_scratch(mut prog, mut built, facts, ctx.ops.view_of(), move fsc, slots)
+                fold_reached_exact = fsc_out.reached_exact
+                scratch.u32_a = move fsc_out.position
+                scratch.bs_a = move fsc_out.multi_parent
+                scratch.bs_b = move fsc_out.kept
+                scratch.bs_c = move fsc_out.fenced
+                scratch.bs_d = move fsc_out.reached
+                scratch.bs_e = move fsc_out.reads
+                scratch.bs_f = move fsc_out.spine_bits
+                scratch.prev_spine_dos = move fsc_out.prev_spine_dos
+                scratch.sweep_slots = move fsc_out.sweep_slots
+                scratch.fold_reach_slots = move fsc_out.reach_slots
+                fn_res
+            }
+            stats.folded_expressions += folded
+            if round > 0 && folded == 0 && prev_inlined == 0 && prev_removed == 0 {
+                break
+            }
+            if folded > 0 || prev_inlined > 0 || prev_removed > 0 {
+                retained.top = []
+                scratch.bool_a = std.mem.replace(mut retained.candidates, [])
+                scratch.bool_b = std.mem.replace(mut retained.pinned, [])
+                let pre_em: Option<light_cljs.bitset.BitSet> = if fold_reached_exact {
+                    .Some(std.mem.replace(mut scratch.bs_d, light_cljs.bitset.BitSet.new(0)))
+                } else {
+                    .None
+                }
+                let (next_ret, next_rg) = retain_with_slots(mut prog, level, exports.view_of(), ctx.ops.view_of(), move pre_em, .None, mut stats, mut scratch, slots)
+                retained = move next_ret
+                retained_globals = move next_rg
+                facts = take_facts(mut retained)
+                facts.clear_pessimistic()
+                prev_removed = retained.removed
+                if round > 0 && folded == 0 && prev_inlined == 0 && prev_removed == 0 {
+                    break
+                }
+            } else {
+                prev_removed = 0
+            }
+            if round + 1 == SIMPLIFY_ROUNDS {
+                break
+            }
+            let inlined: u64 = 0
+            let invalidated_facts = false
+            if !options.no_inlining {
+                let res = light_cljs.inlining.inline_with_facts_fused_with_slots(
+                    mut prog, exports.view_of(), mut growth, mut built, facts, ctx.ops.view_of(), slots, mut scratch.inline_scratch
+                )
+                inlined = res.inlined
+                invalidated_facts = res.invalidated_facts
+            }
+            stats.inlined_calls += inlined
+            prev_inlined = inlined
+            if invalidated_facts {
+                let top_ids: Vec<light_cljs.ir.ExprId> = []
+                light_cljs.ir.flatten_top_level(prog, prog.root, mut top_ids)
+                let tp = std.mem.replace(mut scratch.u32_b, [])
+                facts = light_cljs.program_facts.ProgramFacts.new_light_with_emitted_scratch(
+                    prog, top_ids.view_of(), .None, move tp, scratch.prev_top_valid, scratch.prev_top.view_of(), slots
+                )
+                record_prev_top(mut scratch.prev_top, top_ids.view_of())
+                scratch.prev_top_valid = true
+                scratch.u32_b = facts.discard_top_table()
+                facts.clear_pessimistic()
+            }
+            if inlined == 0 && folded == 0 {
+                break
+            }
+        }
+        light_cljs.folding.keep_built_with_slots(mut prog, built.view_of(), slots)
+        resize_false(mut retained.candidates, prog.exprs.len())
+    }
+
+    let calls: Map<light_cljs.ir.ExprId, u64> = Map.new()
+    let spec_emitted: Option<light_cljs.bitset.BitSet> = if level.is_prepared() && !retained.raw {
+        specialize_with_slots(mut prog, mut calls, mut stats, retained.top.view_of(), slots)
+    } else {
+        .None
+    }
+    if !level.is_prepared() {
+        for g in mut retained_globals { g = true }
+    }
+
+    let movable: Vec<bool> = []
+    let app: light_cljs.emitter.Application = if level.is_advanced() {
+        let top_ids = top_expr_ids(retained.top.view_of())
+        let tp_full = std.mem.replace(mut scratch.u32_b, [])
+        let facts = light_cljs.program_facts.ProgramFacts.new_with_emitted_with_slots_scratch(
+            prog, top_ids.view_of(), move spec_emitted, move tp_full, scratch.prev_top_valid, scratch.prev_top.view_of(), slots
+        )
+        if facts.has_var() && (!facts.var_ifn_extended() || !facts.var_deref_extended()) {
+            if lower_literal_var_invocations(mut prog, facts, ctx.ops.view_of(), top_ids.view_of()) {
+                resize_false(mut retained.candidates, prog.exprs.len())
+                facts.extend_exprs_keeping_vary_meta(prog.exprs.len())
+            }
+        }
+        let has_vm = false
+        let vm_mut_locals: Vec<bool> = []
+        if facts.has_vary_meta() && !facts.replaced(.VaryMeta) && !facts.replaced(.WithMeta) && !facts.replaced(.Meta) {
+            let vm_opt: Option<VaryMetaManifestInfo> = if ctx.vary_meta.core_reaches_apply.is_empty() {
+                .Some(VaryMetaManifestInfo.new(ctx.manifest))
+            } else {
+                .None
+            }
+            let vm_lowered = match vm_opt {
+                .Some(vmi) => lower_vary_meta(mut prog, facts, vmi)
+                .None => lower_vary_meta(mut prog, facts, ctx.vary_meta)
+            }
+            if vm_lowered is .Some(ml) {
+                has_vm = true
+                vm_mut_locals = move ml
+                resize_false(mut retained.candidates, prog.exprs.len())
+                facts.extend_exprs(prog.exprs.len())
+            }
+        }
+        let assoc_in_rewrote = facts.has_assoc_in() && light_cljs.assoc_in_fusion.share_assoc_in_ancestors(mut prog, facts) > 0
+        if assoc_in_rewrote {
+            resize_false(mut retained.candidates, prog.exprs.len())
+            facts.extend_exprs_keeping_vary_meta(prog.exprs.len())
+        }
+        let repeats: Map<light_cljs.ir.ExprId, light_cljs.mixed_edit_fusion.RepeatedUpdate> = Map.new()
+        if light_cljs.mixed_edit_fusion.fuse_mixed_map_edits_with_slots(mut prog, facts, ctx.ops.view_of(), mut repeats, slots) > 0 {
+            resize_false(mut retained.candidates, prog.exprs.len())
+            facts.extend_exprs_keeping_vary_meta(prog.exprs.len())
+        }
+        let replaced_core = facts.replaced_names()
+        let cs_parent_in = std.mem.replace(mut scratch.inline_scratch.parent_buf, [])
+        let (closed, cs_parent_mid) = light_cljs.call_shapes.closed_functions_with_slots_scratch(prog, ctx.ops.view_of(), exports.view_of(), move cs_parent_in, slots)
+        let inf = light_cljs.inference.Inference.new_with_slots(prog, ctx.ops.view_of(), move facts, closed, slots)
+        stats.typed_parameters = inf.typed_parameters()
+
+        let ta = light_cljs.rta.analyze_with_slots(prog, inf, retained.candidates.view_of(), exports.view_of(), slots)
+        let rewrite = ta.apply_with_slots(mut prog, mut retained_globals, retained.candidates.view_of(), slots)
+        let methods = ta.take_direct()
+        let type_basis = ta.names_basis()
+        let type_static = ta.names_type_static()
+        let member_units = ta.take_member_units()
+        let record_methods = ta.take_record_methods()
+        let protocol_declarations = ta.take_protocol_declarations()
+        let loadable_members = ta.take_loadable_members()
+        let multi_tables = ta.needs_multi_tables()
+        let lean_multi = ta.lean_multimethods()
+        let keeps_full_filter = ta.keeps_full_filter()
+        let keeps_full_remove = ta.keeps_full_remove()
+        let rta_live_opt: Option<light_cljs.bitset.BitSet> = if rewrite.removed_definitions == 0 && rewrite.dropped_methods == 0 && rewrite.devirtualized_calls == 0 {
+            .Some(ta.take_live())
+        } else {
+            .None
+        }
+        ta.drop_with_slots(slots)
+        stats.removed_definitions += rewrite.removed_definitions
+        stats.uninstantiated_types = rewrite.uninstantiated_types
+        stats.dropped_methods = rewrite.dropped_methods
+        stats.devirtualized_calls = rewrite.devirtualized_calls
+
+        let (shapes, cs_parent_out) = light_cljs.call_shapes.analyze_with_inference_with_slots_scratch(prog, ctx.ops.view_of(), inf, exports.view_of(), move cs_parent_mid, slots)
+        scratch.inline_scratch.parent_buf = move cs_parent_out
+        stats.direct_calls = shapes.direct_calls()
+        let disp_removed: u64 = 0
+        for gi in 0..prog.globals.len() {
+            if retained_globals[gi] && (shapes.function(light_cljs.ir.GlobalId { index: gi }) is .Entries { dispatcher: false, .. }) {
+                disp_removed += 1
+            }
+        }
+        disp_removed += shapes.local_functions().len()
+        stats.dispatchers_removed = disp_removed
+        stats.hoisted_methods = shapes.hoisted_methods()
+
+        let entry_lookups = light_cljs.folding.entry_lookups_with_reached_with_slots(prog, inf.facts(), move rta_live_opt, slots)
+        let keyword_assocs = light_cljs.edit_analysis.keyword_assocs(prog, inf)
+        let cond_edits: Map<light_cljs.ir.ExprId, str> = if inf.facts().has_cond_map_edit() || assoc_in_rewrote {
+            light_cljs.cond_edit_fusion.analyze(prog, inf.facts())
+        } else {
+            Map.new()
+        }
+        let pooled_var_symbols: Set<light_cljs.ir.NamedLiteralId> = if inf.facts().has_var() {
+            collect_pooled_var_symbols(prog, entry_lookups)
+        } else {
+            Set.new()
+        }
+        let const_vars: Set<light_cljs.ir.ExprId> = if inf.facts().has_var() {
+            collect_const_vars(prog, inf.facts(), ctx.ops.view_of())
+        } else {
+            Set.new()
+        }
+
+        movable = Vec.with_capacity(retained.candidates.len())
+        for ci in 0..retained.candidates.len() {
+            let is_pinned = if ci < retained.pinned.len() { retained.pinned[ci] } else { false }
+            movable.push(retained.candidates[ci] && !is_pinned)
+        }
+
+        light_cljs.emitter.Application {
+            globals: move retained_globals
+            calls: move calls
+            has_direct: true
+            direct: move replaced_core
+            has_inference: true
+            inference: move inf
+            has_methods: true
+            methods: move methods
+            has_entries: true
+            entries: move entry_lookups
+            has_repeated_updates: true
+            repeated_updates: move repeats
+            has_keyword_assocs: true
+            keyword_assocs: move keyword_assocs
+            has_cond_edits: true
+            cond_edits: move cond_edits
+            basis: type_basis
+            type_static
+            member_units: move member_units
+            record_methods: move record_methods
+            protocol_declarations: move protocol_declarations
+            loadable_members: move loadable_members
+            multi_tables
+            lean_multi
+            has_vary_meta_mutable_locals: has_vm
+            vary_meta_mutable_locals: move vm_mut_locals
+            keeps_full_filter
+            keeps_full_remove
+            has_pooled_var_symbols: true
+            pooled_var_symbols: move pooled_var_symbols
+            has_const_vars: true
+            const_vars: move const_vars
+            has_shapes: true
+            shapes: move shapes
+            terse
+        }
+    } else {
+        let base = light_cljs.emitter.Application.empty(prog)
+        base.globals = move retained_globals
+        base.calls = move calls
+        base.basis = true
+        base.keeps_full_filter = true
+        base.keeps_full_remove = true
+        base.terse = false
+        move base
+    }
+
+    let retained_count: u64 = 0
+    for gi in 0..app.globals.len() {
+        if app.globals[gi] { retained_count += 1 }
+    }
+    stats.retained_globals = retained_count
+    stats.specialized_calls += app.calls.len()
+
+    PreparedApplication {
+        level
+        terse
+        short_names
+        program: move prog
+        app: move app
+        movable: move movable
+        rejected_defines
+        runtime_key: options.runtime_key.clone()
+        stats
+    }
+}
+
+pub fn prepare_owned_application_ctx(
+    move prog: light_cljs.ir.Program
+    options: ApplicationOptions
+    ctx: PrepareContext
+) -> PreparedApplication {
+    provide { light_cljs.program_facts.SerialTasks } {
+        prepare_owned_application_with_slots(move prog, options, ctx, light_cljs.scheduler.SLOTS_ONE)
+    }
+}
+
+pub fn prepare_owned_application(move prog: light_cljs.ir.Program, options: ApplicationOptions) -> PreparedApplication {
+    let ctx = PrepareContext.embedded()
+    prepare_owned_application_ctx(move prog, options, ctx)
+}
+
+pub fn PreparedApplication.drop_with_slots(move p: PreparedApplication, slots: light_cljs.scheduler.Slots) needs { std.tasks.Tasks } {
+    light_cljs.program_fragment.drop_program_with_slots(move p.program, slots)
+}
+
+pub fn PreparedApplication.movable_expr(p: PreparedApplication, id: light_cljs.ir.ExprId) -> bool {
+    id.index < p.movable.len() && p.movable[id.index]
+}
+
+priv fn is_safe_key_split_byte(b: u8) -> bool {
+    b == '\n' || b == ';' || b == ',' || b == ' ' || b == '(' || b == ')' || b == '{' || b == '}'
+}
+
+@overflow(wrap)
+priv fn split_piece_ranges(
+    pieces: [str]
+    total_len: u64
+    slots: light_cljs.scheduler.Slots
+) -> Vec<(u64, u64, u64)> {
+    let target_chunk = total_len / (slots.count * 2)
+    if target_chunk < 65536 { target_chunk = 65536 }
+    let ranges: Vec<(u64, u64, u64)> = Vec.with_capacity(pieces.len() + slots.count * 2)
+    for pi in 0..pieces.len() {
+        let p = pieces[pi]
+        let plen = p.len()
+        if plen == 0 { continue }
+        if plen <= target_chunk || !p.contains("$$L") {
+            ranges.push((pi, 0, plen))
+            continue
+        }
+        let bs: [u8] = p
+        let st: u64 = 0
+        while st < plen {
+            let want = st + target_chunk
+            if want >= plen {
+                ranges.push((pi, st, plen))
+                break
+            }
+            let pos = want
+            let found = false
+            let limit = pos + 4096
+            if limit > plen { limit = plen }
+            while pos < limit {
+                if is_safe_key_split_byte(bs[pos]) && bs[pos - 1] != '\\' {
+                    found = true
+                    break
+                }
+                pos += 1
+            }
+            if !found {
+                while pos < plen && (bs[pos] & 0xC0) == 0x80 {
+                    pos += 1
+                }
+            }
+            if pos >= plen {
+                ranges.push((pi, st, plen))
+                break
+            }
+            ranges.push((pi, st, pos))
+            st = pos
+        }
+    }
+    ranges
+}
+
+priv fn apply_pieces_with_slots(
+    key: light_cljs.runtime_key.RuntimeKey
+    pieces: [str]
+    total_len: u64
+    slots: light_cljs.scheduler.Slots
+) -> str needs { std.tasks.Tasks } {
+    if slots.count <= 1 || (pieces.len() <= 1 && total_len <= 65536) {
+        let out = std.bytes.Bytes.with_capacity(total_len + total_len / 64)
+        for p in pieces {
+            if p.is_empty() { continue }
+            if !p.contains("$$L") {
+                out.push_str(p)
+            } else {
+                let _ = key.apply_slice_into(p, 0, p.len(), mut out)
+            }
+        }
+        return std.bytes.Bytes.into_str(move out) ?? ""
+    }
+    let ranges = split_piece_ranges(pieces, total_len, slots)
+    let bufs = std.tasks.for_n_bounded(ranges.len(), slots.count) { ri =>
+        let (pi, st, en) = ranges[ri]
+        let p = pieces[pi]
+        let len = en - st
+        let has_dl = if st == 0 && en == p.len() { p.contains("$$L") } else {
+            let bs: [u8] = p
+            std.bytes.find(bs, st, en, "$$L") < en
+        }
+        if len == 0 || !has_dl {
+            std.bytes.Bytes.new()
+        } else {
+            let b = std.bytes.Bytes.with_capacity(len + len / 64)
+            let _ = key.apply_slice_into(p, st, en, mut b)
+            move b
+        }
+    }
+    let cap: u64 = 0
+    for ri in 0..ranges.len() {
+        let blen = bufs[ri].len()
+        cap += if blen > 0 { blen } else { ranges[ri].2 - ranges[ri].1 }
+    }
+    let out = std.bytes.Bytes.with_capacity(cap)
+    for ri in 0..ranges.len() {
+        let blen = bufs[ri].len()
+        if blen > 0 {
+            out.push_bytes(bufs[ri].view_of())
+        } else {
+            let (pi, st, en) = ranges[ri]
+            if en > st {
+                out.push_str_range(pieces[pi], st, en - st)
+            }
+        }
+    }
+    std.bytes.Bytes.into_str(move out) ?? ""
+}
+
+priv fn stem_counts_pieces_with_slots(
+    pieces: [str]
+    slots: light_cljs.scheduler.Slots
+) -> light_cljs.runtime_key.StemCounts needs { std.tasks.Tasks } {
+    if slots.count <= 1 || pieces.len() <= 1 {
+        let merged = light_cljs.runtime_key.StemCounts.new()
+        for p in pieces {
+            if !p.is_empty() {
+                merged.merge(light_cljs.runtime_key.StemCounts.of(p))
+            }
+        }
+        return merged
+    }
+    let per = std.tasks.for_n_bounded(pieces.len(), slots.count) { i =>
+        if pieces[i].is_empty() {
+            light_cljs.runtime_key.StemCounts.new()
+        } else {
+            light_cljs.runtime_key.StemCounts.of(pieces[i])
+        }
+    }
+    let merged = light_cljs.runtime_key.StemCounts.new()
+    for p_sc in mut per {
+        let sc = std.mem.replace(mut p_sc, light_cljs.runtime_key.StemCounts.new())
+        merged.merge(move sc)
+    }
+    merged
+}
+
+priv fn release_key_from_emitted(
+    p: PreparedApplication
+    emitted: light_cljs.emitter.EmittedCode
+) -> (bool, light_cljs.runtime_key.RuntimeKey) {
+    match emitted {
+        .Single(code) => {
+            let one: [str; 1] = [code.clone()]
+            let k = light_cljs.runtime_key.RuntimeKey.release(one, p.level, p.runtime_key)
+            if p.short_names {
+                (true, k.shortened(one))
+            } else {
+                (true, move k)
+            }
+        }
+        .Pieces { pieces, total_len, has_lkey_counts, lkey_counts } => {
+            let k = light_cljs.runtime_key.RuntimeKey.release_pieces(pieces.view_of(), total_len, p.level, p.runtime_key)
+            if p.short_names && has_lkey_counts {
+                (true, k.shortened_from_counts(lkey_counts.clone()))
+            } else {
+                (!p.short_names, move k)
+            }
+        }
+    }
+}
+
+priv fn PreparedApplication.keyed_emission_with_slots(
+    p: PreparedApplication
+    ctx: PrepareContext
+    module: bool
+    mapped: bool
+    slots: light_cljs.scheduler.Slots
+) -> (light_cljs.emitter.EmittedCode, light_cljs.runtime_key.RuntimeKey, light_cljs.runtime_slice.EmittedRuntime, Option<light_cljs.source_map.SourceMapping>) needs { std.tasks.Tasks } {
+    let opts = light_cljs.emitter.EmitOptions {
+        module
+        mapped
+        count_lkeys: p.short_names && !mapped
+        force: false
+    }
+    let (emitted, runtime, mapping) = light_cljs.emitter.emit_application_fast_with_slots(p.program, ctx.manifest, ctx.tr, p.app, opts, slots)
+    let (done, key) = release_key_from_emitted(p, emitted)
+    if !done {
+        if emitted is .Pieces { pieces, .. } {
+            let counts = stem_counts_pieces_with_slots(pieces.view_of(), slots)
+            key = key.shortened_from_counts(counts)
+        }
+    }
+    (move emitted, move key, move runtime, move mapping)
+}
+
+priv fn PreparedApplication.emit_with_slots(
+    p: PreparedApplication
+    ctx: PrepareContext
+    module: bool
+    mapped: bool
+    slots: light_cljs.scheduler.Slots
+) -> (str, light_cljs.runtime_slice.EmittedRuntime, Option<light_cljs.source_map.SourceMapping>) needs { std.tasks.Tasks } {
+    let (emitted, key, runtime, mapping) = p.keyed_emission_with_slots(ctx, module, mapped, slots)
+    let code: str = match emitted {
+        .Single(raw_code) => {
+            match std.mem.replace(mut mapping, .None) {
+                .Some(mp) => {
+                    let applied = key.apply_mapped(raw_code, mut mp)
+                    mapping = .Some(move mp)
+                    applied
+                }
+                .None => key.apply(raw_code)
+            }
+        }
+        .Pieces { pieces, total_len, .. } => {
+            apply_pieces_with_slots(key, pieces.view_of(), total_len, slots)
+        }
+    }
+    if p.short_names && runtime.has_unit_bytes {
+        runtime.bytes = light_cljs.runtime_slice.shortened_bytes(ctx.tr, runtime.bytes, mut runtime.unit_bytes, key)
+    }
+    (code, move runtime, move mapping)
+}
+
+pub fn PreparedApplication.short_names_with_slots(
+    p: PreparedApplication
+    ctx: PrepareContext
+    slots: light_cljs.scheduler.Slots
+) -> Vec<light_cljs.runtime_key.ShortNamePair> needs { std.tasks.Tasks } {
+    if !p.short_names {
+        return []
+    }
+    let (_, key, _, _) = p.keyed_emission_with_slots(ctx, false, false, slots)
+    key.short_names()
+}
+
+pub fn PreparedApplication.short_names_ctx(p: PreparedApplication, ctx: PrepareContext) -> Vec<light_cljs.runtime_key.ShortNamePair> {
+    provide { light_cljs.program_facts.SerialTasks } {
+        p.short_names_with_slots(ctx, light_cljs.scheduler.SLOTS_ONE)
+    }
+}
+
+pub fn PreparedApplication.emit_js_with_slots(
+    p: PreparedApplication
+    ctx: PrepareContext
+    slots: light_cljs.scheduler.Slots
+) -> str needs { std.tasks.Tasks } {
+    let (code, _, _) = p.emit_with_slots(ctx, false, false, slots)
+    code
+}
+
+pub fn PreparedApplication.emit_js_ctx(p: PreparedApplication, ctx: PrepareContext) -> str {
+    provide { light_cljs.program_facts.SerialTasks } {
+        p.emit_js_with_slots(ctx, light_cljs.scheduler.SLOTS_ONE)
+    }
+}
+
+pub fn PreparedApplication.emit_esm_with_slots(
+    p: PreparedApplication
+    ctx: PrepareContext
+    slots: light_cljs.scheduler.Slots
+) -> str needs { std.tasks.Tasks } {
+    let (code, _, _) = p.emit_with_slots(ctx, true, false, slots)
+    code
+}
+
+pub fn PreparedApplication.emit_esm_ctx(p: PreparedApplication, ctx: PrepareContext) -> str {
+    provide { light_cljs.program_facts.SerialTasks } {
+        p.emit_esm_with_slots(ctx, light_cljs.scheduler.SLOTS_ONE)
+    }
+}
+
+pub fn PreparedApplication.emit_js_mapped_with_slots(
+    p: PreparedApplication
+    ctx: PrepareContext
+    slots: light_cljs.scheduler.Slots
+) -> (str, light_cljs.source_map.SourceMapping) needs { std.tasks.Tasks } {
+    let (code, _, mp) = p.emit_with_slots(ctx, false, true, slots)
+    match mp {
+        .Some(m) => (code, move m)
+        .None => {
+            assert false
+            (code, light_cljs.source_map.SourceMapping.empty())
+        }
+    }
+}
+
+pub fn PreparedApplication.emit_js_mapped_ctx(
+    p: PreparedApplication
+    ctx: PrepareContext
+) -> (str, light_cljs.source_map.SourceMapping) {
+    provide { light_cljs.program_facts.SerialTasks } {
+        p.emit_js_mapped_with_slots(ctx, light_cljs.scheduler.SLOTS_ONE)
+    }
+}
+
+pub fn PreparedApplication.emit_esm_mapped_with_slots(
+    p: PreparedApplication
+    ctx: PrepareContext
+    slots: light_cljs.scheduler.Slots
+) -> (str, light_cljs.source_map.SourceMapping) needs { std.tasks.Tasks } {
+    let (code, _, mp) = p.emit_with_slots(ctx, true, true, slots)
+    match mp {
+        .Some(m) => (code, move m)
+        .None => {
+            assert false
+            (code, light_cljs.source_map.SourceMapping.empty())
+        }
+    }
+}
+
+pub fn PreparedApplication.emit_esm_mapped_ctx(
+    p: PreparedApplication
+    ctx: PrepareContext
+) -> (str, light_cljs.source_map.SourceMapping) {
+    provide { light_cljs.program_facts.SerialTasks } {
+        p.emit_esm_mapped_with_slots(ctx, light_cljs.scheduler.SLOTS_ONE)
+    }
+}
+
+pub fn PreparedApplication.retention_with_slots(
+    p: PreparedApplication
+    ctx: PrepareContext
+    slots: light_cljs.scheduler.Slots
+) -> light_cljs.runtime_slice.RetentionReport needs { std.tasks.Tasks } {
+    let (_, runtime, _) = p.emit_with_slots(ctx, false, false, slots)
+    light_cljs.runtime_slice.RetentionReport.new(ctx.manifest, p.program, p.level, runtime)
+}
+
+pub fn PreparedApplication.retention_ctx(
+    p: PreparedApplication
+    ctx: PrepareContext
+) -> light_cljs.runtime_slice.RetentionReport {
+    provide { light_cljs.program_facts.SerialTasks } {
+        p.retention_with_slots(ctx, light_cljs.scheduler.SLOTS_ONE)
+    }
+}
+
+priv fn finish_emitted_chunks(
+    p: PreparedApplication
+    ctx: PrepareContext
+    placed: light_cljs.chunks.ChunkPlan
+    mut emitted: Vec<light_cljs.emitter.EmittedChunk>
+    mut applied_sources: Vec<(str, u64)>
+) -> (light_cljs.chunks.ChunkedOutput, Option<light_cljs.runtime_slice.ChunkedRetention>) {
+    let ef: Vec<light_cljs.chunks.EmittedChunkFile> = Vec.with_capacity(emitted.len())
+    let rep_inputs: Vec<light_cljs.runtime_slice.ChunkInput> = Vec.with_capacity(emitted.len())
+    let need_rep = p.level.is_advanced()
+    for ci in 0..emitted.len() {
+        let applied = std.mem.replace(mut applied_sources[ci].0, "")
+        let rt_b = applied_sources[ci].1
+        let imps = std.mem.replace(mut emitted[ci].imports, [])
+        let blen = applied.len()
+        if need_rep {
+            ef.push(light_cljs.chunks.EmittedChunkFile { source: applied.clone(), imports: move imps })
+            let c_in: Vec<light_cljs.runtime_slice.ChunkConstantInput> = Vec.with_capacity(emitted[ci].constants.len())
+            for ki in 0..emitted[ci].constants.len() {
+                let ck = emitted[ci].constants[ki]
+                c_in.push(light_cljs.runtime_slice.ChunkConstantInput {
+                    label: ck.label.clone()
+                    has_first: ck.has_first
+                    first_chunk: ck.first_chunk
+                    has_first_site: ck.has_first_site
+                    first_site: ck.first_site
+                })
+            }
+            let rt_copy = light_cljs.runtime_slice.RuntimeRoots.new()
+            rt_copy.extend(emitted[ci].runtime.roots)
+            let kept_copy: Vec<bool> = Vec.with_capacity(emitted[ci].runtime.kept.len())
+            for ki in 0..emitted[ci].runtime.kept.len() { kept_copy.push(emitted[ci].runtime.kept[ki]) }
+            let ubytes_copy: Vec<u64> = Vec.with_capacity(emitted[ci].runtime.unit_bytes.len())
+            for ki in 0..emitted[ci].runtime.unit_bytes.len() { ubytes_copy.push(emitted[ci].runtime.unit_bytes[ki]) }
+            rep_inputs.push(light_cljs.runtime_slice.ChunkInput {
+                file: placed.chunks[ci].name.clone()
+                bytes: blen
+                runtime: light_cljs.runtime_slice.ChunkRuntime {
+                    roots: move rt_copy
+                    kept: move kept_copy
+                    bytes: rt_b
+                    has_unit_bytes: emitted[ci].runtime.has_unit_bytes
+                    unit_bytes: move ubytes_copy
+                }
+                constants: move c_in
+            })
+        } else {
+            ef.push(light_cljs.chunks.EmittedChunkFile { source: move applied, imports: move imps })
+        }
+    }
+    let report: Option<light_cljs.runtime_slice.ChunkedRetention> = if need_rep {
+        .Some(light_cljs.runtime_slice.ChunkedRetention.new(ctx.manifest, p.program, p.level, placed, rep_inputs.view_of()))
+    } else {
+        .None
+    }
+    let output = light_cljs.chunks.ChunkedOutput.from_owned(p.program, placed, move ef)
+    (move output, move report)
+}
+
+priv fn PreparedApplication.write_chunks_with_slots(
+    p: PreparedApplication
+    ctx: PrepareContext
+    plan: light_cljs.chunks.ChunkPlan
+    reflective: bool
+    slots: light_cljs.scheduler.Slots
+) -> Option<(light_cljs.chunks.ChunkedOutput, Option<light_cljs.runtime_slice.ChunkedRetention>)> needs { std.tasks.Tasks } {
+    if plan.chunks.len() == 1 {
+        let esm = p.emit_esm_with_slots(ctx, slots)
+        let ef: Vec<light_cljs.chunks.EmittedChunkFile> = [light_cljs.chunks.EmittedChunkFile { source: move esm, imports: [] }]
+        let output = light_cljs.chunks.ChunkedOutput.from_owned(p.program, plan, move ef)
+        return .Some((move output, .None))
+    }
+    let .Some((placed, emitted)) = light_cljs.emitter.emit_chunked_in_slots(p.program, ctx.manifest, ctx.tr, p.app, plan, reflective, slots) else {
+        return .None
+    }
+    let sources: Vec<str> = Vec.with_capacity(emitted.len())
+    for i in 0..emitted.len() { sources.push(emitted[i].source.clone()) }
+    let key = light_cljs.runtime_key.RuntimeKey.release(sources.view_of(), p.level, p.runtime_key)
+    if p.short_names {
+        let counts = stem_counts_pieces_with_slots(sources.view_of(), slots)
+        key = key.shortened_from_counts(counts)
+    }
+    let applied_sources: Vec<(str, u64)> = if slots.count > 1 && emitted.len() > 1 {
+        std.tasks.for_n_bounded(emitted.len(), slots.count) { ci =>
+            let app_s = key.apply(emitted[ci].source)
+            let rt_b = emitted[ci].runtime.bytes
+            if p.short_names && emitted[ci].runtime.has_unit_bytes {
+                let ub_copy: Vec<u64> = Vec.with_capacity(emitted[ci].runtime.unit_bytes.len())
+                for ki in 0..emitted[ci].runtime.unit_bytes.len() { ub_copy.push(emitted[ci].runtime.unit_bytes[ki]) }
+                rt_b = light_cljs.runtime_slice.shortened_bytes(ctx.tr, rt_b, mut ub_copy, key)
+            }
+            (move app_s, rt_b)
+        }
+    } else {
+        let out: Vec<(str, u64)> = Vec.with_capacity(emitted.len())
+        for ci in 0..emitted.len() {
+            let app_s = key.apply(emitted[ci].source)
+            let rt_b = emitted[ci].runtime.bytes
+            if p.short_names && emitted[ci].runtime.has_unit_bytes {
+                rt_b = light_cljs.runtime_slice.shortened_bytes(ctx.tr, rt_b, mut emitted[ci].runtime.unit_bytes, key)
+            }
+            out.push((move app_s, rt_b))
+        }
+        out
+    }
+    .Some(finish_emitted_chunks(p, ctx, placed, mut emitted, mut applied_sources))
+}
+
+pub fn prepare_inc_leaf_program(
+    move prog: light_cljs.ir.Program
+    exports: [light_cljs.ir.GlobalId]
+    ext_global_bits: [u32]
+    prefix_facts: light_cljs.program_facts.GlobalFactsMask
+    ctx: PrepareContext
+) -> (light_cljs.ir.Program, light_cljs.emitter.Application) {
+    provide { light_cljs.program_facts.SerialTasks } {
+        let slots = light_cljs.scheduler.SLOTS_ONE
+        let level: light_cljs.opt_level.OptimizationLevel = .Advanced
+        let stats = ApplicationStats.empty()
+        let scratch = PrepareScratch.new()
+        let pf_opt: Option<light_cljs.program_facts.GlobalFactsMask> = .Some(light_cljs.program_facts.GlobalFactsMask.clone_mask(prefix_facts))
+        let (retained, retained_globals) = retain_with_slots(mut prog, level, exports, ctx.ops.view_of(), .None, pf_opt, mut stats, mut scratch, slots)
+        let facts = take_facts(mut retained)
+        facts.clear_pessimistic()
+        let growth = light_cljs.inlining.growth_budget(prog.exprs.len())
+        let built = light_cljs.folding.built_literals_with_slots(prog, slots)
+        let prev_inlined: u64 = 0
+        let prev_removed: u64 = 0
+        for round in 0..SIMPLIFY_ROUNDS {
+            let fsc = light_cljs.folding.FoldScratch {
+                position: std.mem.replace(mut scratch.u32_a, []),
+                multi_parent: std.mem.replace(mut scratch.bs_a, light_cljs.bitset.BitSet.new(0)),
+                kept: std.mem.replace(mut scratch.bs_b, light_cljs.bitset.BitSet.new(0)),
+                fenced: std.mem.replace(mut scratch.bs_c, light_cljs.bitset.BitSet.new(0)),
+                reached: std.mem.replace(mut scratch.bs_d, light_cljs.bitset.BitSet.new(0)),
+                reads: std.mem.replace(mut scratch.bs_e, light_cljs.bitset.BitSet.new(0)),
+                spine_bits: std.mem.replace(mut scratch.bs_f, light_cljs.bitset.BitSet.new(0)),
+                prev_spine_dos: std.mem.replace(mut scratch.prev_spine_dos, []),
+                sweep_slots: std.mem.replace(mut scratch.sweep_slots, []),
+                reach_slots: std.mem.replace(mut scratch.fold_reach_slots, []),
+                reached_exact: false
+            }
+            let (folded, fsc_out) = light_cljs.folding.fold_with_facts_scratch(mut prog, mut built, facts, ctx.ops.view_of(), move fsc, slots)
+            scratch.u32_a = move fsc_out.position
+            scratch.bs_a = move fsc_out.multi_parent
+            scratch.bs_b = move fsc_out.kept
+            scratch.bs_c = move fsc_out.fenced
+            scratch.bs_d = move fsc_out.reached
+            scratch.bs_e = move fsc_out.reads
+            scratch.bs_f = move fsc_out.spine_bits
+            scratch.prev_spine_dos = move fsc_out.prev_spine_dos
+            scratch.sweep_slots = move fsc_out.sweep_slots
+            scratch.fold_reach_slots = move fsc_out.reach_slots
+            if round > 0 && folded == 0 && prev_inlined == 0 && prev_removed == 0 {
+                break
+            }
+            if folded > 0 || prev_inlined > 0 || prev_removed > 0 {
+                retained.top = []
+                scratch.bool_a = std.mem.replace(mut retained.candidates, [])
+                scratch.bool_b = std.mem.replace(mut retained.pinned, [])
+                let (next_ret, next_rg) = retain_with_slots(mut prog, level, exports, ctx.ops.view_of(), .None, pf_opt, mut stats, mut scratch, slots)
+                retained = move next_ret
+                retained_globals = move next_rg
+                facts = take_facts(mut retained)
+                facts.clear_pessimistic()
+                prev_removed = retained.removed
+                if round > 0 && folded == 0 && prev_inlined == 0 && prev_removed == 0 {
+                    break
+                }
+            } else {
+                prev_removed = 0
+            }
+            if round + 1 == SIMPLIFY_ROUNDS { break }
+            let res = light_cljs.inlining.inline_with_facts_fused_with_slots(
+                mut prog, exports, mut growth, mut built, facts, ctx.ops.view_of(), slots, mut scratch.inline_scratch
+            )
+            prev_inlined = res.inlined
+            if res.invalidated_facts {
+                let top_ids: Vec<light_cljs.ir.ExprId> = []
+                light_cljs.ir.flatten_top_level(prog, prog.root, mut top_ids)
+                let tp = std.mem.replace(mut scratch.u32_b, [])
+                facts = light_cljs.program_facts.ProgramFacts.new_light_with_emitted_scratch(
+                    prog, top_ids.view_of(), .None, move tp, scratch.prev_top_valid, scratch.prev_top.view_of(), slots
+                )
+                facts.merge_global_mask(prefix_facts)
+                record_prev_top(mut scratch.prev_top, top_ids.view_of())
+                scratch.prev_top_valid = true
+                scratch.u32_b = facts.discard_top_table()
+                facts.clear_pessimistic()
+            }
+            if res.inlined == 0 && folded == 0 { break }
+        }
+        light_cljs.folding.keep_built_with_slots(mut prog, built.view_of(), slots)
+        resize_false(mut retained.candidates, prog.exprs.len())
+        let calls: Map<light_cljs.ir.ExprId, u64> = Map.new()
+        let spec_emitted: Option<light_cljs.bitset.BitSet> = if !retained.raw {
+            specialize_with_slots(mut prog, mut calls, mut stats, retained.top.view_of(), slots)
+        } else { .None }
+        let top_ids = top_expr_ids(retained.top.view_of())
+        let tp_full = std.mem.replace(mut scratch.u32_b, [])
+        let facts_full = light_cljs.program_facts.ProgramFacts.new_with_emitted_with_slots_scratch(
+            prog, top_ids.view_of(), move spec_emitted, move tp_full, scratch.prev_top_valid, scratch.prev_top.view_of(), slots
+        )
+        facts_full.merge_global_mask(prefix_facts)
+        let replaced_core = facts_full.replaced_names()
+        let cs_parent_in: Vec<u32> = []
+        let (closed, cs_parent_mid) = light_cljs.call_shapes.closed_functions_with_slots_scratch(prog, ctx.ops.view_of(), exports, move cs_parent_in, slots)
+        let inf = light_cljs.inference.Inference.new_with_external_seeds(prog, ctx.ops.view_of(), move facts_full, closed, ext_global_bits, slots)
+        let (shapes, _) = light_cljs.call_shapes.analyze_with_inference_with_slots_scratch(prog, ctx.ops.view_of(), inf, exports, move cs_parent_mid, slots)
+        let entry_lookups = light_cljs.folding.entry_lookups_with_reached_with_slots(prog, inf.facts(), .None, slots)
+        let keyword_assocs = light_cljs.edit_analysis.keyword_assocs(prog, inf)
+        let app = light_cljs.emitter.Application {
+            globals: move retained_globals
+            calls: move calls
+            has_direct: true
+            direct: move replaced_core
+            has_inference: true
+            inference: move inf
+            has_methods: true
+            methods: Map.new()
+            has_entries: true
+            entries: move entry_lookups
+            has_repeated_updates: false
+            repeated_updates: Map.new()
+            has_keyword_assocs: true
+            keyword_assocs: move keyword_assocs
+            has_cond_edits: false
+            cond_edits: Map.new()
+            basis: true
+            type_static: .None
+            member_units: []
+            record_methods: []
+            protocol_declarations: []
+            loadable_members: []
+            multi_tables: .None
+            lean_multi: false
+            has_vary_meta_mutable_locals: false
+            vary_meta_mutable_locals: []
+            keeps_full_filter: true
+            keeps_full_remove: true
+            has_pooled_var_symbols: false
+            pooled_var_symbols: Set.new()
+            has_const_vars: false
+            const_vars: Set.new()
+            has_shapes: true
+            shapes: move shapes
+            terse: true
+        }
+        (move prog, move app)
+    }
+}
+
+priv fn fill_cap_stems(mut cap: light_cljs.emitter.IncEmitCapture, sc: light_cljs.runtime_key.StemCounts) {
+    let uses: Vec<str> = Vec.with_capacity(sc.uses.len())
+    sc.uses.for_each({ k, _ => uses.push(k.clone()) })
+    uses.sort_by({ a, b =>
+        let ab: [u8] = a
+        let bb: [u8] = b
+        std.bytes.cmp(ab, bb)
+    })
+    let esc: Vec<str> = Vec.with_capacity(sc.escaped.len())
+    for s in sc.escaped.items_view() { esc.push(s.clone()) }
+    esc.sort_by({ a, b =>
+        let ab: [u8] = a
+        let bb: [u8] = b
+        std.bytes.cmp(ab, bb)
+    })
+    cap.rk_uses_stems = move uses
+    cap.rk_escaped_stems = move esc
+}
+
+pub fn PreparedApplication.emit_chunks_with_inc_capture_with_slots(
+    p: PreparedApplication
+    ctx: PrepareContext
+    leaf_split_form: Option<light_cljs.ir.ExprId>
+    slots: light_cljs.scheduler.Slots
+) -> (light_cljs.chunks.ChunkedOutput, Option<light_cljs.runtime_slice.ChunkedRetention>, Option<light_cljs.emitter.IncEmitCapture>, Option<light_cljs.runtime_key.RuntimeKey>, str) needs { std.tasks.Tasks } {
+    let plan = light_cljs.chunks.plan_with(p.program, p.program, p.movable.view_of(), p.level.is_advanced())
+    if plan.chunks.len() == 1 && leaf_split_form.is_some() && p.level.is_advanced() && p.terse {
+        let opts = light_cljs.emitter.EmitOptions {
+            module: true
+            mapped: false
+            count_lkeys: p.short_names
+            force: false
+        }
+        let (emitted, _, _, cap_opt) = light_cljs.emitter.emit_application_fast_with_inc_capture_with_slots(
+            p.program, ctx.manifest, ctx.tr, p.app, opts, leaf_split_form, slots
+        )
+        let (done, key) = release_key_from_emitted(p, emitted)
+        if !done {
+            if emitted is .Pieces { pieces, .. } {
+                let counts = stem_counts_pieces_with_slots(pieces.view_of(), slots)
+                if p.short_names {
+                    if std.mem.replace(mut cap_opt, .None) is .Some(cap) {
+                        if cap.valid {
+                            fill_cap_stems(mut cap, counts)
+                        }
+                        cap_opt = .Some(move cap)
+                    }
+                }
+                key = key.shortened_from_counts(counts)
+            }
+        } else if p.short_names {
+            if emitted is .Pieces { lkey_counts, .. } {
+                if std.mem.replace(mut cap_opt, .None) is .Some(cap) {
+                    if cap.valid {
+                        fill_cap_stems(mut cap, lkey_counts)
+                    }
+                    cap_opt = .Some(move cap)
+                }
+            }
+        }
+        let prefix_keyed = ""
+        let esm = match emitted {
+            .Single(raw_code) => {
+                cap_opt = .None
+                key.apply(raw_code)
+            }
+            .Pieces { pieces, total_len, .. } => {
+                if cap_opt is .Some(cap) && cap.valid && pieces.len() >= 3 {
+                    let p_len: u64 = 0
+                    let p_end = pieces.len() - 2
+                    for i in 0..p_end { p_len += pieces[i].len() }
+                    let t_len = total_len - p_len
+                    prefix_keyed = apply_pieces_with_slots(key, pieces.view_of()[0..p_end], p_len, slots)
+                    let tail_keyed = apply_pieces_with_slots(key, pieces.view_of()[p_end..pieces.len()], t_len, light_cljs.scheduler.SLOTS_ONE)
+                    let jb = std.bytes.Bytes.with_capacity(prefix_keyed.len() + tail_keyed.len())
+                    jb.push_str(prefix_keyed)
+                    jb.push_str(tail_keyed)
+                    cap_opt = .Some(move cap)
+                    std.bytes.Bytes.into_str(move jb) ?? ""
+                } else {
+                    cap_opt = .None
+                    apply_pieces_with_slots(key, pieces.view_of(), total_len, slots)
+                }
+            }
+        }
+        let ef: Vec<light_cljs.chunks.EmittedChunkFile> = [light_cljs.chunks.EmittedChunkFile { source: move esm, imports: [] }]
+        let output = light_cljs.chunks.ChunkedOutput.from_owned(p.program, plan, move ef)
+        return (move output, .None, move cap_opt, .Some(move key), move prefix_keyed)
+    }
+    let (out, rep) = p.emit_chunks_reported_with_slots(ctx, slots)
+    (move out, move rep, .None, .None, "")
+}
+
+pub fn PreparedApplication.emit_chunks_reported_with_slots(
+    p: PreparedApplication
+    ctx: PrepareContext
+    slots: light_cljs.scheduler.Slots
+) -> (light_cljs.chunks.ChunkedOutput, Option<light_cljs.runtime_slice.ChunkedRetention>) needs { std.tasks.Tasks } {
+    let plan = light_cljs.chunks.plan_with(p.program, p.program, p.movable.view_of(), p.level.is_advanced())
+    if p.write_chunks_with_slots(ctx, plan, false, slots) is .Some(res) {
+        return res
+    }
+    let ns_plan = light_cljs.chunks.plan_with(p.program, p.program, p.movable.view_of(), false)
+    match p.write_chunks_with_slots(ctx, ns_plan, true, slots) {
+        .Some(res2) => res2
+        .None => {
+            assert false
+            (light_cljs.chunks.ChunkedOutput { files: [] }, .None)
+        }
+    }
+}
+
+pub fn PreparedApplication.emit_chunks_reported_ctx(
+    p: PreparedApplication
+    ctx: PrepareContext
+) -> (light_cljs.chunks.ChunkedOutput, Option<light_cljs.runtime_slice.ChunkedRetention>) {
+    provide { light_cljs.program_facts.SerialTasks } {
+        p.emit_chunks_reported_with_slots(ctx, light_cljs.scheduler.SLOTS_ONE)
+    }
+}
+
+pub fn PreparedApplication.emit_js(p: PreparedApplication) -> str {
+    let ctx = PrepareContext.embedded()
+    p.emit_js_ctx(ctx)
+}
+
+pub fn PreparedApplication.emit_esm(p: PreparedApplication) -> str {
+    let ctx = PrepareContext.embedded()
+    p.emit_esm_ctx(ctx)
+}
+
+pub fn PreparedApplication.retention(p: PreparedApplication) -> light_cljs.runtime_slice.RetentionReport {
+    let ctx = PrepareContext.embedded()
+    p.retention_ctx(ctx)
+}
+
+pub fn PreparedApplication.short_names_list(p: PreparedApplication) -> Vec<light_cljs.runtime_key.ShortNamePair> {
+    let ctx = PrepareContext.embedded()
+    p.short_names_ctx(ctx)
+}
+
+pub fn PreparedApplication.emit_chunks_reported(
+    p: PreparedApplication
+) -> (light_cljs.chunks.ChunkedOutput, Option<light_cljs.runtime_slice.ChunkedRetention>) {
+    let ctx = PrepareContext.embedded()
+    p.emit_chunks_reported_ctx(ctx)
+}
+
+test "prepare_owned_application levels remove unused defs and slice runtime" {
+    let src = "(def unused 1) 2"
+    let tree = light_cljs.parser.parse(src)?
+    let prog_none = light_cljs.analyzer.analyze(src, tree)?
+    let ctx = PrepareContext.embedded()
+    let pn = prepare_owned_application_ctx(move prog_none, ApplicationOptions.new(.None), ctx)
+    assert pn.stats.removed_definitions == 0
+    let prog_prep = light_cljs.analyzer.analyze(src, tree)?
+    let pp = prepare_owned_application_ctx(move prog_prep, ApplicationOptions.new(.Prepare), ctx)
+    assert pp.stats.removed_definitions == 1
+    let prog_adv = light_cljs.analyzer.analyze(src, tree)?
+    let pa = prepare_owned_application_ctx(move prog_adv, ApplicationOptions.new(.Advanced), ctx)
+    assert pa.stats.removed_definitions == 1
+    let rep = pa.retention_ctx(ctx)
+    assert rep.format().contains("advanced:")
+    let js = pa.emit_js_ctx(ctx)
+    assert js.contains("2")
+}
+
+test "is_known_valid_js_regex accepts simple patterns and rejects surrogates" {
+    let ok = light_cljs.compiler_data.utf8_to_utf16("(?i)^foo[a-z]+\\d{0}")
+    assert !is_known_valid_js_regex(ok.view_of())
+    let ok2 = light_cljs.compiler_data.utf8_to_utf16("(?i)^foo[a-z]+\\d+$$")
+    assert is_known_valid_js_regex(ok2.view_of())
+    let bad = light_cljs.compiler_data.utf8_to_utf16("[z-a]")
+    assert !is_known_valid_js_regex(bad.view_of())
+}

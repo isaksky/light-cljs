@@ -1,0 +1,3295 @@
+namespace light_cljs.dev_server
+
+// Pure-Blood HTTP/1.1 + SSE dev server matching `src/dev_server.rs` wire protocol.
+
+pub const MAX_HEADER_BYTES: u64 = 65536
+pub const MAX_BODY_BYTES: u64 = 4194304
+pub const SSE_POLL_NS: i64 = 25000000
+pub const SSE_HEARTBEAT_TICKS: u64 = 600
+pub const EVENT_RING_CAP: u64 = 64
+pub const SENT_UNITS_CAP: u64 = 128
+pub const INVOKE_TIMEOUT_NS: u64 = 15000000000
+
+pub const INDEX_PAGE: str = """
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>light-cljs dev</title>
+<style>
+  body { margin: 0; font: 14px/1.4 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; background: #fafafa; color: #222; }
+  header { padding: 8px 16px; background: #222; color: #eee; }
+  #light-cljs-console { margin: 0; padding: 8px 16px; white-space: pre-wrap; }
+  #light-cljs-console .warn { color: #8a6100; }
+  #light-cljs-console .error { color: #b00020; }
+</style>
+</head>
+<body>
+<header>light-cljs dev build: console</header>
+<pre id="light-cljs-console"></pre>
+<script>
+  (() => {
+    const out = document.getElementById("light-cljs-console");
+    const text = value => {
+      if (typeof value === "string") return value;
+      if (value instanceof Error) return value.stack || String(value);
+      try { return String(value); } catch { return Object.prototype.toString.call(value); }
+    };
+    for (const level of ["log", "info", "warn", "error", "debug"]) {
+      const original = console[level].bind(console);
+      console[level] = (...values) => {
+        original(...values);
+        const line = document.createElement("div");
+        line.className = level;
+        line.textContent = values.map(text).join(" ");
+        out.append(line);
+      };
+    }
+  })();
+</script>
+<script src="index.js"></script>
+<script>
+  globalThis.__lightDevLoaded.catch(error => console.error(error));
+</script>
+</body>
+</html>
+
+"""
+
+priv fn ascii_lower_str(s: str) -> str {
+    let bs: [u8] = s
+    let out = std.bytes.Bytes.with_capacity(bs.len())
+    for b in bs {
+        if b >= 'A' && b <= 'Z' {
+            out.push_byte(b + 32)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() ?? s.clone()
+}
+
+pub fn content_type(path: str) -> str {
+    let bs: [u8] = path
+    let dot: Option<u64> = .None
+    let i = bs.len()
+    while i > 0 {
+        i -= 1
+        if bs[i] == '.' {
+            dot = .Some(i)
+            break
+        }
+        if bs[i] == '/' || bs[i] == '\\' {
+            break
+        }
+    }
+    let .Some(pos) = dot else {
+        return "application/octet-stream"
+    }
+    let ext = ascii_lower_str((try std.text.from_utf8_slice(bs[(pos + 1)..bs.len()])).ok() ?? "")
+    if ext == "js" || ext == "mjs" || ext == "cjs" { return "text/javascript; charset=utf-8" }
+    if ext == "json" || ext == "map" { return "application/json; charset=utf-8" }
+    if ext == "html" || ext == "htm" { return "text/html; charset=utf-8" }
+    if ext == "css" { return "text/css; charset=utf-8" }
+    if ext == "lcljs" || ext == "cljs" || ext == "cljc" || ext == "clj" || ext == "edn" || ext == "txt" || ext == "md" {
+        return "text/plain; charset=utf-8"
+    }
+    if ext == "svg" { return "image/svg+xml" }
+    if ext == "png" { return "image/png" }
+    if ext == "jpg" || ext == "jpeg" { return "image/jpeg" }
+    if ext == "gif" { return "image/gif" }
+    if ext == "webp" { return "image/webp" }
+    if ext == "ico" { return "image/x-icon" }
+    if ext == "wasm" { return "application/wasm" }
+    if ext == "woff2" { return "font/woff2" }
+    "application/octet-stream"
+}
+
+@overflow(wrap)
+pub fn fnv1a(bytes: [u8]) -> u64 {
+    let h: u64 = 0xcbf29ce484222325
+    for b in bytes {
+        h = (h ^ b.to_u64()) * 0x0100000001b3
+    }
+    h
+}
+
+priv fn hex_digit(n: u64) -> u8 {
+    let z: u8 = '0'
+    let a: u8 = 'a'
+    if n < 10 { (z.to_u64() + n).to_u8() } else { (a.to_u64() + (n - 10)).to_u8() }
+}
+
+pub fn etag_of(bytes: [u8]) -> str {
+    let h = fnv1a(bytes)
+    let out = std.bytes.Bytes.with_capacity(18)
+    out.push_byte('"')
+    let shift: u64 = 60
+    loop {
+        out.push_byte(hex_digit((h >> shift) & 0xF))
+        if shift == 0 { break }
+        shift -= 4
+    }
+    out.push_byte('"')
+    out.to_str() ?? "\"0\""
+}
+
+pub fn etag_matches(header: str, etag: str) -> bool {
+    let parts = header.split(",")
+    for i in 0..parts.len() {
+        let tag = parts[i].trim()
+        if tag == "*" { return true }
+        let norm = if tag.starts_with("W/") { tag[2..tag.len()].clone() } else { tag }
+        if norm == etag { return true }
+    }
+    false
+}
+
+priv fn plain_segment(seg: str) -> bool {
+    if seg.is_empty() || seg == "." || seg == ".." { return false }
+    let bs: [u8] = seg
+    for b in bs {
+        if b == '/' || b == '\\' || b == 0 || b == ':' { return false }
+    }
+    true
+}
+
+pub fn parse_segments(path: str) -> Option<Vec<str>> {
+    if !path.starts_with("/") { return .None }
+    let rest = path[1..path.len()].clone()
+    let raw = rest.split("/")
+    let out: Vec<str> = Vec.with_capacity(raw.len())
+    for i in 0..raw.len() {
+        let .Some(dec) = light_cljs.dev_server_util.percent_decode(raw[i]) else { return .None }
+        if !plain_segment(dec) { return .None }
+        out.push(move dec)
+    }
+    .Some(move out)
+}
+
+priv fn json_names_into(mut out: std.bytes.Bytes, names: [str]) {
+    out.push_byte('[')
+    for i in 0..names.len() {
+        if i > 0 { out.push_byte(',') }
+        light_cljs.source_map.json_string_into(mut out, names[i])
+    }
+    out.push_byte(']')
+}
+
+priv fn json_hooks_into(mut out: std.bytes.Bytes, hooks: [light_cljs.dev_build.DevHook]) {
+    out.push_byte('[')
+    for i in 0..hooks.len() {
+        if i > 0 { out.push_byte(',') }
+        out.push_str("{\"name\":")
+        light_cljs.source_map.json_string_into(mut out, hooks[i].name)
+        if hooks[i].asynchronous {
+            out.push_str(",\"async\":true}")
+        } else {
+            out.push_str(",\"async\":false}")
+        }
+    }
+    out.push_byte(']')
+}
+
+@derive(Copy, Eq)
+pub struct LoadMsgFlags {
+    pub replay: bool
+    pub dependents: bool
+}
+
+pub fn load_message(
+    step: u64,
+    flags: LoadMsgFlags,
+    units: [light_cljs.dev_server_util.LoadUnit],
+    before_load: [light_cljs.dev_build.DevHook],
+    after_load: [light_cljs.dev_build.DevHook],
+    once: [str],
+    always: [str]
+) -> str {
+    let out = std.bytes.Bytes.new()
+    load_message_into(mut out, step, flags, units, before_load, after_load, once, always)
+    std.bytes.Bytes.into_str(move out) ?? "{}"
+}
+
+priv fn load_message_into(
+    mut out: std.bytes.Bytes,
+    step: u64,
+    flags: LoadMsgFlags,
+    units: [light_cljs.dev_server_util.LoadUnit],
+    before_load: [light_cljs.dev_build.DevHook],
+    after_load: [light_cljs.dev_build.DevHook],
+    once: [str],
+    always: [str]
+) {
+    let r_str = if flags.replay { "true" } else { "false" }
+    out.push_str("{\"op\":\"load\",\"step\":$step,\"replay\":$r_str,\"units\":[")
+    for i in 0..units.len() {
+        if i > 0 { out.push_byte(',') }
+        out.push_str("{\"namespace\":")
+        light_cljs.source_map.json_string_into(mut out, units[i].ns_name)
+        out.push_str(",\"file\":")
+        light_cljs.source_map.json_string_into(mut out, units[i].file)
+        out.push_str(",\"js\":")
+        light_cljs.source_map.json_string_into(mut out, units[i].js)
+        out.push_str(",\"requires\":")
+        json_names_into(mut out, units[i].reqs.view_of())
+        out.push_byte('}')
+    }
+    out.push_str("],\"before-load\":")
+    json_hooks_into(mut out, before_load)
+    out.push_str(",\"after-load\":")
+    json_hooks_into(mut out, after_load)
+    out.push_str(",\"once\":")
+    json_names_into(mut out, once)
+    out.push_str(",\"always\":")
+    json_names_into(mut out, always)
+    out.push_str(",\"dependents\":")
+    out.push_str(if flags.dependents { "true" } else { "false" })
+    out.push_byte('}')
+}
+
+pub fn diagnostic_message(msg: str) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"op\":\"diagnostic\",\"message\":")
+    light_cljs.source_map.json_string_into(mut out, msg)
+    out.push_byte('}')
+    out.to_str() ?? "{}"
+}
+
+pub struct ConnectedRuntime {
+    pub id: u64
+    pub agent: str
+    pub pending_events: Vec<str>
+    pub cursor: u64 = 0
+}
+
+pub linear struct SseWakerEntry {
+    pub rid: u64
+    pub waker: std.sys.Waker
+}
+
+priv linear struct ReplyWaiter {
+    pub req_id: str
+    pub rid: u64
+    pub sink: std.sync.Sink<str>
+}
+
+pub linear struct NotifyHub {
+    pub wakers: Vec<SseWakerEntry>
+    pub replies: Vec<ReplyWaiter>
+}
+
+pub fn NotifyHub.new() -> NotifyHub {
+    NotifyHub {
+        wakers: Vec.new_linear()
+        replies: Vec.new_linear()
+    }
+}
+
+pub fn NotifyHub.close(move hub: NotifyHub) {
+    let NotifyHub { wakers, replies } = move hub
+    std.Vec.drain_with(move wakers) { move entry =>
+        let SseWakerEntry { rid: _, waker } = move entry
+        std.sys.Waker.release(move waker)
+    }
+    std.Vec.drain_with(move replies) { move rw =>
+        let ReplyWaiter { req_id: _, rid: _, sink } = move rw
+        std.sync.Sink.close(sink)
+        std.sync.Sink.release(move sink)
+    }
+}
+
+pub fn NotifyHub.add_waker(mut hub: NotifyHub, rid: u64, move waker: std.sys.Waker) {
+    std.Vec.push_linear(mut hub.wakers, SseWakerEntry { rid, waker: move waker })
+}
+
+pub fn NotifyHub.wake_runtime(hub: NotifyHub, rid: u64) {
+    let vs = std.Vec.view_linear(hub.wakers)
+    for i in 0..vs.len() {
+        if vs[i].rid == rid {
+            std.sys.Waker.wake(vs[i].waker)
+        }
+    }
+}
+
+pub fn NotifyHub.wake_all(hub: NotifyHub) {
+    let vs = std.Vec.view_linear(hub.wakers)
+    for i in 0..vs.len() {
+        std.sys.Waker.wake(vs[i].waker)
+    }
+}
+
+pub fn NotifyHub.register_reply(mut hub: NotifyHub, move req_id: str, rid: u64, move sink: std.sync.Sink<str>) {
+    std.Vec.push_linear(mut hub.replies, ReplyWaiter { req_id: move req_id, rid, sink: move sink })
+}
+
+pub fn NotifyHub.deliver_reply(mut hub: NotifyHub, req_id: str, move text: str) -> bool {
+    let vs = std.Vec.view_linear(hub.replies)
+    let found: Option<u64> = .None
+    for i in 0..vs.len() {
+        if vs[i].req_id == req_id {
+            found = .Some(i)
+            break
+        }
+    }
+    let .Some(idx) = found else { return false }
+    if std.Vec.try_remove(mut hub.replies, idx) is .Some(rw) {
+        let ReplyWaiter { req_id: _, rid: _, sink } = move rw
+        let _ = std.sync.Sink.send(sink, move text)
+        std.sync.Sink.release(move sink)
+        return true
+    }
+    false
+}
+
+pub fn NotifyHub.cancel_reply(mut hub: NotifyHub, req_id: str) {
+    let vs = std.Vec.view_linear(hub.replies)
+    let found: Option<u64> = .None
+    for i in 0..vs.len() {
+        if vs[i].req_id == req_id {
+            found = .Some(i)
+            break
+        }
+    }
+    if found is .Some(idx) {
+        if std.Vec.try_remove(mut hub.replies, idx) is .Some(rw) {
+            let ReplyWaiter { req_id: _, rid: _, sink } = move rw
+            std.sync.Sink.close(sink)
+            std.sync.Sink.release(move sink)
+        }
+    }
+}
+
+pub fn NotifyHub.remove_runtime(mut hub: NotifyHub, rid: u64) {
+    let wi = std.Vec.len_linear(hub.wakers)
+    while wi > 0 {
+        wi -= 1
+        let matched = std.Vec.view_linear(hub.wakers)[wi].rid == rid
+        if matched {
+            if std.Vec.try_remove(mut hub.wakers, wi) is .Some(entry) {
+                let SseWakerEntry { rid: _, waker } = move entry
+                std.sys.Waker.release(move waker)
+            }
+        }
+    }
+    let ri = std.Vec.len_linear(hub.replies)
+    while ri > 0 {
+        ri -= 1
+        let matched = std.Vec.view_linear(hub.replies)[ri].rid == rid
+        if matched {
+            if std.Vec.try_remove(mut hub.replies, ri) is .Some(rw) {
+                let ReplyWaiter { req_id: _, rid: _, sink } = move rw
+                std.sync.Sink.close(sink)
+                std.sync.Sink.release(move sink)
+            }
+        }
+    }
+}
+
+pub struct MountState {
+    pub name: Option<str>
+    pub out_dir: str
+    pub entry: str
+    pub page_key: light_cljs.runtime_key.RuntimeKey
+    pub roots: Vec<(str, Vec<str>)>
+    pub index: light_cljs.dev_nrepl.NreplIndex
+    pub step: u64
+    pub units: Vec<light_cljs.dev_server_util.LoadUnit>
+    pub before_load: Vec<light_cljs.dev_build.DevHook>
+    pub after_load: Vec<light_cljs.dev_build.DevHook>
+    pub once: Vec<str>
+    pub always: Vec<str>
+    pub dependents: bool
+    pub diagnostics: Vec<str>
+    pub bundle_step: u64
+    pub has_bundle: bool
+    pub bundle_bytes: Vec<u8>
+    pub events: Vec<(u64, str)>
+    pub next_seq: u64
+    pub runtimes: Vec<ConnectedRuntime>
+    pub sent_units: Vec<light_cljs.dev_repl_util.SentUnit>
+    pub repl_defs: Vec<(str, str)>
+    pub interactive_ready: bool
+    pub interactive: light_cljs.analyzer.InteractiveState
+}
+
+pub fn MountState.new(
+    move name: Option<str>,
+    out_dir: str,
+    entry: str,
+    move roots: Vec<(str, Vec<str>)>,
+    dependents: bool
+) -> MountState {
+    let key = light_cljs.dev_build.dev_key(name, entry)
+    MountState {
+        name: move name
+        out_dir: out_dir.clone()
+        entry: entry.clone()
+        page_key: move key
+        roots: move roots
+        index: light_cljs.dev_nrepl.NreplIndex.empty()
+        step: 0
+        units: []
+        before_load: []
+        after_load: []
+        once: []
+        always: []
+        dependents
+        diagnostics: []
+        bundle_step: 0
+        has_bundle: false
+        bundle_bytes: []
+        events: []
+        next_seq: 1
+        runtimes: []
+        sent_units: []
+        repl_defs: []
+        interactive_ready: false
+        interactive: light_cljs.analyzer.InteractiveState.new()
+    }
+}
+
+pub struct SessionEvalState {
+    pub has_id: bool
+    pub id: str
+    pub req_id: str
+    pub rid: u64
+}
+
+@derive(Copy, Eq)
+pub struct PrintOptions {
+    pub readably: bool
+    pub has_length: bool
+    pub length: u64
+    pub has_level: bool
+    pub level: u64
+    pub meta: bool
+    pub namespace_maps: bool
+    pub dup: bool
+}
+
+pub fn PrintOptions.default_options() -> PrintOptions {
+    PrintOptions {
+        readably: true
+        has_length: false
+        length: 0
+        has_level: false
+        level: 0
+        meta: false
+        namespace_maps: true
+        dup: false
+    }
+}
+
+priv fn push_print_options_json(mut out: std.bytes.Bytes, p: PrintOptions) {
+    out.push_str(",\"print\":{\"readably\":")
+    out.push_str(if p.readably { "true" } else { "false" })
+    out.push_str(",\"length\":")
+    if p.has_length { out.push_u64(p.length) } else { out.push_str("null") }
+    out.push_str(",\"level\":")
+    if p.has_level { out.push_u64(p.level) } else { out.push_str("null") }
+    out.push_str(",\"meta\":")
+    out.push_str(if p.meta { "true" } else { "false" })
+    out.push_str(",\"namespace-maps\":")
+    out.push_str(if p.namespace_maps { "true" } else { "false" })
+    out.push_str(",\"dup\":")
+    out.push_str(if p.dup { "true" } else { "false" })
+    out.push_str("}}")
+}
+
+priv fn parse_print_options(doc: light_cljs.dev_json.JsonDoc, root: light_cljs.dev_json.JsonId) -> PrintOptions {
+    let p = PrintOptions.default_options()
+    let .Some(pid) = doc.get(root, "print") else { return p }
+    if doc.get(pid, "readably") is .Some(vid) && doc.nodes[vid.index] is .Bool(b) { p.readably = b }
+    if doc.get(pid, "meta") is .Some(vid) && doc.nodes[vid.index] is .Bool(b) { p.meta = b }
+    if doc.get(pid, "namespace-maps") is .Some(vid) && doc.nodes[vid.index] is .Bool(b) { p.namespace_maps = b }
+    if doc.get(pid, "dup") is .Some(vid) && doc.nodes[vid.index] is .Bool(b) { p.dup = b }
+    if doc.get(pid, "length") is .Some(vid) {
+        match doc.nodes[vid.index] {
+            .Null => { p.has_length = false; p.length = 0 }
+            .Number(n) => {
+                if n >= 0.0f64 && n == n.floor() {
+                    p.has_length = true
+                    p.length = n.to_u64()
+                }
+            }
+            _ => ()
+        }
+    }
+    if doc.get(pid, "level") is .Some(vid) {
+        match doc.nodes[vid.index] {
+            .Null => { p.has_level = false; p.level = 0 }
+            .Number(n) => {
+                if n >= 0.0f64 && n == n.floor() {
+                    p.has_level = true
+                    p.level = n.to_u64()
+                }
+            }
+            _ => ()
+        }
+    }
+    p
+}
+
+pub struct EvalRequest {
+    pub sid: str
+    pub file: str
+    pub text: str
+    pub ns_override: Option<str>
+    pub restore_ns: bool
+    pub msg_id: Option<str>
+    pub print: PrintOptions
+}
+
+pub struct EvalFormOutcome {
+    pub ok: bool
+    pub value: str
+    pub ns_name: str
+    pub has_ref: bool
+    pub ref_id: u64
+    pub warnings: Vec<light_cljs.eval_compiler.EvalDiagnostic>
+    pub phase: str
+    pub error_msg: str
+    pub error_file: str
+    pub error_line: u64
+    pub error_col: u64
+    pub has_stack: bool
+    pub stack: str
+    pub has_data: bool
+    pub data: str
+}
+
+pub struct EvalBatchResult {
+    pub ns_name: str
+    pub interrupted: bool
+    pub forms: Vec<EvalFormOutcome>
+}
+
+pub struct DevServerState {
+    pub mounts: Vec<MountState>
+    pub source_roots: Vec<str>
+    pub loopback_only: bool
+    pub nrepl_enabled: bool
+    pub stopped: bool
+    pub next_runtime_id: u64
+    pub next_session_id: u64
+    pub next_request_id: u64
+    pub next_unit_id: u64
+    pub repl_sessions: Map<str, str>
+    pub session_builds: Map<str, u64>
+    pub session_runtimes: Map<str, Option<u64>>
+    pub session_eval: Map<str, SessionEvalState>
+    pub interrupted_sessions: Set<str>
+    pub pending_replies: Map<str, str>
+    pub next_pending_req: u64
+    pub pending_repl_bodies: Map<u64, str>
+    pub runtime_cache_dir: Option<str>
+}
+
+@derive(Copy, Eq)
+pub struct ServerFlags {
+    pub loopback_only: bool
+    pub dependents: bool
+    pub nrepl_enabled: bool
+}
+
+pub fn DevServerState.new(
+    out_dir: str,
+    entry: str,
+    move roots: Vec<(str, Vec<str>)>,
+    flags: ServerFlags
+) -> DevServerState {
+    let m0 = MountState.new(.None, out_dir, entry, move roots, flags.dependents)
+    DevServerState {
+        mounts: [move m0]
+        source_roots: []
+        loopback_only: flags.loopback_only
+        nrepl_enabled: flags.nrepl_enabled
+        stopped: false
+        next_runtime_id: 1
+        next_session_id: 1
+        next_request_id: 1
+        next_unit_id: 1
+        repl_sessions: Map.new()
+        session_builds: Map.new()
+        session_runtimes: Map.new()
+        session_eval: Map.new()
+        interrupted_sessions: Set.new()
+        pending_replies: Map.new()
+        next_pending_req: 1
+        pending_repl_bodies: Map.new()
+        runtime_cache_dir: .None
+    }
+}
+
+pub fn DevServerState.add_mount(mut st: DevServerState, move m: MountState) -> u64 {
+    let id = st.mounts.len()
+    st.mounts.push(move m)
+    id
+}
+
+pub fn DevServerState.set_index_on(mut st: DevServerState, mid: u64, move idx: light_cljs.dev_nrepl.NreplIndex) {
+    st.mounts[mid].index = move idx
+    st.mounts[mid].interactive_ready = false
+}
+
+pub fn DevServerState.set_index(mut st: DevServerState, move idx: light_cljs.dev_nrepl.NreplIndex) {
+    st.set_index_on(0, move idx)
+}
+
+pub fn DevServerState.set_source_roots(mut st: DevServerState, src: [str]) {
+    let cp: Vec<str> = Vec.with_capacity(src.len())
+    for i in 0..src.len() { cp.push(src[i].clone()) }
+    st.source_roots = move cp
+}
+
+pub fn DevServerState.set_runtime_cache_dir(mut st: DevServerState, dir: str) {
+    st.runtime_cache_dir = .Some(dir.clone())
+}
+
+pub fn DevServerState.set_mount_on(mut st: DevServerState, mid: u64, move mount: Option<str>) {
+    st.mounts[mid].name = move mount
+}
+
+pub fn DevServerState.set_page_key_on(mut st: DevServerState, mid: u64, move key: light_cljs.runtime_key.RuntimeKey) {
+    st.mounts[mid].page_key = move key
+}
+
+pub fn DevServerState.set_page_key(mut st: DevServerState, move key: light_cljs.runtime_key.RuntimeKey) {
+    st.set_page_key_on(0, move key)
+}
+
+pub fn DevServerState.any_runtimes(st: DevServerState) -> bool {
+    for i in 0..st.mounts.len() {
+        if !st.mounts[i].runtimes.is_empty() { return true }
+    }
+    false
+}
+
+pub fn DevServerState.session_mount(st: DevServerState, sid: str) -> u64 {
+    st.session_builds.lookup(sid) ?? 0
+}
+
+pub fn DevServerState.session_index_clone(st: DevServerState, sid_opt: Option<str>) -> light_cljs.dev_nrepl.NreplIndex {
+    let mid: u64 = match sid_opt {
+        .Some(sid) => st.session_mount(sid)
+        .None => 0
+    }
+    let idx_mid = if mid < st.mounts.len() { mid } else { 0 }
+    light_cljs.dev_nrepl.NreplIndex.clone_index(st.mounts[idx_mid].index)
+}
+
+pub fn DevServerState.build_names(st: DevServerState) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..st.mounts.len() {
+        if st.mounts[i].name is .Some(n) {
+            out.push(n.clone())
+        }
+    }
+    out
+}
+
+pub fn DevServerState.target_runtime_on(st: DevServerState, mid: u64, selected: Option<u64>) -> Result<u64, str> {
+    let rs = st.mounts[mid].runtimes.view_of()
+    match selected {
+        .Some(id) => {
+            for i in 0..rs.len() {
+                if rs[i].id == id {
+                    return .Ok(id)
+                }
+            }
+            .Err("no runtime $id is connected")
+        }
+        .None => {
+            if rs.is_empty() {
+                .Err("no runtime is connected")
+            } else {
+                .Ok(rs[rs.len() - 1].id)
+            }
+        }
+    }
+}
+
+priv fn DevServerState.remove_runtime_on(mut st: DevServerState, mid: u64, rid: u64) {
+    for i in 0..st.mounts[mid].runtimes.len() {
+        if st.mounts[mid].runtimes[i].id == rid {
+            let _ = std.Vec.try_remove(mut st.mounts[mid].runtimes, i)
+            break
+        }
+    }
+}
+
+priv fn DevServerState.push_runtime_event_on(mut st: DevServerState, mid: u64, rid: u64, move sse_line: str) -> bool {
+    for i in 0..st.mounts[mid].runtimes.len() {
+        if st.mounts[mid].runtimes[i].id == rid {
+            st.mounts[mid].runtimes[i].pending_events.push(move sse_line)
+            return true
+        }
+    }
+    false
+}
+
+priv fn DevServerState.push_sent_unit_on(mut st: DevServerState, mid: u64, move unit: light_cljs.dev_repl_util.SentUnit) {
+    if st.mounts[mid].sent_units.len() >= SENT_UNITS_CAP {
+        let keep: Vec<light_cljs.dev_repl_util.SentUnit> = Vec.with_capacity(SENT_UNITS_CAP)
+        for i in 1..st.mounts[mid].sent_units.len() {
+            keep.push(st.mounts[mid].sent_units[i].clone_sent())
+        }
+        st.mounts[mid].sent_units = move keep
+    }
+    st.mounts[mid].sent_units.push(move unit)
+}
+
+priv fn DevServerState.record_repl_def_on(mut st: DevServerState, mid: u64, ns_name: str, var_name: str) {
+    let dup = for i in 0..st.mounts[mid].repl_defs.len() {
+        if st.mounts[mid].repl_defs[i].0 == ns_name && st.mounts[mid].repl_defs[i].1 == var_name {
+            break true
+        }
+    } else { false }
+    if !dup {
+        st.mounts[mid].repl_defs.push((ns_name.clone(), var_name.clone()))
+    }
+    if st.mounts[mid].interactive_ready {
+        add_seeded_global(mut st.mounts[mid].interactive, ns_name, var_name)
+    }
+}
+
+pub fn DevServerState.route_path(st: DevServerState, path: str) -> (u64, bool, str) {
+    if path != "/events" && path != "/reply" && path != "/repl" && path.starts_with("/") {
+        let after = path[1..path.len()].clone()
+        let (seg, rest): (str, str) = match try after.find("/") {
+            .Ok(at) => (after[0..at].clone(), after[at..after.len()].clone())
+            .Err(_) => (move after, "")
+        }
+        if light_cljs.dev_server_util.percent_decode(seg) is .Some(decoded) {
+            for mi in 0..st.mounts.len() {
+                if st.mounts[mi].name is .Some(mname) && mname == decoded {
+                    if rest.is_empty() {
+                        return (mi, true, "$path/")
+                    }
+                    return (mi, false, move rest)
+                }
+            }
+        }
+    }
+    (0, false, path.clone())
+}
+
+priv fn parse_dev_command(form_src: str) -> Option<Result<light_cljs.dev_repl_util.Command, str>> {
+    if !form_src.contains("light.dev/") { return .None }
+    let src = light_cljs.compiler_data.Source.new(0, "<repl>", form_src)
+    let view_ns = light_cljs.compiler_reader.NamespaceView.new("cljs.user", src.id)
+    let core = light_cljs.compiler_reader.CoreBindings.new()
+    let gen = light_cljs.compiler_reader.NameGen.new()
+    let form_opt = light_cljs.compiler_reader.read_form(src, view_ns, core, mut gen) catch {
+        light_cljs.compiler_data.ReadError { .. } => return .None
+    }
+    let .Some(form) = form_opt else { return .None }
+    let did = form.data[form.root.index]
+    light_cljs.dev_repl_util.command(form.arena, did)
+}
+
+priv fn exec_dev_command(
+    shared: view std.sync.Shared<std.sync.Mutex<DevServerState>>,
+    sid: str,
+    cmd: light_cljs.dev_repl_util.Command
+) -> (str, Result<str, str>) {
+    shared.with_mutex { mut st =>
+        let bound_mid = st.session_mount(sid)
+        let def_entry = st.mounts[bound_mid].entry
+        let cur_ns = st.session_ns(sid) ?? (if def_entry.is_empty() { "cljs.user" } else { def_entry.clone() })
+        match cmd {
+            .Runtimes => {
+                let sel: Option<u64> = match st.session_runtimes.lookup(sid) {
+                    .Some(s) => s
+                    .None => .None
+                }
+                let brs = st.mounts[bound_mid].runtimes.view_of()
+                let current: Option<u64> = match sel {
+                    .Some(id) => .Some(id)
+                    .None => if brs.is_empty() { .None } else { .Some(brs[brs.len() - 1].id) }
+                }
+                let list: Vec<(u64, Option<str>, str)> = []
+                for mi in 0..st.mounts.len() {
+                    let mname: Option<str> = match st.mounts[mi].name {
+                        .Some(nm) => .Some(nm.clone())
+                        .None => .None
+                    }
+                    let mrs = st.mounts[mi].runtimes.view_of()
+                    for ri in 0..mrs.len() {
+                        let mn_c: Option<str> = match mname {
+                            .Some(nm) => .Some(nm.clone())
+                            .None => .None
+                        }
+                        list.push((mrs[ri].id, move mn_c, mrs[ri].agent.clone()))
+                    }
+                }
+                list.sort_by { a, b =>
+                    if a.0 < b.0 { .Less } else if a.0 > b.0 { .Greater } else { .Equal }
+                }
+                let out = std.bytes.Bytes.new()
+                out.push_byte('[')
+                for i in 0..list.len() {
+                    if i > 0 { out.push_byte(' ') }
+                    let rid = list[i].0
+                    let bopt = list[i].1
+                    let agent = list[i].2
+                    out.push_str("{:id $rid, ")
+                    if bopt is .Some(bn) {
+                        out.push_str(":build :$bn, ")
+                    }
+                    out.push_str(":agent ")
+                    light_cljs.dev_repl_util.edn_string(mut out, agent)
+                    let is_sel = current == .Some(rid)
+                    out.push_str(if is_sel { ", :selected true}" } else { ", :selected false}" })
+                }
+                out.push_byte(']')
+                (move cur_ns, .Ok(out.to_str() ?? "[]"))
+            }
+            .Select(rt_opt) => {
+                if rt_opt is .Some(id) {
+                    if st.target_runtime_on(bound_mid, .Some(id)) is .Err(msg) {
+                        let other_name: Option<str> = .None
+                        for mi in 0..st.mounts.len() {
+                            if mi != bound_mid {
+                                let mrs = st.mounts[mi].runtimes.view_of()
+                                for ri in 0..mrs.len() {
+                                    if mrs[ri].id == id {
+                                        if st.mounts[mi].name is .Some(mn) {
+                                            other_name = .Some(mn.clone())
+                                        }
+                                        break
+                                    }
+                                }
+                            }
+                        }
+                        if other_name is .Some(on) {
+                            if st.mounts[bound_mid].name is .Some(cn) {
+                                return (move cur_ns, .Err("runtime $id runs :$on, and the session is bound to :$cn; (light.dev/repl :$on) binds it to :$on"))
+                            }
+                        }
+                        return (move cur_ns, .Err("$msg; (light.dev/runtimes) lists those that are"))
+                    }
+                }
+                st.session_runtimes.insert(sid.clone(), rt_opt)
+                let val = match rt_opt {
+                    .Some(id) => "$id"
+                    .None => "nil"
+                }
+                (move cur_ns, .Ok(move val))
+            }
+            .Repl(name) => {
+                let bnames = st.build_names()
+                if bnames.is_empty() {
+                    return (move cur_ns, .Err("the watch runs no named builds: light.dev/repl switches between the builds of light-cljs watch ID ..."))
+                }
+                let found_mid: Option<u64> = .None
+                for mi in 0..st.mounts.len() {
+                    if st.mounts[mi].name is .Some(mn) && mn == name {
+                        found_mid = .Some(mi)
+                        break
+                    }
+                }
+                match found_mid {
+                    .Some(mi) => {
+                        let ens = if st.mounts[mi].entry.is_empty() { "cljs.user" } else { st.mounts[mi].entry.clone() }
+                        st.session_builds.insert(sid.clone(), mi)
+                        st.repl_sessions.insert(sid.clone(), ens.clone())
+                        st.session_runtimes.insert(sid.clone(), .None)
+                        (move ens, .Ok("[:selected :$name]"))
+                    }
+                    .None => {
+                        let lbls = std.bytes.Bytes.new()
+                        for bi in 0..bnames.len() {
+                            if bi > 0 { lbls.push_str(", ") }
+                            lbls.push_byte(':')
+                            lbls.push_str(bnames[bi])
+                        }
+                        let ls = lbls.to_str() ?? ""
+                        (move cur_ns, .Err("the watch runs no build :$name; its builds are $ls"))
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub fn DevServerState.open_session_on(mut st: DevServerState, home_mid: u64, from_id: Option<str>) -> (str, str) {
+    let id = "s${st.next_session_id}"
+    st.next_session_id += 1
+    let existing_from: Option<(u64, str, Option<u64>)> = match from_id {
+        .Some(fid) => match st.repl_sessions.get_cloned(fid) {
+            .Some(ns_v) => {
+                let fb = st.session_builds.lookup(fid) ?? home_mid
+                let fr: Option<u64> = match st.session_runtimes.lookup(fid) {
+                    .Some(r) => r
+                    .None => .None
+                }
+                .Some((fb, move ns_v, fr))
+            }
+            .None => .None
+        }
+        .None => .None
+    }
+    let (build_mid, ns_name, rt_opt): (u64, str, Option<u64>) = match existing_from {
+        .Some(t) => t
+        .None => {
+            let entry = st.mounts[home_mid].entry
+            let ns_v = if entry.is_empty() { "cljs.user" } else { entry.clone() }
+            (home_mid, move ns_v, .None)
+        }
+    }
+    st.session_builds.insert(id.clone(), build_mid)
+    st.repl_sessions.insert(id.clone(), ns_name.clone())
+    st.session_runtimes.insert(id.clone(), rt_opt)
+    (move id, move ns_name)
+}
+
+pub fn DevServerState.open_session(mut st: DevServerState, from_id: Option<str>) -> (str, str) {
+    st.open_session_on(0, from_id)
+}
+
+pub fn DevServerState.interrupt_session(
+    mut st: DevServerState
+    notify: view std.sync.Shared<std.sync.Mutex<NotifyHub>>
+    sid: str
+    asked_opt: Option<str>
+) -> u8 {
+    let .Some(ev) = st.session_eval.get_view(sid) else {
+        return 0
+    }
+    if asked_opt is .Some(asked) {
+        if !ev.has_id || ev.id != asked {
+            return 2
+        }
+    }
+    let _ = st.interrupted_sessions.insert(sid.clone())
+    let .Some(taken) = st.session_eval.remove(sid) else { return 0 }
+    if !taken.req_id.is_empty() {
+        let rid_cancel = taken.req_id
+        notify.with_mutex { mut hub =>
+            hub.cancel_reply(rid_cancel)
+        }
+    }
+    1
+}
+
+pub fn DevServerState.close_session(mut st: DevServerState, sid: str) -> bool {
+    let _ = st.session_builds.remove(sid)
+    let _ = st.session_runtimes.remove(sid)
+    let _ = st.session_eval.remove(sid)
+    let _ = st.interrupted_sessions.remove(sid)
+    let existed = st.repl_sessions.remove(sid).is_some()
+    if existed {
+        let msg = std.bytes.Bytes.new()
+        msg.push_str("{\"op\":\"forget\",\"session\":")
+        light_cljs.source_map.json_string_into(mut msg, sid)
+        msg.push_byte('}')
+        let line = light_cljs.dev_server_util.format_sse(msg.to_str() ?? "")
+        for mi in 0..st.mounts.len() {
+            push_event_on(mut st, mi, line.clone())
+        }
+    }
+    existed
+}
+
+pub fn DevServerState.session_ids(st: DevServerState) -> Vec<str> {
+    let ks = st.repl_sessions.keys_view()
+    let out: Vec<str> = Vec.with_capacity(ks.len())
+    for i in 0..ks.len() { out.push(ks[i].clone()) }
+    out
+}
+
+pub fn DevServerState.session_ns(st: DevServerState, sid: str) -> Option<str> {
+    st.repl_sessions.get_cloned(sid)
+}
+
+priv fn push_event_on(mut st: DevServerState, mid: u64, move sse_line: str) {
+    let seq = st.mounts[mid].next_seq
+    st.mounts[mid].next_seq += 1
+    // A new runtime receives a full replay. Only connected runtimes that
+    // haven't copied an event into their outgoing buffer still need it.
+    let oldest = seq
+    for rt in st.mounts[mid].runtimes {
+        if rt.cursor < oldest { oldest = rt.cursor }
+    }
+    while !st.mounts[mid].events.is_empty() && st.mounts[mid].events[0].0 < oldest {
+        let _ = std.Vec.try_remove(mut st.mounts[mid].events, 0)
+    }
+    st.mounts[mid].events.push((seq, move sse_line))
+    if st.mounts[mid].events.len() > EVENT_RING_CAP {
+        let _ = std.Vec.try_remove(mut st.mounts[mid].events, 0)
+    }
+}
+
+pub fn DevServerState.set_initial_build_on(
+    mut st: DevServerState,
+    mid: u64,
+    move units: Vec<light_cljs.dev_server_util.LoadUnit>,
+    move before_load: Vec<light_cljs.dev_build.DevHook>,
+    move after_load: Vec<light_cljs.dev_build.DevHook>,
+    dependents: bool
+) {
+    st.mounts[mid].step = 0
+    st.mounts[mid].diagnostics.clear()
+    st.mounts[mid].has_bundle = false
+    st.mounts[mid].bundle_bytes.clear()
+    st.mounts[mid].units = move units
+    st.mounts[mid].before_load = move before_load
+    st.mounts[mid].after_load = move after_load
+    st.mounts[mid].dependents = dependents
+}
+
+pub fn DevServerState.publish_step_on(
+    mut st: DevServerState,
+    mid: u64,
+    move delta: Vec<light_cljs.dev_server_util.LoadUnit>,
+    move updates: Vec<light_cljs.dev_server_util.LoadUnit>,
+    move before_load: Vec<light_cljs.dev_build.DevHook>,
+    move after_load: Vec<light_cljs.dev_build.DevHook>,
+    move once: Vec<str>,
+    move always: Vec<str>,
+    dependents: bool
+) {
+    st.mounts[mid].step += 1
+    st.mounts[mid].diagnostics.clear()
+    st.mounts[mid].has_bundle = false
+    st.mounts[mid].bundle_bytes.clear()
+    // The replay includes :dev/once units even when the live delta omits
+    // them. Replace written files in place and append newly loaded namespaces.
+    std.Vec.drain_with(move updates) { move u =>
+        let slot: Option<u64> = for i in 0..st.mounts[mid].units.len() {
+            if st.mounts[mid].units[i].ns_name == u.ns_name { break .Some(i) }
+        } else { .None }
+        match slot {
+            .Some(i) => st.mounts[mid].units[i] = move u
+            .None => st.mounts[mid].units.push(move u)
+        }
+    }
+    st.mounts[mid].before_load = move before_load
+    st.mounts[mid].after_load = move after_load
+    st.mounts[mid].once = move once
+    st.mounts[mid].always = move always
+    st.mounts[mid].dependents = dependents
+    let event = std.bytes.Bytes.new()
+    event.push_str("data: ")
+    load_message_into(
+        mut event,
+        st.mounts[mid].step,
+        LoadMsgFlags { replay: false, dependents: st.mounts[mid].dependents },
+        delta.view_of(),
+        st.mounts[mid].before_load.view_of(),
+        st.mounts[mid].after_load.view_of(),
+        st.mounts[mid].once.view_of(),
+        st.mounts[mid].always.view_of()
+    )
+    event.push_str("\n\n")
+    push_event_on(mut st, mid, std.bytes.Bytes.into_str(move event) ?? "")
+}
+
+pub fn DevServerState.reload_page_on(mut st: DevServerState, mid: u64) {
+    push_event_on(mut st, mid, light_cljs.dev_server_util.format_sse("{\"op\":\"reload-page\"}"))
+}
+
+pub fn DevServerState.publish_error_on(mut st: DevServerState, mid: u64, msg: str) {
+    let d = diagnostic_message(msg)
+    st.mounts[mid].diagnostics.clear()
+    st.mounts[mid].diagnostics.push(d.clone())
+    push_event_on(mut st, mid, light_cljs.dev_server_util.format_sse(d))
+}
+
+pub fn DevServerState.publish_error(mut st: DevServerState, msg: str) {
+    st.publish_error_on(0, msg)
+}
+
+pub struct HttpRequest {
+    pub method: str
+    pub target: str
+    pub path: str
+    pub query: str
+    pub version: str
+    pub headers: Map<str, str>
+    pub body: Vec<u8>
+}
+
+priv fn find_sub_bytes(hay: [u8], needle: [u8]) -> Option<u64> {
+    if needle.is_empty() || hay.len() < needle.len() { return .None }
+    let lim = hay.len() - needle.len()
+    for i in 0..=lim {
+        let ok = for j in 0..needle.len() {
+            if hay[i + j] != needle[j] { break false }
+        } else { true }
+        if ok { return .Some(i) }
+    }
+    .None
+}
+
+priv fn read_http_request_from(fd: std.os.Fd, move buf: std.bytes.Bytes) -> Option<HttpRequest> needs { std.sys.Net } {
+    let sep: [u8] = "\r\n\r\n"
+    let hdr_end: Option<u64> = .None
+    loop {
+        if find_sub_bytes(buf.view_of(), sep) is .Some(pos) {
+            hdr_end = .Some(pos)
+            break
+        }
+        if buf.len() >= MAX_HEADER_BYTES { return .None }
+        let n = std.sys.Net.recv_upto(fd, mut buf, 4096) catch { std.sys.IoError { .. } => return .None }
+        if n == 0 { return .None }
+    }
+    let .Some(h_end) = hdr_end else { return .None }
+    let raw_bs = buf.view_of()
+    let hdr_text = (try std.text.from_utf8_slice(raw_bs[0..h_end])).ok() ?? ""
+    let lines = hdr_text.split("\r\n")
+    if lines.is_empty() { return .None }
+    let req_parts = lines[0].split(" ")
+    if req_parts.len() < 3 { return .None }
+    let method = req_parts[0].clone()
+    let target = req_parts[1].clone()
+    let version = req_parts[2].clone()
+    let (path, query) = match try target.find("?") {
+        .Ok(qpos) => (target[0..qpos].clone(), target[(qpos + 1)..target.len()].clone())
+        .Err(_) => (target.clone(), "")
+    }
+    let headers: Map<str, str> = Map.new()
+    for li in 1..lines.len() {
+        let ln = lines[li]
+        if ln.is_empty() { continue }
+        if (try ln.find(":")) is .Ok(cpos) {
+            let k = ascii_lower_str(ln[0..cpos].trim())
+            let v = ln[(cpos + 1)..ln.len()].trim()
+            headers.insert(move k, move v)
+        }
+    }
+    let content_len: u64 = match headers.get_view("content-length") {
+        .Some(v) => (try std.num.parse_u64(v.trim())).ok() ?? 0
+        .None => 0
+    }
+    if content_len > MAX_BODY_BYTES { return .None }
+    let body_start = h_end + 4
+    while buf.len() - body_start < content_len {
+        let rem = content_len - (buf.len() - body_start)
+        let chunk = if rem < 8192 { rem } else { 8192 }
+        let n = std.sys.Net.recv_upto(fd, mut buf, chunk) catch { std.sys.IoError { .. } => return .None }
+        if n == 0 { break }
+    }
+    let full = buf.view_of()
+    let take_len = if full.len() >= body_start + content_len { content_len } else if full.len() > body_start { full.len() - body_start } else { 0 }
+    let body: Vec<u8> = Vec.with_capacity(take_len)
+    for bi in 0..take_len {
+        body.push(full[body_start + bi])
+    }
+    .Some(HttpRequest {
+        method: move method
+        target: move target
+        path: move path
+        query: move query
+        version: move version
+        headers: move headers
+        body: move body
+    })
+}
+
+priv fn respond_with(
+    fd: std.os.Fd,
+    status: str,
+    headers: [(str, str)],
+    body: [u8],
+    head_only: bool
+) needs { std.sys.Net } {
+    let head = std.bytes.Bytes.new()
+    head.push_str("HTTP/1.1 $status\r\n")
+    for i in 0..headers.len() {
+        head.push_str("${headers[i].0}: ${headers[i].1}\r\n")
+    }
+    head.push_str("Content-Length: ${body.len()}\r\nConnection: close\r\n\r\n")
+    std.sys.Net.send(fd, head.view_of()) catch { std.sys.IoError { .. } => return }
+    if !head_only && !body.is_empty() {
+        std.sys.Net.send(fd, body) catch { std.sys.IoError { .. } => return }
+    }
+}
+
+priv fn respond_text(fd: std.os.Fd, status: str, text: str) needs { std.sys.Net } {
+    let msg = "$text\n"
+    let bs: [u8] = msg
+    let hdrs: [(str, str)] = [("Content-Type", "text/plain; charset=utf-8")]
+    respond_with(fd, status, hdrs, bs, false)
+}
+
+priv fn respond_json(fd: std.os.Fd, status: str, body: str) needs { std.sys.Net } {
+    let bs: [u8] = body
+    let hdrs: [(str, str)] = [("Content-Type", "application/json; charset=utf-8")]
+    respond_with(fd, status, hdrs, bs, false)
+}
+
+priv fn send_bytes(
+    fd: std.os.Fd,
+    req: HttpRequest,
+    ctype: str,
+    bytes: [u8],
+    head_only: bool
+) needs { std.sys.Net } {
+    let etag = etag_of(bytes)
+    let matched = match req.headers.get_view("if-none-match") {
+        .Some(h) => etag_matches(h, etag)
+        .None => false
+    }
+    let hdrs: [(str, str)] = [
+        ("Content-Type", ctype.clone())
+        ("ETag", etag)
+        ("Cache-Control", "no-cache")
+    ]
+    if matched {
+        respond_with(fd, "304 Not Modified", hdrs, [], head_only)
+    } else {
+        respond_with(fd, "200 OK", hdrs, bytes, head_only)
+    }
+}
+
+priv fn foreign_origin(req: HttpRequest) -> bool {
+    let .Some(origin) = req.headers.get_view("origin") else { return false }
+    let .Some(host) = req.headers.get_view("host") else { return true }
+    origin != "http://$host" && origin != "https://$host"
+}
+
+priv fn parse_expected_n(query: str) -> Option<u64> {
+    if query.is_empty() { return .None }
+    let pairs = query.split("&")
+    for i in 0..pairs.len() {
+        let p = pairs[i]
+        if p.starts_with("n=") {
+            return (try std.num.parse_u64(p[2..p.len()].clone())).ok()
+        }
+    }
+    .None
+}
+
+priv fn strip_sourcemap_comment(text: str) -> str {
+    let t = text.clone()
+    while t.ends_with("\n") { t = t[0..(t.len() - 1)].clone() }
+    let bs: [u8] = t
+    let nl: Option<u64> = .None
+    let i = bs.len()
+    while i > 0 {
+        i -= 1
+        if bs[i] == '\n' {
+            nl = .Some(i)
+            break
+        }
+    }
+    match nl {
+        .Some(at) => {
+            let tail = t[(at + 1)..t.len()].clone()
+            if tail.starts_with("//# sourceMappingURL=") { t[0..at].clone() } else { move t }
+        }
+        .None => {
+            if t.starts_with("//# sourceMappingURL=") { "" } else { move t }
+        }
+    }
+}
+
+priv fn handle_bundle_on(
+    fd: std.os.Fd,
+    req: HttpRequest,
+    mid: u64,
+    shared: view std.sync.Shared<std.sync.Mutex<DevServerState>>,
+    head_only: bool
+) needs { std.sys.Net, std.sys.Fs } {
+    let expected_n = parse_expected_n(req.query)
+    let (empty_or_mismatch, step, has_cached, cached_bytes, out_dir, unit_js): (bool, u64, bool, Vec<u8>, str, Vec<str>) = shared.with_mutex { mut st =>
+        let m = st.mounts[mid]
+        if m.units.is_empty() {
+            (true, 0, false, [], "", [])
+        } else if expected_n is .Some(n) && m.units.len() + 2 != n {
+            (true, 0, false, [], "", [])
+        } else if m.has_bundle && m.bundle_step == m.step {
+            let cp = std.bytes.Bytes.with_capacity(m.bundle_bytes.len())
+            cp.push_bytes(m.bundle_bytes.view_of())
+            (false, m.step, true, std.bytes.Bytes.into_vec(move cp), "", [])
+        } else {
+            let ujs: Vec<str> = Vec.with_capacity(m.units.len())
+            for i in 0..m.units.len() { ujs.push(m.units[i].js.clone()) }
+            (false, m.step, false, [], m.out_dir.clone(), move ujs)
+        }
+    }
+    if empty_or_mismatch {
+        respond_text(fd, "404 Not Found", "no dev bundle")
+        return
+    }
+    let bytes: Vec<u8> = if has_cached {
+        move cached_bytes
+    } else {
+        let rt_path = std.path.join_in(std.path.host_flavor(), out_dir, "runtime.js")
+        let cl_path = std.path.join_in(std.path.host_flavor(), out_dir, "client.js")
+        let rt_res = try std.sys.Fs.read(rt_path)
+        let .Ok(rt_bytes) = rt_res else {
+            respond_text(fd, "404 Not Found", "no runtime.js")
+            return
+        }
+        let cl_res = try std.sys.Fs.read(cl_path)
+        let .Ok(cl_bytes) = cl_res else {
+            respond_text(fd, "404 Not Found", "no client.js")
+            return
+        }
+        let out = std.bytes.Bytes.with_capacity(rt_bytes.len() + cl_bytes.len() + 4096)
+        out.push_bytes(rt_bytes)
+        out.push_byte('\n')
+        out.push_bytes(cl_bytes)
+        out.push_byte('\n')
+        for i in 0..unit_js.len() {
+            out.push_str(strip_sourcemap_comment(unit_js[i]))
+            out.push_byte('\n')
+        }
+        let combined = std.bytes.Bytes.into_vec(move out)
+        shared.with_mutex { mut st =>
+            if st.mounts[mid].step == step {
+                let cp = std.bytes.Bytes.with_capacity(combined.len())
+                cp.push_bytes(combined.view_of())
+                st.mounts[mid].bundle_step = step
+                st.mounts[mid].has_bundle = true
+                st.mounts[mid].bundle_bytes = std.bytes.Bytes.into_vec(move cp)
+            }
+        }
+        move combined
+    }
+    let etag = "\"bundle-$step-${bytes.len()}\""
+    let matched = match req.headers.get_view("if-none-match") {
+        .Some(h) => etag_matches(h, etag)
+        .None => false
+    }
+    let hdrs: [(str, str)] = [
+        ("Content-Type", "text/javascript; charset=utf-8")
+        ("ETag", etag)
+        ("Cache-Control", "no-cache")
+    ]
+    if matched {
+        respond_with(fd, "304 Not Modified", hdrs, [], head_only)
+    } else {
+        respond_with(fd, "200 OK", hdrs, bytes, head_only)
+    }
+}
+
+priv fn join_segments(base: str, segs: [str]) -> str {
+    let cur = base.clone()
+    let flavor = std.path.host_flavor()
+    for i in 0..segs.len() {
+        cur = std.path.join_in(flavor, cur, segs[i])
+    }
+    cur
+}
+
+priv fn is_regular_file(path: str) -> bool needs { std.sys.Fs } {
+    match try std.sys.Fs.stat(path) {
+        .Ok(st) => st.kind is .File
+        .Err(_) => false
+    }
+}
+
+priv fn resolve_file(
+    out_dir: str,
+    roots: [(str, Vec<str>)],
+    path: str
+) -> Option<str> needs { std.sys.Fs } {
+    let .Some(segs) = parse_segments(path) else { return .None }
+    let candidate = join_segments(out_dir, segs)
+    if is_regular_file(candidate) {
+        return .Some(move candidate)
+    }
+    for i in 0..roots.len() {
+        let root_dir = roots[i].0
+        let prefix = roots[i].1
+        if segs.len() > prefix.len() {
+            let match_pref = for j in 0..prefix.len() {
+                if segs[j] != prefix[j] { break false }
+            } else { true }
+            if match_pref {
+                let rest: Vec<str> = []
+                for j in prefix.len()..segs.len() { rest.push(segs[j].clone()) }
+                let rc = join_segments(root_dir, rest)
+                if is_regular_file(rc) {
+                    return .Some(move rc)
+                }
+            }
+        }
+    }
+    .None
+}
+
+priv fn handle_file(
+    fd: std.os.Fd,
+    req: HttpRequest,
+    out_dir: str,
+    roots: [(str, Vec<str>)],
+    head_only: bool
+) needs { std.sys.Net, std.sys.Fs } {
+    if req.path == "/" || req.path == "/index.html" {
+        let idx = std.path.join_in(std.path.host_flavor(), out_dir, "index.html")
+        if is_regular_file(idx) {
+            match try std.sys.Fs.read(idx) {
+                .Ok(bs) => { send_bytes(fd, req, "text/html; charset=utf-8", bs, head_only); return }
+                .Err(_) => ()
+            }
+        }
+        let page_bs: [u8] = INDEX_PAGE
+        send_bytes(fd, req, "text/html; charset=utf-8", page_bs, head_only)
+        return
+    }
+    let .Some(found) = resolve_file(out_dir, roots, req.path) else {
+        respond_text(fd, "404 Not Found", "no file ${req.path}")
+        return
+    }
+    match try std.sys.Fs.read(found) {
+        .Ok(bs) => send_bytes(fd, req, content_type(found), bs, head_only)
+        .Err(_) => respond_text(fd, "404 Not Found", "no file ${req.path}")
+    }
+}
+
+priv fn handle_reply_with_notify(
+    fd: std.os.Fd,
+    req: HttpRequest,
+    shared: view std.sync.Shared<std.sync.Mutex<DevServerState>>,
+    notify_opt: Option<view std.sync.Shared<std.sync.Mutex<NotifyHub>>>
+) needs { std.sys.Net } {
+    let text = match try std.text.from_utf8_slice(req.body) {
+        .Ok(s) => move s
+        .Err(_) => { respond_text(fd, "400 Bad Request", "the reply is not UTF-8"); return }
+    }
+    let doc = light_cljs.dev_json.JsonDoc.new()
+    let root = match light_cljs.dev_json.parse(mut doc, text) {
+        .Ok(id) => id
+        .Err(e) => { respond_text(fd, "400 Bad Request", e); return }
+    }
+    if !(doc.nodes[root.index] is .Object(_)) {
+        respond_text(fd, "400 Bad Request", "the reply is a JSON object")
+        return
+    }
+    let id_str = match doc.get(root, "id") {
+        .Some(nid) => doc.as_str(nid) ?? ""
+        .None => ""
+    }
+    if !id_str.is_empty() {
+        let delivered = false
+        if notify_opt is .Some(nv) {
+            delivered = nv.with_mutex { mut hub =>
+                hub.deliver_reply(id_str, text.clone())
+            }
+        }
+        if !delivered {
+            shared.with_mutex { mut st =>
+                st.pending_replies.insert(move id_str, move text)
+            }
+        }
+    }
+    respond_with(fd, "204 No Content", [], [], false)
+}
+
+priv fn handle_reply(
+    fd: std.os.Fd,
+    req: HttpRequest,
+    shared: view std.sync.Shared<std.sync.Mutex<DevServerState>>
+) needs { std.sys.Net } {
+    handle_reply_with_notify(fd, req, shared, .None)
+}
+
+priv fn first_form_offset(base: u64, chunk: str) -> u64 {
+    let bs: [u8] = chunk
+    let i: u64 = 0
+    while i < bs.len() {
+        let b = bs[i]
+        if b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == ',' {
+            i += 1
+        } else {
+            break
+        }
+    }
+    base + i
+}
+
+priv fn write_diagnostic_json(
+    mut results: std.bytes.Bytes,
+    msg: str,
+    file_name: str,
+    line: u64,
+    col: u64
+) {
+    results.push_str("{\"message\":")
+    light_cljs.source_map.json_string_into(mut results, msg)
+    results.push_str(",\"file\":")
+    light_cljs.source_map.json_string_into(mut results, file_name)
+    results.push_str(",\"line\":$line,\"column\":$col}")
+}
+
+priv fn append_cmd_result(
+    mut results: std.bytes.Bytes,
+    n_res: u64,
+    cmd_res: Result<str, str>,
+    is_parse_err: bool,
+    file_name: str,
+    line: u64,
+    col: u64
+) {
+    if n_res > 0 { results.push_byte(',') }
+    match cmd_res {
+        .Ok(val) => {
+            results.push_str("{\"warnings\":[],\"value\":")
+            light_cljs.source_map.json_string_into(mut results, val)
+            results.push_byte('}')
+        }
+        .Err(msg) => {
+            let phase = if is_parse_err { "compile" } else { "command" }
+            results.push_str("{\"warnings\":[],\"error\":{\"phase\":\"$phase\",\"diagnostic\":")
+            write_diagnostic_json(mut results, msg, file_name, line, col)
+            results.push_str("}}")
+        }
+    }
+}
+
+priv fn clone_parser_nodes(src: [light_cljs.parser.Node]) -> Vec<light_cljs.parser.Node> {
+    let out: Vec<light_cljs.parser.Node> = Vec.with_capacity(src.len())
+    for i in 0..src.len() { out.push(src[i].clone()) }
+    out
+}
+
+priv fn push_unique_str(mut xs: Vec<str>, s: str) {
+    for i in 0..xs.len() {
+        if xs[i] == s { return }
+    }
+    xs.push(s.clone())
+}
+
+priv fn add_seeded_global(mut state: light_cljs.analyzer.InteractiveState, ns_name: str, var_name: str) {
+    if !state.globals_store.get_str(state.globals_index, ns_name, var_name).is_none() {
+        return
+    }
+    let gid = light_cljs.ir.GlobalId { index: state.globals.len() }
+    state.globals.push(light_cljs.ir.GlobalBinding {
+        type_descriptor: false
+        declared: true
+        unbound: false
+        constant: false
+        define: false
+        boolean_tag: false
+        metadata: .None
+        ns: ns_name.clone()
+        name: var_name.clone()
+        span: light_cljs.tokenizer.Span { start: 0, end: 0 }
+        source_index: 0
+    })
+    let ir = state.globals_store.insert(state.globals_index, ns_name, var_name, gid)
+    state.globals_index = ir.index
+}
+
+priv fn seed_interactive_state(idx: light_cljs.dev_nrepl.NreplIndex, repl_defs: [(str, str)]) -> light_cljs.analyzer.InteractiveState {
+    let state = light_cljs.analyzer.InteractiveState.new()
+    for i in 0..idx.namespaces.len() {
+        push_unique_str(mut state.namespaces, idx.namespaces[i])
+    }
+    let ns_keys = idx.by_ns.keys_view()
+    for i in 0..ns_keys.len() {
+        let ns_name = ns_keys[i]
+        push_unique_str(mut state.namespaces, ns_name)
+        if idx.by_ns.get_view(ns_name) is .Some(entry) {
+            for j in 0..entry.defs.len() {
+                add_seeded_global(mut state, ns_name, entry.defs[j].name)
+            }
+        }
+    }
+    push_unique_str(mut state.namespaces, "light.dev")
+    for li in 0..light_cljs.dev_repl_util.LIGHT_DEV.len() {
+        add_seeded_global(mut state, "light.dev", light_cljs.dev_repl_util.LIGHT_DEV[li])
+    }
+    for ri in 0..repl_defs.len() {
+        push_unique_str(mut state.namespaces, repl_defs[ri].0)
+        add_seeded_global(mut state, repl_defs[ri].0, repl_defs[ri].1)
+    }
+    state
+}
+
+priv fn ns_context_from_index(
+    idx: light_cljs.dev_nrepl.NreplIndex,
+    ns_name: str
+) -> (Vec<light_cljs.analyzer.AliasPair>, Vec<str>, light_cljs.analyzer.NamespaceResolution) {
+    let aliases: Vec<light_cljs.analyzer.AliasPair> = []
+    let reqs: Vec<str> = []
+    let res = light_cljs.analyzer.NamespaceResolution.empty()
+    if idx.by_ns.get_view(ns_name) is .Some(entry) {
+        for i in 0..entry.aliases.len() {
+            aliases.push(light_cljs.analyzer.AliasPair {
+                alias: entry.aliases[i].0.clone()
+                target: entry.aliases[i].1.clone()
+            })
+            push_unique_str(mut reqs, entry.aliases[i].1)
+        }
+        for i in 0..entry.refers.len() {
+            res.refers.push(light_cljs.analyzer.ReferEntry {
+                local: entry.refers[i].0.clone()
+                ns: entry.refers[i].1.clone()
+                original: entry.refers[i].2.clone()
+            })
+            push_unique_str(mut reqs, entry.refers[i].1)
+        }
+        for i in 0..entry.excludes.len() {
+            res.excludes.push(entry.excludes[i].clone())
+        }
+    }
+    (move aliases, move reqs, move res)
+}
+
+priv fn try_parse_in_ns(tree: light_cljs.parser.SyntaxTree, root_id: light_cljs.parser.NodeId, src: str) -> Option<str> {
+    let .Collection { kind: .List, children } = tree.nodes[root_id.index].kind else { return .None }
+    if children.len() != 2 { return .None }
+    let hsp = tree.nodes[children[0].index].span
+    if !(tree.nodes[children[0].index].kind is .Symbol) || src[hsp.start..hsp.end] != "in-ns" {
+        return .None
+    }
+    let arg = children[1]
+    let sym_id: light_cljs.parser.NodeId = match tree.nodes[arg.index].kind {
+        .Prefix { kind: .Quote, form: inner } => inner
+        .Collection { kind: .List, children: cl } => {
+            if cl.len() == 2 && (tree.nodes[cl[0].index].kind is .Symbol) {
+                let qsp = tree.nodes[cl[0].index].span
+                if src[qsp.start..qsp.end] == "quote" { cl[1] } else { return .None }
+            } else { return .None }
+        }
+        _ => return .None
+    }
+    if !(tree.nodes[sym_id.index].kind is .Symbol) { return .None }
+    let sp = tree.nodes[sym_id.index].span
+    .Some(src[sp.start..sp.end].clone())
+}
+
+priv fn has_selected_runtime_body(st: DevServerState, body: [u8]) -> bool {
+    let text = match try std.text.from_utf8_slice(body) {
+        .Ok(s) => move s
+        .Err(_) => return false
+    }
+    let doc = light_cljs.dev_json.JsonDoc.new()
+    let root = match light_cljs.dev_json.parse(mut doc, text) {
+        .Ok(id) => id
+        .Err(_) => return false
+    }
+    let op = match doc.get(root, "op") {
+        .Some(oid) => doc.as_str(oid) ?? ""
+        .None => return false
+    }
+    if op != "eval" { return false }
+    let sid = match doc.get(root, "session") {
+        .Some(sid_id) => doc.as_str(sid_id) ?? ""
+        .None => return false
+    }
+    match st.session_runtimes.lookup(sid) {
+        .Some(.Some(_)) => true
+        _ => false
+    }
+}
+
+priv fn write_error_json(
+    mut results: std.bytes.Bytes,
+    phase: str,
+    msg: str,
+    file_name: str,
+    line: u64,
+    col: u64,
+    stack_opt: Option<str>,
+    data_opt: Option<str>
+) {
+    results.push_str("{\"warnings\":[],\"error\":{\"phase\":\"$phase\",\"diagnostic\":")
+    write_diagnostic_json(mut results, msg, file_name, line, col)
+    if stack_opt is .Some(sk) {
+        results.push_str(",\"stack\":")
+        light_cljs.source_map.json_string_into(mut results, sk)
+    }
+    if data_opt is .Some(dt) {
+        results.push_str(",\"data\":")
+        light_cljs.source_map.json_string_into(mut results, dt)
+    }
+    results.push_str("}}")
+}
+
+priv fn format_open_json(sid: str, ns_name: str, bnames: [str]) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"session\":")
+    light_cljs.source_map.json_string_into(mut out, sid)
+    out.push_str(",\"namespace\":")
+    light_cljs.source_map.json_string_into(mut out, ns_name)
+    out.push_str(",\"builds\":[")
+    for bi in 0..bnames.len() {
+        if bi > 0 { out.push_byte(',') }
+        light_cljs.source_map.json_string_into(mut out, bnames[bi])
+    }
+    out.push_str("]}")
+    out.to_str() ?? "{}"
+}
+
+priv fn eval_code_on_runtime(
+    shared: view std.sync.Shared<std.sync.Mutex<DevServerState>>,
+    notify: view std.sync.Shared<std.sync.Mutex<NotifyHub>>,
+    sid: str,
+    file_name: str,
+    code_str: str
+) -> (str, str) needs { std.sys.Fs } {
+    let (cur_ns, bound_mid) = shared.with_mutex { mut st =>
+        let bm = st.session_mount(sid)
+        let entry = st.mounts[bm].entry
+        let ns_v = st.session_ns(sid) ?? (if entry.is_empty() { "cljs.user" } else { entry.clone() })
+        (move ns_v, bm)
+    }
+    let results = std.bytes.Bytes.new()
+    let n_res: u64 = 0
+    let tree = match try light_cljs.parser.parse_bytes(code_str) {
+        .Ok(t) => move t
+        .Err(e) => {
+            write_error_json(mut results, "compile", e.message(), file_name, 1, 1, .None, .None)
+            return (move cur_ns, results.to_str() ?? "")
+        }
+    }
+    let lidx = light_cljs.parser.LineIndex.new(code_str)
+    let aopts = light_cljs.ir.AnalysisOptions {
+        warning_mode: false
+        checked_arrays: false
+        array_checks: .Off
+    }
+    for ri in 0..tree.roots.len() {
+        let root_id = tree.roots[ri]
+        let fspan = tree.nodes[root_id.index].span
+        let (fline, fcol) = lidx.line_column(fspan.start) ?? (1, 1)
+        let form_src = code_str[fspan.start..fspan.end].clone()
+        match parse_dev_command(form_src) {
+            .Some(.Ok(cmd)) => {
+                let (next_ns, cmd_res) = exec_dev_command(shared, sid, cmd)
+                cur_ns = move next_ns
+                bound_mid = shared.with_mutex { mut st => st.session_mount(sid) }
+                let failed = cmd_res.is_err()
+                append_cmd_result(mut results, n_res, cmd_res, false, file_name, fline, fcol)
+                n_res += 1
+                if failed { break }
+                continue
+            }
+            .Some(.Err(msg)) => {
+                append_cmd_result(mut results, n_res, .Err(move msg), true, file_name, fline, fcol)
+                n_res += 1
+                break
+            }
+            .None => ()
+        }
+        if try_parse_in_ns(tree, root_id, code_str) is .Some(new_ns) {
+            cur_ns = move new_ns
+            shared.with_mutex { mut st =>
+                st.repl_sessions.insert(sid.clone(), cur_ns.clone())
+            }
+            if n_res > 0 { results.push_byte(',') }
+            n_res += 1
+            results.push_str("{\"warnings\":[],\"value\":\"nil\"}")
+            continue
+        }
+        let single = light_cljs.parser.SyntaxTree {
+            nodes: clone_parser_nodes(tree.nodes.view_of())
+            roots: [root_id]
+        }
+        let ares_res = shared.with_mutex { mut st =>
+            bound_mid = st.session_mount(sid)
+            if !st.mounts[bound_mid].interactive_ready {
+                let seeded = seed_interactive_state(st.mounts[bound_mid].index, st.mounts[bound_mid].repl_defs.view_of())
+                st.mounts[bound_mid].interactive = move seeded
+                st.mounts[bound_mid].interactive_ready = true
+            }
+            let (aliases, reqs, res) = ns_context_from_index(st.mounts[bound_mid].index, cur_ns)
+            let ar = try light_cljs.analyzer.analyze_interactive_step(
+                mut st.mounts[bound_mid].interactive, file_name, code_str, single, cur_ns,
+                aliases.view_of(), reqs.view_of(), res, aopts, true
+            )
+            if ar is .Ok(a) {
+                for gi in 0..a.program.globals.len() {
+                    let g = a.program.globals[gi]
+                    if g.declared && !g.name.contains(".") && g.name != "__entry_value" {
+                        st.record_repl_def_on(bound_mid, g.ns, g.name)
+                    }
+                }
+            }
+            move ar
+        }
+        let ares = match move ares_res {
+            .Ok(a) => move a
+            .Err(e) => {
+                if n_res > 0 { results.push_byte(',') }
+                n_res += 1
+                write_error_json(mut results, "compile", e.message(), file_name, fline, fcol, .None, .None)
+                break
+            }
+        }
+        let (raw_js, mapping) = light_cljs.emitter.emit_interactive_unit_mapped(
+            ares.program,
+            light_cljs.runtime_manifest.RuntimeManifest.empty(),
+            light_cljs.terse.TerseRuntime.empty()
+        )
+        let reply_ch = std.sync.Channel.new<str>(1)
+        let reply_sink = reply_ch.sink()
+        let dispatch: Result<(u64, u64, str), str> = shared.with_mutex { mut st =>
+            let bm = st.session_mount(sid)
+            let sel: Option<u64> = match st.session_runtimes.lookup(sid) {
+                .Some(s) => s
+                .None => .None
+            }
+            let rid = match st.target_runtime_on(bm, sel) {
+                .Ok(id) => id
+                .Err(msg) => {
+                    std.sync.Sink.close(reply_sink)
+                    std.sync.Sink.release(move reply_sink)
+                    let full_msg = match sel {
+                        .Some(id) => "runtime $id, which (light.dev/select! $id) chose, is not connected; (light.dev/runtimes) lists those that are, and (light.dev/select! nil) chooses the most recently connected"
+                        .None => move msg
+                    }
+                    return .Err(move full_msg)
+                }
+            }
+            let key = st.mounts[bm].page_key.units()
+            let keyed_js = key.apply_mapped(raw_js, mut mapping)
+            let uid = st.next_unit_id
+            st.next_unit_id += 1
+            let url = "light-cljs-repl-$uid.js"
+            st.push_sent_unit_on(bm, light_cljs.dev_repl_util.SentUnit {
+                url: url.clone()
+                mapping: move mapping
+                file: file_name.clone()
+                text: code_str.clone()
+                start: fspan.start
+            })
+            let full_js = "$keyed_js\n//# sourceURL=$url\n"
+            let req_id = "${st.next_request_id}"
+            st.next_request_id += 1
+            let msg_b = std.bytes.Bytes.new()
+            msg_b.push_str("{\"op\":\"invoke\",\"id\":")
+            light_cljs.source_map.json_string_into(mut msg_b, req_id)
+            msg_b.push_str(",\"session\":")
+            light_cljs.source_map.json_string_into(mut msg_b, sid)
+            msg_b.push_str(",\"namespace\":")
+            light_cljs.source_map.json_string_into(mut msg_b, cur_ns)
+            msg_b.push_str(",\"js\":")
+            light_cljs.source_map.json_string_into(mut msg_b, full_js)
+            msg_b.push_str(",\"print\":{\"readably\":true,\"length\":null,\"level\":null,\"meta\":false,\"namespace-maps\":true,\"dup\":false}}")
+            notify.with_mutex { mut hub =>
+                hub.register_reply(req_id.clone(), rid, move reply_sink)
+            }
+            let sent = st.push_runtime_event_on(bm, rid, light_cljs.dev_server_util.format_sse(msg_b.to_str() ?? ""))
+            if !sent {
+                notify.with_mutex { mut hub =>
+                    hub.cancel_reply(req_id)
+                }
+                .Err("runtime $rid disconnected")
+            } else {
+                notify.with_mutex { mut hub =>
+                    hub.wake_runtime(rid)
+                }
+                .Ok((bm, rid, move req_id))
+            }
+        }
+        let (target_mid, target_rid, req_id) = match dispatch {
+            .Ok(p) => p
+            .Err(msg) => {
+                std.sync.Channel.release(move reply_ch)
+                if n_res > 0 { results.push_byte(',') }
+                n_res += 1
+                write_error_json(mut results, "runtime", msg, file_name, fline, fcol, .None, .None)
+                break
+            }
+        }
+        let wait_res = std.sync.Channel.recv_timeout(reply_ch, INVOKE_TIMEOUT_NS)
+        std.sync.Channel.release(move reply_ch)
+        let reply_text = match wait_res {
+            .Ok(r) => r.clone()
+            .Err(.Closed) => {
+                if n_res > 0 { results.push_byte(',') }
+                n_res += 1
+                write_error_json(mut results, "runtime", "runtime $target_rid disconnected before it replied", file_name, fline, fcol, .None, .None)
+                break
+            }
+            .Err(.Timeout) => {
+                notify.with_mutex { mut hub =>
+                    hub.cancel_reply(req_id)
+                }
+                if n_res > 0 { results.push_byte(',') }
+                n_res += 1
+                write_error_json(mut results, "runtime", "runtime $target_rid did not reply in time", file_name, fline, fcol, .None, .None)
+                break
+            }
+        }
+        let rdoc = light_cljs.dev_json.JsonDoc.new()
+        let rroot = match light_cljs.dev_json.parse(mut rdoc, reply_text) {
+            .Ok(id) => id
+            .Err(e) => {
+                if n_res > 0 { results.push_byte(',') }
+                n_res += 1
+                write_error_json(mut results, "runtime", "invalid reply JSON: $e", file_name, fline, fcol, .None, .None)
+                break
+            }
+        }
+        if n_res > 0 { results.push_byte(',') }
+        n_res += 1
+        if rdoc.get(rroot, "error") is .Some(eid) {
+            let emsg = match rdoc.get(eid, "message") {
+                .Some(mid) => rdoc.as_str(mid) ?? "the form threw"
+                .None => "the form threw"
+            }
+            let mapped_stack: Option<str> = match rdoc.get(eid, "stack") {
+                .Some(skid) => match rdoc.as_str(skid) {
+                    .Some(raw_sk) => {
+                        let (sent_copy, out_dir_copy) = shared.with_mutex { mut st =>
+                            let sus = st.mounts[target_mid].sent_units.view_of()
+                            let cp: Vec<light_cljs.dev_repl_util.SentUnit> = Vec.with_capacity(sus.len())
+                            for si in 0..sus.len() {
+                                cp.push(sus[si].clone_sent())
+                            }
+                            (move cp, st.mounts[target_mid].out_dir.clone())
+                        }
+                        .Some(light_cljs.dev_repl_util.map_stack(raw_sk, sent_copy.view_of(), out_dir_copy))
+                    }
+                    .None => .None
+                }
+                .None => .None
+            }
+            let edata: Option<str> = match rdoc.get(eid, "data") {
+                .Some(did) => rdoc.as_str(did)
+                .None => .None
+            }
+            write_error_json(mut results, "runtime", emsg, file_name, fline, fcol, mapped_stack, edata)
+            break
+        }
+        let val_s = match rdoc.get(rroot, "value") {
+            .Some(vid) => rdoc.as_str(vid) ?? "nil"
+            .None => "nil"
+        }
+        results.push_str("{\"warnings\":[],\"value\":")
+        light_cljs.source_map.json_string_into(mut results, val_s)
+        if rdoc.get(rroot, "ref") is .Some(rfid) {
+            if rdoc.nodes[rfid.index] is .Number(num_f) {
+                if num_f >= 1.0f64 {
+                    let rn = num_f.to_u64()
+                    results.push_str(",\"ref\":$rn")
+                }
+            }
+        }
+        results.push_byte('}')
+    }
+    (move cur_ns, results.to_str() ?? "")
+}
+
+priv fn broadcast_run_js_on(
+    mut st: DevServerState
+    notify: view std.sync.Shared<std.sync.Mutex<NotifyHub>>
+    mid: u64
+    loads_js: str
+    exclude_rid: Option<u64>
+) {
+    if loads_js.is_empty() { return }
+    let msg_b = std.bytes.Bytes.new()
+    msg_b.push_str("{\"op\":\"run\",\"js\":")
+    light_cljs.source_map.json_string_into(mut msg_b, loads_js)
+    msg_b.push_byte('}')
+    let ev = light_cljs.dev_server_util.format_sse(msg_b.to_str() ?? "")
+    let sent_any = false
+    for i in 0..st.mounts[mid].runtimes.len() {
+        let rid = st.mounts[mid].runtimes[i].id
+        if exclude_rid != .Some(rid) {
+            st.mounts[mid].runtimes[i].pending_events.push(ev.clone())
+            sent_any = true
+        }
+    }
+    if sent_any {
+        notify.with_mutex { mut hub =>
+            match exclude_rid {
+                .None => hub.wake_all()
+                .Some(ex) => {
+                    for i in 0..st.mounts[mid].runtimes.len() {
+                        let rid = st.mounts[mid].runtimes[i].id
+                        if rid != ex { hub.wake_runtime(rid) }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn make_err_outcome(
+    move warnings: Vec<light_cljs.eval_compiler.EvalDiagnostic>
+    phase: str
+    msg: str
+    file: str
+    line: u64
+    col: u64
+    has_stack: bool
+    stack: str
+    has_data: bool
+    data: str
+) -> EvalFormOutcome {
+    EvalFormOutcome {
+        ok: false
+        value: ""
+        ns_name: ""
+        has_ref: false
+        ref_id: 0
+        warnings: move warnings
+        phase: phase.clone()
+        error_msg: msg.clone()
+        error_file: file.clone()
+        error_line: line
+        error_col: col
+        has_stack
+        stack: stack.clone()
+        has_data
+        data: data.clone()
+    }
+}
+
+pub fn eval_forms_connected(
+    shared: view std.sync.Shared<std.sync.Mutex<DevServerState>>
+    notify: view std.sync.Shared<std.sync.Mutex<NotifyHub>>
+    sessions: view std.sync.Shared<std.sync.Mutex<Vec<light_cljs.dev_session.DevSession>>>
+    req: EvalRequest
+) -> EvalBatchResult needs { std.sys.Fs } {
+    let (prev_ns, cur_ns, bound_mid) = shared.with_mutex { mut st =>
+        let bm = st.session_mount(req.sid)
+        let entry = st.mounts[bm].entry
+        let p_ns = st.session_ns(req.sid) ?? (if entry.is_empty() { "cljs.user" } else { entry.clone() })
+        let c_ns = match req.ns_override {
+            .Some(ov) if !ov.is_empty() => ov.clone()
+            _ => p_ns.clone()
+        }
+        let _ = st.interrupted_sessions.remove(req.sid)
+        let (has_id, id_s): (bool, str) = match req.msg_id {
+            .Some(mid_s) => (true, mid_s.clone())
+            .None => (false, "")
+        }
+        st.session_eval.insert(req.sid.clone(), SessionEvalState {
+            has_id
+            id: move id_s
+            req_id: ""
+            rid: 0
+        })
+        (move p_ns, move c_ns, bm)
+    }
+    let forms_out: Vec<EvalFormOutcome> = []
+    let interrupted = false
+    let cursor: u64 = 0
+    loop {
+        let stop_int = shared.with_mutex { mut st =>
+            bound_mid = st.session_mount(req.sid)
+            st.interrupted_sessions.contains(req.sid)
+        }
+        if stop_int {
+            interrupted = true
+            break
+        }
+        let (compiled, updated_idx_opt): (light_cljs.dev_repl.ReplForm, Option<light_cljs.dev_nrepl.NreplIndex>) = sessions.with_mutex { mut ss =>
+            if bound_mid >= ss.len() {
+                return (light_cljs.dev_repl.ReplForm.End, .None)
+            }
+            let rf = light_cljs.dev_repl.compile(mut ss[bound_mid], cur_ns, req.file, req.text, cursor)
+            let upd: Option<light_cljs.dev_nrepl.NreplIndex> = match rf {
+                .End => .None
+                .Form(cf) => match cf.outcome {
+                    .Command(_) => .None
+                    _ => match ss[bound_mid].compiler.program {
+                        .Some(p) => .Some(light_cljs.dev_nrepl.build_index(p))
+                        .None => .None
+                    }
+                }
+            }
+            (move rf, move upd)
+        }
+        if updated_idx_opt is .Some(new_idx) {
+            shared.with_mutex { mut st =>
+                if bound_mid < st.mounts.len() {
+                    st.mounts[bound_mid].index = move new_idx
+                    st.mounts[bound_mid].interactive_ready = false
+                }
+            }
+        }
+        let .Form(cf) = move compiled else { break }
+        cur_ns = cf.ns_name.clone()
+        cursor = cf.cursor
+        let fline = cf.line
+        let fcol = cf.column
+        let fstart = cf.start
+        let warnings = cf.warnings
+        match move cf.outcome {
+            .Error { error, loads } => {
+                if !loads.is_empty() {
+                    shared.with_mutex { mut st =>
+                        broadcast_run_js_on(mut st, notify, bound_mid, loads, .None)
+                    }
+                }
+                let efile = error.file ?? req.file.clone()
+                let eline = error.line ?? fline
+                let ecol = error.column ?? fcol
+                forms_out.push(make_err_outcome(move warnings, "compile", error.message, efile, eline, ecol, false, "", false, ""))
+                break
+            }
+            .Command(cmd) => {
+                let (next_ns, cmd_res) = exec_dev_command(shared, req.sid, cmd)
+                cur_ns = move next_ns
+                bound_mid = shared.with_mutex { mut st => st.session_mount(req.sid) }
+                match cmd_res {
+                    .Ok(val) => {
+                        forms_out.push(EvalFormOutcome {
+                            ok: true
+                            value: move val
+                            ns_name: cur_ns.clone()
+                            has_ref: false
+                            ref_id: 0
+                            warnings: move warnings
+                            phase: ""
+                            error_msg: ""
+                            error_file: ""
+                            error_line: 0
+                            error_col: 0
+                            has_stack: false
+                            stack: ""
+                            has_data: false
+                            data: ""
+                        })
+                    }
+                    .Err(msg) => {
+                        forms_out.push(make_err_outcome(move warnings, "command", msg, req.file, fline, fcol, false, "", false, ""))
+                        break
+                    }
+                }
+            }
+            .Run { setup, loads, has_unit, unit } => {
+                if !has_unit && setup.is_empty() {
+                    forms_out.push(EvalFormOutcome {
+                        ok: true
+                        value: "nil"
+                        ns_name: cur_ns.clone()
+                        has_ref: false
+                        ref_id: 0
+                        warnings: move warnings
+                        phase: ""
+                        error_msg: ""
+                        error_file: ""
+                        error_line: 0
+                        error_col: 0
+                        has_stack: false
+                        stack: ""
+                        has_data: false
+                        data: ""
+                    })
+                    continue
+                }
+                let reply_ch = std.sync.Channel.new<str>(1)
+                let reply_sink = reply_ch.sink()
+                let dispatch: Result<(u64, u64, str), (bool, str)> = shared.with_mutex { mut st =>
+                    if st.interrupted_sessions.contains(req.sid) {
+                        std.sync.Sink.close(reply_sink)
+                        std.sync.Sink.release(move reply_sink)
+                        return .Err((true, "interrupted"))
+                    }
+                    let bm = st.session_mount(req.sid)
+                    let sel: Option<u64> = match st.session_runtimes.lookup(req.sid) {
+                        .Some(s) => s
+                        .None => .None
+                    }
+                    let rid = match st.target_runtime_on(bm, sel) {
+                        .Ok(id) => id
+                        .Err(msg) => {
+                            std.sync.Sink.close(reply_sink)
+                            std.sync.Sink.release(move reply_sink)
+                            let full_msg = match sel {
+                                .Some(id) => "runtime $id, which (light.dev/select! $id) chose, is not connected; (light.dev/runtimes) lists those that are, and (light.dev/select! nil) chooses the most recently connected"
+                                .None => move msg
+                            }
+                            return .Err((false, move full_msg))
+                        }
+                    }
+                    if !loads.is_empty() {
+                        broadcast_run_js_on(mut st, notify, bm, loads, .Some(rid))
+                    }
+                    let invoke_ns = if has_unit { unit.ns_name.clone() } else { cur_ns.clone() }
+                    let req_id = "${st.next_request_id}"
+                    st.next_request_id += 1
+                    let msg_b = std.bytes.Bytes.new()
+                    msg_b.push_str("{\"op\":\"invoke\",\"id\":")
+                    light_cljs.source_map.json_string_into(mut msg_b, req_id)
+                    msg_b.push_str(",\"session\":")
+                    light_cljs.source_map.json_string_into(mut msg_b, req.sid)
+                    msg_b.push_str(",\"namespace\":")
+                    light_cljs.source_map.json_string_into(mut msg_b, invoke_ns)
+                    if !setup.is_empty() {
+                        msg_b.push_str(",\"setup\":")
+                        light_cljs.source_map.json_string_into(mut msg_b, setup)
+                    }
+                    msg_b.push_str(",\"js\":")
+                    if has_unit {
+                        let uid = st.next_unit_id
+                        st.next_unit_id += 1
+                        let url = "light-cljs-repl-$uid.js"
+                        if unit.has_mapping {
+                            st.push_sent_unit_on(bm, light_cljs.dev_repl_util.SentUnit {
+                                url: url.clone()
+                                mapping: unit.mapping.clone_mapping()
+                                file: req.file.clone()
+                                text: req.text.clone()
+                                start: fstart
+                            })
+                        }
+                        let full_js = "${unit.js}\n//# sourceURL=$url\n"
+                        light_cljs.source_map.json_string_into(mut msg_b, full_js)
+                    } else {
+                        msg_b.push_str("null")
+                    }
+                    push_print_options_json(mut msg_b, req.print)
+                    notify.with_mutex { mut hub =>
+                        hub.register_reply(req_id.clone(), rid, move reply_sink)
+                    }
+                    let sent = st.push_runtime_event_on(bm, rid, light_cljs.dev_server_util.format_sse(msg_b.to_str() ?? ""))
+                    if !sent {
+                        notify.with_mutex { mut hub =>
+                            hub.cancel_reply(req_id)
+                        }
+                        .Err((false, "runtime $rid disconnected"))
+                    } else {
+                        let (has_id, id_s): (bool, str) = match req.msg_id {
+                            .Some(mid_s) => (true, mid_s.clone())
+                            .None => (false, "")
+                        }
+                        st.session_eval.insert(req.sid.clone(), SessionEvalState {
+                            has_id
+                            id: move id_s
+                            req_id: req_id.clone()
+                            rid
+                        })
+                        notify.with_mutex { mut hub =>
+                            hub.wake_runtime(rid)
+                        }
+                        .Ok((bm, rid, move req_id))
+                    }
+                }
+                let (target_mid, target_rid, req_id) = match dispatch {
+                    .Ok(p) => p
+                    .Err((was_int, msg)) => {
+                        std.sync.Channel.release(move reply_ch)
+                        if was_int {
+                            interrupted = true
+                            break
+                        }
+                        forms_out.push(make_err_outcome(move warnings, "runtime", msg, req.file, fline, fcol, false, "", false, ""))
+                        break
+                    }
+                }
+                let wait_res = std.sync.Channel.recv_timeout(reply_ch, INVOKE_TIMEOUT_NS)
+                std.sync.Channel.release(move reply_ch)
+                let was_interrupted = shared.with_mutex { mut st =>
+                    let _ = st.session_eval.remove(req.sid)
+                    st.interrupted_sessions.contains(req.sid)
+                }
+                let reply_text = match wait_res {
+                    .Ok(r) => r.clone()
+                    .Err(.Closed) => {
+                        if was_interrupted {
+                            interrupted = true
+                            break
+                        }
+                        forms_out.push(make_err_outcome(move warnings, "runtime", "runtime $target_rid disconnected before it replied", req.file, fline, fcol, false, "", false, ""))
+                        break
+                    }
+                    .Err(.Timeout) => {
+                        notify.with_mutex { mut hub =>
+                            hub.cancel_reply(req_id)
+                        }
+                        forms_out.push(make_err_outcome(move warnings, "runtime", "runtime $target_rid did not reply in time", req.file, fline, fcol, false, "", false, ""))
+                        break
+                    }
+                }
+                let rdoc = light_cljs.dev_json.JsonDoc.new()
+                let rroot = match light_cljs.dev_json.parse(mut rdoc, reply_text) {
+                    .Ok(id) => id
+                    .Err(e) => {
+                        forms_out.push(make_err_outcome(move warnings, "runtime", "invalid reply JSON: $e", req.file, fline, fcol, false, "", false, ""))
+                        break
+                    }
+                }
+                if rdoc.get(rroot, "error") is .Some(eid) {
+                    let emsg = match rdoc.get(eid, "message") {
+                        .Some(mid) => rdoc.as_str(mid) ?? "the form threw"
+                        .None => "the form threw"
+                    }
+                    let (has_stack, mapped_stack): (bool, str) = match rdoc.get(eid, "stack") {
+                        .Some(skid) => match rdoc.as_str(skid) {
+                            .Some(raw_sk) => {
+                                let (sent_copy, out_dir_copy) = shared.with_mutex { mut st =>
+                                    let sus = st.mounts[target_mid].sent_units.view_of()
+                                    let cp: Vec<light_cljs.dev_repl_util.SentUnit> = Vec.with_capacity(sus.len())
+                                    for si in 0..sus.len() {
+                                        cp.push(sus[si].clone_sent())
+                                    }
+                                    (move cp, st.mounts[target_mid].out_dir.clone())
+                                }
+                                (true, light_cljs.dev_repl_util.map_stack(raw_sk, sent_copy.view_of(), out_dir_copy))
+                            }
+                            .None => (false, "")
+                        }
+                        .None => (false, "")
+                    }
+                    let (has_data, edata): (bool, str) = match rdoc.get(eid, "data") {
+                        .Some(did) => match rdoc.as_str(did) {
+                            .Some(ds) => (true, move ds)
+                            .None => (false, "")
+                        }
+                        .None => (false, "")
+                    }
+                    forms_out.push(make_err_outcome(move warnings, "runtime", emsg, req.file, fline, fcol, has_stack, mapped_stack, has_data, edata))
+                    break
+                }
+                let val_s = match rdoc.get(rroot, "value") {
+                    .Some(vid) => rdoc.as_str(vid) ?? "nil"
+                    .None => "nil"
+                }
+                let has_ref = false
+                let ref_id: u64 = 0
+                if rdoc.get(rroot, "ref") is .Some(rfid) {
+                    if rdoc.nodes[rfid.index] is .Number(num_f) {
+                        if num_f >= 1.0f64 {
+                            has_ref = true
+                            ref_id = num_f.to_u64()
+                        }
+                    }
+                }
+                forms_out.push(EvalFormOutcome {
+                    ok: true
+                    value: move val_s
+                    ns_name: cur_ns.clone()
+                    has_ref
+                    ref_id
+                    warnings: move warnings
+                    phase: ""
+                    error_msg: ""
+                    error_file: ""
+                    error_line: 0
+                    error_col: 0
+                    has_stack: false
+                    stack: ""
+                    has_data: false
+                    data: ""
+                })
+            }
+        }
+    }
+    let final_ns = if req.restore_ns { move prev_ns } else { move cur_ns }
+    shared.with_mutex { mut st =>
+        let _ = st.session_eval.remove(req.sid)
+        let _ = st.interrupted_sessions.remove(req.sid)
+        if st.repl_sessions.contains(req.sid) {
+            st.repl_sessions.insert(req.sid.clone(), final_ns.clone())
+        }
+    }
+    EvalBatchResult {
+        ns_name: move final_ns
+        interrupted
+        forms: move forms_out
+    }
+}
+
+priv fn format_batch_results_json(forms: [EvalFormOutcome]) -> str {
+    let results = std.bytes.Bytes.new()
+    for i in 0..forms.len() {
+        if i > 0 { results.push_byte(',') }
+        let f = forms[i]
+        results.push_str("{\"warnings\":[")
+        for wi in 0..f.warnings.len() {
+            if wi > 0 { results.push_byte(',') }
+            let w = f.warnings[wi]
+            let wf = w.file ?? ""
+            let wl = w.line ?? 1
+            let wc = w.column ?? 1
+            write_diagnostic_json(mut results, w.message, wf, wl, wc)
+        }
+        results.push_str("],")
+        if f.ok {
+            results.push_str("\"value\":")
+            light_cljs.source_map.json_string_into(mut results, f.value)
+            if f.has_ref {
+                results.push_str(",\"ref\":${f.ref_id}")
+            }
+            results.push_byte('}')
+        } else {
+            results.push_str("\"error\":{\"phase\":")
+            light_cljs.source_map.json_string_into(mut results, f.phase)
+            results.push_str(",\"diagnostic\":")
+            write_diagnostic_json(mut results, f.error_msg, f.error_file, f.error_line, f.error_col)
+            if f.has_stack {
+                results.push_str(",\"stack\":")
+                light_cljs.source_map.json_string_into(mut results, f.stack)
+            }
+            if f.has_data {
+                results.push_str(",\"data\":")
+                light_cljs.source_map.json_string_into(mut results, f.data)
+            }
+            results.push_str("}}")
+        }
+    }
+    results.to_str() ?? ""
+}
+
+priv fn handle_connected_repl_task(
+    fd_raw: i32,
+    home_mid: u64,
+    has_origin: bool,
+    is_json: bool,
+    body_utf8: bool,
+    body_id: u64,
+    move shared: std.sync.Shared<std.sync.Mutex<DevServerState>>,
+    move notify: std.sync.Shared<std.sync.Mutex<NotifyHub>>,
+    move sessions: std.sync.Shared<std.sync.Mutex<Vec<light_cljs.dev_session.DevSession>>>
+) needs { std.sys.Net, std.sys.Fs } {
+    let fd = std.os.from_raw(fd_raw)
+    let body_text = shared.with_mutex { mut st =>
+        st.pending_repl_bodies.remove(body_id) ?? ""
+    }
+    if has_origin {
+        respond_text(fd, "403 Forbidden", "the REPL endpoint answers REPL clients, not pages")
+    } else if !is_json {
+        respond_text(fd, "415 Unsupported Media Type", "a REPL request is a JSON object sent as application/json")
+    } else if !body_utf8 {
+        respond_text(fd, "400 Bad Request", "the request is not UTF-8")
+    } else {
+        let doc = light_cljs.dev_json.JsonDoc.new()
+        match light_cljs.dev_json.parse(mut doc, body_text) {
+            .Err(e) => respond_text(fd, "400 Bad Request", e)
+            .Ok(root) => {
+                if !(doc.nodes[root.index] is .Object(_)) {
+                    respond_text(fd, "400 Bad Request", "a REPL request is a JSON object")
+                } else {
+                    let op = match doc.get(root, "op") {
+                        .Some(oid) => doc.as_str(oid) ?? ""
+                        .None => ""
+                    }
+                    if op == "eval" {
+                        let sid_opt: Option<str> = match doc.get(root, "session") {
+                            .Some(sid_id) => doc.as_str(sid_id)
+                            .None => .None
+                        }
+                        if sid_opt is .Some(sid) {
+                            let valid_sid = shared.with_mutex { mut st => st.repl_sessions.contains(sid) }
+                            if !valid_sid {
+                                respond_text(fd, "404 Not Found", "no such REPL session; open one first")
+                            } else {
+                                let code_opt: Option<str> = match doc.get(root, "code") {
+                                    .Some(cid) => doc.as_str(cid)
+                                    .None => .None
+                                }
+                                if code_opt is .Some(code_str) {
+                                    let file_name = match doc.get(root, "file") {
+                                        .Some(fid) => doc.as_str(fid) ?? "<repl>"
+                                        .None => "<repl>"
+                                    }
+                                    let print_opts = parse_print_options(doc, root)
+                                    let has_session = sessions.with_mutex { mut ss => !ss.is_empty() }
+                                    let (final_ns, results_str): (str, str) = if has_session {
+                                        let batch = eval_forms_connected(
+                                            shared,
+                                            notify,
+                                            sessions,
+                                            EvalRequest {
+                                                sid: sid.clone()
+                                                file: file_name
+                                                text: code_str
+                                                ns_override: .None
+                                                restore_ns: false
+                                                msg_id: .None
+                                                print: print_opts
+                                            }
+                                        )
+                                        (move batch.ns_name, format_batch_results_json(batch.forms.view_of()))
+                                    } else {
+                                        eval_code_on_runtime(shared, notify, sid, file_name, code_str)
+                                    }
+                                    let out = std.bytes.Bytes.new()
+                                    out.push_str("{\"namespace\":")
+                                    light_cljs.source_map.json_string_into(mut out, final_ns)
+                                    out.push_str(",\"results\":[")
+                                    out.push_str(results_str)
+                                    out.push_str("]}")
+                                    respond_json(fd, "200 OK", out.to_str() ?? "{}")
+                                } else {
+                                    respond_text(fd, "400 Bad Request", "eval needs its \"code\"")
+                                }
+                            }
+                        } else {
+                            respond_text(fd, "404 Not Found", "no such REPL session; open one first")
+                        }
+                    } else if op == "open" {
+                        let (sid, ns_name, bnames) = shared.with_mutex { mut st =>
+                            let (id, n) = st.open_session_on(home_mid, .None)
+                            let bs = st.build_names()
+                            (move id, move n, move bs)
+                        }
+                        respond_json(fd, "200 OK", format_open_json(sid, ns_name, bnames.view_of()))
+                    } else if op == "close" {
+                        if doc.get(root, "session") is .Some(sid_id) {
+                            if doc.as_str(sid_id) is .Some(sid) {
+                                let closed = shared.with_mutex { mut st =>
+                                    st.close_session(sid)
+                                }
+                                if closed {
+                                    notify.with_mutex { mut hub => hub.wake_all() }
+                                }
+                            }
+                        }
+                        respond_with(fd, "204 No Content", [], [], false)
+                    } else {
+                        respond_text(fd, "400 Bad Request", "a REPL request's \"op\" is open, eval or close")
+                    }
+                }
+            }
+        }
+    }
+    std.sys.Net.close_quiet(move fd)
+    std.sync.Shared.release_mutex(move sessions)
+    std.sync.Shared.release_mutex_with(move notify, { move hub => NotifyHub.close(move hub) })
+    std.sync.Shared.release_mutex(move shared)
+}
+
+priv fn boot_repl_from_opt_dir(
+    cache_dir: Option<str>,
+    opts: light_cljs.eval_cli.EvalCliOptions,
+    roots: [str]
+) -> Result<light_cljs.repl_session.ReplSession, str> needs { std.sys.Fs } {
+    match cache_dir {
+        .Some(dir) => light_cljs.repl_session.ReplSession.new_cached_in(dir, opts, roots)
+        .None => light_cljs.repl_session.ReplSession.new(opts, roots)
+    }
+}
+
+priv fn handle_repl_http_on(
+    fd: std.os.Fd,
+    home_mid: u64,
+    req: HttpRequest,
+    shared: view std.sync.Shared<std.sync.Mutex<DevServerState>>,
+    mut repl_opt: Option<light_cljs.repl_session.ReplSession>,
+    source_roots: [str]
+) needs { std.sys.Net, std.sys.Fs } {
+    if req.headers.contains("origin") {
+        respond_text(fd, "403 Forbidden", "the REPL endpoint answers REPL clients, not pages")
+        return
+    }
+    let is_json = match req.headers.get_view("content-type") {
+        .Some(ct) => ct.starts_with("application/json")
+        .None => false
+    }
+    if !is_json {
+        respond_text(fd, "415 Unsupported Media Type", "a REPL request is a JSON object sent as application/json")
+        return
+    }
+    let text = match try std.text.from_utf8_slice(req.body) {
+        .Ok(s) => move s
+        .Err(_) => { respond_text(fd, "400 Bad Request", "the request is not UTF-8"); return }
+    }
+    let doc = light_cljs.dev_json.JsonDoc.new()
+    let root = match light_cljs.dev_json.parse(mut doc, text) {
+        .Ok(id) => id
+        .Err(e) => { respond_text(fd, "400 Bad Request", e); return }
+    }
+    if !(doc.nodes[root.index] is .Object(_)) {
+        respond_text(fd, "400 Bad Request", "a REPL request is a JSON object")
+        return
+    }
+    let op = match doc.get(root, "op") {
+        .Some(oid) => doc.as_str(oid) ?? ""
+        .None => ""
+    }
+    if op == "open" {
+        let (sid, ns_name, bnames) = shared.with_mutex { mut st =>
+            let (id, n) = st.open_session_on(home_mid, .None)
+            let bs = st.build_names()
+            (move id, move n, move bs)
+        }
+        respond_json(fd, "200 OK", format_open_json(sid, ns_name, bnames.view_of()))
+        return
+    }
+    if op == "close" {
+        if doc.get(root, "session") is .Some(sid_id) {
+            if doc.as_str(sid_id) is .Some(sid) {
+                shared.with_mutex { mut st =>
+                    let _ = st.close_session(sid)
+                }
+            }
+        }
+        respond_with(fd, "204 No Content", [], [], false)
+        return
+    }
+    if op == "eval" {
+        let sid_opt: Option<str> = match doc.get(root, "session") {
+            .Some(sid_id) => doc.as_str(sid_id)
+            .None => .None
+        }
+        let .Some(sid) = sid_opt else {
+            respond_text(fd, "404 Not Found", "no such REPL session; open one first")
+            return
+        }
+        let valid_sid = shared.with_mutex { mut st => st.repl_sessions.contains(sid) }
+        if !valid_sid {
+            respond_text(fd, "404 Not Found", "no such REPL session; open one first")
+            return
+        }
+        let code_opt: Option<str> = match doc.get(root, "code") {
+            .Some(cid) => doc.as_str(cid)
+            .None => .None
+        }
+        let .Some(code_str) = code_opt else {
+            respond_text(fd, "400 Bad Request", "eval needs its \"code\"")
+            return
+        }
+        let file_name = match doc.get(root, "file") {
+            .Some(fid) => doc.as_str(fid) ?? "<repl>"
+            .None => "<repl>"
+        }
+        let results = std.bytes.Bytes.new()
+        let n_res: u64 = 0
+        let lidx = light_cljs.parser.LineIndex.new(code_str)
+        let handled_all_cmds = true
+        let rem_cmd = code_str.clone()
+        let cmd_ns = shared.with_mutex { mut st =>
+            let bm = st.session_mount(sid)
+            let entry = st.mounts[bm].entry
+            st.session_ns(sid) ?? (if entry.is_empty() { "cljs.user" } else { entry.clone() })
+        }
+        loop {
+            match light_cljs.repl_connect.next_single_form(rem_cmd) {
+                .Forms(end_pos) => {
+                    let chunk = rem_cmd[0..end_pos].clone()
+                    let foff = first_form_offset(code_str.len() - rem_cmd.len(), chunk)
+                    let (fline, fcol) = lidx.line_column(foff) ?? (1, 1)
+                    match parse_dev_command(chunk) {
+                        .Some(.Ok(cmd)) => {
+                            let (next_ns, cmd_res) = exec_dev_command(shared, sid, cmd)
+                            cmd_ns = move next_ns
+                            let failed = cmd_res.is_err()
+                            append_cmd_result(mut results, n_res, cmd_res, false, file_name, fline, fcol)
+                            n_res += 1
+                            rem_cmd = rem_cmd[end_pos..rem_cmd.len()].clone()
+                            if failed { break }
+                        }
+                        .Some(.Err(msg)) => {
+                            append_cmd_result(mut results, n_res, .Err(move msg), true, file_name, fline, fcol)
+                            n_res += 1
+                            break
+                        }
+                        .None => {
+                            handled_all_cmds = false
+                            break
+                        }
+                    }
+                }
+                _ => break
+            }
+        }
+        if handled_all_cmds && n_res > 0 {
+            let out = std.bytes.Bytes.new()
+            out.push_str("{\"namespace\":")
+            light_cljs.source_map.json_string_into(mut out, cmd_ns)
+            out.push_str(",\"results\":[")
+            out.push_bytes(results.view_of())
+            out.push_str("]}")
+            respond_json(fd, "200 OK", out.to_str() ?? "{}")
+            return
+        }
+        if repl_opt.is_none() {
+            let eopts = light_cljs.eval_cli.EvalCliOptions.new(true)
+            let cache_dir: Option<str> = shared.with_mutex { mut st =>
+                match st.runtime_cache_dir {
+                    .Some(d) => .Some(d.clone())
+                    .None => .None
+                }
+            }
+            match boot_repl_from_opt_dir(cache_dir, eopts, source_roots) {
+                .Ok(rs) => repl_opt = .Some(move rs)
+                .Err(err) => {
+                    respond_text(fd, "503 Service Unavailable", err)
+                    return
+                }
+            }
+        }
+        match std.mem.replace(mut repl_opt, .None) {
+            .Some(rs) => {
+                let rem = rem_cmd
+                loop {
+                    match light_cljs.repl_connect.next_single_form(rem) {
+                        .Forms(end_pos) => {
+                            let chunk = rem[0..end_pos].clone()
+                            let foff = first_form_offset(code_str.len() - rem.len(), chunk)
+                            let (fline, fcol) = lidx.line_column(foff) ?? (1, 1)
+                            let tail = rem[end_pos..rem.len()].clone()
+                            rem = move tail
+                            match parse_dev_command(chunk) {
+                                .Some(.Ok(cmd)) => {
+                                    let (next_ns, cmd_res) = exec_dev_command(shared, sid, cmd)
+                                    rs.ns = move next_ns
+                                    let failed = cmd_res.is_err()
+                                    append_cmd_result(mut results, n_res, cmd_res, false, file_name, fline, fcol)
+                                    n_res += 1
+                                    if failed { break }
+                                    continue
+                                }
+                                .Some(.Err(msg)) => {
+                                    append_cmd_result(mut results, n_res, .Err(move msg), true, file_name, fline, fcol)
+                                    n_res += 1
+                                    break
+                                }
+                                .None => ()
+                            }
+                            let step = rs.eval_form_text(file_name, chunk, 1, 1)
+                            if n_res > 0 { results.push_byte(',') }
+                            n_res += 1
+                            if !step.ok {
+                                results.push_str("{\"warnings\":[],\"error\":{\"phase\":\"runtime\",\"diagnostic\":{\"message\":")
+                                light_cljs.source_map.json_string_into(mut results, step.error)
+                                results.push_str("}}}")
+                                break
+                            }
+                            results.push_str("{\"warnings\":[],\"value\":")
+                            light_cljs.source_map.json_string_into(mut results, step.printed)
+                            results.push_byte('}')
+                        }
+                        .Empty => break
+                        .Incomplete => {
+                            if n_res > 0 { results.push_byte(',') }
+                            results.push_str("{\"warnings\":[],\"error\":{\"phase\":\"compile\",\"diagnostic\":{\"message\":\"unexpected end of input\"}}}")
+                            break
+                        }
+                        .Error(msg) => {
+                            if n_res > 0 { results.push_byte(',') }
+                            results.push_str("{\"warnings\":[],\"error\":{\"phase\":\"compile\",\"diagnostic\":{\"message\":")
+                            light_cljs.source_map.json_string_into(mut results, msg)
+                            results.push_str("}}}")
+                            break
+                        }
+                    }
+                }
+                let final_ns = rs.ns.clone()
+                repl_opt = .Some(move rs)
+                shared.with_mutex { mut st =>
+                    st.repl_sessions.insert(sid, final_ns.clone())
+                }
+                let out = std.bytes.Bytes.new()
+                out.push_str("{\"namespace\":")
+                light_cljs.source_map.json_string_into(mut out, final_ns)
+                out.push_str(",\"results\":[")
+                out.push_bytes(results.view_of())
+                out.push_str("]}")
+                respond_json(fd, "200 OK", out.to_str() ?? "{}")
+            }
+            .None => respond_text(fd, "503 Service Unavailable", "REPL unavailable")
+        }
+        return
+    }
+    respond_text(fd, "400 Bad Request", "a REPL request's \"op\" is open, eval or close")
+}
+
+priv fn sse_stream_task(
+    fd_raw: i32,
+    mount_id: u64,
+    my_rid: u64,
+    move shared: std.sync.Shared<std.sync.Mutex<DevServerState>>,
+    move notify: std.sync.Shared<std.sync.Mutex<NotifyHub>>
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let fd = std.os.from_raw(fd_raw)
+    let (stopped, buf, cursor): (bool, std.bytes.Bytes, u64) = shared.with_mutex { mut st =>
+        if st.stopped {
+            st.remove_runtime_on(mount_id, my_rid)
+            (true, std.bytes.Bytes.new(), 0u64)
+        } else {
+            let m = st.mounts[mount_id]
+            let buf = std.bytes.Bytes.new()
+            buf.push_str(light_cljs.dev_server_util.format_sse("{\"op\":\"hello\",\"runtime\":\"$my_rid\"}"))
+            if !m.units.is_empty() {
+                buf.push_str("data: ")
+                buf.push_str(load_message(m.step, LoadMsgFlags { replay: true, dependents: m.dependents }, m.units.view_of(), m.before_load.view_of(), m.after_load.view_of(), m.once.view_of(), m.always.view_of()))
+                buf.push_str("\n\n")
+            }
+            for i in 0..m.diagnostics.len() {
+                buf.push_str(light_cljs.dev_server_util.format_sse(m.diagnostics[i]))
+            }
+            (false, move buf, m.next_seq)
+        }
+    }
+    if stopped {
+        respond_text(fd, "503 Service Unavailable", "the server stopped")
+        std.sys.Net.close_quiet(move fd)
+        std.sync.Shared.release_mutex_with(move notify, { move hub => NotifyHub.close(move hub) })
+        std.sync.Shared.release_mutex(move shared)
+        return
+    }
+    let hdr_str = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n"
+    let hdr_bs: [u8] = hdr_str
+    let ok = true
+    std.sys.Net.send(fd, hdr_bs) catch { std.sys.IoError { .. } => ok = false }
+    if ok {
+        std.sys.Net.send(fd, buf.view_of()) catch { std.sys.IoError { .. } => ok = false }
+    }
+    let sse_poller_opt: Option<std.sys.Poller> = if ok {
+        match try std.sys.Poll.open() {
+            .Ok(p) => {
+                let reg_ok = true
+                std.sys.Poll.register_fd(mut p, fd.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable)) catch {
+                    std.sys.IoError { .. } => reg_ok = false
+                }
+                if reg_ok {
+                    match try std.sys.Poller.waker(mut p, std.sys.Token { raw: 2 }) {
+                        .Ok(w) => {
+                            notify.with_mutex { mut hub =>
+                                hub.add_waker(my_rid, move w)
+                            }
+                        }
+                        .Err(_) => ()
+                    }
+                    .Some(move p)
+                } else {
+                    let _ = close_poller(mut p)
+                    .None
+                }
+            }
+            .Err(_) => .None
+        }
+    } else {
+        .None
+    }
+    let poll_evs: Vec<std.sys.PollEvent> = Vec.with_capacity(4)
+    let probe = std.bytes.Bytes.with_capacity(64)
+    let idle_ticks: u64 = 0
+    while ok {
+        buf.clear()
+        let (is_stop, next_cur) = shared.with_mutex { mut st =>
+            if st.stopped {
+                (true, cursor)
+            } else {
+                let nc = cursor
+                let evs = st.mounts[mount_id].events.view_of()
+                for i in 0..evs.len() {
+                    if evs[i].0 >= cursor {
+                        buf.push_str(evs[i].1)
+                        if evs[i].0 >= nc { nc = evs[i].0 + 1 }
+                    }
+                }
+                for ri in 0..st.mounts[mount_id].runtimes.len() {
+                    if st.mounts[mount_id].runtimes[ri].id == my_rid {
+                        st.mounts[mount_id].runtimes[ri].cursor = nc
+                        let pe = std.mem.replace(mut st.mounts[mount_id].runtimes[ri].pending_events, [])
+                        for pi in 0..pe.len() {
+                            buf.push_str(pe[pi])
+                        }
+                        break
+                    }
+                }
+                (false, nc)
+            }
+        }
+        if is_stop { break }
+        cursor = next_cur
+        if buf.len() > 0 {
+            idle_ticks = 0
+            std.sys.Net.send(fd, buf.view_of()) catch { std.sys.IoError { .. } => ok = false }
+            continue
+        }
+        let peer_closed = false
+        let timed_out = false
+        match std.mem.replace(mut sse_poller_opt, .None) {
+            .Some(p) => {
+                let wait_res = try std.sys.Poll.wait(mut p, mut poll_evs, .Some(SSE_POLL_NS.to_u64()))
+                if wait_res is .Ok(_) {
+                    if poll_evs.is_empty() {
+                        timed_out = true
+                    } else {
+                        for ei in 0..poll_evs.len() {
+                            let ev = poll_evs[ei]
+                            if ev.token.raw == 1 {
+                                if ev.hangup || ev.error {
+                                    peer_closed = true
+                                    break
+                                }
+                                if ev.readable {
+                                    probe.clear()
+                                    let n = std.sys.Net.recv_upto(fd, mut probe, 64) catch {
+                                        std.sys.IoError { .. } => {
+                                            peer_closed = true
+                                            0u64
+                                        }
+                                    }
+                                    if n == 0 {
+                                        peer_closed = true
+                                        break
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    timed_out = true
+                }
+                sse_poller_opt = .Some(move p)
+            }
+            .None => {
+                std.sys.Clock.sleep(std.time.Duration { ns: SSE_POLL_NS })
+                timed_out = true
+            }
+        }
+        if peer_closed { break }
+        if timed_out {
+            idle_ticks += 1
+            if idle_ticks >= SSE_HEARTBEAT_TICKS {
+                idle_ticks = 0
+                let hb: [u8] = ": heartbeat\n\n"
+                std.sys.Net.send(fd, hb) catch { std.sys.IoError { .. } => ok = false }
+            }
+        }
+    }
+    shared.with_mutex { mut st =>
+        st.remove_runtime_on(mount_id, my_rid)
+    }
+    notify.with_mutex { mut hub =>
+        hub.remove_runtime(my_rid)
+    }
+    if sse_poller_opt is .Some(p) {
+        let _ = close_poller(mut p)
+    }
+    std.sys.Net.close_quiet(move fd)
+    std.sync.Shared.release_mutex_with(move notify, { move hub => NotifyHub.close(move hub) })
+    std.sync.Shared.release_mutex(move shared)
+}
+
+priv fn handle_http_request_with_notify(
+    fd: std.os.Fd,
+    req: HttpRequest,
+    shared: view std.sync.Shared<std.sync.Mutex<DevServerState>>,
+    notify_opt: Option<view std.sync.Shared<std.sync.Mutex<NotifyHub>>>,
+    mut repl_opt: Option<light_cljs.repl_session.ReplSession>,
+    source_roots: [str]
+) needs { std.sys.Net, std.sys.Fs } {
+    let (loopback_only, mid, is_redir, eff_path, out_dir, roots_copy) = shared.with_mutex { mut st =>
+        let (m_id, redir, ep) = st.route_path(req.path)
+        let m = st.mounts[m_id]
+        let rs: Vec<(str, Vec<str>)> = Vec.with_capacity(m.roots.len())
+        for i in 0..m.roots.len() {
+            let pref: Vec<str> = Vec.with_capacity(m.roots[i].1.len())
+            for j in 0..m.roots[i].1.len() { pref.push(m.roots[i].1[j].clone()) }
+            rs.push((m.roots[i].0.clone(), move pref))
+        }
+        (st.loopback_only, m_id, redir, move ep, m.out_dir.clone(), move rs)
+    }
+    if loopback_only {
+        if req.headers.get_view("host") is .Some(host) {
+            if !light_cljs.dev_server_util.loopback_host(host) {
+                respond_text(fd, "403 Forbidden", "non-loopback Host rejected")
+                return
+            }
+        }
+    }
+    let m = req.method
+    if (m == "GET" || m == "HEAD") && is_redir {
+        let loc = if req.query.is_empty() { eff_path } else { "$eff_path?${req.query}" }
+        let msg = "$loc\n"
+        let bs: [u8] = msg
+        let hdrs: [(str, str)] = [
+            ("Location", loc.clone())
+            ("Content-Type", "text/plain; charset=utf-8")
+        ]
+        respond_with(fd, "301 Moved Permanently", hdrs, bs, m == "HEAD")
+        return
+    }
+    let req_eff = HttpRequest {
+        method: req.method.clone()
+        target: req.target.clone()
+        path: move eff_path
+        query: req.query.clone()
+        version: req.version.clone()
+        headers: req.headers.clone()
+        body: req.body.clone()
+    }
+    let req_path = req_eff.path
+    if !(m == "POST" && (req_path == "/repl" || req_path == "/reply")) && foreign_origin(req_eff) {
+        respond_text(fd, "403 Forbidden", "cross-origin request rejected")
+        return
+    }
+    let head_only = m == "HEAD"
+    if (m == "GET" || m == "HEAD") && req_path == "/__light_bundle.js" {
+        handle_bundle_on(fd, req_eff, mid, shared, head_only)
+        return
+    }
+    if m == "POST" && req_path == "/reply" {
+        if foreign_origin(req_eff) {
+            respond_text(fd, "403 Forbidden", "a reply comes from a page of the dev server")
+            return
+        }
+        handle_reply_with_notify(fd, req_eff, shared, notify_opt)
+        return
+    }
+    if m == "POST" && req_path == "/repl" {
+        handle_repl_http_on(fd, mid, req_eff, shared, mut repl_opt, source_roots)
+        return
+    }
+    if m == "GET" || m == "HEAD" {
+        handle_file(fd, req_eff, out_dir, roots_copy, head_only)
+        return
+    }
+    if req_path == "/reply" {
+        respond_text(fd, "405 Method Not Allowed", "POST a reply")
+        return
+    }
+    if req_path == "/repl" {
+        respond_text(fd, "405 Method Not Allowed", "POST a REPL request")
+        return
+    }
+    respond_text(fd, "405 Method Not Allowed", "the dev server answers GET, HEAD, POST /reply and POST /repl")
+}
+
+pub fn handle_http_request(
+    fd: std.os.Fd,
+    req: HttpRequest,
+    shared: view std.sync.Shared<std.sync.Mutex<DevServerState>>,
+    mut repl_opt: Option<light_cljs.repl_session.ReplSession>,
+    source_roots: [str]
+) needs { std.sys.Net, std.sys.Fs } {
+    handle_http_request_with_notify(fd, req, shared, .None, mut repl_opt, source_roots)
+}
+
+pub fn parse_ipv4(host: str) -> Result<std.sys.Ipv4Addr, str> {
+    if host == "localhost" {
+        return .Ok(std.sys.Ipv4Addr.LOCALHOST)
+    }
+    match try std.sys.Ipv4Addr.parse(host) {
+        .Ok(ip) => .Ok(ip)
+        .Err(_) => .Err("invalid IPv4 host: $host")
+    }
+}
+
+pub fn bind_server(host: str, port: u16) -> Result<(i32, u16), str> needs { std.sys.Net } {
+    let ip = parse_ipv4(host)?
+    let addr = std.sys.SocketAddr.V4 { ip, port }
+    let opts = std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 128 }
+    let listener = std.sys.Net.listen(addr, opts) catch {
+        std.sys.IoError { kind, .. } => return .Err("cannot bind $host:$port: ${kind.message()}")
+    }
+    let bound_port = std.sys.Net.local_port(listener) catch {
+        std.sys.IoError { kind, .. } => {
+            std.sys.Net.close_quiet(move listener)
+            return .Err("cannot read bound port: ${kind.message()}")
+        }
+    }
+    std.sys.Net.set_nonblocking(listener, true) catch {
+        std.sys.IoError { kind, .. } => {
+            std.sys.Net.close_quiet(move listener)
+            return .Err("cannot set non-blocking mode: ${kind.message()}")
+        }
+    }
+    .Ok((std.os.into_raw(move listener), bound_port))
+}
+
+pub fn bind_server_with_rule(host: str, port: u16, rule: light_cljs.dev_watch_cli.PortRule) -> Result<(i32, u16), str> needs { std.sys.Net } {
+    if rule != .NextFree || port == 0 {
+        return bind_server(host, port)
+    }
+    let last_err = "cannot bind $host:$port"
+    let max_tries: u64 = 100
+    let p_u64 = port.to_u64()
+    for off in 0..=max_tries {
+        let cand = p_u64 + off
+        if cand > 65535 { break }
+        match bind_server(host, cand.to_u16()) {
+            .Ok(pair) => return .Ok(pair)
+            .Err(err) => last_err = move err
+        }
+    }
+    .Err(move last_err)
+}
+
+priv fn close_poller(mut p: std.sys.Poller) -> bool needs { std.sys.Poll } {
+    std.sys.Poll.close(mut p) catch { std.sys.IoError { .. } => return false }
+    true
+}
+
+pub fn serve_loop(
+    listener_raw: i32,
+    nrepl_listener_raw: Option<i32>,
+    move shared: std.sync.Shared<std.sync.Mutex<DevServerState>>,
+    move notify: std.sync.Shared<std.sync.Mutex<NotifyHub>>,
+    move sessions: std.sync.Shared<std.sync.Mutex<Vec<light_cljs.dev_session.DevSession>>>,
+    source_roots: [str]
+) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    shared.with_mutex { mut st =>
+        st.set_source_roots(source_roots)
+    }
+    let listener = std.os.from_raw(listener_raw)
+    let repl_opt: Option<light_cljs.repl_session.ReplSession> = .None
+    let poller_res = try std.sys.Poll.open()
+    let poller_opt: Option<std.sys.Poller> = match poller_res {
+        .Ok(p) => {
+            let reg_ok = true
+            std.sys.Poll.register_fd(mut p, listener.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable)) catch {
+                std.sys.IoError { .. } => reg_ok = false
+            }
+            if reg_ok {
+                if nrepl_listener_raw is .Some(nr) {
+                    std.sys.Poll.register(mut p, nr, std.sys.Token { raw: 2 }, std.sys.Interest.of(.Readable)) catch {
+                        std.sys.IoError { .. } => reg_ok = false
+                    }
+                }
+            }
+            if reg_ok {
+                .Some(move p)
+            } else {
+                let _ = close_poller(mut p)
+                .None
+            }
+        }
+        .Err(_) => .None
+    }
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity(16)
+    scope {
+        let bg_tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
+        loop {
+            let is_stop = shared.with_mutex { mut st => st.stopped }
+            if is_stop { break }
+            let accept_http = false
+            let accept_nrepl = false
+            match std.mem.replace(mut poller_opt, .None) {
+                .Some(p) => {
+                    let wait_res = try std.sys.Poll.wait(mut p, mut events, .Some(50000000))
+                    if wait_res is .Ok(_) {
+                        for i in 0..events.len() {
+                            if events[i].token.raw == 1 { accept_http = true }
+                            if events[i].token.raw == 2 { accept_nrepl = true }
+                        }
+                    } else {
+                        std.sys.Clock.sleep(std.time.Duration { ns: 10000000 })
+                    }
+                    poller_opt = .Some(move p)
+                }
+                .None => {
+                    accept_http = true
+                    accept_nrepl = nrepl_listener_raw.is_some()
+                }
+            }
+            let got_any = false
+            if accept_http {
+                loop {
+                    match try std.sys.Net.accept(listener) {
+                        .Ok(client) => {
+                            got_any = true
+                            let nb_ok = true
+                            std.sys.Net.set_nonblocking(client, false) catch { std.sys.IoError { .. } => nb_ok = false }
+                            if !nb_ok {
+                                std.sys.Net.close_quiet(move client)
+                            } else {
+                                let init_buf = std.bytes.Bytes.with_capacity(4096)
+                                let n0 = std.sys.Net.recv_upto(client, mut init_buf, 1) catch { std.sys.IoError { .. } => 0 }
+                                if n0 == 0 {
+                                    std.sys.Net.close_quiet(move client)
+                                } else if init_buf.view_of()[0] == 'd' {
+                                    let nrepl_ok = shared.with_mutex { mut st => st.nrepl_enabled }
+                                    if !nrepl_ok {
+                                        std.sys.Net.close_quiet(move client)
+                                    } else {
+                                        let raw_c = std.os.into_raw(move client)
+                                        let t = fork { light_cljs.dev_nrepl.serve_connection(raw_c, true, shared.share(), notify.share(), sessions.share()) }
+                                        bg_tasks.push_linear(move t)
+                                    }
+                                } else {
+                                    match read_http_request_from(client, move init_buf) {
+                                        .Some(req) => {
+                                            let (ev_mid, ev_redir, ev_path) = shared.with_mutex { mut st =>
+                                                st.route_path(req.path)
+                                            }
+                                            if req.method == "GET" && !ev_redir && ev_path == "/events" {
+                                                let agent = req.headers.get_cloned("user-agent") ?? ""
+                                                let rid = shared.with_mutex { mut st =>
+                                                    let id = st.next_runtime_id
+                                                    st.next_runtime_id += 1
+                                                    st.mounts[ev_mid].runtimes.push(ConnectedRuntime { id, agent: agent.clone(), pending_events: [] })
+                                                    id
+                                                }
+                                                let raw_c = std.os.into_raw(move client)
+                                                let t = fork { sse_stream_task(raw_c, ev_mid, rid, shared.share(), notify.share()) }
+                                                bg_tasks.push_linear(move t)
+                                            } else if req.method == "POST" && !ev_redir && ev_path == "/repl" {
+                                                let use_connected = shared.with_mutex { mut st =>
+                                                    st.any_runtimes() || has_selected_runtime_body(st, req.body.view_of())
+                                                }
+                                                if use_connected {
+                                                    let has_origin = req.headers.contains("origin")
+                                                    let is_json = match req.headers.get_view("content-type") {
+                                                        .Some(ct) => ct.starts_with("application/json")
+                                                        .None => false
+                                                    }
+                                                    let (body_utf8, body_text): (bool, str) = match try std.text.from_utf8_slice(req.body.view_of()) {
+                                                        .Ok(s) => (true, move s)
+                                                        .Err(_) => (false, "")
+                                                    }
+                                                    let body_id = shared.with_mutex { mut st =>
+                                                        let pid = st.next_pending_req
+                                                        st.next_pending_req += 1
+                                                        st.pending_repl_bodies.insert(pid, body_text.clone())
+                                                        pid
+                                                    }
+                                                    let raw_c = std.os.into_raw(move client)
+                                                    let t = fork { handle_connected_repl_task(raw_c, ev_mid, has_origin, is_json, body_utf8, body_id, shared.share(), notify.share(), sessions.share()) }
+                                                    bg_tasks.push_linear(move t)
+                                                } else {
+                                                    handle_http_request_with_notify(client, req, shared, .Some(notify), mut repl_opt, source_roots)
+                                                    std.sys.Net.close_quiet(move client)
+                                                }
+                                            } else {
+                                                handle_http_request_with_notify(client, req, shared, .Some(notify), mut repl_opt, source_roots)
+                                                std.sys.Net.close_quiet(move client)
+                                            }
+                                        }
+                                        .None => {
+                                            std.sys.Net.close_quiet(move client)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        .Err(_) => break
+                    }
+                }
+            }
+            if accept_nrepl {
+                if nrepl_listener_raw is .Some(nr) {
+                    let nfd = std.os.from_raw(nr)
+                    loop {
+                        match try std.sys.Net.accept(nfd) {
+                            .Ok(client) => {
+                                got_any = true
+                                let nb_ok = true
+                                std.sys.Net.set_nonblocking(client, false) catch { std.sys.IoError { .. } => nb_ok = false }
+                                if !nb_ok {
+                                    std.sys.Net.close_quiet(move client)
+                                } else {
+                                    let raw_c = std.os.into_raw(move client)
+                                    let t = fork { light_cljs.dev_nrepl.serve_connection(raw_c, false, shared.share(), notify.share(), sessions.share()) }
+                                    bg_tasks.push_linear(move t)
+                                }
+                            }
+                            .Err(_) => break
+                        }
+                    }
+                    let _ = std.os.into_raw(move nfd)
+                }
+            }
+            if poller_opt.is_none() && !got_any {
+                std.sys.Clock.sleep(std.time.Duration { ns: 10000000 })
+            }
+        }
+        std.Vec.drain_with(move bg_tasks) { move t =>
+            t.join_ok()
+        }
+    }
+    std.sync.Shared.release_mutex(move sessions)
+    std.sync.Shared.release_mutex_with(move notify, { move hub => NotifyHub.close(move hub) })
+    if poller_opt is .Some(p) {
+        let _ = close_poller(mut p)
+    }
+    if nrepl_listener_raw is .Some(nr) {
+        std.sys.Net.close_quiet(std.os.from_raw(nr))
+    }
+    std.sys.Net.close_quiet(move listener)
+    std.sync.Shared.release_mutex(move shared)
+}

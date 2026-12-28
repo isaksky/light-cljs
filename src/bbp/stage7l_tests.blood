@@ -1,0 +1,71 @@
+namespace bbp.stage7l_tests
+
+test "vm_uri regexp_escape" {
+    let u = light_cljs.compiler_data.utf8_to_utf16("a.b+c?d[e]^f$$g")
+    let esc = light_cljs.compiler_data.utf16_to_utf8_lossy(bbp.vm.uri.regexp_escape(u))
+    assert esc == "\\x61\\.b\\+c\\?d\\[e\\]\\^f\\$$g"
+    let lone: [u16] = [0xD800]
+    assert light_cljs.compiler_data.utf16_to_utf8_lossy(bbp.vm.uri.regexp_escape(lone)) == "\\ud800"
+}
+
+test "vm_eval_builtins core ECMAScript realm" {
+    let (h1, r1) = bbp.vm.eval_core.eval_js("[1,2,3,4].map(x => x * 2).filter(x => x > 2).reduce((a, b) => a + b, 0);", 100000)
+    assert r1.status == .Returned && bbp.vm.value.num(r1.value) == 18.0f64
+    let _ = h1
+
+    let (h2, r2) = bbp.vm.eval_core.eval_js("Object.entries({a:1,b:2}).map(e => e[0] + '=' + e[1]).join(',');", 100000)
+    assert r2.status == .Returned && h2.str_as_utf8(r2.value) == "a=1,b=2"
+
+    let (h3, r3) = bbp.vm.eval_core.eval_js("JSON.stringify(JSON.parse('{\"x\":[1,true,null,\"hi\"]}'));", 100000)
+    assert r3.status == .Returned && h3.str_as_utf8(r3.value) == "{\"x\":[1,true,null,\"hi\"]}"
+
+    let (_h4, r4) = bbp.vm.eval_core.eval_js("let m = new Map([['a', 1]]); m.set('b', 2); m.get('a') + m.get('b') + m.size;", 100000)
+    assert r4.status == .Returned && bbp.vm.value.num(r4.value) == 5.0f64
+
+    let (_h5, r5) = bbp.vm.eval_core.eval_js("/^([a-z]+)-([0-9]+)$$ /.test('abc-42 ');".replace(" ", ""), 100000)
+    assert r5.status == .Returned && bbp.vm.value.is_bool(r5.value) && bbp.vm.value.flag(r5.value)
+
+    let (h6, r6) = bbp.vm.eval_core.eval_js("new Date('2026-12-25T13:25:56.789Z').toISOString();", 100000)
+    assert r6.status == .Returned && h6.str_as_utf8(r6.value) == "2026-12-25T13:25:56.789Z"
+
+    let (h7, r7) = bbp.vm.eval_core.eval_js("BigInt.asIntN(8, 255n).toString();", 100000)
+    assert r7.status == .Returned && h7.str_as_utf8(r7.value) == "-1"
+}
+
+test "pure-Blood light-cljs compile and execute end-to-end" {
+    let ctx = light_cljs.application.PrepareContext.embedded()
+    let opts = light_cljs.ir.AnalysisOptions { warning_mode: false, checked_arrays: false, array_checks: .Off }
+    let src = "(let [x 10] (+ x 32))"
+    let .Ok(tree) = try light_cljs.parser.parse_bytes(src) else { assert false; return }
+    let .Ok(ares) = try light_cljs.analyzer.analyze_named_with_warnings("<t>.cljc", src, tree, opts, .None, true) else { assert false; return }
+    let prepared = light_cljs.application.prepare_owned_application_ctx(move ares.program, light_cljs.application.ApplicationOptions.new(.Advanced), ctx)
+    let js = prepared.emit_js_ctx(ctx)
+    let (_h, res) = bbp.vm.eval_core.eval_js(js, 1000000)
+    assert res.status == .Returned && bbp.vm.value.num(res.value) == 42.0f64
+
+    let src2 = "(reduce + 0 (filter even? [1 2 3 4 5 6]))"
+    let .Ok(tree2) = try light_cljs.parser.parse_bytes(src2) else { assert false; return }
+    let .Ok(ares2) = try light_cljs.analyzer.analyze_named_with_warnings("<t2>.cljc", src2, tree2, opts, .None, true) else { assert false; return }
+    let prepared2 = light_cljs.application.prepare_owned_application_ctx(move ares2.program, light_cljs.application.ApplicationOptions.new(.Advanced), ctx)
+    let js2 = prepared2.emit_js_ctx(ctx)
+    let (_h2, res2) = bbp.vm.eval_core.eval_js(js2, 1000000)
+    assert res2.status == .Returned && bbp.vm.value.num(res2.value) == 12.0f64
+
+    let src3 = "(let [m (assoc {:a 1 :b 2} :c 40)] (+ (get m :b) (get m :c)))"
+    let .Ok(tree3) = try light_cljs.parser.parse_bytes(src3) else { assert false; return }
+    let .Ok(ares3) = try light_cljs.analyzer.analyze_named_with_warnings("<t3>.cljc", src3, tree3, opts, .None, true) else { assert false; return }
+    let prepared3 = light_cljs.application.prepare_owned_application_ctx(move ares3.program, light_cljs.application.ApplicationOptions.new(.Advanced), ctx)
+    let js3 = prepared3.emit_js_ctx(ctx)
+    let (_h3, res3) = bbp.vm.eval_core.eval_js(js3, 1000000)
+    assert res3.status == .Returned && bbp.vm.value.num(res3.value) == 42.0f64
+}
+
+test "vm_eval_core class extends super and private brand" {
+    let js = "class A { constructor(x) { this.x = x; } get() { return this.x; } } class B extends A { constructor(x) { super(x * 2); } get() { return super.get() + 1; } } new B(20).get();"
+    let (_h, res) = bbp.vm.eval_core.eval_js(js, 100000)
+    assert res.status == .Returned && bbp.vm.value.num(res.value) == 41.0f64
+
+    let js2 = "const Brand = class extends (function(v) { return v; }) { #cell; static has(v) { return typeof v === 'object' && #cell in v; } }; let o = {}; let a = Brand.has(o); new Brand(o); (a ? 0 : 10) + (Brand.has(o) ? 32 : 0);"
+    let (_h2, res2) = bbp.vm.eval_core.eval_js(js2, 100000)
+    assert res2.status == .Returned && bbp.vm.value.num(res2.value) == 42.0f64
+}

@@ -1,0 +1,1161 @@
+namespace light_cljs.eval_cli
+
+// Port of `SYNOPSIS`, `OPTIONS_HELP`, `removed_flag_replacement`, and flag
+// parsing from `src/eval_cli.rs` and `src/main.rs`.
+
+pub const SYNOPSIS: str = "Running code in the embedded JavaScript engine:\n  light-cljs [OPTIONS] -e EXPR [-e EXPR ...] [ARG ...]\n  light-cljs [OPTIONS] -m NAMESPACE[/FUNCTION] [ARG ...]\n  light-cljs [OPTIONS] FILE [ARG ...]\n  light-cljs [OPTIONS] - [ARG ...]\n  light-cljs repl [OPTIONS]"
+
+pub const OPTIONS_HELP: str = "  -e EXPR            Evaluate EXPR and print its final value (repeatable\n                     before any other input, evaluated in order)\n  -m NAMESPACE[/FUNCTION]\n                     Require NAMESPACE from the source paths and call its\n                     -main, or FUNCTION of NAMESPACE/FUNCTION, with the ARGs\n  --source-paths DIR Explicit .lcljs/.cljs/.cljc namespace roots (.lcljs,\n                     then .cljs, then .cljc; repeatable, one DIR each;\n                     replaces light-cljs.edn :source-paths and skips reading\n                     light-cljs.edn)\n  --deps             Resolve source roots from deps.edn (next to light-cljs.edn\n                     when configured, or in the current directory otherwise)\n  --deps-file PATH   Resolve source roots from PATH instead of deps.edn\n  --deps-alias ALIAS Apply root alias ALIAS (:extra-paths, :extra-deps,\n                     :override-deps) from deps.edn (repeatable, in order;\n                     implies --deps and replaces :deps :aliases)\n  --no-deps          Disable :deps from light-cljs.edn\n  --engine NAME      Select the engine compiled into this executable\n  --stats            Report the engine, wall time and peak RSS on stderr\n  --memory-limit N   JavaScript heap bytes (repl: 67108864; scripts: 4294967296)\n  --stack-limit N    JavaScript stack bytes (1048576)\n  --source-limit N   Source bytes per input (4194304)\n  --output-limit N   UTF-8 emitted/rendered bytes per operation\n                     (repl: 1048576; scripts: unlimited)\n  --print-length N   Collection result length (100)\n  --print-level N    Collection result depth (20)\n  --elide-asserts    Compile without assert and fn :pre/:post checks\n  --warnings         Warning mode: undeclared Vars and conflicting arities are\n                     warnings, printed to stderr, as compile --warnings does\n\n-e, FILE and - print the final value only after success; program output is\nimmediate. All light-cljs options must come before the input; once the input\n(-e, -m, FILE or -) has been seen, every remaining argument becomes a string of\n*command-line-args* (dropping only the first --, so a -- --b gives [\"a\" \"--b\"]).\n-m calls the function with the ARGs, as cljs.main -m and a shadow-cljs\n:node-script :main do, and prints no result.\nWhen light-cljs.edn is found in the current or a parent directory and\n--source-paths is not given, its :source-paths are used (resolved against the\nfile's directory); an invalid light-cljs.edn fails unless --source-paths is given.\nA script and a repl form run to their end, as node FILE does: there is no\ndeadline, only the heap limit, and no output limit stops a script by default.\njs/console.log and console.info write to stdout, console.error and\nconsole.warn to stderr.\nrepl retains namespaces and *1/*2/*3/*e and recovers language/reader errors.\nTerminal prompts go to stderr. Terminal engine limits/cancellation exit nonzero.\nLegacy --fuel/--allocation-limit/--call-depth/--evaluation-depth are rejected.\n.clj inputs are retired: rename/adapt to .lcljs, .cljs or .cljc with :lcljs/:cljs conditionals.\nNumbers use JavaScript semantics; ECMAScript intrinsics work. No Node/JVM process.\nPackage requires such as [\"react\" :as r] read globalThis.lightCljsPackages[\"react\"]\nat each use; no package is loaded, so supply the registry first, for example with\n(set! js/lightCljsPackages (js-obj \"react\" ...))."
+
+pub const SCRIPT_MEMORY_LIMIT: u64 = 4294967296
+
+pub fn removed_flag_replacement(flag: str) -> Option<str> {
+    if flag == "--eval" { return .Some("use -e, -m or a FILE") }
+    if flag == "--repl" { return .Some("use repl or cljs-repl --connect HOST:PORT") }
+    if flag == "--text" { return .Some("use -e EXPR") }
+    if flag == "--main" { return .Some("use -m NAMESPACE[/FUNCTION]") }
+    if flag == "--compile" { return .Some("use compile, release or debug compile") }
+    if flag == "--watch" { return .Some("use watch") }
+    if flag == "--parse" { return .Some("use debug parse") }
+    if flag == "--analyze" { return .Some("use debug analyze") }
+    if flag == "--reloadable" { return .Some("use compile --entry NAMESPACE --source-paths DIR --out-dir DIR") }
+    if flag == "--source-root" { return .Some("use --source-paths") }
+    if flag == "--macro-expansions" || flag == "--macro-nodes" || flag == "--macro-timeout-ms"
+        || flag == "--macro-poll-budget" || flag == "--timeout-ms" || flag == "--poll-budget" {
+        return .Some("this limit was removed, so drop the flag: only the memory limit remains")
+    }
+    .None
+}
+
+@derive(Eq, Show)
+pub enum Input {
+    None
+    Stdin
+    File(str)
+    Text(str)
+    Main(str)
+}
+
+@derive(Copy, Eq, Show)
+pub struct PrintOptions {
+    pub length: Option<u64>
+    pub level: Option<u64>
+}
+
+pub fn print_defaults() -> PrintOptions {
+    PrintOptions { length: .Some(100), level: .Some(20) }
+}
+
+@derive(Copy, Eq, Show)
+pub enum DepsMode {
+    Default
+    Enabled
+    Disabled
+}
+
+pub struct EvalCliOptions {
+    pub input: Input
+    pub roots: Vec<str>
+    pub deps_mode: DepsMode
+    pub deps_file: Option<str>
+    pub deps_aliases: Vec<str>
+    pub arguments: Vec<str>
+    pub memory_limit: u64
+    pub stack_limit: u64
+    pub source_limit: u64
+    pub output_limit: u64
+    pub print: PrintOptions
+    pub elide_asserts: bool
+    pub warning_mode: bool
+    pub stats: bool
+    pub engine: str
+}
+
+pub fn EvalCliOptions.new(repl: bool) -> EvalCliOptions {
+    EvalCliOptions {
+        input: .None
+        roots: []
+        deps_mode: .Default
+        deps_file: .None
+        deps_aliases: []
+        arguments: []
+        memory_limit: if repl { 67108864 } else { SCRIPT_MEMORY_LIMIT }
+        stack_limit: 1048576
+        source_limit: 4194304
+        output_limit: if repl { 1048576 } else { std.u64.MAX }
+        print: print_defaults()
+        elide_asserts: false
+        warning_mode: false
+        stats: false
+        engine: "bbp"
+    }
+}
+
+priv fn parse_nonneg_u64(val: str, flag: str) -> Result<u64, str> {
+    let bs: [u8] = val
+    if bs.is_empty() { return .Err("$flag requires a nonnegative integer") }
+    for b in bs {
+        if b < '0' || b > '9' { return .Err("$flag requires a nonnegative integer") }
+    }
+    let opt: Option<u64> = try std.num.parse_u64(val)
+    match opt {
+        .Some(n) => .Ok(n)
+        .None => .Err("$flag value is too large")
+    }
+}
+
+pub fn parse_args(repl: bool, args: [str]) -> Result<Option<EvalCliOptions>, str> {
+    let opts = EvalCliOptions.new(repl)
+    let saw_deps_flag = false
+    let script_args = false
+    let dropped_dash_dash = false
+    let positional_before_input = false
+    let i: u64 = 0
+    while i < args.len() {
+        let arg = args[i]
+        i += 1
+        if script_args {
+            if !dropped_dash_dash && arg == "--" {
+                dropped_dash_dash = true
+                continue
+            }
+            opts.arguments.push(arg.clone())
+            continue
+        }
+        if opts.input is .Text(prev) {
+            if arg == "-e" {
+                if i >= args.len() { return .Err("-e requires a value") }
+                let expr = args[i]
+                i += 1
+                opts.input = .Text("$prev\n$expr")
+                continue
+            }
+            if arg == "-m" {
+                return .Err("-e and -m cannot be combined")
+            }
+            if arg == "--" {
+                script_args = true
+                dropped_dash_dash = true
+                continue
+            }
+            script_args = true
+            opts.arguments.push(arg.clone())
+            continue
+        }
+        if !positional_before_input {
+            if arg == "--help" || arg == "-h" {
+                return .Ok(.None)
+            }
+            if arg == "--connect" && repl {
+                return .Err("repl --connect is not supported; use light-cljs cljs-repl --connect HOST:PORT")
+            }
+            if arg == "--" {
+                positional_before_input = true
+                continue
+            }
+            if arg == "--source-paths" {
+                if i >= args.len() { return .Err("--source-paths requires a value") }
+                opts.roots.push(args[i].clone())
+                i += 1
+                continue
+            }
+            if arg == "--deps" {
+                if opts.deps_mode is .Disabled { return .Err("--deps and --no-deps exclude each other") }
+                if opts.deps_file.is_some() { return .Err("--deps and --deps-file exclude each other") }
+                opts.deps_mode = .Enabled
+                saw_deps_flag = true
+                continue
+            }
+            if arg == "--no-deps" {
+                if saw_deps_flag { return .Err("--deps and --no-deps exclude each other") }
+                if opts.deps_file.is_some() { return .Err("--deps-file and --no-deps exclude each other") }
+                if !opts.deps_aliases.is_empty() { return .Err("--deps-alias and --no-deps exclude each other") }
+                opts.deps_mode = .Disabled
+                continue
+            }
+            if arg == "--deps-file" {
+                if opts.deps_mode is .Disabled { return .Err("--deps-file and --no-deps exclude each other") }
+                if saw_deps_flag { return .Err("--deps and --deps-file exclude each other") }
+                if opts.deps_file.is_some() { return .Err("--deps-file may only be given once") }
+                if i >= args.len() { return .Err("--deps-file requires a path") }
+                let val = args[i]
+                i += 1
+                if val.is_empty() { return .Err("--deps-file requires a nonempty path") }
+                opts.deps_mode = .Enabled
+                opts.deps_file = .Some(val.clone())
+                continue
+            }
+            if arg == "--deps-alias" {
+                if opts.deps_mode is .Disabled { return .Err("--deps-alias and --no-deps exclude each other") }
+                if i >= args.len() { return .Err("--deps-alias requires an alias name") }
+                let raw = args[i]
+                i += 1
+                let alias = light_cljs.library_manifest.parse_alias_name(raw) catch {
+                    err => return .Err("--deps-alias: ${err.msg}")
+                }
+                opts.deps_mode = .Enabled
+                if !opts.deps_aliases.contains(alias) {
+                    opts.deps_aliases.push(move alias)
+                }
+                continue
+            }
+            if arg == "--memory-limit" {
+                if i >= args.len() { return .Err("--memory-limit requires a value") }
+                match parse_nonneg_u64(args[i], arg) {
+                    .Ok(n) => opts.memory_limit = n
+                    .Err(e) => return .Err(e)
+                }
+                i += 1
+                continue
+            }
+            if arg == "--stats" { opts.stats = true; continue }
+            if arg == "--stack-limit" {
+                if i >= args.len() { return .Err("--stack-limit requires a value") }
+                match parse_nonneg_u64(args[i], arg) {
+                    .Ok(n) => opts.stack_limit = n
+                    .Err(e) => return .Err(e)
+                }
+                i += 1
+                continue
+            }
+            if arg == "--source-limit" {
+                if i >= args.len() { return .Err("--source-limit requires a value") }
+                match parse_nonneg_u64(args[i], arg) {
+                    .Ok(n) => opts.source_limit = n
+                    .Err(e) => return .Err(e)
+                }
+                i += 1
+                continue
+            }
+            if arg == "--output-limit" {
+                if i >= args.len() { return .Err("--output-limit requires a value") }
+                match parse_nonneg_u64(args[i], arg) {
+                    .Ok(n) => opts.output_limit = n
+                    .Err(e) => return .Err(e)
+                }
+                i += 1
+                continue
+            }
+            if arg == "--fuel" || arg == "--allocation-limit" || arg == "--call-depth" || arg == "--evaluation-depth" {
+                if arg == "--fuel" {
+                    return .Err("--fuel is retired and has no replacement: nothing counts an operation's work")
+                }
+                let replacement = if arg == "--allocation-limit" {
+                    "--memory-limit (JS heap bytes)"
+                } else {
+                    "--stack-limit (JS stack bytes)"
+                }
+                return .Err("$arg is retired; use $replacement; native resource units are not equivalent")
+            }
+            if arg == "--print-length" {
+                if i >= args.len() { return .Err("--print-length requires a value") }
+                match parse_nonneg_u64(args[i], arg) {
+                    .Ok(n) => opts.print.length = .Some(n)
+                    .Err(e) => return .Err(e)
+                }
+                i += 1
+                continue
+            }
+            if arg == "--print-level" {
+                if i >= args.len() { return .Err("--print-level requires a value") }
+                match parse_nonneg_u64(args[i], arg) {
+                    .Ok(n) => opts.print.level = .Some(n)
+                    .Err(e) => return .Err(e)
+                }
+                i += 1
+                continue
+            }
+            if arg == "--engine" {
+                if i >= args.len() { return .Err("--engine requires a value") }
+                let eng = args[i]
+                if eng == "jsc" || eng == "javascriptcore" {
+                    if !(std.os.target() is .MacOs) {
+                        return .Err("engine jsc is only available on macOS")
+                    }
+                    opts.engine = "jsc"
+                } else if eng == "bbp" || eng == "big-boy-pants" || eng == "big-boy-pants-js" {
+                    opts.engine = "bbp"
+                } else {
+                    return .Err("unsupported engine: $eng")
+                }
+                i += 1
+                continue
+            }
+            if arg == "--elide-asserts" { opts.elide_asserts = true; continue }
+            if arg == "--warnings" { opts.warning_mode = true; continue }
+            if arg == "-m" && !repl {
+                if i >= args.len() { return .Err("-m requires a value") }
+                opts.input = .Main(args[i].clone())
+                script_args = true
+                i += 1
+                continue
+            }
+            if arg == "-e" && !repl {
+                if i >= args.len() { return .Err("-e requires a value") }
+                opts.input = .Text(args[i].clone())
+                i += 1
+                continue
+            }
+            if arg.starts_with("-") && arg != "-" {
+                if removed_flag_replacement(arg) is .Some(hint) {
+                    return .Err("unknown flag: $arg ($hint)")
+                }
+                return .Err("unknown flag: $arg\n$SYNOPSIS\n\n$OPTIONS_HELP")
+            }
+        }
+        if repl {
+            return .Err("unexpected input argument: $arg\n$SYNOPSIS\n\n$OPTIONS_HELP")
+        }
+        opts.input = if arg == "-" { .Stdin } else { .File(arg.clone()) }
+        script_args = true
+    }
+    if !repl && opts.input is .None {
+        return .Err("expected -e EXPR, -m NAMESPACE[/FUNCTION], FILE, or -\n$SYNOPSIS\n\n$OPTIONS_HELP")
+    }
+    .Ok(.Some(move opts))
+}
+
+priv fn is_valid_main_part(text: str) -> bool {
+    let bs: [u8] = text
+    if bs.is_empty() { return false }
+    let first = bs[0]
+    if (first >= '0' && first <= '9') || first == ':' { return false }
+    for b in bs {
+        if b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == '\x0c' || b == '\x0b'
+            || b == '(' || b == ')' || b == '[' || b == ']' || b == '{' || b == '}'
+            || b == '"' || b == '\'' || b == '`' || b == '~' || b == '@' || b == '^'
+            || b == ';' || b == ',' || b == '#' || b == '\\' || b == '/' {
+            return false
+        }
+    }
+    true
+}
+
+pub fn parse_main_target(target: str) -> Result<(str, str), str> {
+    let bs: [u8] = target
+    let slash: Option<u64> = for i in 0..bs.len() {
+        if bs[i] == '/' { break .Some(i) }
+    } else { .None }
+    let (ns_name, fn_name): (str, str) = match slash {
+        .Some(pos) => (target[0..pos].clone(), target[(pos + 1)..target.len()].clone())
+        .None => (target.clone(), "-main")
+    }
+    if !is_valid_main_part(ns_name) || !is_valid_main_part(fn_name) {
+        return .Err("-m requires NAMESPACE or NAMESPACE/FUNCTION, got $target")
+    }
+    .Ok((move ns_name, move fn_name))
+}
+
+priv fn edn_str_literal(s: str) -> str {
+    let b = std.bytes.Bytes.new()
+    light_cljs.dev_repl_util.edn_string(mut b, s)
+    b.to_str() ?? "\"\""
+}
+
+priv fn edn_args_list(args: [str]) -> str {
+    if args.is_empty() { return "(list)" }
+    let b = std.bytes.Bytes.new()
+    b.push_str("(list")
+    for a in args {
+        b.push_byte(' ')
+        light_cljs.dev_repl_util.edn_string(mut b, a)
+    }
+    b.push_byte(')')
+    b.to_str() ?? "(list)"
+}
+
+priv fn has_ns_header(src: str) -> bool {
+    let bs: [u8] = src
+    let i: u64 = 0
+    while i < bs.len() && (bs[i] == ' ' || bs[i] == '\t' || bs[i] == '\n' || bs[i] == '\r') { i += 1 }
+    if i + 3 >= bs.len() || bs[i] != '(' || bs[i + 1] != 'n' || bs[i + 2] != 's' { return false }
+    let c = bs[i + 3]
+    c == ' ' || c == '\t' || c == '\n' || c == '\r'
+}
+
+priv struct HostIoBridgeState {
+    in_buf: Vec<u8>
+    in_pos: u64
+    in_eof: bool
+    stream_io: bool
+    max_output_bytes: u64
+    output_bytes: u64
+}
+
+priv fn new_host_io_state(stream_io: bool, max_output_bytes: u64) -> std.sync.Shared<std.sync.Mutex<HostIoBridgeState>> {
+    std.sync.Shared.new_mutex(HostIoBridgeState {
+        in_buf: []
+        in_pos: 0
+        in_eof: false
+        stream_io
+        max_output_bytes
+        output_bytes: 0
+    })
+}
+
+priv fn HostIoBridgeState.compact_in_buf(mut st: HostIoBridgeState) {
+    if st.in_pos == st.in_buf.len() {
+        st.in_buf.clear()
+        st.in_pos = 0
+    } else if st.in_pos >= 8192 {
+        let rem = st.in_buf.len() - st.in_pos
+        for k in 0..rem {
+            st.in_buf[k] = st.in_buf[st.in_pos + k]
+        }
+        while st.in_buf.len() > rem {
+            let _ = st.in_buf.pop() catch { std.NotFound { .. } => break }
+        }
+        st.in_pos = 0
+    }
+}
+
+priv fn HostIoBridgeState.try_pop_line(mut st: HostIoBridgeState, mut scan_from: u64) -> Option<str> {
+    let i = scan_from
+    while i < st.in_buf.len() {
+        if st.in_buf[i] == 10u8 {
+            let end = i + 1
+            let dec = try std.text.from_utf8_slice(st.in_buf[st.in_pos..end])
+            st.in_pos = end
+            st.compact_in_buf()
+            return match dec {
+                .Ok(s) => .Some("ok:$s")
+                .Err(_) => .Some("err:stream did not contain valid UTF-8")
+            }
+        }
+        i += 1
+    }
+    scan_from = st.in_buf.len()
+    if st.in_eof && st.in_pos < st.in_buf.len() {
+        let dec = try std.text.from_utf8_slice(st.in_buf[st.in_pos..st.in_buf.len()])
+        st.in_buf.clear()
+        st.in_pos = 0
+        return match dec {
+            .Ok(s) => .Some("ok:$s")
+            .Err(_) => .Some("err:stream did not contain valid UTF-8")
+        }
+    }
+    .None
+}
+
+priv fn HostIoBridgeState.read_line_bridge(mut st: HostIoBridgeState) -> Option<str> needs { std.sys.Stdio } {
+    let scan_from = st.in_pos
+    loop {
+        if st.try_pop_line(mut scan_from) is .Some(resp) {
+            return .Some(move resp)
+        }
+        if st.in_eof {
+            return .None
+        }
+        let tmp = std.bytes.Bytes.new()
+        let n = std.sys.Stdio.read_in(mut tmp) catch {
+            std.sys.IoError { kind, .. } => return .Some("err:${kind.message()}")
+        }
+        if n == 0 {
+            st.in_eof = true
+        } else {
+            let tbytes = std.bytes.Bytes.into_vec(move tmp)
+            for b in tbytes {
+                st.in_buf.push(b)
+            }
+        }
+    }
+}
+
+priv layer StdioHostBridge(
+    state: view std.sync.Shared<std.sync.Mutex<HostIoBridgeState>>
+): bbp.vm.eval_core.HostStringBridge needs { std.sys.Stdio } {
+    fn call(req: str) -> Option<str> {
+        if req == "__lightHostReadIn" {
+            return state.with_mutex { mut st =>
+                st.read_line_bridge()
+            }
+        }
+        if req.starts_with("__lightHostWriteOut:") {
+            let payload = req[20..req.len()].clone()
+            return state.with_mutex { mut st =>
+                if !st.stream_io { return .None }
+                let plen = payload.len()
+                if st.output_bytes > st.max_output_bytes || plen > st.max_output_bytes - st.output_bytes {
+                    return .Some("err:output byte limit exceeded")
+                }
+                st.output_bytes += plen
+                std.sys.Stdio.write_out(payload) catch {
+                    std.sys.IoError { kind, .. } => return .Some("err:${kind.message()}")
+                }
+                .Some("ok")
+            }
+        }
+        if req.starts_with("__lightHostWriteErr:") {
+            let payload = req[20..req.len()].clone()
+            return state.with_mutex { mut st =>
+                if !st.stream_io { return .None }
+                let plen = payload.len()
+                if st.output_bytes > st.max_output_bytes || plen > st.max_output_bytes - st.output_bytes {
+                    return .Some("err:output byte limit exceeded")
+                }
+                st.output_bytes += plen
+                std.sys.Stdio.write_err_bytes(payload) catch {
+                    std.sys.IoError { kind, .. } => return .Some("err:${kind.message()}")
+                }
+                .Some("ok")
+            }
+        }
+        .None
+    }
+}
+
+priv fn format_eval_diag_bytes(d: light_cljs.eval_compiler.EvalDiagnostic) -> str {
+    let base = d.format()
+    if d.has_span && !base.contains(" (bytes ") {
+        return "$base (bytes ${d.span_start}..${d.span_end})"
+    }
+    move base
+}
+
+@derive(Copy)
+pub struct EvalSourceMode {
+    pub stdin_eof_only: bool
+    pub stream_io: bool
+}
+
+pub fn eval_cljs_source_mode(
+    file_name: str
+    src: str
+    opts: EvalCliOptions
+    mode: EvalSourceMode
+) -> Result<(Vec<u8>, Vec<u8>, str), (Vec<u8>, Vec<u8>, str)> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc, std.sys.Stdio, bbp.host.sys.BbpHostSys, std.Unsafe } {
+    let stdin_eof_only = mode.stdin_eof_only
+    let stream_io = mode.stream_io
+    if src.len() > opts.source_limit {
+        return .Err(([], [], "compiler source byte limit exceeded"))
+    }
+    let roots = match resolve_effective_roots(opts) {
+        .Ok(r) => move r
+        .Err(e) => return .Err(([], [], move e))
+    }
+    let eopts = light_cljs.eval_session.EvalOptions.default_options()
+    eopts.has_provider = !roots.is_empty()
+    eopts.roots = move roots
+    eopts.max_source_bytes = opts.source_limit
+    eopts.max_output_bytes = opts.output_limit
+    eopts.print.length = opts.print.length
+    eopts.print.level = opts.print.level
+    eopts.assertions = !opts.elide_asserts
+    eopts.warning_mode = opts.warning_mode
+    eopts.unhandled_rejections = .Fail
+    eopts.memory_limit = .Some(opts.memory_limit)
+    eopts.stack_limit = .Some(opts.stack_limit)
+    let arg_copy: Vec<str> = Vec.with_capacity(opts.arguments.len())
+    for i in 0..opts.arguments.len() { arg_copy.push(opts.arguments[i].clone()) }
+    eopts.arguments = move arg_copy
+    let sess = match light_cljs.eval_session.EvalSession.new_cached(move eopts) {
+        .Ok(s) => move s
+        .Err(e) => return .Err(([], [], e.format()))
+    }
+    sess.set_file(file_name)
+    if sess.install_stdin_provider(stdin_eof_only) is .Err(e) {
+        return .Err(([], [], e.format()))
+    }
+    let inp = light_cljs.source_provider.SourceInput.new(file_name.clone(), src.clone())
+    let io_state = new_host_io_state(stream_io, opts.output_limit)
+    let (res, print_opt): (
+        Result<light_cljs.eval_session.EvalResult, light_cljs.eval_compiler.EvalDiagnostic>,
+        Option<Result<str, light_cljs.eval_compiler.EvalDiagnostic>>
+    ) = provide { StdioHostBridge(io_state) } {
+        match sess.eval_source_bridged(inp) {
+            .Ok(er) => {
+                let pr = sess.print_bridged(er.value)
+                (.Ok(move er), .Some(move pr))
+            }
+            .Err(e) => (.Err(move e), .None)
+        }
+    }
+    std.sync.Shared.release_mutex(move io_state)
+    let stdout_bs = sess.take_stdout()
+    let stderr_bs = sess.take_stderr()
+    if opts.warning_mode {
+        let ws = sess.take_warnings()
+        if !ws.is_empty() {
+            let wb = std.bytes.Bytes.new()
+            for wi in 0..ws.len() {
+                wb.push_str("WARNING: ${format_eval_diag_bytes(ws[wi])}\n")
+            }
+            let wbytes = std.bytes.Bytes.into_vec(move wb)
+            for b in wbytes { stderr_bs.push(b) }
+        }
+    }
+    if res is .Err(e) {
+        return .Err((move stdout_bs, move stderr_bs, format_eval_diag_bytes(e)))
+    }
+    let rendered = match print_opt {
+        .Some(.Ok(t)) => move t
+        .Some(.Err(e)) => return .Err((move stdout_bs, move stderr_bs, e.format()))
+        .None => return .Err((move stdout_bs, move stderr_bs, "missing rendered value"))
+    }
+    .Ok((move stdout_bs, move stderr_bs, move rendered))
+}
+
+priv fn deps_flag_of(opts: EvalCliOptions) -> light_cljs.source_deps.DepsFlag {
+    let aliases: Vec<str> = Vec.with_capacity(opts.deps_aliases.len())
+    for i in 0..opts.deps_aliases.len() { aliases.push(opts.deps_aliases[i].clone()) }
+    if opts.deps_mode is .Disabled {
+        return light_cljs.source_deps.DepsFlag.disabled()
+    }
+    if opts.deps_file is .Some(p) {
+        return light_cljs.source_deps.DepsFlag { source: .File(p.clone()), aliases: move aliases }
+    }
+    if opts.deps_mode is .Enabled {
+        return light_cljs.source_deps.DepsFlag { source: .Enabled, aliases: move aliases }
+    }
+    light_cljs.source_deps.DepsFlag { source: .Unset, aliases: move aliases }
+}
+
+pub fn resolve_effective_roots(opts: EvalCliOptions) -> Result<Vec<str>, str> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc } {
+    let project_roots: Vec<str> = []
+    let deps_cfg = light_cljs.config_file.DepsConfig.disabled()
+    let base_dir = "."
+    if !opts.roots.is_empty() {
+        for r in opts.roots { project_roots.push(r.clone()) }
+    } else if light_cljs.config_file.ConfigFile.discover(".") is .Some(cfg_path) {
+        let cf = match try light_cljs.config_file.ConfigFile.read(cfg_path, { k => std.sys.Env.var(k) }) {
+            .Ok(c) => move c
+            .Err(e) => return .Err(e.message)
+        }
+        if cf.setting(.SourcePaths) is .Some(sv) {
+            match sv.kind {
+                .Vector(vs) | .Set(vs) => {
+                    for v in vs {
+                        if v.as_str() is .Some(rs) {
+                            project_roots.push(cf.resolve(rs))
+                        }
+                    }
+                }
+                _ => ()
+            }
+        }
+        deps_cfg = cf.deps_config()
+        base_dir = match try std.path.parent_in(std.path.host_flavor(), cfg_path) {
+            .Ok(p) => if p.is_empty() { "." } else { move p }
+            .Err(_) => "."
+        }
+    }
+    let activation = light_cljs.source_deps.select_activation(deps_cfg, deps_flag_of(opts), base_dir)
+    let (merged, _) = match try light_cljs.source_deps.resolve_and_merge_roots(project_roots.view_of(), activation) {
+        .Ok(pair) => move pair
+        .Err(e) => return .Err(e.format())
+    }
+    .Ok(move merged)
+}
+
+priv fn eval_cljs_main_mode(
+    target: str
+    opts: EvalCliOptions
+    stream_io: bool
+) -> Result<(Vec<u8>, Vec<u8>), (Vec<u8>, Vec<u8>, str)> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc, std.sys.Stdio, bbp.host.sys.BbpHostSys, std.Unsafe } {
+    let (ns_name, fn_name) = match parse_main_target(target) {
+        .Ok(p) => p
+        .Err(e) => return .Err(([], [], move e))
+    }
+    let roots = match resolve_effective_roots(opts) {
+        .Ok(r) => move r
+        .Err(e) => return .Err(([], [], move e))
+    }
+    if roots.is_empty() && opts.roots.is_empty() && !(opts.deps_mode is .Enabled) && opts.deps_file.is_none() && opts.deps_aliases.is_empty() {
+        roots.push(".")
+    }
+    let eopts = light_cljs.eval_session.EvalOptions.default_options()
+    eopts.has_provider = true
+    eopts.roots = move roots
+    eopts.max_source_bytes = opts.source_limit
+    eopts.max_output_bytes = opts.output_limit
+    eopts.print.length = opts.print.length
+    eopts.print.level = opts.print.level
+    eopts.assertions = !opts.elide_asserts
+    eopts.warning_mode = opts.warning_mode
+    eopts.unhandled_rejections = .Fail
+    eopts.memory_limit = .Some(opts.memory_limit)
+    eopts.stack_limit = .Some(opts.stack_limit)
+    let arg_copy: Vec<str> = Vec.with_capacity(opts.arguments.len())
+    for i in 0..opts.arguments.len() { arg_copy.push(opts.arguments[i].clone()) }
+    eopts.arguments = move arg_copy
+    let sess = match light_cljs.eval_session.EvalSession.new_cached(move eopts) {
+        .Ok(s) => move s
+        .Err(e) => return .Err(([], [], e.format()))
+    }
+    sess.set_file("<main>.cljc")
+    if sess.install_stdin_provider(false) is .Err(e) {
+        return .Err(([], [], e.format()))
+    }
+    let runner_src = "(require '$ns_name)\n(apply $ns_name/$fn_name *command-line-args*)\n"
+    let inp = light_cljs.source_provider.SourceInput.new("<main>.cljc", move runner_src)
+    let io_state = new_host_io_state(stream_io, opts.output_limit)
+    let res = provide { StdioHostBridge(io_state) } { sess.eval_source_bridged(inp) }
+    std.sync.Shared.release_mutex(move io_state)
+    let stdout_bs = sess.take_stdout()
+    let stderr_bs = sess.take_stderr()
+    if opts.warning_mode {
+        let ws = sess.take_warnings()
+        if !ws.is_empty() {
+            let wb = std.bytes.Bytes.new()
+            for wi in 0..ws.len() {
+                wb.push_str("WARNING: ${format_eval_diag_bytes(ws[wi])}\n")
+            }
+            let wbytes = std.bytes.Bytes.into_vec(move wb)
+            for b in wbytes { stderr_bs.push(b) }
+        }
+    }
+    match res {
+        .Ok(_) => .Ok((move stdout_bs, move stderr_bs))
+        .Err(e) => .Err((move stdout_bs, move stderr_bs, format_eval_diag_bytes(e)))
+    }
+}
+
+pub fn eval_cljs_main(target: str, opts: EvalCliOptions) -> Result<(Vec<u8>, Vec<u8>), str> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc, std.sys.Stdio, bbp.host.sys.BbpHostSys, std.Unsafe } {
+    match eval_cljs_main_mode(target, opts, false) {
+        .Ok(v) => .Ok(move v)
+        .Err((_, _, msg)) => .Err(move msg)
+    }
+}
+
+priv fn write_bytes_to(out: [u8], is_err: bool) -> bool needs { std.sys.Stdio } {
+    if out.is_empty() { return true }
+    if is_err {
+        let s = try std.text.from_utf8_slice(out)
+        match s {
+            .Ok(t) => {
+                std.sys.Stdio.eprintln(t)
+                true
+            }
+            .Err(_) => false
+        }
+    } else {
+        try {
+            std.sys.Stdio.write_out(out)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+    }
+}
+
+priv fn flush_stderr_bytes(stderr_bytes: [u8]) needs { std.sys.Stdio } {
+    if !stderr_bytes.is_empty() {
+        let s = std.bytes.Bytes.new()
+        for b in stderr_bytes { s.push_byte(b) }
+        if (try s.to_str()) is .Ok(t) {
+            let trim = if t.ends_with("\n") { t[0..(t.len() - 1)].clone() } else { move t }
+            std.sys.Stdio.eprintln(trim)
+        }
+    }
+}
+
+priv fn resolve_repl_roots(opts: EvalCliOptions) -> Vec<str> needs { std.sys.Fs } {
+    if !opts.roots.is_empty() {
+        let out: Vec<str> = []
+        for r in opts.roots { out.push(r.clone()) }
+        return move out
+    }
+    if light_cljs.config_file.ConfigFile.discover(".") is .Some(cfg_path) {
+        let cf_res = try light_cljs.config_file.ConfigFile.read(cfg_path, { _ => .None })
+        if cf_res is .Ok(cf) {
+            if cf.setting(.SourcePaths) is .Some(sv) {
+                match sv.kind {
+                    .Vector(vs) | .Set(vs) => {
+                        let out: Vec<str> = []
+                        for v in vs {
+                            if v.as_str() is .Some(rs) {
+                                out.push(cf.resolve(rs))
+                            }
+                        }
+                        if !out.is_empty() { return move out }
+                    }
+                    _ => ()
+                }
+            }
+        }
+    }
+    []
+}
+
+priv fn is_incomplete_parse_err(err: light_cljs.parser.ParseError) -> bool {
+    match err.kind {
+        .UnexpectedEof(_) => true
+        .Lexical(lex) => lex is .UnterminatedString || lex is .UnterminatedRegex
+        _ => false
+    }
+}
+
+priv fn advance_line_col(bs: [u8], mut line: u64, mut col: u64) {
+    let i: u64 = 0
+    while i < bs.len() {
+        if bs[i] == '\r' {
+            if i + 1 < bs.len() && bs[i + 1] == '\n' { i += 1 }
+            line += 1
+            col = 1
+        } else if bs[i] == '\n' {
+            line += 1
+            col = 1
+        } else {
+            col += 1
+        }
+        i += 1
+    }
+}
+
+priv fn format_repl_diag(diag: light_cljs.eval_compiler.EvalDiagnostic, form_line: u64, form_col: u64) -> (str, u64, u64) {
+    if diag.file.is_none() && !diag.has_span {
+        return (diag.message.clone(), form_line, form_col)
+    }
+    let dline = diag.line ?? 1
+    let dcol = diag.column ?? 1
+    let eff_line = form_line + dline - 1
+    let eff_col = if dline == 1 { dcol + form_col - 1 } else { dcol }
+    let msg = diag.message
+    let old_prefix = "<stdin>.cljc:$dline:$dcol: "
+    let body = if msg.starts_with(old_prefix) {
+        msg[old_prefix.len()..msg.len()].clone()
+    } else {
+        msg.clone()
+    }
+    ("<stdin>.cljc:$eff_line:$eff_col: $body", eff_line, eff_col)
+}
+
+priv fn run_repl_cli(opts: EvalCliOptions) -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc, bbp.host.sys.BbpHostSys, std.Unsafe } {
+    let roots = match resolve_effective_roots(opts) {
+        .Ok(r) => move r
+        .Err(msg) => {
+            std.sys.Stdio.eprintln(msg)
+            return 1
+        }
+    }
+    let eopts = light_cljs.eval_session.EvalOptions.default_options()
+    eopts.has_provider = !roots.is_empty()
+    eopts.roots = move roots
+    eopts.max_source_bytes = opts.source_limit
+    eopts.max_output_bytes = opts.output_limit
+    eopts.print.length = opts.print.length
+    eopts.print.level = opts.print.level
+    eopts.assertions = !opts.elide_asserts
+    eopts.warning_mode = opts.warning_mode
+    eopts.unhandled_rejections = .Report
+    eopts.memory_limit = .Some(opts.memory_limit)
+    eopts.stack_limit = .Some(opts.stack_limit)
+    let session = match light_cljs.eval_session.EvalSession.new_cached(move eopts) {
+        .Ok(s) => move s
+        .Err(e) => {
+            std.sys.Stdio.eprintln(e.format())
+            return 1
+        }
+    }
+    session.set_file("<stdin>.cljc")
+    if session.install_stdin_provider(false) is .Err(e) {
+        std.sys.Stdio.eprintln(e.format())
+        return 1
+    }
+    let exit_code: u8 = 0
+    let io_state = new_host_io_state(true, opts.output_limit)
+    provide { StdioHostBridge(io_state) } {
+        loop {
+            match session.read_input_form_bridged() {
+                .Ok(.None) => break
+                .Ok(.Some((read, form_line, form_col))) => {
+                    io_state.with_mutex { mut st => st.output_bytes = 0 }
+                    let res = session.eval_read_form_bridged(read)
+                    let err_bs = session.take_stderr()
+                    let out_bs = session.take_stdout()
+                    flush_stderr_bytes(err_bs.view_of())
+                    let _ = write_bytes_to(out_bs.view_of(), false)
+                    if opts.warning_mode {
+                        let ws = session.take_warnings()
+                        for wi in 0..ws.len() {
+                            let (wmsg, _, _) = format_repl_diag(ws[wi], form_line, form_col)
+                            std.sys.Stdio.eprintln("WARNING: $wmsg")
+                        }
+                    }
+                    let rejs = session.take_unhandled_rejections()
+                    for ri in 0..rejs.len() {
+                        std.sys.Stdio.eprintln("light-cljs: ${rejs[ri]}")
+                    }
+                    match res {
+                        .Ok(er) => {
+                            let printed_res = session.print_bridged(er.value)
+                            let p_err_bs = session.take_stderr()
+                            let p_out_bs = session.take_stdout()
+                            flush_stderr_bytes(p_err_bs.view_of())
+                            let _ = write_bytes_to(p_out_bs.view_of(), false)
+                            match printed_res {
+                                .Ok(printed) => {
+                                    session.remember_repl_result(er.value)
+                                    let _ = session.release(er.value)
+                                    let out = std.bytes.Bytes.new()
+                                    out.push_str(printed)
+                                    out.push_byte('\n')
+                                    if !write_bytes_to(out.view_of(), false) {
+                                        exit_code = 1
+                                        break
+                                    }
+                                }
+                                .Err(pe) => {
+                                    let _ = session.release(er.value)
+                                    std.sys.Stdio.eprintln("light-cljs: ${pe.format()}")
+                                    if pe.terminal {
+                                        exit_code = 1
+                                        break
+                                    }
+                                    if !session.has_last_exception() {
+                                        session.remember_repl_error(pe.message, "print", "<stdin>.cljc", form_line, form_col)
+                                    }
+                                }
+                            }
+                        }
+                        .Err(diag) => {
+                            let (fmsg, eln, ecl) = format_repl_diag(diag, form_line, form_col)
+                            std.sys.Stdio.eprintln("light-cljs: $fmsg")
+                            if diag.terminal {
+                                exit_code = 1
+                                break
+                            }
+                            if !session.has_last_exception() {
+                                session.remember_repl_error(diag.message, "analysis", "<stdin>.cljc", eln, ecl)
+                            }
+                        }
+                    }
+                    session.recover_input()
+                }
+                .Err(diag) => {
+                    if !diag.has_span {
+                        std.sys.Stdio.eprintln(diag.format())
+                        exit_code = 1
+                        break
+                    }
+                    let msg = format_eval_diag_bytes(diag)
+                    std.sys.Stdio.eprintln("light-cljs: $msg")
+                    session.remember_repl_error(msg, "read", "<stdin>.cljc", diag.line ?? 1, diag.column ?? 1)
+                    session.recover_input()
+                }
+            }
+        }
+    }
+    std.sync.Shared.release_mutex(move io_state)
+    exit_code
+}
+
+priv fn print_eval_stats(engine: str, start_ns: u64) -> bool needs { std.sys.Stdio } {
+    let wall_ns = std.perf.now_ns() - start_ns
+    let out = std.bytes.Bytes.new()
+    out.push_str("light-cljs-stats 1\nengine ")
+    out.push_str(engine)
+    out.push_str("\ntime.wall-ms ")
+    out.push_str(light_cljs.compile_stats.fmt_ms_3(wall_ns))
+    out.push_byte('\n')
+    if light_cljs.compile_stats.peak_rss() is .Some(bytes) {
+        out.push_str("memory.peak-rss-bytes ")
+        out.push_u64(bytes)
+        out.push_byte('\n')
+    }
+    out.push_str("memory.child-peak-rss-bytes 0\nmemory.peak-children 0\n")
+    try {
+        std.sys.Stdio.write_err_bytes(out)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+priv fn run_eval_opts(repl: bool, opts: EvalCliOptions) -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc, bbp.host.sys.BbpHostSys, light_cljs.jsc_host.JscFfi, std.Unsafe } {
+    if repl {
+        if opts.engine == "jsc" {
+            std.sys.Stdio.eprintln("REPL mode is not supported with --engine jsc")
+            return 1
+        }
+        return run_repl_cli(opts)
+    }
+    if opts.input is .Main(target) {
+        if opts.engine == "jsc" {
+            std.sys.Stdio.eprintln("-m is not supported with --engine jsc")
+            return 1
+        }
+        return match eval_cljs_main_mode(target, opts, true) {
+            .Ok((stdout_bytes, stderr_bytes)) => {
+                flush_stderr_bytes(stderr_bytes)
+                if write_bytes_to(stdout_bytes, false) { 0 } else { 1 }
+            }
+            .Err((stdout_bytes, stderr_bytes, msg)) => {
+                flush_stderr_bytes(stderr_bytes)
+                let _ = write_bytes_to(stdout_bytes, false)
+                std.sys.Stdio.eprintln(msg)
+                1
+            }
+        }
+    }
+    let file_name = "<text>.cljc"
+    let src = ""
+    let stdin_eof_only = false
+    match opts.input {
+        .Text(t) => {
+            file_name = "<text>.cljc"
+            src = t.clone()
+        }
+        .File(path) => {
+            if path.ends_with(".clj") {
+                std.sys.Stdio.eprintln(".clj scripts are retired; rename/adapt to .lcljs, .cljs or .cljc using :lcljs/:cljs reader conditionals")
+                return 1
+            }
+            let txt: Option<str> = try std.sys.Fs.read_text(path)
+            let .Some(t) = txt else {
+                std.sys.Stdio.eprintln("failed to read script: $path")
+                return 1
+            }
+            file_name = path.clone()
+            src = move t
+        }
+        .Stdin => {
+            stdin_eof_only = true
+            let b = std.bytes.Bytes.new()
+            let ok = try {
+                while std.sys.Stdio.read_in(mut b)? > 0 {}
+                true
+            } catch {
+                std.sys.IoError { .. } => false
+            }
+            if !ok {
+                std.sys.Stdio.eprintln("failed to read stdin")
+                return 1
+            }
+            let txt: Option<str> = try b.to_str()
+            let .Some(t) = txt else {
+                std.sys.Stdio.eprintln("source must be valid UTF-8")
+                return 1
+            }
+            file_name = "<stdin>.cljc"
+            src = move t
+        }
+        _ => return 2
+    }
+    if opts.engine == "jsc" {
+        let roots = match resolve_effective_roots(opts) {
+            .Ok(r) => move r
+            .Err(e) => {
+                std.sys.Stdio.eprintln(e)
+                return 1
+            }
+        }
+        let jopts = light_cljs.jsc_host.JscEvalOptions {
+            warning_mode: opts.warning_mode
+            elide_asserts: opts.elide_asserts
+        }
+        return match light_cljs.jsc_host.eval_cljs_source_jsc(file_name, src, roots.view_of(), jopts) {
+            .Ok((stdout_bytes, stderr_bytes, rendered)) => {
+                flush_stderr_bytes(stderr_bytes)
+                let out = std.bytes.Bytes.new()
+                for b in stdout_bytes { out.push_byte(b) }
+                out.push_str(rendered)
+                out.push_byte('\n')
+                if write_bytes_to(out, false) { 0 } else { 1 }
+            }
+            .Err((stdout_bytes, stderr_bytes, msg)) => {
+                flush_stderr_bytes(stderr_bytes)
+                let _ = write_bytes_to(stdout_bytes, false)
+                std.sys.Stdio.eprintln(msg)
+                1
+            }
+        }
+    }
+    let _ = has_ns_header(src)
+    match eval_cljs_source_mode(file_name, src, opts, EvalSourceMode { stdin_eof_only, stream_io: true }) {
+        .Ok((stdout_bytes, stderr_bytes, rendered)) => {
+            flush_stderr_bytes(stderr_bytes)
+            let out = std.bytes.Bytes.new()
+            for b in stdout_bytes { out.push_byte(b) }
+            out.push_str(rendered)
+            out.push_byte('\n')
+            if write_bytes_to(out, false) { 0 } else { 1 }
+        }
+        .Err((stdout_bytes, stderr_bytes, msg)) => {
+            flush_stderr_bytes(stderr_bytes)
+            let _ = write_bytes_to(stdout_bytes, false)
+            std.sys.Stdio.eprintln(msg)
+            1
+        }
+    }
+}
+
+pub fn run_eval_cli(repl: bool, args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc, bbp.host.sys.BbpHostSys, light_cljs.jsc_host.JscFfi, std.Unsafe } {
+    if !repl && args.len() >= 2 && args[0] == "--engine" && args[1] == "__stage6_dev1_oracle" {
+        return light_cljs.eval_compiler.run_dev1_oracle_cmd(args.view_of())
+    }
+    if !repl && args.len() >= 2 && args[0] == "--engine" && args[1] == "__stage6_dev2_oracle" {
+        return light_cljs.dev_session.run_dev2_smoke_cmd()
+    }
+    if !repl && args.len() >= 2 && args[0] == "--engine" && args[1] == "__stage6_dev4_oracle" {
+        return light_cljs.eval_session.run_dev4_oracle_cmd(args.view_of())
+    }
+    let start: u64 = if repl { 1 } else { 0 }
+    let rest: Vec<str> = []
+    for i in start..args.len() { rest.push(args[i].clone()) }
+    match parse_args(repl, rest) {
+        .Ok(.None) => {
+            let out = std.bytes.Bytes.new()
+            out.push_str(SYNOPSIS)
+            out.push_str("\n\n")
+            out.push_str(OPTIONS_HELP)
+            out.push_byte('\n')
+            try {
+                std.sys.Stdio.write_out(out)?
+                0
+            } catch {
+                std.sys.IoError { .. } => 1
+            }
+        }
+        .Ok(.Some(opts)) => {
+            let show_stats = opts.stats
+            let engine_name = opts.engine.clone()
+            let t0 = std.perf.now_ns()
+            let rc = run_eval_opts(repl, opts)
+            if show_stats {
+                if !print_eval_stats(engine_name, t0) && rc == 0 {
+                    return 1
+                }
+            }
+            rc
+        }
+        .Err(msg) => {
+            std.sys.Stdio.eprintln(msg)
+            1
+        }
+    }
+}
+
+test "stage13 batch4 HostIoBridgeState reassembles split UTF-8 and flags malformed bytes" {
+    let st = HostIoBridgeState { in_buf: [], in_pos: 0, in_eof: false, stream_io: false, max_output_bytes: 1024, output_bytes: 0 }
+    let scan: u64 = 0
+    // 4095 'a' + split 2-byte 'λ' (0xCE, 0xBB) + '\n'
+    for _ in 0..4095 { st.in_buf.push('a') }
+    st.in_buf.push(0xCEu8)
+    assert st.try_pop_line(mut scan).is_none()
+    st.in_buf.push(0xBBu8)
+    st.in_buf.push(10u8)
+    let r1 = st.try_pop_line(mut scan) ?? ""
+    assert r1.starts_with("ok:")
+    assert r1.len() == 3 + 4095 + 2 + 1
+    assert r1.ends_with("λ\n")
+
+    // Split 4-byte emoji '😀' (0xF0 0x9F 0x98 0x80) without trailing newline at EOF
+    scan = 0
+    st.in_buf.push(0xF0u8)
+    st.in_buf.push(0x9Fu8)
+    assert st.try_pop_line(mut scan).is_none()
+    st.in_buf.push(0x98u8)
+    st.in_buf.push(0x80u8)
+    assert st.try_pop_line(mut scan).is_none()
+    st.in_eof = true
+    let r2 = st.try_pop_line(mut scan) ?? ""
+    assert r2 == "ok:😀"
+
+    // Malformed UTF-8 yields err: rather than EOF
+    let st_bad = HostIoBridgeState { in_buf: [0xFFu8, 10u8], in_pos: 0, in_eof: false, stream_io: false, max_output_bytes: 1024, output_bytes: 0 }
+    let scan_bad: u64 = 0
+    let rb = st_bad.try_pop_line(mut scan_bad) ?? ""
+    assert rb.starts_with("err:")
+    assert rb.contains("UTF-8")
+}

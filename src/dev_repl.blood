@@ -1,0 +1,258 @@
+namespace light_cljs.dev_repl
+
+// Compiler side of the connected REPL (`src/dev_repl.rs`):
+// declares `light.dev`, compiles top-level forms against `DevSession`,
+// separates `setup` / `loads` / `unit` scripts, and provides `placed`.
+
+pub fn declare(mut session: light_cljs.dev_session.DevSession) -> Result<(), light_cljs.eval_compiler.EvalDiagnostic> {
+    for i in 0..light_cljs.dev_repl_util.LIGHT_DEV.len() {
+        session.declare("light.dev", light_cljs.dev_repl_util.LIGHT_DEV[i])?
+    }
+    .Ok(())
+}
+
+pub struct ReplUnit {
+    pub ns_name: str
+    pub js: str
+    pub has_mapping: bool
+    pub mapping: light_cljs.source_map.SourceMapping
+}
+
+priv fn ReplUnit.empty() -> ReplUnit {
+    ReplUnit {
+        ns_name: ""
+        js: ""
+        has_mapping: false
+        mapping: light_cljs.source_map.SourceMapping.empty()
+    }
+}
+
+pub enum Outcome {
+    Error { error: light_cljs.eval_compiler.EvalDiagnostic, loads: str }
+    Command(light_cljs.dev_repl_util.Command)
+    Run { setup: str, loads: str, has_unit: bool, unit: ReplUnit }
+}
+
+pub struct CompiledForm {
+    pub ns_name: str
+    pub cursor: u64
+    pub start: u64
+    pub line: u64
+    pub column: u64
+    pub warnings: Vec<light_cljs.eval_compiler.EvalDiagnostic>
+    pub outcome: Outcome
+}
+
+pub enum ReplForm {
+    End
+    Form(CompiledForm)
+}
+
+priv fn clone_unit(u: light_cljs.dev_session.Unit) -> light_cljs.dev_session.Unit {
+    light_cljs.dev_session.Unit.clone_unit(u)
+}
+
+priv fn clone_units(us: [light_cljs.dev_session.Unit]) -> Vec<light_cljs.dev_session.Unit> {
+    let out: Vec<light_cljs.dev_session.Unit> = Vec.with_capacity(us.len())
+    for i in 0..us.len() {
+        out.push(clone_unit(us[i]))
+    }
+    out
+}
+
+priv fn line_col_of(text: str, byte_pos: u64) -> (u64, u64) {
+    let idx = light_cljs.parser.LineIndex.new(text)
+    idx.line_column(byte_pos) ?? (1, 1)
+}
+
+priv fn make_form(
+    ns_name: str
+    cursor: u64
+    start: u64
+    line: u64
+    column: u64
+    move warnings: Vec<light_cljs.eval_compiler.EvalDiagnostic>
+    move outcome: Outcome
+) -> ReplForm {
+    .Form(CompiledForm {
+        ns_name: ns_name.clone()
+        cursor
+        start
+        line
+        column
+        warnings: move warnings
+        outcome: move outcome
+    })
+}
+
+pub fn compile(
+    mut session: light_cljs.dev_session.DevSession
+    ns_name: str
+    file: str
+    text: str
+    cursor: u64
+) -> ReplForm needs { std.sys.Fs } {
+    session.set_namespace(ns_name)
+    let src = light_cljs.source_provider.SourceInput.new(file.clone(), text.clone())
+    let cur = cursor
+    let read_opt = match session.read_form(src, mut cur) {
+        .Ok(opt) => move opt
+        .Err(err) => {
+            let start: u64 = if err.has_span { err.span_start } else { 0 }
+            let ln: u64 = err.line ?? 1
+            let cl: u64 = err.column ?? 1
+            let cur_ns = session.namespace()
+            return make_form(
+                cur_ns,
+                text.len(),
+                start,
+                ln,
+                cl,
+                [],
+                .Error { error: move err, loads: "" }
+            )
+        }
+    }
+    let .Some(read) = read_opt else { return .End }
+    let next_cur = read.next_cursor
+    let fstart = read.span_start
+    let (fline, fcol) = line_col_of(read.source_text, fstart)
+    let did = read.form.data[read.form.root.index]
+    let cmd_opt = light_cljs.dev_repl_util.command(read.form.arena, did)
+    match cmd_opt {
+        .Some(.Ok(cmd)) => {
+            let ws = session.take_warnings(read.file_name, read.source_text)
+            let cur_ns = session.namespace()
+            return make_form(cur_ns, next_cur, fstart, fline, fcol, move ws, .Command(move cmd))
+        }
+        .Some(.Err(msg)) => {
+            let ws = session.take_warnings(read.file_name, read.source_text)
+            let err = light_cljs.eval_compiler.EvalDiagnostic.at(msg, read.file_name, read.source_text, read.span_start, read.span_end)
+            let cur_ns = session.namespace()
+            return make_form(cur_ns, next_cur, fstart, fline, fcol, move ws, .Error { error: move err, loads: "" })
+        }
+        .None => ()
+    }
+    let actions = session.form_actions(read)
+    let last_invoke: Option<u64> = .None
+    for i in 0..actions.len() {
+        if actions[i] is .Invoke(_) {
+            last_invoke = .Some(i)
+        }
+    }
+    let warnings: Vec<light_cljs.eval_compiler.EvalDiagnostic> = []
+    let has_error = false
+    let err_diag = light_cljs.eval_compiler.EvalDiagnostic.new("")
+    let setup_actions: Vec<light_cljs.dev_session.Action> = []
+    let load_actions: Vec<light_cljs.dev_session.Action> = []
+    let has_load = false
+    let has_unit = false
+    let last_unit_ns = ""
+    let last_unit_js = ""
+    let last_unit_has_map = false
+    let last_unit_map = light_cljs.source_map.SourceMapping.empty()
+
+    for idx in 0..actions.len() {
+        let act = std.mem.replace(mut actions[idx], .Namespace(""))
+        match move act {
+            .Warnings(list) => {
+                for wi in 0..list.len() {
+                    warnings.push(list[wi].clone_diag())
+                }
+            }
+            .Error(diag) => {
+                has_error = true
+                err_diag = move diag
+            }
+            .Invoke(inv) => {
+                if last_invoke == .Some(idx) {
+                    has_unit = true
+                    last_unit_ns = inv.ns_name
+                    last_unit_js = inv.js
+                    last_unit_has_map = inv.has_mapping
+                    last_unit_map = inv.mapping
+                } else {
+                    setup_actions.push(.Invoke(move inv))
+                }
+            }
+            .Load(units) => {
+                has_load = true
+                let dup_units = clone_units(units.view_of())
+                load_actions.push(.Load(move dup_units))
+                setup_actions.push(.Load(move units))
+            }
+            .Namespace(n) => {
+                load_actions.push(.Namespace(n.clone()))
+                setup_actions.push(.Namespace(move n))
+            }
+        }
+    }
+    let key = session.page_key().units()
+    let loads_js = if has_load {
+        key.apply(light_cljs.dev_session.script(load_actions.view_of()))
+    } else {
+        ""
+    }
+    let cur_ns = session.namespace()
+    if has_error {
+        return make_form(
+            cur_ns,
+            next_cur,
+            fstart,
+            fline,
+            fcol,
+            move warnings,
+            .Error { error: move err_diag, loads: move loads_js }
+        )
+    }
+    let setup_js = key.apply(light_cljs.dev_session.script(setup_actions.view_of()))
+    let out_unit = if has_unit {
+        let url = "\n//# sourceURL=${light_cljs.dev_build.unit_file(last_unit_ns)}\n"
+        let stripped = if last_unit_js.ends_with(url) {
+            last_unit_js[0..(last_unit_js.len() - url.len())].clone()
+        } else {
+            move last_unit_js
+        }
+        let keyed_js = if last_unit_has_map {
+            key.apply_mapped(stripped, mut last_unit_map)
+        } else {
+            key.apply(stripped)
+        }
+        ReplUnit {
+            ns_name: move last_unit_ns
+            js: move keyed_js
+            has_mapping: last_unit_has_map
+            mapping: move last_unit_map
+        }
+    } else {
+        ReplUnit.empty()
+    }
+    make_form(
+        cur_ns,
+        next_cur,
+        fstart,
+        fline,
+        fcol,
+        move warnings,
+        .Run { setup: move setup_js, loads: move loads_js, has_unit, unit: move out_unit }
+    )
+}
+
+pub fn placed(code: str, line: Option<u64>, column: Option<u64>) -> str {
+    let eff_line: u64 = match line {
+        .Some(n) if n >= 1 && n <= 1000000 => n
+        _ => 1
+    }
+    let eff_col: u64 = match column {
+        .Some(n) if n >= 1 && n <= 10000 => n
+        _ => 1
+    }
+    if eff_line == 1 && eff_col == 1 {
+        return code.clone()
+    }
+    let out = std.bytes.Bytes.with_capacity((eff_line - 1) + (eff_col - 1) + code.len())
+    for _ in 1..eff_line { out.push_byte('\n') }
+    for _ in 1..eff_col { out.push_byte(' ') }
+    out.push_str(code)
+    out.to_str() ?? code.clone()
+}

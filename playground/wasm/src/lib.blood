@@ -1,0 +1,340 @@
+namespace light_cljs_playground
+
+// WebAssembly playground entry for light-cljs on `wasm32-unknown-unknown`.
+// Exposes needs-free `@export` symbols matching `playground/wasm-loader.js`.
+// All macros expand in the hosting JS engine via `BrowserScriptHost` ->
+// `globalThis.lightCljsMacroHost` (zero embedded BBP VM).
+
+extern service WasmMem {
+    fn blood_alloc(size: std.ffi.CSize, align: std.ffi.CSize) -> std.ffi.MutPtr<u8> = "blood_alloc"
+    fn blood_free(ptr: std.ffi.MutPtr<u8>, size: std.ffi.CSize) = "blood_free"
+}
+
+extern service WasmHost {
+    fn now_ms() -> f64 = "light_cljs_wasm_now_ms"
+    fn engine(@ptr mut out_ptr: [u32], @ptr mut out_len: [u32]) -> i32 = "light_cljs_wasm_engine"
+    fn open(session: u64, services: [u8], @ptr mut err_ptr: [u32], @ptr mut err_len: [u32]) -> i32 = "light_cljs_wasm_open"
+    fn call(session: u64, name: [u8], args: [u8], @ptr mut out_ptr: [u32], @ptr mut out_len: [u32]) -> i32 = "light_cljs_wasm_call"
+    fn install(session: u64, name: [u8], index: u64, strings: i32, @ptr mut err_ptr: [u32], @ptr mut err_len: [u32]) -> i32 = "light_cljs_wasm_install"
+    fn close(session: u64) = "light_cljs_wasm_close"
+}
+
+priv fn take_wasm_str(ptr_val: u32, len_val: u32) -> str needs { WasmMem, std.Unsafe } {
+    if len_val == 0 || ptr_val == 0 {
+        if ptr_val != 0 {
+            WasmMem.blood_free(std.ffi.MutPtr.from_raw<u8>(ptr_val.to_u64()), std.ffi.CSize.from_u64(len_val.to_u64()))
+        }
+        return ""
+    }
+    let n = len_val.to_u64()
+    let raw_p = std.ffi.Ptr.from_raw<u8>(ptr_val.to_u64())
+    let out: Vec<u8> = Vec.with_capacity(n)
+    for i in 0..n {
+        out.push(std.ffi.Ptr.read(std.ffi.Ptr.add(raw_p, i)))
+    }
+    WasmMem.blood_free(std.ffi.MutPtr.from_raw<u8>(ptr_val.to_u64()), std.ffi.CSize.from_u64(n))
+    (try std.text.from_utf8(out)).ok() ?? ""
+}
+
+priv fn read_in_str(ptr_val: u32, len_val: u32) -> str needs { std.Unsafe } {
+    if len_val == 0 || ptr_val == 0 { return "" }
+    let n = len_val.to_u64()
+    let raw_p = std.ffi.Ptr.from_raw<u8>(ptr_val.to_u64())
+    let out: Vec<u8> = Vec.with_capacity(n)
+    for i in 0..n {
+        out.push(std.ffi.Ptr.read(std.ffi.Ptr.add(raw_p, i)))
+    }
+    (try std.text.from_utf8(out)).ok() ?? ""
+}
+
+priv fn write_out_str(s: str, out_ptr_raw: u32, out_len_raw: u32) needs { WasmMem, std.Unsafe } {
+    let bs: [u8] = s
+    let n = bs.len()
+    let op = std.ffi.MutPtr.from_raw<u32>(out_ptr_raw.to_u64())
+    let ol = std.ffi.MutPtr.from_raw<u32>(out_len_raw.to_u64())
+    if n == 0 {
+        std.ffi.MutPtr.write(op, 0)
+        std.ffi.MutPtr.write(ol, 0)
+        return
+    }
+    let dst = WasmMem.blood_alloc(std.ffi.CSize.from_u64(n), std.ffi.CSize.from_u64(16))
+    for i in 0..n {
+        std.ffi.MutPtr.write(std.ffi.MutPtr.add(dst, i), bs[i])
+    }
+    std.ffi.MutPtr.write(op, dst.raw().to_u32())
+    std.ffi.MutPtr.write(ol, n.to_u32())
+}
+
+layer BrowserScriptHost: light_cljs.host_evaluator.ScriptHost needs { WasmHost, WasmMem, std.Unsafe } {
+    fn engine() -> Option<str> {
+        let op: [u32; 1] = [0]
+        let ol: [u32; 1] = [0]
+        let st = WasmHost.engine(mut op, mut ol)
+        if st == 1 {
+            return .Some(take_wasm_str(op[0], ol[0]))
+        }
+        let _ = take_wasm_str(op[0], ol[0])
+        .None
+    }
+    fn open(session: u64, services: str) -> Result<(), str> {
+        let op: [u32; 1] = [0]
+        let ol: [u32; 1] = [0]
+        let sb: [u8] = services
+        let st = WasmHost.open(session, sb, mut op, mut ol)
+        if st == 0 {
+            let _ = take_wasm_str(op[0], ol[0])
+            return .Ok(())
+        }
+        .Err(take_wasm_str(op[0], ol[0]))
+    }
+    fn call(session: u64, name: str, arguments: str) -> Result<str, str> {
+        let op: [u32; 1] = [0]
+        let ol: [u32; 1] = [0]
+        let nb: [u8] = name
+        let ab: [u8] = arguments
+        let st = WasmHost.call(session, nb, ab, mut op, mut ol)
+        let text = take_wasm_str(op[0], ol[0])
+        if st == 0 { .Ok(move text) } else { .Err(move text) }
+    }
+    fn install(session: u64, name: str, index: u64, strings: bool) -> Result<(), str> {
+        let op: [u32; 1] = [0]
+        let ol: [u32; 1] = [0]
+        let nb: [u8] = name
+        let st = WasmHost.install(session, nb, index, if strings { 1 } else { 0 }, mut op, mut ol)
+        if st == 0 {
+            let _ = take_wasm_str(op[0], ol[0])
+            return .Ok(())
+        }
+        .Err(take_wasm_str(op[0], ol[0]))
+    }
+    fn close(session: u64) {
+        WasmHost.close(session)
+    }
+    fn now_ms() -> f64 {
+        WasmHost.now_ms()
+    }
+}
+
+@derive(std.Json)
+struct CompileRequest {
+    paths: Vec<str>
+    sources: Vec<str>
+    entry: str
+    optimize: str
+    warnings: bool
+    pseudo_names: bool
+    size_report: bool
+    esm: bool
+    chunked: bool
+}
+
+priv fn push_opt_json_str(mut out: std.bytes.Bytes, opt: Option<str>) {
+    match opt {
+        .Some(s) => light_cljs.host_evaluator.write_json_str(mut out, s)
+        .None => out.push_str("null")
+    }
+}
+
+priv fn encode_compile_response(
+    js: Option<str>
+    files: [str]
+    chunks: [str]
+    manifest: Option<str>
+    error: Option<str>
+    error_file: Option<str>
+    error_line: u64
+    error_column: u64
+    warnings: str
+    size_report: str
+    millis: f64
+) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"js\":")
+    push_opt_json_str(mut b, js)
+    b.push_str(",\"files\":")
+    light_cljs.host_evaluator.write_json_str_array(mut b, files)
+    b.push_str(",\"chunks\":")
+    light_cljs.host_evaluator.write_json_str_array(mut b, chunks)
+    b.push_str(",\"manifest\":")
+    push_opt_json_str(mut b, manifest)
+    b.push_str(",\"error\":")
+    push_opt_json_str(mut b, error)
+    b.push_str(",\"error_file\":")
+    push_opt_json_str(mut b, error_file)
+    b.push_str(",\"error_line\":")
+    b.push_u64(error_line)
+    b.push_str(",\"error_column\":")
+    b.push_u64(error_column)
+    b.push_str(",\"warnings\":")
+    light_cljs.host_evaluator.write_json_str(mut b, warnings)
+    b.push_str(",\"size_report\":")
+    light_cljs.host_evaluator.write_json_str(mut b, size_report)
+    b.push_str(",\"millis\":")
+    let ms = if bbp.rt.math.is_finite(millis) { millis } else { 0.0f64 }
+    bbp.rt.fmt.fmt_f64(mut b, ms)
+    b.push_byte('}')
+    b.to_str() ?? "{}"
+}
+
+priv fn format_warnings(ws: [light_cljs.ir.AnalysisWarning]) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..ws.len() {
+        if i > 0 { out.push_byte('\n') }
+        let w = ws[i]
+        if w.file is .Some(f) {
+            let ln: u64 = if w.has_line_col { w.line } else { 1 }
+            let cl: u64 = if w.has_line_col { w.col } else { 1 }
+            out.push_str("WARNING: $f:$ln:$cl: ${w.message} [${w.kind}] (bytes ${w.span.start}..${w.span.end})")
+        } else {
+            out.push_str("WARNING: ${w.message} [${w.kind}] (source ${w.source_index}, bytes ${w.span.start}..${w.span.end})")
+        }
+    }
+    out.to_str() ?? ""
+}
+
+priv fn parse_opt_level(s: str) -> Result<light_cljs.opt_level.OptimizationLevel, str> {
+    if s == "none" { .Ok(.None) }
+    else if s == "prepare" { .Ok(.Prepare) }
+    else if s == "advanced" { .Ok(.Advanced) }
+    else { .Err("unknown optimization level: $s (expected none, prepare, or advanced)") }
+}
+
+priv fn run_compile_json(req_json: str) -> str needs { WasmHost, WasmMem, std.Unsafe, std.sys.Fs, std.tasks.Tasks, light_cljs.host_evaluator.ScriptHost } {
+    let started = WasmHost.now_ms()
+    let req: CompileRequest = match try std.json.decode<CompileRequest>(req_json) {
+        .Ok(r) => move r
+        .Err(_) => {
+            return encode_compile_response(.None, [], [], .None, .Some("invalid compile request JSON"), .None, 0, 0, "", "", 0.0f64)
+        }
+    }
+    let level = match parse_opt_level(req.optimize) {
+        .Ok(l) => l
+        .Err(m) => {
+            return encode_compile_response(.None, [], [], .None, .Some(move m), .None, 0, 0, "", "", WasmHost.now_ms() - started)
+        }
+    }
+    let pairs: Vec<(str, str)> = Vec.with_capacity(req.paths.len())
+    let n = if req.paths.len() < req.sources.len() { req.paths.len() } else { req.sources.len() }
+    for i in 0..n {
+        pairs.push((req.paths[i].clone(), req.sources[i].clone()))
+    }
+    let mem = light_cljs.source_provider.MemorySourceProvider.new(pairs.view_of())
+    let cfg = light_cljs.compiler.CompileConfig.default_cfg()
+    cfg.options.warning_mode = req.warnings
+    cfg.slots = light_cljs.scheduler.SLOTS_ONE
+    let mod_opt: Option<light_cljs.module.Module> = if req.esm || req.chunked {
+        let m = light_cljs.module.Module.empty()
+        m.entries = [req.entry.clone()]
+        .Some(move m)
+    } else {
+        .None
+    }
+    let res = try light_cljs.compiler.analyze_entry_with_backend_config_script_host(
+        req.entry,
+        mod_opt,
+        .Memory(move mem),
+        cfg,
+        light_cljs.build_config.BuildConfiguration.new(),
+        .Some(10000.0f64)
+    )
+    match move res {
+        .Ok(compiled) => {
+            let warns = format_warnings(compiled.warnings.view_of())
+            let app_opts = light_cljs.application.ApplicationOptions.new(level)
+            app_opts.pseudo_names = req.pseudo_names
+            let ctx = light_cljs.application.PrepareContext.embedded()
+            let prepared = light_cljs.application.prepare_owned_application_ctx(move compiled.program, app_opts, ctx)
+            let size_rep: str = if req.size_report {
+                prepared.retention().format()
+            } else {
+                ""
+            }
+            if req.chunked {
+                let (chunk_out, _) = prepared.emit_chunks_reported()
+                let manifest = chunk_out.manifest()
+                let files: Vec<str> = Vec.with_capacity(chunk_out.files.len())
+                let chunks: Vec<str> = Vec.with_capacity(chunk_out.files.len())
+                for i in 0..chunk_out.files.len() {
+                    files.push(chunk_out.files[i].name.clone())
+                    chunks.push(chunk_out.files[i].source.clone())
+                }
+                encode_compile_response(.None, files.view_of(), chunks.view_of(), .Some(move manifest), .None, .None, 0, 0, warns, size_rep, WasmHost.now_ms() - started)
+            } else {
+                let js = if req.esm { prepared.emit_esm() } else { prepared.emit_js() }
+                encode_compile_response(.Some(move js), [], [], .None, .None, .None, 0, 0, warns, size_rep, WasmHost.now_ms() - started)
+            }
+        }
+        .Err(err) => {
+            let warns = format_warnings(err.warnings.view_of())
+            let msg = err.format()
+            let ef: Option<str> = match err.path {
+                .Some(p) => .Some(p.clone())
+                .None => .None
+            }
+            let el: u64 = if err.has_line_col { err.line } else { 0 }
+            let ec: u64 = if err.has_line_col { err.col } else { 0 }
+            encode_compile_response(.None, [], [], .None, .Some(move msg), ef, el, ec, warns, "", WasmHost.now_ms() - started)
+        }
+    }
+}
+
+@export("playground_version")
+pub fn playground_version(out_ptr: u32, out_len: u32) {
+    provide { WasmMem } {
+        provide { std.Unsafe } {
+            write_out_str("0.1.0", out_ptr, out_len)
+        }
+    }
+}
+
+@export("serve_macro_host")
+pub fn serve_macro_host(
+    session: u64
+    index: u64
+    strings: i32
+    req_ptr: u32
+    req_len: u32
+    out_ptr: u32
+    out_len: u32
+) -> i32 {
+    provide { WasmMem } {
+        provide { std.Unsafe } {
+            let req = read_in_str(req_ptr, req_len)
+            match light_cljs.host_evaluator.serve(session, index, strings != 0, req) {
+                .Ok(ans) => {
+                    write_out_str(ans, out_ptr, out_len)
+                    0
+                }
+                .Err(msg) => {
+                    write_out_str(msg, out_ptr, out_len)
+                    1
+                }
+            }
+        }
+    }
+}
+
+@export("playground_compile")
+pub fn playground_compile(
+    req_ptr: u32
+    req_len: u32
+    out_ptr: u32
+    out_len: u32
+) -> i32 {
+    provide { WasmHost } {
+        provide { WasmMem } {
+            provide { std.Unsafe } {
+                provide { std.sys.MemFs } {
+                    provide { std.tasks.PoolTasks } {
+                        provide { BrowserScriptHost } {
+                            let req_json = read_in_str(req_ptr, req_len)
+                            let resp = run_compile_json(req_json)
+                            write_out_str(resp, out_ptr, out_len)
+                            0
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

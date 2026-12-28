@@ -1,0 +1,115 @@
+namespace light_cljs.stage6r_tests
+
+priv fn http_get(port: u16, path: str) -> str needs { std.sys.Net } {
+    let addr = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port }
+    let fd = std.sys.Net.connect(addr, .None) catch { std.sys.IoError { .. } => return "" }
+    let req = "GET $path HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nConnection: close\r\n\r\n"
+    let bs: [u8] = req
+    std.sys.Net.send(fd, bs) catch {
+        std.sys.IoError { .. } => {
+            std.sys.Net.close_quiet(move fd)
+            return ""
+        }
+    }
+    let out = std.bytes.Bytes.new()
+    loop {
+        let n = std.sys.Net.recv_upto(fd, mut out, 4096) catch { std.sys.IoError { .. } => break }
+        if n == 0 { break }
+    }
+    std.sys.Net.close_quiet(move fd)
+    out.to_str() ?? ""
+}
+
+test "stage6r bind_server_with_rule NextFree skips occupied port" {
+    provide { std.sys.Net.Live } {
+        let (fd1, p1) = match light_cljs.dev_server.bind_server_with_rule("127.0.0.1", 0, .Exact) {
+            .Ok(pair) => pair
+            .Err(_) => { assert false; return }
+        }
+        let (fd2, p2) = match light_cljs.dev_server.bind_server_with_rule("127.0.0.1", p1, .NextFree) {
+            .Ok(pair) => pair
+            .Err(_) => {
+                std.sys.Net.close_quiet(std.os.from_raw(fd1))
+                assert false
+                return
+            }
+        }
+        assert p2 > p1
+        std.sys.Net.close_quiet(std.os.from_raw(fd2))
+        std.sys.Net.close_quiet(std.os.from_raw(fd1))
+    }
+}
+
+test "stage6r dev_server mount routing and Connection.bind" {
+    provide { std.sys.Host } {
+        provide { std.sys.Net.Live } {
+            provide { std.sys.Poll.Live } {
+                provide { std.sys.Clock.Live } {
+                    provide { std.tasks.PoolTasks } {
+                        let tmp = std.r#test.TempDir.with_prefix("blood-stage6r-mnt") catch { std.sys.IoError { .. } => { assert false; return } }
+                        let out_dir = tmp.path().clone()
+                        std.sys.write_text(std.path.join_in(std.path.host_flavor(), out_dir, "app.js"), "console.log('ok');") catch {
+                            std.sys.IoError { .. } => { tmp.close_quiet(); assert false; return }
+                        }
+                        let (lraw, port) = match light_cljs.dev_server.bind_server("127.0.0.1", 0) {
+                            .Ok(pair) => pair
+                            .Err(_) => { tmp.close_quiet(); assert false; return }
+                        }
+                        let st = light_cljs.dev_server.DevServerState.new(
+                            out_dir,
+                            "demo.app",
+                            [],
+                            light_cljs.dev_server.ServerFlags { loopback_only: true, dependents: false, nrepl_enabled: false }
+                        )
+                        st.set_mount_on(0, .Some("app"))
+                        let shared = std.sync.Shared.new_mutex(move st)
+                        let notify = std.sync.Shared.new_mutex(light_cljs.dev_server.NotifyHub.new())
+                        let sessions: std.sync.Shared<std.sync.Mutex<Vec<light_cljs.dev_session.DevSession>>> = std.sync.Shared.new_mutex([])
+                        scope {
+                            let srv = fork { light_cljs.dev_server.serve_loop(lraw, .None, shared.share(), notify.share(), sessions.share(), []) }
+
+                            let r_redir = http_get(port, "/app")
+                            assert r_redir.starts_with("HTTP/1.1 301 Moved Permanently")
+                            assert r_redir.contains("Location: /app/")
+
+                            let r_file = http_get(port, "/app/app.js")
+                            assert r_file.starts_with("HTTP/1.1 200 OK")
+                            assert r_file.contains("console.log('ok');")
+
+                            let conn = match light_cljs.repl_connect.Connection.open("127.0.0.1:$port") {
+                                .Ok(c) => move c
+                                .Err(_) => {
+                                    shared.with_mutex { mut s => s.stopped = true }
+                                    srv.join_ok()
+                                    std.sync.Shared.release_mutex(move sessions)
+                                    std.sync.Shared.release_mutex_with(move notify, { move hub => light_cljs.dev_server.NotifyHub.close(move hub) })
+                                    std.sync.Shared.release_mutex(move shared)
+                                    tmp.close_quiet()
+                                    assert false
+                                    return
+                                }
+                            }
+                            assert conn.builds.len() == 1
+                            assert conn.builds[0] == "app"
+
+                            let ok_bind = conn.bind("app")
+                            assert ok_bind is .Ok(())
+                            assert conn.ns_name == "demo.app"
+
+                            let bad_bind = conn.bind("missing")
+                            assert bad_bind is .Err(_)
+                            conn.close()
+
+                            shared.with_mutex { mut s => s.stopped = true }
+                            srv.join_ok()
+                            std.sync.Shared.release_mutex(move sessions)
+                            std.sync.Shared.release_mutex_with(move notify, { move hub => light_cljs.dev_server.NotifyHub.close(move hub) })
+                            std.sync.Shared.release_mutex(move shared)
+                        }
+                        tmp.close_quiet()
+                    }
+                }
+            }
+        }
+    }
+}

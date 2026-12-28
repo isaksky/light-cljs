@@ -1,0 +1,305 @@
+namespace light_cljs.stage6_par4_tests
+
+// Stage 6PAR-4 tests for parallel compile_cache: cold/warm/mixed/edit/macro/
+// blocker/corrupt-recovery determinism across `--jobs 1, 2, 4, 8`.
+
+priv fn make_cached_project(n: u64, tweak_idx: i64, tweak_val: u64, with_macros: bool) -> Vec<(str, str)> {
+    let files: Vec<(str, str)> = []
+    files.push(("par4/base.cljs", "(ns par4.base)\n(def ^:const base-k 5)\n(defprotocol Val (get-v [this]))\n(defrecord Boxed [x] Val (get-v [this] (+ x base-k)))\n(defn combine [a b] (+ (* a 3) b))\n"))
+    if with_macros {
+        files.push(("par4/mac.cljs", "(ns par4.mac)\n(defmacro inc-twice [x] `(+ (+ ~x 1) 1))\n"))
+    }
+    let req_b = std.bytes.Bytes.new()
+    let sum_b = std.bytes.Bytes.new()
+    for i in 0..n {
+        let bonus = if i.to_i64() == tweak_idx { tweak_val } else { i + 1 }
+        let extra_req = if with_macros { " [par4.mac :refer [inc-twice]]" } else { "" }
+        let expr_body = if with_macros { "(inc-twice (b/combine z (b/get-v item-$i)))" } else { "(b/combine z (b/get-v item-$i))" }
+        let src = "(ns par4.m$i (:require [par4.base :as b]$extra_req))\n(def item-$i (b/->Boxed $bonus))\n(defn val-$i [z] $expr_body)\n"
+        files.push(("par4/m$i.cljs", move src))
+        req_b.push_str(" [par4.m$i :as m$i]")
+        if i > 0 { sum_b.push_byte(' ') }
+        sum_b.push_str("(m$i/val-$i $i)")
+    }
+    let reqs = req_b.to_str() ?? ""
+    let sums = sum_b.to_str() ?? ""
+    files.push(("par4/main.cljs", "(ns par4.main (:require [par4.base :as b]$reqs))\n(defn run [] (+ $sums))\n(run)\n"))
+    move files
+}
+
+priv fn compile_cached(
+    files: [(str, str)]
+    cache_dir: str
+    jobs: u64
+    move blockers: Vec<str>
+) -> (str, light_cljs.compile_stats.CacheCounts) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    let prov = light_cljs.source_provider.MemorySourceProvider.new(files)
+    let cfg = light_cljs.compiler.CompileConfig {
+        options: light_cljs.analyzer.default_options()
+        scope_override: .Some(42)
+        assertions_enabled: true
+        slots: light_cljs.scheduler.Slots { count: jobs }
+    }
+    let cache_opts = light_cljs.compile_cache.CacheOptions {
+        dir: cache_dir.clone()
+        blockers: move blockers
+        retention: light_cljs.artifact_store.Retention.default_retention()
+        compiler_build_id: .None
+    }
+    let res = light_cljs.compiler.analyze_entry_with_backend_cached_config(
+        "par4.main",
+        .None,
+        .Memory(move prov),
+        cfg,
+        cache_opts,
+        light_cljs.build_config.BuildConfiguration.new()
+    ) catch {
+        err => {
+            assert false
+            return (err.format(), light_cljs.compile_stats.CacheCounts.zero())
+        }
+    }
+    let ctx = light_cljs.application.PrepareContext.embedded()
+    let prep = light_cljs.application.prepare_owned_application_ctx(
+        move res.compiled.program,
+        light_cljs.application.ApplicationOptions.new(.Advanced),
+        ctx
+    )
+    (prep.emit_js_ctx(ctx), move res.cache_counts)
+}
+
+priv fn run_cold_warm_mixed() -> Result<(), str> needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    let tmp = std.r#test.TempDir.with_prefix("par4-cache-") catch {
+        std.sys.IoError { kind, .. } => return .Err("tempdir: ${kind.message()}")
+    }
+    let flavor = std.path.host_flavor()
+    let base = tmp.path()
+    let c1 = std.path.join_in(flavor, base, "c1")
+    let c4 = std.path.join_in(flavor, base, "c4")
+    let files = make_cached_project(20, -1, 0, false)
+
+    // Cold build: jobs=1 vs jobs=4
+    let (js1_cold, cnt1_cold) = compile_cached(files.view_of(), c1, 1, [])
+    let (js4_cold, cnt4_cold) = compile_cached(files.view_of(), c4, 4, [])
+    assert(js1_cold == js4_cold)
+    assert(cnt1_cold.published == 22)
+    assert(cnt4_cold.published == 22)
+    assert(cnt1_cold.hits == 0 && cnt4_cold.hits == 0)
+
+    // Warm build: jobs=1, 2, 4, 8 (100% hits, 0 misses)
+    let (js1_warm, cnt1_warm) = compile_cached(files.view_of(), c4, 1, [])
+    let (js2_warm, cnt2_warm) = compile_cached(files.view_of(), c4, 2, [])
+    let (js4_warm, cnt4_warm) = compile_cached(files.view_of(), c4, 4, [])
+    let (js8_warm, cnt8_warm) = compile_cached(files.view_of(), c4, 8, [])
+    assert(js1_warm == js1_cold)
+    assert(js2_warm == js1_cold)
+    assert(js4_warm == js1_cold)
+    assert(js8_warm == js1_cold)
+    assert(cnt1_warm.hits == 22 && cnt1_warm.misses.is_empty())
+    assert(cnt2_warm.hits == 22 && cnt2_warm.misses.is_empty())
+    assert(cnt4_warm.hits == 22 && cnt4_warm.misses.is_empty())
+    assert(cnt8_warm.hits == 22 && cnt8_warm.misses.is_empty())
+
+    // Mixed build: edit mid-DAG namespace par4.m10
+    let edited = make_cached_project(20, 10, 999, false)
+    let (js1_edit, _) = compile_cached(edited.view_of(), c1, 1, [])
+    let (js4_edit, cnt4_edit) = compile_cached(edited.view_of(), c4, 4, [])
+    assert(js1_edit == js4_edit)
+    assert(js1_edit != js1_cold)
+    assert(cnt4_edit.hits > 0 && cnt4_edit.published > 0)
+
+    // Blocker: bypass par4.m5
+    let (js1_blk, _) = compile_cached(edited.view_of(), c1, 1, ["par4.m5"])
+    let (js4_blk, cnt4_blk) = compile_cached(edited.view_of(), c4, 4, ["par4.m5"])
+    assert(js1_blk == js4_blk)
+    assert(cnt4_blk.hits > 0)
+
+    tmp.close_quiet()
+    .Ok(())
+}
+
+priv fn run_macros_and_corrupt() -> Result<(), str> needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    let tmp = std.r#test.TempDir.with_prefix("par4-mac-") catch {
+        std.sys.IoError { kind, .. } => return .Err("tempdir: ${kind.message()}")
+    }
+    let flavor = std.path.host_flavor()
+    let base = tmp.path()
+    let c1 = std.path.join_in(flavor, base, "c1")
+    let c4 = std.path.join_in(flavor, base, "c4")
+    let files = make_cached_project(12, -1, 0, true)
+
+    let (js1_c, cnt1_c) = compile_cached(files.view_of(), c1, 1, [])
+    let (js4_c, cnt4_c) = compile_cached(files.view_of(), c4, 4, [])
+    assert(js1_c == js4_c)
+    assert(cnt1_c.published == 15 && cnt4_c.published == 15)
+
+    let (js4_w, cnt4_w) = compile_cached(files.view_of(), c4, 4, [])
+    assert(js4_w == js1_c)
+    assert(cnt4_w.hits == 15)
+
+    // A cached prefix followed by consecutive macro consumers with stale
+    // candidate artifacts must publish the new suffix and reuse it intact.
+    let edited = make_cached_project(12, -1, 0, true)
+    for i in 2..14 { edited[i].1.push("\n(def extra-$i $i)\n") }
+    let (serial, _) = compile_cached(edited.view_of(), c1, 1, [])
+    let (parallel, mixed) = compile_cached(edited.view_of(), c4, 4, [])
+    assert parallel == serial
+    assert mixed.hits == 2 && mixed.published == 13
+    let (again, warm) = compile_cached(edited.view_of(), c4, 4, [])
+    assert again == parallel && warm.hits == 15
+    assert warm.misses.is_empty()
+
+    // Corrupt cached objects in c4/objects and verify jobs=4 recovers cleanly.
+    let obj_dir = std.path.join_in(flavor, c4, "objects")
+    let has_obj = std.sys.Fs.exists(obj_dir) catch { std.sys.IoError { .. } => false }
+    if has_obj {
+        let entries = std.sys.Fs.list(obj_dir) catch {
+            std.sys.IoError { kind, .. } => { tmp.close_quiet(); return .Err("list: ${kind.message()}") }
+        }
+        if !entries.is_empty() {
+            let first_path = std.path.join_in(flavor, obj_dir, entries[0].name)
+            let _ = try std.sys.Fs.write(first_path, [1u8, 2u8, 3u8, 4u8])
+        }
+    }
+    let (js4_rec, _) = compile_cached(files.view_of(), c4, 4, [])
+    assert(js4_rec == js1_c)
+
+    tmp.close_quiet()
+    .Ok(())
+}
+
+test "parallel compile_cache cold warm mixed edit match serial" {
+    let r = provide { std.sys.Host } {
+        provide { std.sys.Clock.Live } {
+            provide { std.tasks.PoolTasks } {
+                run_cold_warm_mixed()
+            }
+        }
+    }
+    assert r is .Ok(_)
+}
+
+test "parallel compile_cache handles macros and corrupt object recovery" {
+    let r = provide { std.sys.Host } {
+        provide { std.sys.Clock.Live } {
+            provide { std.tasks.PoolTasks } {
+                run_macros_and_corrupt()
+            }
+        }
+    }
+    assert r is .Ok(_)
+}
+
+priv fn bundle_project(note: str, body: u64, helper: u64) -> Vec<(str, str)> {
+    [
+        ("par4/front.cljs", "(ns par4.front)\n(defn first-fn [x] x)\n"),
+        ("par4/decl.cljs", "(ns par4.decl)\n$note\n(defn unrelated [x] (+ x $body))\n(defn helper [x] (+ x $helper))\n(defn indirect [x] (helper x))\n(defprotocol Val (value [this]))\n(defrecord Box [x] Val (value [_] (indirect x)))\n(defn later [x] (unrelated x))\n"),
+        ("par4/mac.cljs", "(ns par4.mac)\n(defmacro twice [x] `(+ ~x ~x))\n"),
+        ("par4/other.cljs", "(ns par4.other (:require [par4.mac :refer [twice]]))\n(defn use-it [x] (twice x))\n"),
+        ("par4/main.cljs", "(ns par4.main (:require [par4.front] [par4.decl :as d] [par4.other :as o]))\n(o/use-it (d/value (d/->Box 3)))\n")
+    ]
+}
+
+test "bundle view excludes unrelated bodies but retains transitive method helpers" {
+    provide { std.sys.Host } {
+        provide { std.sys.Clock.Live } {
+            provide { std.tasks.PoolTasks } {
+                let .Ok(tmp) = try std.r#test.TempDir.with_prefix("par4-view-") else { assert false; return }
+                let dir = tmp.path()
+                let files = bundle_project("", 1, 2)
+                let (orig, cold) = compile_cached(files.view_of(), dir, 4, [])
+                assert cold.published == 5
+                let (_, warm) = compile_cached(files.view_of(), dir, 4, [])
+                let edit = bundle_project(";; before the protocol", 3, 2)
+                let (_, mixed) = compile_cached(edit.view_of(), dir, 4, [])
+                assert mixed.hits == 4 && mixed.published == 1
+                assert mixed.bytes_read <= warm.bytes_read
+                let change = bundle_project("", 3, 5)
+                let (js, changed) = compile_cached(change.view_of(), dir, 4, [])
+                assert changed.hits == 2 && changed.published == 3
+                assert js != orig
+                // All three generations are still present. The newest
+                // candidate misses on revert but the original must hit.
+                files[0].1.push(";; force a miss ahead of the revert\n")
+                let (again, reverted) = compile_cached(files.view_of(), dir, 4, [])
+                assert again == orig && reverted.hits == 4 && reverted.published == 1
+                tmp.close_quiet()
+            }
+        }
+    }
+}
+
+test "runtime dependencies use settled signatures across serial and parallel installs" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("par4-interface-")?
+        let files: Vec<(str, str)> = [
+            ("par4/base.cljs", "(ns par4.base)\n(defn calc [x] (+ x 1))\n"),
+            ("par4/main.cljs", "(ns par4.main (:require [par4.base :as b]))\n(b/calc 4)\n")
+        ]
+        let (orig, cold) = compile_cached(files.view_of(), tmp.path(), 4, [])
+        assert cold.published == 2
+        files[0].1 = "(ns par4.base)\n;; moved\n(defn calc [x] (+ x 2))\n"
+        let (edited, body) = compile_cached(files.view_of(), tmp.path(), 1, [])
+        assert body.hits == 1 && body.published == 1
+        assert edited != orig
+        for decl in [
+            "(defn calc ([x] x) ([x y] (+ x y)))",
+            "(defn calc [x & more] x)",
+            "(defn ^:boolean calc [x] true)",
+            "(def ^:const k 1) (defn calc [x] (+ x k))",
+            "(def ^:const k 2) (defn calc [x] (+ x k))",
+            "(def ^:dynamic k 2) (defn calc [x] (+ x k))",
+            "(defrecord Box [x]) (defn calc [x] x)",
+            "(defrecord Box [y]) (defn calc [x] x)",
+            "(defprotocol P (f [x])) (defn calc [x] x)",
+            "(defprotocol P (f [x y])) (defn calc [x] x)"
+        ] {
+            files[0].1 = "(ns par4.base)\n$decl\n"
+            let (_, changed) = compile_cached(files.view_of(), tmp.path(), 4, [])
+            assert changed.hits == 0 && changed.published == 2
+            let (_, warm) = compile_cached(files.view_of(), tmp.path(), 1, [])
+            assert warm.hits == 2
+        }
+        tmp.close()?
+    }
+}
+
+test "dev manifest skips intact units and repairs a missing map" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("par4-dev-")?
+        let flavor = std.path.host_flavor()
+        let out = std.path.join_in(flavor, tmp.path(), "out")
+        let cache = std.path.join_in(flavor, tmp.path(), "cache")
+        defer { let _ = try tmp.close() }
+        std.sys.Fs.make_dir_all(out)?
+        let main = std.path.join_in(flavor, out, "par4.main.js")
+        let map_file = std.path.join_in(flavor, out, "par4.base.js.map")
+        let stamp: i64 = 0
+        let files: Vec<(str, str)> = [
+            ("par4/base.cljs", "(ns par4.base)\n(defn inc-k [x] (+ x 1))\n"),
+            ("par4/main.cljs", "(ns par4.main (:require [par4.base :as b]))\n(b/inc-k 3)\n")
+        ]
+        for step in 0..4 {
+            if step == 2 { std.sys.Fs.remove(map_file)? }
+            if step == 3 { files[0].1.push(";; edited\n") }
+            let prov = light_cljs.source_provider.MemorySourceProvider.new(files.view_of())
+            let cfg = light_cljs.compiler.CompileConfig.default_cfg()
+            cfg.slots = light_cljs.scheduler.Slots { count: 4 }
+            let .Ok(res) = try light_cljs.compiler.analyze_entry_with_backend_cached_config(
+                "par4.main", .None, .Memory(move prov), cfg,
+                light_cljs.compile_cache.CacheOptions.for_dir(cache), light_cljs.build_config.BuildConfiguration.new()
+            ) else { assert false; return }
+            let result = try light_cljs.dev_build.write_cached_dev_build(
+                mut res.compiled.program, [], "app", out, cfg.slots, .Host,
+                light_cljs.sha256.digest_str("app"), mut res.output_cache
+            )
+            assert result.is_ok()
+            assert std.sys.Fs.exists(map_file)?
+            let current = std.sys.Fs.stat(main)?.modified.ns
+            if step == 0 { stamp = current }
+            assert stamp == current
+            assert res.output_cache.counts().reused == (step != 0)
+            assert res.output_cache.counts().stored == (step != 1)
+        }
+    }
+}

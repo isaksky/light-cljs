@@ -1,0 +1,627 @@
+namespace bbp.vm.aot_runtime
+
+// Pure-Blood port of `crates/bbp-vm/src/aot_runtime.rs`.
+// Provides AOT inline-cache property/element access, mutation helpers,
+// array-iterator stepping, and full mid-function deopt frame reconstruction
+// onto `bbp.vm.eval_core.VmHeap`. Strictly pure (`0 needs`).
+
+pub const AOT_STATUS_OK: i64 = 0
+pub const AOT_STATUS_THROW: i64 = 1
+pub const AOT_STATUS_FAULT: i64 = 2
+pub const AOT_STATUS_DEOPT: i64 = 3
+pub const AOT_MAX_DEPTH: i64 = 96
+
+pub const IC_MODE_EMPTY: u8 = 0
+pub const IC_MODE_OWN_PROP: u8 = 1
+pub const IC_MODE_ARRAY_LEN: u8 = 2
+pub const IC_MODE_STRING_LEN: u8 = 3
+
+@derive(Copy, Eq)
+pub struct AotPropIC {
+    pub proto_oid: u32
+    pub prop_idx: u32
+    pub prop_len: u32
+    pub reclaim: u32
+    pub mode: u8
+    pub is_array: u8
+    pub pad0: u16
+    pub cached_val: bbp.vm.value.Value
+}
+
+pub struct AotDeoptFrame {
+    pub fid: u64
+    pub rel_pc: u64
+    pub callee: bbp.vm.value.Value
+    pub receiver: bbp.vm.value.Value
+    pub argc: u64
+    pub locals_start: u64
+    pub locals_len: u64
+    pub args_start: u64
+    pub args_len: u64
+    pub ops_start: u64
+    pub ops_len: u64
+    pub handlers_start: u64
+    pub handlers_len: u64
+}
+
+pub struct AotRuntime {
+    pub status: i64
+    pub exc: bbp.vm.value.Value
+    pub steps_left: i64
+    pub steps_used: i64
+    pub throws: u64
+    pub deopts: u64
+    pub ic_hits: u64
+    pub ic_misses: u64
+    pub prop_ics: Vec<AotPropIC>
+    pub ic_keys: Vec<str>
+    pub deopt_frames: Vec<AotDeoptFrame>
+    pub deopt_vals: Vec<bbp.vm.value.Value>
+    pub deopt_handlers: Vec<bbp.vm.eval_core.ExHandler>
+    pub deopt_reexec: bool
+}
+
+pub fn AotRuntime.new(ic_slots: u64) -> AotRuntime {
+    let ics: Vec<AotPropIC> = Vec.with_capacity(ic_slots)
+    let keys: Vec<str> = Vec.with_capacity(ic_slots)
+    for _ in 0..ic_slots {
+        ics.push(AotPropIC {
+            proto_oid: 4294967295
+            prop_idx: 0
+            prop_len: 0
+            reclaim: 0
+            mode: IC_MODE_EMPTY
+            is_array: 0
+            pad0: 0
+            cached_val: bbp.vm.value.js_hole()
+        })
+        keys.push("")
+    }
+    AotRuntime {
+        status: AOT_STATUS_OK
+        exc: bbp.vm.value.js_hole()
+        steps_left: 0
+        steps_used: 0
+        throws: 0
+        deopts: 0
+        ic_hits: 0
+        ic_misses: 0
+        prop_ics: move ics
+        ic_keys: move keys
+        deopt_frames: []
+        deopt_vals: []
+        deopt_handlers: []
+        deopt_reexec: false
+    }
+}
+
+pub fn aot_capture_fault(mut rt: AotRuntime, mut h: bbp.vm.eval_core.VmHeap) {
+    if h.threw {
+        rt.exc = h.thrown_val
+        h.threw = false
+        rt.status = AOT_STATUS_THROW
+        rt.throws += 1
+        return
+    }
+    if h.fault != .None {
+        if h.fault == .TypeError || h.fault == .ReferenceError || h.fault == .RangeError || h.fault == .SyntaxError || h.fault == .URIError {
+            let err_proto = if h.fault == .TypeError { h.type_err_proto }
+                else if h.fault == .ReferenceError { h.ref_err_proto }
+                else if h.fault == .RangeError { h.range_err_proto }
+                else if h.fault == .SyntaxError { h.syntax_err_proto }
+                else { h.uri_err_proto }
+            rt.exc = h.make_error_obj(err_proto, "Error", "AOT runtime error")
+            h.fault = .None
+            rt.status = AOT_STATUS_THROW
+            rt.throws += 1
+        } else {
+            rt.status = AOT_STATUS_FAULT
+        }
+    }
+}
+
+pub fn aot_get_named(
+    mut rt: AotRuntime,
+    mut h: bbp.vm.eval_core.VmHeap,
+    mut code: bbp.vm.code.Code,
+    ic_id: i64,
+    receiver: bbp.vm.value.Value,
+    name: str
+) -> bbp.vm.value.Value {
+    let valid_ic = ic_id >= 0 && ic_id.to_u64() < rt.prop_ics.len()
+    if valid_ic {
+        let idx = ic_id.to_u64()
+        let ic = rt.prop_ics[idx]
+        if ic.reclaim == h.gc_collections.to_u32() && ic.mode != IC_MODE_EMPTY {
+            if ic.mode == IC_MODE_STRING_LEN && bbp.vm.value.is_string(receiver) {
+                rt.ic_hits += 1
+                return bbp.vm.value.number(h.str_len(receiver).to_f64())
+            }
+            if bbp.vm.value.is_object(receiver) {
+                let oid = bbp.vm.value.id(receiver).to_u64()
+                if oid < h.objs.len() {
+                    if ic.mode == IC_MODE_ARRAY_LEN && (h.objs[oid].kind is .Array) {
+                        rt.ic_hits += 1
+                        return bbp.vm.value.number(h.objs[oid].elems.len().to_f64())
+                    }
+                    if ic.mode == IC_MODE_OWN_PROP
+                        && h.objs[oid].props.len().to_u32() == ic.prop_len
+                        && ic.prop_idx.to_u64() < h.objs[oid].props.len()
+                        && rt.ic_keys[idx] == name {
+                        let p = h.objs[oid].props[ic.prop_idx.to_u64()]
+                        if p.key == name && bbp.vm.value.is_hole(p.getter) && bbp.vm.value.is_hole(p.setter) {
+                            rt.ic_hits += 1
+                            return p.value
+                        }
+                    }
+                }
+            }
+        }
+    }
+    rt.ic_misses += 1
+    if name == "length" {
+        if bbp.vm.value.is_string(receiver) {
+            if valid_ic {
+                rt.prop_ics[ic_id.to_u64()] = AotPropIC {
+                    proto_oid: 4294967295, prop_idx: 0, prop_len: 0
+                    reclaim: h.gc_collections.to_u32()
+                    mode: IC_MODE_STRING_LEN, is_array: 0, pad0: 0
+                    cached_val: bbp.vm.value.js_hole()
+                }
+                rt.ic_keys[ic_id.to_u64()] = "length"
+            }
+            return bbp.vm.value.number(h.str_len(receiver).to_f64())
+        }
+        if bbp.vm.value.is_object(receiver) {
+            let oid = bbp.vm.value.id(receiver).to_u64()
+            if oid < h.objs.len() && (h.objs[oid].kind is .Array) {
+                if valid_ic {
+                    rt.prop_ics[ic_id.to_u64()] = AotPropIC {
+                        proto_oid: oid.to_u32(), prop_idx: 0, prop_len: 0
+                        reclaim: h.gc_collections.to_u32()
+                        mode: IC_MODE_ARRAY_LEN, is_array: 1, pad0: 0
+                        cached_val: bbp.vm.value.js_hole()
+                    }
+                    rt.ic_keys[ic_id.to_u64()] = "length"
+                }
+                return bbp.vm.value.number(h.objs[oid].elems.len().to_f64())
+            }
+        }
+    }
+    if bbp.vm.value.is_object(receiver) {
+        let oid = bbp.vm.value.id(receiver).to_u64()
+        if oid < h.objs.len() && !(h.objs[oid].kind is .JsProxy) {
+            match h.get_prop_own_idx(oid, name) {
+                .Some(pi) => {
+                    let p = h.objs[oid].props[pi]
+                    if bbp.vm.value.is_hole(p.getter) && bbp.vm.value.is_hole(p.setter) {
+                        if valid_ic {
+                            rt.prop_ics[ic_id.to_u64()] = AotPropIC {
+                                proto_oid: oid.to_u32()
+                                prop_idx: pi.to_u32()
+                                prop_len: h.objs[oid].props.len().to_u32()
+                                reclaim: h.gc_collections.to_u32()
+                                mode: IC_MODE_OWN_PROP
+                                is_array: if h.objs[oid].kind is .Array { 1 } else { 0 }
+                                pad0: 0
+                                cached_val: p.value
+                            }
+                            rt.ic_keys[ic_id.to_u64()] = name.clone()
+                        }
+                        return p.value
+                    }
+                }
+                .None => ()
+            }
+        }
+    }
+    let kv = h.intern_str(name)
+    let v = provide { bbp.vm.eval_core.HostStringBridge.None } {
+        h.get_prop_val(mut code, h.steps + 100000, receiver, kv)
+    }
+    if h.threw || h.fault != .None {
+        aot_capture_fault(mut rt, mut h)
+        return bbp.vm.value.js_undefined()
+    }
+    v
+}
+
+pub fn aot_set_named(
+    mut rt: AotRuntime,
+    mut h: bbp.vm.eval_core.VmHeap,
+    mut code: bbp.vm.code.Code,
+    obj: bbp.vm.value.Value,
+    name: str,
+    val: bbp.vm.value.Value
+) -> bbp.vm.value.Value {
+    let kv = h.intern_str(name)
+    provide { bbp.vm.eval_core.HostStringBridge.None } {
+        h.set_prop_val(mut code, h.steps + 100000, obj, kv, val)
+    }
+    if h.threw || h.fault != .None {
+        aot_capture_fault(mut rt, mut h)
+        return bbp.vm.value.js_undefined()
+    }
+    val
+}
+
+pub fn aot_get_global_miss(
+    mut rt: AotRuntime,
+    mut h: bbp.vm.eval_core.VmHeap,
+    name: str,
+    throws: bool
+) -> bbp.vm.value.Value {
+    let gv = bbp.vm.value.object(h.global_id.to_i64())
+    if throws && !h.has_prop(gv, name) {
+        rt.exc = h.make_error_obj(h.ref_err_proto, "ReferenceError", "$name is not defined")
+        rt.status = AOT_STATUS_THROW
+        rt.throws += 1
+        return bbp.vm.value.js_undefined()
+    }
+    h.get_prop(gv, name)
+}
+
+pub fn aot_get_elem(
+    mut rt: AotRuntime,
+    mut h: bbp.vm.eval_core.VmHeap,
+    mut code: bbp.vm.code.Code,
+    obj: bbp.vm.value.Value,
+    key_v: bbp.vm.value.Value
+) -> bbp.vm.value.Value {
+    let v = provide { bbp.vm.eval_core.HostStringBridge.None } {
+        h.get_prop_val(mut code, h.steps + 100000, obj, key_v)
+    }
+    if h.threw || h.fault != .None {
+        aot_capture_fault(mut rt, mut h)
+        return bbp.vm.value.js_undefined()
+    }
+    v
+}
+
+pub fn aot_set_elem(
+    mut rt: AotRuntime,
+    mut h: bbp.vm.eval_core.VmHeap,
+    mut code: bbp.vm.code.Code,
+    obj: bbp.vm.value.Value,
+    key_v: bbp.vm.value.Value,
+    val: bbp.vm.value.Value
+) -> bbp.vm.value.Value {
+    provide { bbp.vm.eval_core.HostStringBridge.None } {
+        h.set_prop_val(mut code, h.steps + 100000, obj, key_v, val)
+    }
+    if h.threw || h.fault != .None {
+        aot_capture_fault(mut rt, mut h)
+        return bbp.vm.value.js_undefined()
+    }
+    val
+}
+
+pub fn aot_append(mut rt: AotRuntime, mut h: bbp.vm.eval_core.VmHeap, arr: bbp.vm.value.Value, val: bbp.vm.value.Value) -> bbp.vm.value.Value {
+    if !bbp.vm.value.is_object(arr) {
+        rt.exc = h.make_error_obj(h.type_err_proto, "TypeError", "append target is not an array")
+        rt.status = AOT_STATUS_THROW
+        rt.throws += 1
+        return bbp.vm.value.js_undefined()
+    }
+    let oid = bbp.vm.value.id(arr).to_u64()
+    if oid >= h.objs.len() || !(h.objs[oid].kind is .Array) {
+        rt.exc = h.make_error_obj(h.type_err_proto, "TypeError", "append target is not an array")
+        rt.status = AOT_STATUS_THROW
+        rt.throws += 1
+        return bbp.vm.value.js_undefined()
+    }
+    h.objs[oid].elems.push(val)
+    arr
+}
+
+pub fn aot_append_hole(mut rt: AotRuntime, mut h: bbp.vm.eval_core.VmHeap, arr: bbp.vm.value.Value) -> bbp.vm.value.Value {
+    aot_append(mut rt, mut h, arr, bbp.vm.value.js_hole())
+}
+
+pub fn aot_set_proto(mut rt: AotRuntime, mut h: bbp.vm.eval_core.VmHeap, obj: bbp.vm.value.Value, proto: bbp.vm.value.Value) -> bbp.vm.value.Value {
+    if !bbp.vm.value.is_object(obj) {
+        return obj
+    }
+    let oid = bbp.vm.value.id(obj).to_u64()
+    if oid >= h.objs.len() { return obj }
+    if bbp.vm.value.is_null(proto) {
+        h.objs[oid].proto = .None
+        h.invalidate_prop_ics()
+    } else if bbp.vm.value.is_object(proto) {
+        h.objs[oid].proto = .Some(bbp.vm.value.id(proto))
+        h.invalidate_prop_ics()
+    } else {
+        rt.exc = h.make_error_obj(h.type_err_proto, "TypeError", "Object prototype must be an Object or null")
+        rt.status = AOT_STATUS_THROW
+        rt.throws += 1
+    }
+    obj
+}
+
+pub fn aot_delete(
+    mut rt: AotRuntime,
+    mut h: bbp.vm.eval_core.VmHeap,
+    mut code: bbp.vm.code.Code,
+    obj: bbp.vm.value.Value,
+    key_v: bbp.vm.value.Value,
+    strict: bool
+) -> bbp.vm.value.Value {
+    let ok = provide { bbp.vm.eval_core.HostStringBridge.None } {
+        h.delete_prop_val(mut code, h.steps + 100000, obj, key_v)
+    }
+    if h.threw || h.fault != .None {
+        aot_capture_fault(mut rt, mut h)
+        return bbp.vm.value.js_undefined()
+    }
+    if !ok && strict {
+        rt.exc = h.make_error_obj(h.type_err_proto, "TypeError", "Cannot delete property")
+        rt.status = AOT_STATUS_THROW
+        rt.throws += 1
+        return bbp.vm.value.js_undefined()
+    }
+    bbp.vm.value.boolean(ok)
+}
+
+pub fn aot_in(
+    mut rt: AotRuntime,
+    mut h: bbp.vm.eval_core.VmHeap,
+    mut code: bbp.vm.code.Code,
+    key_v: bbp.vm.value.Value,
+    obj: bbp.vm.value.Value
+) -> bbp.vm.value.Value {
+    if !bbp.vm.value.is_object(obj) {
+        rt.exc = h.make_error_obj(h.type_err_proto, "TypeError", "Cannot use 'in' operator on non-object")
+        rt.status = AOT_STATUS_THROW
+        rt.throws += 1
+        return bbp.vm.value.js_undefined()
+    }
+    let found = provide { bbp.vm.eval_core.HostStringBridge.None } {
+        h.has_prop_val(mut code, h.steps + 100000, obj, key_v)
+    }
+    if h.threw || h.fault != .None {
+        aot_capture_fault(mut rt, mut h)
+        return bbp.vm.value.js_undefined()
+    }
+    bbp.vm.value.boolean(found)
+}
+
+pub fn aot_instanceof(h: bbp.vm.eval_core.VmHeap, lhs: bbp.vm.value.Value, rhs: bbp.vm.value.Value) -> bbp.vm.value.Value {
+    bbp.vm.value.boolean(bbp.vm.eval_core.is_instanceof_pub(h, lhs, rhs))
+}
+
+pub fn aot_to_string(mut h: bbp.vm.eval_core.VmHeap, v: bbp.vm.value.Value) -> bbp.vm.value.Value {
+    if bbp.vm.value.is_string(v) { return v }
+    h.intern_str(bbp.vm.eval_core.to_str_utf8(h, v))
+}
+
+pub fn aot_to_property_key(mut h: bbp.vm.eval_core.VmHeap, v: bbp.vm.value.Value) -> bbp.vm.value.Value {
+    if bbp.vm.value.is_symbol(v) || bbp.vm.value.is_string(v) { return v }
+    aot_to_string(mut h, v)
+}
+
+@derive(Copy, Eq)
+pub enum ThisMode {
+    Strict
+    Sloppy
+    Raw
+}
+
+pub fn aot_this(h: bbp.vm.eval_core.VmHeap, receiver: bbp.vm.value.Value, mode: ThisMode) -> bbp.vm.value.Value {
+    if bbp.vm.value.is_object(receiver) || !(mode is .Sloppy) {
+        return receiver
+    }
+    if bbp.vm.value.is_undefined(receiver) || bbp.vm.value.is_null(receiver) {
+        return bbp.vm.value.object(h.global_id.to_i64())
+    }
+    receiver
+}
+
+pub fn aot_require_object(mut rt: AotRuntime, mut h: bbp.vm.eval_core.VmHeap, v: bbp.vm.value.Value) -> bool {
+    if bbp.vm.value.is_object(v) { return true }
+    rt.exc = h.make_error_obj(h.type_err_proto, "TypeError", "iterator must return an object")
+    rt.status = AOT_STATUS_THROW
+    rt.throws += 1
+    false
+}
+
+pub fn aot_require_coercible(mut rt: AotRuntime, mut h: bbp.vm.eval_core.VmHeap, v: bbp.vm.value.Value) -> bool {
+    if !bbp.vm.value.is_null(v) && !bbp.vm.value.is_undefined(v) { return true }
+    rt.exc = h.make_error_obj(h.type_err_proto, "TypeError", "cannot convert null or undefined to object")
+    rt.status = AOT_STATUS_THROW
+    rt.throws += 1
+    false
+}
+
+pub fn aot_check_spread(mut rt: AotRuntime, mut h: bbp.vm.eval_core.VmHeap, a: bbp.vm.value.Value) -> bool {
+    if !bbp.vm.value.is_object(a) {
+        rt.exc = h.make_error_obj(h.type_err_proto, "TypeError", "spread operand is not an array")
+        rt.status = AOT_STATUS_THROW
+        rt.throws += 1
+        return false
+    }
+    let oid = bbp.vm.value.id(a).to_u64()
+    if oid >= h.objs.len() || !(h.objs[oid].kind is .Array) {
+        rt.exc = h.make_error_obj(h.type_err_proto, "TypeError", "spread operand is not an array")
+        rt.status = AOT_STATUS_THROW
+        rt.throws += 1
+        return false
+    }
+    if h.objs[oid].elems.len() > 65535 {
+        rt.exc = h.make_error_obj(h.range_err_proto, "RangeError", "spread array exceeds limit")
+        rt.status = AOT_STATUS_THROW
+        rt.throws += 1
+        return false
+    }
+    true
+}
+
+pub fn aot_own_keys(mut h: bbp.vm.eval_core.VmHeap, obj: bbp.vm.value.Value) -> bbp.vm.value.Value {
+    let aoid = h.alloc_obj(.Array, .Some(h.arr_proto))
+    if !bbp.vm.value.is_object(obj) { return bbp.vm.value.object(aoid.to_i64()) }
+    let oid = bbp.vm.value.id(obj).to_u64()
+    if oid >= h.objs.len() { return bbp.vm.value.object(aoid.to_i64()) }
+    if h.objs[oid].kind is .Array {
+        let len = h.objs[oid].elems.len()
+        for i in 0..len {
+            if !bbp.vm.value.is_hole(h.objs[oid].elems[i]) {
+                let s = h.intern_str("$i")
+                h.objs[aoid.to_u64()].elems.push(s)
+            }
+        }
+    }
+    for prop in h.objs[oid].props {
+        if prop.sym >= 0 {
+            h.objs[aoid.to_u64()].elems.push(bbp.vm.value.symbol_value(prop.sym))
+        } else {
+            let s = h.intern_str(prop.key)
+            h.objs[aoid.to_u64()].elems.push(s)
+        }
+    }
+    bbp.vm.value.object(aoid.to_i64())
+}
+
+pub fn aot_is_enumerable(h: bbp.vm.eval_core.VmHeap, obj: bbp.vm.value.Value, key_v: bbp.vm.value.Value) -> bbp.vm.value.Value {
+    if !bbp.vm.value.is_object(obj) { return bbp.vm.value.boolean(false) }
+    let oid = bbp.vm.value.id(obj).to_u64()
+    if oid >= h.objs.len() { return bbp.vm.value.boolean(false) }
+    if bbp.vm.value.is_symbol(key_v) {
+        match h.get_prop_own_sym_idx(oid, bbp.vm.value.symbol_index(key_v)) {
+            .Some(pi) => return bbp.vm.value.boolean(h.objs[oid].props[pi].enumerable)
+            .None => return bbp.vm.value.boolean(false)
+        }
+    }
+    let key = bbp.vm.eval_core.to_str_utf8(h, key_v)
+    match h.get_prop_own_idx(oid, key) {
+        .Some(pi) => bbp.vm.value.boolean(h.objs[oid].props[pi].enumerable)
+        .None => bbp.vm.value.boolean(false)
+    }
+}
+
+pub fn aot_copy_data(mut h: bbp.vm.eval_core.VmHeap, dst: bbp.vm.value.Value, src: bbp.vm.value.Value) -> bbp.vm.value.Value {
+    if !bbp.vm.value.is_object(dst) || !bbp.vm.value.is_object(src) { return dst }
+    let doid = bbp.vm.value.id(dst).to_u64()
+    let soid = bbp.vm.value.id(src).to_u64()
+    if doid >= h.objs.len() || soid >= h.objs.len() { return dst }
+    let n = h.objs[soid].props.len()
+    for i in 0..n {
+        let en = h.objs[soid].props[i].enumerable
+        let sym = h.objs[soid].props[i].sym
+        let val = h.objs[soid].props[i].value
+        if !en { continue }
+        if sym >= 0 {
+            h.set_prop_sym(doid, sym, val, true)
+        } else {
+            let k = h.objs[soid].props[i].key.clone()
+            h.set_prop_own(doid, k, val)
+        }
+    }
+    dst
+}
+
+pub fn aot_array_iter_step(mut h: bbp.vm.eval_core.VmHeap, cursor: bbp.vm.value.Value) -> (i64, bbp.vm.value.Value) {
+    if !bbp.vm.value.is_object(cursor) { return (0, bbp.vm.value.js_undefined()) }
+    let cid = bbp.vm.value.id(cursor).to_u64()
+    if cid >= h.objs.len() || !(h.objs[cid].kind is .ArrayIter) {
+        return (0, bbp.vm.value.js_undefined())
+    }
+    let idx = h.objs[cid].iter_idx
+    if idx >= h.objs[cid].elems.len() {
+        return (2, bbp.vm.value.js_undefined())
+    }
+    let v = h.objs[cid].elems[idx]
+    h.objs[cid].iter_idx = idx + 1
+    (1, v)
+}
+
+pub fn aot_record_deopt_frame(
+    mut rt: AotRuntime,
+    fid: u64,
+    rel_pc: u64,
+    callee: bbp.vm.value.Value,
+    receiver: bbp.vm.value.Value,
+    locals: [bbp.vm.value.Value],
+    args: [bbp.vm.value.Value],
+    ops: [bbp.vm.value.Value],
+    handlers: [bbp.vm.eval_core.ExHandler]
+) {
+    let ls = rt.deopt_vals.len()
+    for lv in locals { rt.deopt_vals.push(lv) }
+    let as_ = rt.deopt_vals.len()
+    for av in args { rt.deopt_vals.push(av) }
+    let os = rt.deopt_vals.len()
+    for ov in ops { rt.deopt_vals.push(ov) }
+    let hs = rt.deopt_handlers.len()
+    for hd in handlers { rt.deopt_handlers.push(hd) }
+    rt.deopt_frames.push(AotDeoptFrame {
+        fid
+        rel_pc
+        callee
+        receiver
+        argc: args.len()
+        locals_start: ls
+        locals_len: locals.len()
+        args_start: as_
+        args_len: args.len()
+        ops_start: os
+        ops_len: ops.len()
+        handlers_start: hs
+        handlers_len: handlers.len()
+    })
+    rt.status = AOT_STATUS_DEOPT
+    rt.deopts += 1
+}
+
+/// Reconstructs all saved AOT deopt frames onto `VmHeap` so `vm_eval_core`
+/// resumes execution seamlessly at the exact mid-function bytecode PC.
+pub fn aot_finish_deopt(mut rt: AotRuntime, mut h: bbp.vm.eval_core.VmHeap, code: bbp.vm.code.Code) -> u64 {
+    let n = rt.deopt_frames.len()
+    for k in 0..n {
+        let df = rt.deopt_frames[n - 1 - k]
+        let f = code.functions[df.fid]
+        let lb = h.locals.len()
+        let ob = h.operands.len()
+        for i in 0..df.locals_len {
+            h.locals.push(rt.deopt_vals[df.locals_start + i])
+        }
+        for i in 0..df.args_len {
+            h.locals.push(rt.deopt_vals[df.args_start + i])
+        }
+        for i in 0..df.ops_len {
+            h.operands.push(rt.deopt_vals[df.ops_start + i])
+        }
+        let frame_idx = h.frames.len()
+        let rel = if k == n - 1 && rt.deopt_reexec && df.rel_pc > 0 {
+            df.rel_pc - 1
+        } else {
+            df.rel_pc
+        }
+        h.frames.push(bbp.vm.eval_core.CallFrame {
+            fid: df.fid
+            pc: f.start.to_u64() + rel
+            local_base: lb
+            operand_base: ob
+            callee: df.callee
+            receiver: df.receiver
+            argc: df.argc
+            constructing: false
+            new_obj: bbp.vm.value.js_undefined()
+            new_target: bbp.vm.value.js_undefined()
+        })
+        for i in 0..df.handlers_len {
+            let hh = rt.deopt_handlers[df.handlers_start + i]
+            h.handlers.push(bbp.vm.eval_core.ExHandler {
+                frame: frame_idx
+                target_pc: f.start.to_u64() + hh.target_pc
+                operand_base: ob + hh.operand_base
+                kind: hh.kind
+                value: hh.value
+            })
+        }
+    }
+    rt.deopt_frames.clear()
+    rt.deopt_vals.clear()
+    rt.deopt_handlers.clear()
+    rt.deopt_reexec = false
+    rt.status = AOT_STATUS_OK
+    n
+}

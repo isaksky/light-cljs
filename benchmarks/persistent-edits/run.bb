@@ -30,7 +30,7 @@
   (str/join
    "\n"
    ["Usage: bb benchmarks/persistent-edits/run.bb [options]"
-    "  --light BINARY          light-cljs binary (LIGHT_CLJS_BINARY, else target/release/light-cljs)"
+    "  --light BINARY          light-cljs binary (LIGHT_CLJS_BINARY, else target/light-cljs)"
     "  --light-commit SHA      the commit the binary was built from"
     "  --cases A,B,...         only these cases (all); prefixes match up to a hyphen"
     "  --runs N                timed Node processes per compiler, alternated (5)"
@@ -87,7 +87,7 @@
 
 (defn light-binary [options]
   (let [binary (or (:light options) (System/getenv "LIGHT_CLJS_BINARY")
-                   (str (fs/path repo "target/release/light-cljs")))]
+                   (str (fs/path repo "target/light-cljs")))]
     (when-not (fs/executable? binary)
       (throw (ex-info (str "No light-cljs binary at " binary "; build one or pass --light") {})))
     (absolute binary)))

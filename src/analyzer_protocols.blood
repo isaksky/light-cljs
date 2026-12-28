@@ -1,0 +1,1111 @@
+namespace light_cljs.analyzer
+
+// Protocol, extend-type, specify/specify!, extend-protocol, deftype/defrecord,
+// deftype*/defrecord*, and reify analysis matching `src/analyzer.rs:11064-12559`.
+
+priv fn an_protocol_metadata(
+    mut a: Analyzer,
+    global: light_cljs.ir.GlobalId,
+    entries: [light_cljs.ir.ExprId]
+) needs { ResolutionBase } {
+    let .Some(meta_id) = an_global_meta(a, global.index) else { return }
+    if a.base_active && meta_id.index < a.base_exprs {
+        a.needs_coordinator_bail = true
+        return
+    }
+    let midx = an_expr_idx(a, meta_id)
+    match a.program.exprs[midx].kind {
+        .Map(existing) => {
+            let out: Vec<light_cljs.ir.ExprId> = Vec.with_capacity(existing.len.to_u64() + entries.len())
+            let s = existing.start.to_u64()
+            for i in 0..existing.len.to_u64() { out.push(a.program.extra_exprs[s + i]) }
+            for i in 0..entries.len() { out.push(entries[i]) }
+            let next_sp = a.program.replace_expr_slice(existing, out.view_of())
+            a.program.exprs[midx].kind = .Map(next_sp)
+            a.dirty_meta_globals.push(global.index)
+        }
+        _ => ()
+    }
+}
+
+priv fn an_protocol_predicate_form(
+    mut a: Analyzer,
+    id: light_cljs.parser.NodeId,
+    args: [light_cljs.parser.NodeId],
+    context: light_cljs.ir.ExprContext,
+    direct: bool
+) -> light_cljs.ir.ExprId needs { ResolutionBase, light_cljs.build_services.ResourceIo, light_cljs.host_evaluator.ScriptHost } fails { light_cljs.ir.AnalysisError } {
+    if args.len() != 2 {
+        fail an_error(a, id, .InvalidForm("protocol predicate requires a protocol symbol and value"))
+    }
+    match a.nodes[args[0].index].kind {
+        .Symbol => ()
+        _ => fail an_error(a, id, .InvalidForm("protocol predicate requires a protocol symbol and value"))
+    }
+    let spelling = an_spelling(a, args[0])
+    let saved_scopes = std.mem.take(mut a.scopes)
+    let res = try an_resolve(mut a, args[0], spelling)
+    a.scopes = move saved_scopes
+    let proto_expr = an_non_tail_form(mut a, args[0], .Value)?
+    let val_expr = an_non_tail_form(mut a, args[1], .Value)?
+    let sp = a.nodes[id.index].span
+    let kind: light_cljs.ir.ExprKind = match res {
+        .Ok(.CoreFn(_)) => {
+            let cid: light_cljs.core_fn_id.CoreFnId = if direct { .Implements } else { .Satisfies }
+            let callee = an_push(mut a, .CoreFn(cid), sp, .Value)
+            let args_sp = an_push_expr2(mut a, proto_expr, val_expr)
+            .Call { callee, args: args_sp }
+        }
+        _ => {
+            let key: str = match res {
+                .Ok(.Global(g)) => {
+                    let (gns, gnm) = an_global_ns_name(a, g.index)
+                    "$gns/$gnm"
+                }
+                _ => match an_split_once_byte(spelling, '/') {
+                    .Some((ns_p, nm_p)) => "${an_alias_target(a, ns_p)}/$nm_p"
+                    .None => "${a.ns}/$spelling"
+                }
+            }
+            let key_id = a.program.push_extra_str(move key)
+            .ProtocolPredicate { protocol: proto_expr, value: val_expr, key: key_id, direct }
+        }
+    }
+    an_push(mut a, move kind, sp, context)
+}
+
+priv fn an_defprotocol_form(
+    mut a: Analyzer,
+    id: light_cljs.parser.NodeId,
+    args: [light_cljs.parser.NodeId],
+    context: light_cljs.ir.ExprContext
+) -> light_cljs.ir.ExprId needs { ResolutionBase, light_cljs.build_services.ResourceIo, light_cljs.host_evaluator.ScriptHost } fails { light_cljs.ir.AnalysisError } {
+    if a.base_active { a.local_defs_dirty = true }
+    if args.len() == 0 {
+        fail an_error(a, id, .InvalidForm("defprotocol requires a name"))
+    }
+    let name_node = args[0]
+    let global = an_declare_global(mut a, name_node, false)?
+    an_set_global_type_descriptor(mut a, global.index, false)
+    let _ = an_definition(mut a, id, [name_node], .Discard, false)?
+    let proto_local_name = an_global_name(a, global.index)
+    let proto_name = "${a.ns}/$proto_local_name"
+    let metadata: Vec<light_cljs.ir.ExprId> = [
+        an_ir_kw(mut a, .None, "protocol-symbol"),
+        an_ir_bool(mut a, true)
+    ]
+    let methods: Vec<light_cljs.ir.ProtocolMethod> = []
+    let sigs: Vec<light_cljs.ir.ExprId> = []
+    let via_metadata = false
+    let si: u64 = 1
+    while si < args.len() {
+        let spec = args[si]
+        si += 1
+        match a.nodes[spec.index].kind {
+            .String(_) => {
+                metadata.push(an_ir_kw(mut a, .None, "doc"))
+                metadata.push(an_datum(mut a, spec, .Value)?)
+                continue
+            }
+            .Keyword { .. } => {
+                if si >= args.len() {
+                    fail an_error(a, spec, .InvalidForm("protocol option requires a value"))
+                }
+                let val_node = args[si]
+                si += 1
+                if an_spelling(a, spec) == ":extend-via-metadata" {
+                    let vs = an_spelling(a, val_node)
+                    via_metadata = vs != "nil" && vs != "false"
+                }
+                metadata.push(an_datum(mut a, spec, .Value)?)
+                metadata.push(an_datum(mut a, val_node, .Value)?)
+                continue
+            }
+            .Collection { kind: .List, children } => {
+                let cs = clone_node_ids(children)
+                if cs.len() == 0 {
+                    fail an_error(a, spec, .InvalidForm("empty protocol method"))
+                }
+                let mnode = cs[0]
+                let method = an_declare_global(mut a, mnode, true)?
+                let _ = an_definition(mut a, spec, [mnode], .Discard, false)?
+                let arities: Vec<u64> = []
+                let variadic: Option<u64> = .None
+                let arglists: Vec<light_cljs.ir.ExprId> = []
+                let doc = an_ir_nil(mut a)
+                for i in 1..cs.len() {
+                    let sig = cs[i]
+                    let is_doc = match a.nodes[sig.index].kind {
+                        .String(_) => i + 1 == cs.len()
+                        _ => false
+                    }
+                    if is_doc {
+                        doc = an_datum(mut a, sig, .Value)?
+                        continue
+                    }
+                    let params = an_vector(a, sig, "protocol signatures require parameter vectors")?
+                    let amp_pos: Option<u64> = for pi in 0..params.len() {
+                        if an_spelling(a, params[pi]) == "&" { break .Some(pi) }
+                    } else { .None }
+                    if amp_pos is .Some(ap) {
+                        if ap == 0 || ap + 2 != params.len() || variadic.is_some() {
+                            fail an_error(a, sig, .InvalidForm("invalid variadic protocol signature"))
+                        }
+                        variadic = .Some(ap)
+                    }
+                    if params.len() == 0 {
+                        fail an_error(a, sig, .InvalidForm("protocol methods require a receiver"))
+                    }
+                    let dup = for ai in 0..arities.len() {
+                        if arities[ai] == params.len() { break true }
+                    } else { false }
+                    if dup {
+                        fail an_error(a, sig, .InvalidForm("duplicate protocol method arity"))
+                    }
+                    arities.push(params.len())
+                    arglists.push(an_datum(mut a, sig, .Value)?)
+                }
+                if arities.len() == 0 {
+                    fail an_error(a, spec, .InvalidForm("protocol method requires a signature"))
+                }
+                let sp = a.nodes[spec.index].span
+                let al_sp = an_push_exprs(mut a, arglists.view_of())
+                let al_expr = an_push(mut a, .List(al_sp), sp, .Value)
+                let mmeta: Vec<light_cljs.ir.ExprId> = [
+                    an_ir_kw(mut a, .None, "protocol"),
+                    an_ir_sym(mut a, .Some(a.ns.clone()), proto_local_name),
+                    an_ir_kw(mut a, .None, "doc"),
+                    doc,
+                    an_ir_kw(mut a, .None, "arglists"),
+                    al_expr
+                ]
+                an_protocol_metadata(mut a, method, mmeta)
+                let method_name = an_global_name(a, method.index)
+                sigs.push(an_ir_kw(mut a, .None, method_name))
+                let s_entries: Vec<light_cljs.ir.ExprId> = [
+                    an_ir_kw(mut a, .None, "name"),
+                    an_datum(mut a, mnode, .Value)?,
+                    an_ir_kw(mut a, .None, "arglists"),
+                    al_expr,
+                    an_ir_kw(mut a, .None, "doc"),
+                    doc
+                ]
+                let se_sp = an_push_exprs(mut a, s_entries.view_of())
+                sigs.push(an_push(mut a, .Map(se_sp), sp, .Value))
+                let new_pm = light_cljs.ir.ProtocolMethod {
+                    global: method,
+                    key: "$proto_name/$method_name",
+                    arities: move arities,
+                    variadic
+                }
+                let dup_m = for mi in 0..methods.len() {
+                    if methods[mi].global == method { break true }
+                } else { false }
+                if dup_m {
+                    let kept_m: Vec<light_cljs.ir.ProtocolMethod> = Vec.with_capacity(methods.len())
+                    for mi in 0..methods.len() {
+                        if methods[mi].global != method {
+                            kept_m.push(methods[mi].clone())
+                        }
+                    }
+                    kept_m.push(move new_pm)
+                    methods = move kept_m
+                } else {
+                    methods.push(move new_pm)
+                }
+            }
+            _ => fail an_error(a, spec, .InvalidForm("protocol methods require a name and parameter vectors"))
+        }
+    }
+    metadata.push(an_ir_kw(mut a, .None, "sigs"))
+    let sigs_sp = an_push_exprs(mut a, sigs.view_of())
+    metadata.push(an_push(mut a, .Map(sigs_sp), a.nodes[id.index].span, .Value))
+    an_protocol_metadata(mut a, global, metadata)
+    let methods_copy: Vec<light_cljs.ir.ProtocolMethod> = Vec.with_capacity(methods.len())
+    for i in 0..methods.len() { methods_copy.push(methods[i].clone()) }
+    a.program.protocols.insert(global, move methods_copy)
+    let dpid = a.program.push_def_protocol_data(light_cljs.ir.DefProtocolData { global, methods: move methods, via_metadata })
+    an_push(mut a, .DefProtocol(dpid), a.nodes[id.index].span, context)
+}
+
+priv fn is_builtin_protocol(name: str) -> bool {
+    match name {
+        "IEncodeJS" | "IEncodeClojure" | "IFn" | "Fn" | "IList" | "IPending"
+        | "IDeref" | "IDerefWithTimeout" | "Inst" | "IUUID" | "ASeq"
+        | "IAtom" | "IReset" | "ISwap" | "IVolatile" | "IWatchable"
+        | "IMeta" | "IWithMeta" | "IMapEntry" | "IFind" | "ISorted"
+        | "IChunkedSeq" | "IChunk" | "IChunkedNext" | "IDrop" | "IRecord"
+        | "ICloneable" | "IPrintWithWriter" | "IWriter" | "ISeqable"
+        | "IIndexed" | "ILookup" | "ICounted" | "ISeq" | "INext"
+        | "ISequential" | "IAssociative" | "IReduce" | "IKVReduce"
+        | "IVector" | "IMap" | "ICollection" | "IEmptyableCollection"
+        | "ISet" | "IStack" | "IEditableCollection" | "ITransientCollection"
+        | "ITransientAssociative" | "ITransientMap" | "ITransientVector"
+        | "ITransientSet" | "IMultiFn" | "IReversible" | "IComparable"
+        | "IIterable" | "IHash" | "IEquiv" | "INamed" | "Object" => true
+        _ => false
+    }
+}
+
+priv fn range_1_22() -> Vec<u64> {
+    let out: Vec<u64> = Vec.with_capacity(22)
+    for i in 1..23 { out.push(i) }
+    out
+}
+
+priv fn builtin_protocol_arities(protocol: str, method: str) -> Option<Vec<u64>> {
+    match protocol {
+        "IMultiFn" => match method {
+            "-reset" | "-methods" | "-prefers" | "-default-dispatch-val" | "-dispatch-fn" => .Some([1])
+            "-remove-method" | "-get-method" => .Some([2])
+            "-add-method" | "-prefer-method" => .Some([3])
+            _ => .None
+        }
+        "IEncodeJS" => match method { "-clj->js" | "-key->js" => .Some([1]), _ => .None }
+        "IEncodeClojure" => if method == "-js->clj" { .Some([2]) } else { .None }
+        "IFn" => if method == "-invoke" { .Some(range_1_22()) } else { .None }
+        "IReduce" => if method == "-reduce" { .Some([2, 3]) } else { .None }
+        "IEditableCollection" => if method == "-as-transient" { .Some([1]) } else { .None }
+        "ITransientCollection" => match method {
+            "-persistent!" => .Some([1])
+            "-conj!" => .Some([2])
+            _ => .None
+        }
+        "ITransientVector" => match method {
+            "-pop!" => .Some([1])
+            "-assoc-n!" => .Some([3])
+            _ => .None
+        }
+        "ITransientMap" => if method == "-dissoc!" { .Some([2]) } else { .None }
+        "ITransientSet" => if method == "-disjoin!" { .Some([2]) } else { .None }
+        "ITransientAssociative" => if method == "-assoc!" { .Some([3]) } else { .None }
+        "IMapEntry" => match method { "-key" | "-val" => .Some([1]), _ => .None }
+        "IChunkedSeq" => match method { "-chunked-first" | "-chunked-rest" => .Some([1]), _ => .None }
+        "IChunkedNext" => if method == "-chunked-next" { .Some([1]) } else { .None }
+        "IChunk" => if method == "-drop-first" { .Some([1]) } else { .None }
+        "ISorted" => match method {
+            "-comparator" => .Some([1])
+            "-sorted-seq" | "-entry-key" => .Some([2])
+            "-sorted-seq-from" => .Some([3])
+            _ => .None
+        }
+        "IDrop" => if method == "-drop" { .Some([2]) } else { .None }
+        "IFind" => if method == "-find" { .Some([2]) } else { .None }
+        "IKVReduce" => if method == "-kv-reduce" { .Some([3]) } else { .None }
+        "IAssociative" => match method {
+            "-assoc" => .Some([3])
+            "-contains-key?" => .Some([2])
+            _ => .None
+        }
+        "IVector" => if method == "-assoc-n" { .Some([3]) } else { .None }
+        "ICollection" => if method == "-conj" { .Some([2]) } else { .None }
+        "IMap" => if method == "-dissoc" { .Some([2]) } else { .None }
+        "ISet" => if method == "-disjoin" { .Some([2]) } else { .None }
+        "IComparable" => if method == "-compare" { .Some([2]) } else { .None }
+        "ICloneable" => if method == "-clone" { .Some([1]) } else { .None }
+        "IEmptyableCollection" => if method == "-empty" { .Some([1]) } else { .None }
+        "IStack" => match method { "-peek" | "-pop" => .Some([1]), _ => .None }
+        "IReversible" => if method == "-rseq" { .Some([1]) } else { .None }
+        "IIterable" => if method == "-iterator" { .Some([1]) } else { .None }
+        "IHash" => if method == "-hash" { .Some([1]) } else { .None }
+        "INamed" => match method { "-name" | "-namespace" => .Some([1]), _ => .None }
+        "IPending" => if method == "-realized?" { .Some([1]) } else { .None }
+        "IDeref" => if method == "-deref" { .Some([1]) } else { .None }
+        "Inst" => if method == "inst-ms*" { .Some([1]) } else { .None }
+        "IMeta" => if method == "-meta" { .Some([1]) } else { .None }
+        "IWriter" => match method {
+            "-flush" => .Some([1])
+            "-write" => .Some([2])
+            _ => .None
+        }
+        "ISeqable" => if method == "-seq" { .Some([1]) } else { .None }
+        "ICounted" => if method == "-count" { .Some([1]) } else { .None }
+        "ISeq" => match method { "-first" | "-rest" => .Some([1]), _ => .None }
+        "INext" => if method == "-next" { .Some([1]) } else { .None }
+        "IEquiv" => if method == "-equiv" { .Some([2]) } else { .None }
+        "IReset" => if method == "-reset!" { .Some([2]) } else { .None }
+        "IVolatile" => if method == "-vreset!" { .Some([2]) } else { .None }
+        "IWatchable" => match method {
+            "-remove-watch" => .Some([2])
+            "-add-watch" | "-notify-watches" => .Some([3])
+            _ => .None
+        }
+        "IWithMeta" => if method == "-with-meta" { .Some([2]) } else { .None }
+        "IDerefWithTimeout" => if method == "-deref-with-timeout" { .Some([3]) } else { .None }
+        "IPrintWithWriter" => if method == "-pr-writer" { .Some([3]) } else { .None }
+        "ISwap" => if method == "-swap!" { .Some([2, 3, 4, 5]) } else { .None }
+        "IIndexed" => if method == "-nth" { .Some([2, 3]) } else { .None }
+        "ILookup" => if method == "-lookup" { .Some([2, 3]) } else { .None }
+        "Object" => .Some(range_1_22())
+        _ => .None
+    }
+}
+
+priv fn dispatch_key(d: light_cljs.ir.MethodDispatch) -> str {
+    match d {
+        .Builtin(s) | .Protocol(s) => s.clone()
+    }
+}
+
+priv fn dispatch_eq(a: light_cljs.ir.MethodDispatch, b: light_cljs.ir.MethodDispatch) -> bool {
+    match (a, b) {
+        (.Builtin(x), .Builtin(y)) | (.Protocol(x), .Protocol(y)) => x == y
+        _ => false
+    }
+}
+
+priv fn an_plain_method_kids(a: Analyzer, id: light_cljs.parser.NodeId) -> Option<Vec<light_cljs.parser.NodeId>> {
+    if an_has_node_meta(a, id) || an_needs_reader(a, id) {
+        return .None
+    }
+    let children: Vec<light_cljs.parser.NodeId> = match a.nodes[id.index].kind {
+        .Collection { kind: .List, children: cs } => clone_node_ids(cs)
+        _ => return .None
+    }
+    let start: u64 = 0
+    if children.len() > 0 {
+        if a.nodes[children[0].index].kind is .Symbol {
+            start = 1
+        }
+    }
+    if children.len() <= start {
+        return .None
+    }
+    let p_nid = children[start]
+    if an_has_node_meta(a, p_nid) || an_needs_reader(a, p_nid) {
+        return .None
+    }
+    let params_ok = match a.nodes[p_nid.index].kind {
+        .Collection { kind: .Vector, children: pks } => {
+            for i in 0..pks.len() {
+                let pk = pks[i]
+                if an_has_node_meta(a, pk) || an_needs_reader(a, pk) {
+                    break false
+                }
+                match a.nodes[pk.index].kind {
+                    .Symbol => {
+                        let sp = an_spelling(a, pk)
+                        if sp == "&" || sp.contains("/") || sp.contains(".") { break false }
+                    }
+                    _ => break false
+                }
+            } else { true }
+        }
+        _ => false
+    }
+    if !params_ok {
+        return .None
+    }
+    // Fall back if a non-type method starts with a pre/post condition map.
+    if a.type_fields.is_none() && children.len() > start + 2 {
+        match a.nodes[children[start + 1].index].kind {
+            .Collection { kind: .Map, .. } => return .None
+            _ => ()
+        }
+    }
+    let out: Vec<light_cljs.parser.NodeId> = Vec.with_capacity(children.len() - start)
+    for i in start..children.len() {
+        out.push(children[i])
+    }
+    .Some(move out)
+}
+
+priv fn an_source_method(
+    mut a: Analyzer,
+    id: light_cljs.parser.NodeId,
+    kind: MethodKind,
+    fields: [TypeField]
+) -> light_cljs.ir.FnMethod needs { ResolutionBase, light_cljs.build_services.ResourceIo, light_cljs.host_evaluator.ScriptHost } fails { light_cljs.ir.AnalysisError } {
+    if an_plain_method_kids(a, id) is .Some(method_kids) {
+        let wrap_first = a.type_fields.is_some()
+        return an_fn_method_with_fields_wrap(mut a, id, method_kids, kind, fields, false, wrap_first)?
+    }
+    let orig_nid = if an_has_generated(a, id) {
+        id
+    } else {
+        an_expand_reader(mut a, id)?
+    }
+    let is_type_method = an_metadata_ref(a, orig_nid, "cljs.analyzer/type").is_some()
+    let .Some(gref) = an_generated_ref(a, orig_nid) else {
+        fail an_error(a, id, .InvalidForm("missing method form"))
+    }
+    let orig_form = a.generated_forms[gref.form_idx]
+    let method_form = subform_clone(orig_form, gref.root)
+    let arena = method_form.arena.clone()
+    let root_d = method_form.data[method_form.root.index]
+    let .Some(vals) = arena.elements(root_d) else {
+        fail an_error(a, id, .InvalidForm("method must be a list"))
+    }
+    let start: u64 = 0
+    if vals.len() > 0 {
+        match arena.entries[vals[0].index].kind {
+            .Symbol(_) => start = 1
+            _ => ()
+        }
+    }
+    let items: Vec<light_cljs.compiler_data.DatumId> = []
+    items.push(arena.symbol(light_cljs.compiler_data.Name.new(.Some("cljs.core"), "fn")))
+    for i in start..vals.len() {
+        if a.type_fields.is_some() && i == start + 1 {
+            let do_sym = arena.symbol(light_cljs.compiler_data.Name.new(.None, "do"))
+            items.push(arena.list([do_sym, vals[i]]))
+        } else {
+            items.push(vals[i])
+        }
+    }
+    let list_d = arena.list(move items)
+    let fn_form = light_cljs.compiler_data.Form.from_expansion(
+        move arena,
+        list_d,
+        method_form,
+        light_cljs.compiler_data.Name.new(.Some("cljs.core"), "fn")
+    )
+    let call_nid = an_import_form(mut a, move fn_form)?
+    let call_kids: Vec<light_cljs.parser.NodeId> = match a.nodes[call_nid.index].kind {
+        .Collection { children, .. } => clone_node_ids(children)
+        _ => fail an_error(a, id, .InvalidForm("expected method call list"))
+    }
+    let .Some(expanded_nid) = an_expand_macro(mut a, call_nid, call_kids[0], .Value)? else {
+        fail an_error(a, id, .InvalidForm("method fn expansion failed"))
+    }
+    let exp_kids: Vec<light_cljs.parser.NodeId> = match a.nodes[expanded_nid.index].kind {
+        .Collection { children, .. } => clone_node_ids(children)
+        _ => fail an_error(a, id, .InvalidForm("expected expanded fn* list"))
+    }
+    let method_kids: Vec<light_cljs.parser.NodeId> = match a.nodes[exp_kids[1].index].kind {
+        .Collection { children, .. } => clone_node_ids(children)
+        _ => fail an_error(a, id, .InvalidForm("expected expanded method list"))
+    }
+    let parsed = an_fn_method_with_fields(mut a, id, method_kids, kind, fields, false)?
+    if is_type_method {
+        let _ = a.program.type_methods.insert(parsed.target)
+    }
+    parsed
+}
+
+priv fn an_object_methods(
+    mut a: Analyzer,
+    id: light_cljs.parser.NodeId,
+    args: [light_cljs.parser.NodeId],
+    fields: [TypeField],
+    strict: bool,
+    native: bool
+) -> Vec<light_cljs.ir.DispatchMethod> needs { ResolutionBase, light_cljs.build_services.ResourceIo, light_cljs.host_evaluator.ScriptHost } fails { light_cljs.ir.AnalysisError } {
+    let has_proto = false
+    let proto_is_builtin = false
+    let proto_global = light_cljs.ir.GlobalId { index: 0 }
+    let proto_builtin = ""
+    let methods: Vec<light_cljs.ir.DispatchMethod> = []
+    let written_proto = ""
+    let written_methods: Vec<str> = []
+
+    for ai in 0..args.len() {
+        let arg = args[ai]
+        match a.nodes[arg.index].kind {
+            .Metadata { .. } => arg = an_expand_reader(mut a, arg)?
+            _ => ()
+        }
+        let is_sym = match a.nodes[arg.index].kind { .Symbol => true, _ => false }
+        if is_sym {
+            let name = an_spelling(a, arg)
+            written_proto = name.clone()
+            written_methods = []
+            let builtin = match an_split_once_byte(name, '/') {
+                .Some((q, local)) => if an_is_core_alias(a, q) { local } else { name.clone() }
+                .None => name.clone()
+            }
+            let key: str = if is_builtin_protocol(builtin) {
+                has_proto = true
+                proto_is_builtin = true
+                proto_builtin = builtin.clone()
+                builtin
+            } else {
+                match an_resolve(mut a, arg, name)? {
+                    .Global(g) => {
+                        if !an_has_protocol(a, g.index) {
+                            fail an_error(a, arg, .InvalidForm("method requires a declared protocol"))
+                        }
+                        has_proto = true
+                        proto_is_builtin = false
+                        proto_global = g
+                        let (gns, gnm) = an_global_ns_name(a, g.index)
+                        "$gns/$gnm"
+                    }
+                    _ => fail an_error(a, arg, .InvalidForm("method requires a declared protocol"))
+                }
+            }
+            if !strict {
+                let prefix = "$key/"
+                let any_dup = for mi in 0..methods.len() {
+                    let existing = dispatch_key(methods[mi].dispatch)
+                    if existing == key || existing.starts_with(prefix) { break true }
+                } else { false }
+                if any_dup {
+                    let kept: Vec<light_cljs.ir.DispatchMethod> = Vec.with_capacity(methods.len())
+                    for mi in 0..methods.len() {
+                        let existing = dispatch_key(methods[mi].dispatch)
+                        if existing != key && !existing.starts_with(prefix) {
+                            kept.push(methods[mi].clone())
+                        }
+                    }
+                    methods = move kept
+                }
+            }
+            let body = an_push(mut a, .Bool(true), a.nodes[arg.index].span, .Return)
+            let target = an_new_recur_target(mut a, [], false)
+            methods.push(light_cljs.ir.DispatchMethod {
+                dispatch: .Builtin(key),
+                method: light_cljs.ir.FnMethod {
+                    params: [],
+                    rest: .None,
+                    body,
+                    target,
+                    captures: [],
+                    asynchronous: false
+                }
+            })
+            continue
+        }
+        if a.top_level && an_defers(a) {
+            continue
+        }
+        let children: Vec<light_cljs.parser.NodeId> = match a.nodes[arg.index].kind {
+            .Collection { kind: .List, children: cs } => clone_node_ids(cs)
+            _ => fail an_error(a, arg, .InvalidForm("methods must be lists"))
+        }
+        if children.len() == 0 {
+            fail an_error(a, arg, .InvalidForm("empty method"))
+        }
+        let mnode = children[0]
+        match a.nodes[mnode.index].kind {
+            .Symbol => ()
+            _ => fail an_error(a, mnode, .InvalidForm("method name must be a symbol"))
+        }
+        let decl_len = children.len() - 1
+        if a.type_fields.is_some() && !a.raw_type && decl_len > 0 {
+            match a.nodes[children[1].index].kind {
+                .Collection { kind: .List, .. } => fail an_error(a, arg, .InvalidForm("type overloads must use separate method forms"))
+                _ => ()
+            }
+        }
+        let raw_sp = an_spelling(a, mnode)
+        let spelling: str = if raw_sp == "/" {
+            "/"
+        } else {
+            match an_rsplit_once_byte(raw_sp, '/') {
+                .Some((_, r)) => r
+                .None => raw_sp.clone()
+            }
+        }
+        if !has_proto {
+            fail an_error(a, id, .InvalidForm("a protocol must precede its methods"))
+        }
+        if !strict {
+            let dup = for wi in 0..written_methods.len() {
+                if written_methods[wi] == raw_sp { break true }
+            } else { false }
+            if dup {
+                an_warn(mut a, id, "extend-type-invalid-method-shape", "Bad extend-type method shape for protocol $written_proto method $raw_sp, method arities must be grouped together")
+            } else {
+                written_methods.push(raw_sp)
+            }
+        }
+        let (dispatch, mkind, arities): (light_cljs.ir.MethodDispatch, MethodKind, Vec<u64>) = if !proto_is_builtin {
+            let found_m: Option<light_cljs.ir.ProtocolMethod> = an_find_protocol_method(a, proto_global.index, spelling)
+            let .Some(pm) = found_m else {
+                fail an_error(a, mnode, .InvalidForm("method is not declared by this protocol"))
+            }
+            (.Protocol(pm.key), .Protocol, pm.arities)
+        } else {
+            let .Some(ar) = builtin_protocol_arities(proto_builtin, spelling) else {
+                fail an_error(a, mnode, .InvalidForm("method is not declared by this protocol"))
+            }
+            let mk: MethodKind = if proto_builtin == "IFn" { .IFn } else { .Protocol }
+            (.Builtin("$proto_builtin/$spelling"), mk, move ar)
+        }
+        let is_ifn_invoke = match dispatch { .Builtin(n) => n == "IFn/-invoke", _ => false }
+        let is_object_m = match dispatch { .Builtin(n) => n.starts_with("Object/"), _ => false }
+        if !strict && !native && is_ifn_invoke && decl_len > 0 {
+            match a.nodes[children[1].index].kind {
+                .Collection { kind: .Vector, .. } => fail an_error(a, arg, .InvalidForm("IFn extension signatures must be grouped"))
+                _ => ()
+            }
+        }
+        if native {
+            let any_dup = for mi in 0..methods.len() {
+                if dispatch_eq(methods[mi].dispatch, dispatch) { break true }
+            } else { false }
+            if any_dup {
+                let kept: Vec<light_cljs.ir.DispatchMethod> = Vec.with_capacity(methods.len())
+                for mi in 0..methods.len() {
+                    if !dispatch_eq(methods[mi].dispatch, dispatch) {
+                        kept.push(methods[mi].clone())
+                    }
+                }
+                methods = move kept
+            }
+        }
+        let is_grouped = if decl_len > 0 {
+            match a.nodes[children[1].index].kind {
+                .Collection { kind: .List, .. } => true
+                _ => false
+            }
+        } else { false }
+        let sub_nodes: Vec<light_cljs.parser.NodeId> = []
+        if is_grouped {
+            for di in 1..children.len() { sub_nodes.push(children[di]) }
+        } else {
+            sub_nodes.push(arg)
+        }
+        for si in 0..sub_nodes.len() {
+            let sub_arg = sub_nodes[si]
+            let eff_kind: MethodKind = if native || (!strict && !a.raw_type) { .Function } else { mkind }
+            let parsed = an_source_method(mut a, sub_arg, eff_kind, fields)?
+            if !native && !strict {
+                let ridx = an_recur_idx(a, parsed.target)
+                a.program.recur_targets[ridx].receiver_from_this = mkind != .IFn || parsed.rest.is_some()
+                if !a.raw_type && is_ifn_invoke && a.program.recur_targets[ridx].used {
+                    fail an_error(a, sub_arg, .InvalidForm("IFn extension recur arities differ between call and invoke adapters"))
+                }
+            }
+            let slot_arity = parsed.params.len() + if parsed.rest.is_some() { 2 } else { 0 }
+            let arity_ok = if is_object_m {
+                true
+            } else {
+                for ai2 in 0..arities.len() {
+                    if arities[ai2] == slot_arity { break true }
+                } else { false }
+            }
+            if parsed.params.len() == 0 || (strict && !arity_ok) {
+                fail an_error(a, sub_arg, .InvalidForm("protocol method arity mismatch"))
+            }
+            if strict {
+                let dup_idx = false
+                for mi in 0..methods.len() {
+                    let m = methods[mi].method
+                    let ma = m.params.len() + if m.rest.is_some() { 2 } else { 0 }
+                    if dispatch_eq(methods[mi].dispatch, dispatch) && ma == slot_arity {
+                        if is_object_m {
+                            fail an_error(a, sub_arg, .InvalidForm("duplicate protocol method arity"))
+                        }
+                        dup_idx = true
+                    }
+                }
+                if dup_idx {
+                    let kept: Vec<light_cljs.ir.DispatchMethod> = Vec.with_capacity(methods.len())
+                    for mi in 0..methods.len() {
+                        let m = methods[mi].method
+                        let ma = m.params.len() + if m.rest.is_some() { 2 } else { 0 }
+                        if !(dispatch_eq(methods[mi].dispatch, dispatch) && ma == slot_arity) {
+                            kept.push(methods[mi].clone())
+                        }
+                    }
+                    methods = move kept
+                }
+            }
+            methods.push(light_cljs.ir.DispatchMethod { dispatch: dispatch.clone(), method: move parsed })
+        }
+    }
+    methods
+}
+
+priv fn an_extend_type_form(
+    mut a: Analyzer,
+    id: light_cljs.parser.NodeId,
+    args: [light_cljs.parser.NodeId],
+    context: light_cljs.ir.ExprContext
+) -> light_cljs.ir.ExprId needs { ResolutionBase, light_cljs.build_services.ResourceIo, light_cljs.host_evaluator.ScriptHost } fails { light_cljs.ir.AnalysisError } {
+    if a.base_active { a.local_defs_dirty = true }
+    if args.len() == 0 {
+        fail an_error(a, id, .InvalidForm("extend-type requires a type"))
+    }
+    let target_nid = args[0]
+    match a.nodes[target_nid.index].kind {
+        .Metadata { .. } => target_nid = an_expand_reader(mut a, target_nid)?
+        _ => ()
+    }
+    match a.nodes[target_nid.index].kind {
+        .Symbol | .Nil => ()
+        _ => fail an_error(a, target_nid, .InvalidForm("extension target must be a type symbol or nil"))
+    }
+    let instance = an_metadata_is(a, target_nid, "extend", "instance")
+    let name = an_spelling(a, target_nid)
+    let is_native_target = !instance && match name {
+        "nil" | "default" | "object" | "string" | "symbol" | "bigint"
+        | "number" | "boolean" | "array" | "function" => true
+        _ => false
+    }
+    let target_expr: light_cljs.ir.ExprId = if is_native_target {
+        let nat_s = match name {
+            "nil" => "null"
+            "default" => "_"
+            _ => name
+        }
+        let sid = an_own_string(mut a, light_cljs.compiler_data.utf8_to_utf16(nat_s))
+        an_push(mut a, .String(sid), a.nodes[target_nid.index].span, .Value)
+    } else {
+        an_non_tail_form(mut a, target_nid, .Value)?
+    }
+    let fields: Vec<TypeField> = match a.type_fields {
+        .Some(fs) => clone_type_fields(fs)
+        .None => []
+    }
+    let method_args: Vec<light_cljs.parser.NodeId> = Vec.with_capacity(args.len() - 1)
+    for i in 1..args.len() { method_args.push(args[i]) }
+    let methods = an_object_methods(mut a, id, method_args, fields, false, is_native_target)?
+    let etid = a.program.push_extend_type_data(light_cljs.ir.ExtendTypeData { instance, return_target: false, target: target_expr, methods: move methods })
+    an_push(mut a, .ExtendType(etid), a.nodes[id.index].span, context)
+}
+
+priv fn clone_type_fields(src: [TypeField]) -> Vec<TypeField> {
+    let out: Vec<TypeField> = Vec.with_capacity(src.len())
+    for i in 0..src.len() { out.push(TypeField { name: src[i].name.clone(), mutable: src[i].mutable }) }
+    out
+}
+
+priv fn an_specify_form(
+    mut a: Analyzer,
+    id: light_cljs.parser.NodeId,
+    args: [light_cljs.parser.NodeId],
+    context: light_cljs.ir.ExprContext,
+    copy: bool
+) -> light_cljs.ir.ExprId needs { ResolutionBase, light_cljs.build_services.ResourceIo, light_cljs.host_evaluator.ScriptHost } fails { light_cljs.ir.AnalysisError } {
+    if args.len() == 0 {
+        fail an_error(a, id, .InvalidForm("specify requires a value"))
+    }
+    let sp = a.nodes[id.index].span
+    let target = an_non_tail_form(mut a, args[0], .Value)?
+    if copy {
+        let callee = an_push(mut a, .CoreFn(.Clone), sp, .Value)
+        let args_sp = an_push_expr1(mut a, target)
+        target = an_push(mut a, .Call { callee, args: args_sp }, sp, .Value)
+    }
+    let method_args: Vec<light_cljs.parser.NodeId> = Vec.with_capacity(args.len() - 1)
+    for i in 1..args.len() { method_args.push(args[i]) }
+    let methods = an_object_methods(mut a, id, method_args, [], false, false)?
+    let etid = a.program.push_extend_type_data(light_cljs.ir.ExtendTypeData { instance: true, return_target: true, target, methods: move methods })
+    an_push(mut a, .ExtendType(etid), sp, context)
+}
+
+priv fn an_extend_protocol_form(
+    mut a: Analyzer,
+    id: light_cljs.parser.NodeId,
+    args: [light_cljs.parser.NodeId],
+    context: light_cljs.ir.ExprContext
+) -> light_cljs.ir.ExprId needs { ResolutionBase, light_cljs.build_services.ResourceIo, light_cljs.host_evaluator.ScriptHost } fails { light_cljs.ir.AnalysisError } {
+    if args.len() == 0 {
+        fail an_error(a, id, .InvalidForm("extend-protocol requires a protocol"))
+    }
+    let proto = args[0]
+    let specs: Vec<Vec<light_cljs.parser.NodeId>> = []
+    let i: u64 = 1
+    while i < args.len() {
+        let target = args[i]
+        i += 1
+        let spec_args: Vec<light_cljs.parser.NodeId> = [target, proto]
+        while i < args.len() {
+            let is_l = match a.nodes[args[i].index].kind { .Collection { kind: .List, .. } => true, _ => false }
+            if !is_l { break }
+            spec_args.push(args[i])
+            i += 1
+        }
+        let target_sp = an_spelling(a, target)
+        let found_si: Option<u64> = .None
+        for si in 0..specs.len() {
+            if an_spelling(a, specs[si][0]) == target_sp {
+                found_si = .Some(si)
+                break
+            }
+        }
+        match found_si {
+            .Some(si) => specs[si] = move spec_args
+            .None => specs.push(move spec_args)
+        }
+    }
+    let forms: Vec<light_cljs.ir.ExprId> = Vec.with_capacity(specs.len())
+    for si in 0..specs.len() {
+        forms.push(an_extend_type_form(mut a, id, specs[si], .Discard)?)
+    }
+    let forms_sp = an_push_exprs(mut a, forms.view_of())
+    an_push(mut a, .Do(forms_sp), a.nodes[id.index].span, context)
+}
+
+priv fn an_type_field_names(
+    mut a: Analyzer,
+    node_in: light_cljs.parser.NodeId
+) -> Vec<TypeField> needs { ResolutionBase, light_cljs.build_services.ResourceIo, light_cljs.host_evaluator.ScriptHost } fails { light_cljs.ir.AnalysisError } {
+    let node = if an_has_generated(a, node_in) {
+        node_in
+    } else {
+        an_expand_reader(mut a, node_in)?
+    }
+    let fvec = an_vector(a, node, "type fields must be a vector")?
+    let out: Vec<TypeField> = Vec.with_capacity(fvec.len())
+    for i in 0..fvec.len() {
+        let fnid = fvec[i]
+        let name = an_binding_name(a, fnid)?
+        let mut_keys: [str; 3] = ["mutable", "unsynchronized-mutable", "volatile-mutable"]
+        let is_mut = false
+        for ki in 0..3 {
+            if an_metadata_ref(a, fnid, mut_keys[ki]) is .Some(vref) {
+                let vf = a.generated_forms[vref.form_idx]
+                let d = vf.data[vref.root.index]
+                match vf.arena.entries[d.index].kind {
+                    .Nil | .Boolean(false) => ()
+                    _ => is_mut = true
+                }
+            }
+        }
+        out.push(TypeField { name, mutable: is_mut })
+    }
+    out
+}
+
+priv fn an_type_form(
+    mut a: Analyzer,
+    id: light_cljs.parser.NodeId,
+    args: [light_cljs.parser.NodeId],
+    context: light_cljs.ir.ExprContext,
+    record: bool
+) -> light_cljs.ir.ExprId needs { ResolutionBase, light_cljs.build_services.ResourceIo, light_cljs.host_evaluator.ScriptHost } fails { light_cljs.ir.AnalysisError } {
+    if a.base_active { a.local_defs_dirty = true }
+    if args.len() < 2 {
+        fail an_error(a, id, .InvalidForm("type requires a name and field vector"))
+    }
+    let global = an_declare_global(mut a, args[0], false)?
+    an_set_global_type_descriptor(mut a, global.index, true)
+    if record {
+        an_insert_record_constructor(mut a, global)
+    } else {
+        an_remove_record_constructor(mut a, global)
+    }
+    let fields = an_type_field_names(mut a, args[1])?
+    for i in 0..fields.len() {
+        for j in 0..i {
+            if fields[j].name == fields[i].name {
+                fail an_error(a, args[1], .InvalidForm("duplicate type field"))
+            }
+        }
+    }
+    let name = an_global_name(a, global.index)
+    an_record_or_check_two_file_binding(mut a, args[0], name, 0u8)?
+    let constructor = an_bind_declared_global(mut a, "->$name", args[0], false)?
+    an_record_or_check_two_file_binding(mut a, args[0], "->$name", 0u8)?
+    let map_constructor: Option<light_cljs.ir.GlobalId> = if record {
+        an_record_or_check_two_file_binding(mut a, args[0], "map->$name", 0u8)?
+        .Some(an_bind_declared_global(mut a, "map->$name", args[0], false)?)
+    } else { .None }
+    let factories: Vec<light_cljs.ir.GlobalId> = [constructor]
+    if map_constructor is .Some(mc) { factories.push(mc) }
+    for fi in 0..factories.len() {
+        let factory = factories[fi]
+        let is_map_f = fi == 1
+        let prefix = if is_map_f { "Factory function for " } else { "Positional factory function for " }
+        let suffix = if is_map_f { ", taking a map of keywords to field values." } else { "." }
+        let doc = "$prefix${a.ns}/$name$suffix"
+        // Match exact spans and ExprId push order of `an_data_source("{:doc \"$doc\" :arglists ([$params_s])}")`.
+        // Offsets inside `{:doc "<doc>" :arglists ([<p0> <p1>])}`:
+        let doc_start: u64 = 6
+        let doc_end = doc_start + doc.len() + 2
+        let al_kw_start = doc_end + 1
+        let al_kw_end = al_kw_start + 9
+        let list_start = al_kw_end + 1
+        let vec_start = list_start + 1
+        let k_doc_nid = light_cljs.ir.NamedLiteralId { index: a.base_named + a.program.named_literals.len() }
+        a.program.named_literals.push(light_cljs.ir.NamedLiteral { ns: .None, name: light_cljs.compiler_data.utf8_to_utf16("doc") })
+        let k_doc = an_push(mut a, .Keyword(k_doc_nid), light_cljs.tokenizer.Span { start: 1, end: 5 }, .Value)
+        let doc_sid = an_own_string(mut a, light_cljs.compiler_data.utf8_to_utf16(doc))
+        let v_doc = an_push(mut a, .String(doc_sid), light_cljs.tokenizer.Span { start: doc_start, end: doc_end }, .Value)
+        let k_al_nid = light_cljs.ir.NamedLiteralId { index: a.base_named + a.program.named_literals.len() }
+        a.program.named_literals.push(light_cljs.ir.NamedLiteral { ns: .None, name: light_cljs.compiler_data.utf8_to_utf16("arglists") })
+        let k_al = an_push(mut a, .Keyword(k_al_nid), light_cljs.tokenizer.Span { start: al_kw_start, end: al_kw_end }, .Value)
+        let p_cur = vec_start + 1
+        let param_syms: Vec<light_cljs.ir.ExprId> = if is_map_f {
+            let m_nid = light_cljs.ir.NamedLiteralId { index: a.base_named + a.program.named_literals.len() }
+            a.program.named_literals.push(light_cljs.ir.NamedLiteral { ns: .None, name: light_cljs.compiler_data.utf8_to_utf16("m") })
+            let me = an_push(mut a, .Symbol(m_nid), light_cljs.tokenizer.Span { start: p_cur, end: p_cur + 1 }, .Value)
+            p_cur += 1
+            [me]
+        } else {
+            let ps: Vec<light_cljs.ir.ExprId> = Vec.with_capacity(fields.len())
+            for pi in 0..fields.len() {
+                if pi > 0 { p_cur += 1 }
+                let fnm = fields[pi].name
+                let pe_end = p_cur + fnm.len()
+                let p_nid = light_cljs.ir.NamedLiteralId { index: a.base_named + a.program.named_literals.len() }
+                a.program.named_literals.push(light_cljs.ir.NamedLiteral { ns: .None, name: light_cljs.compiler_data.utf8_to_utf16(fnm) })
+                ps.push(an_push(mut a, .Symbol(p_nid), light_cljs.tokenizer.Span { start: p_cur, end: pe_end }, .Value))
+                p_cur = pe_end
+            }
+            ps
+        }
+        let vec_end = p_cur + 1
+        let list_end = vec_end + 1
+        let map_end = list_end + 1
+        let ps_sp = an_push_exprs(mut a, param_syms.view_of())
+        let arg_vec = an_push(mut a, .Vector(ps_sp), light_cljs.tokenizer.Span { start: vec_start, end: vec_end }, .Value)
+        let av_sp = an_push_expr1(mut a, arg_vec)
+        let arg_list = an_push(mut a, .List(av_sp), light_cljs.tokenizer.Span { start: list_start, end: list_end }, .Value)
+        let meta_entries: Vec<light_cljs.ir.ExprId> = Vec.with_capacity(4)
+        meta_entries.push(k_doc)
+        meta_entries.push(v_doc)
+        meta_entries.push(k_al)
+        meta_entries.push(arg_list)
+        let me_sp = an_push_exprs(mut a, meta_entries.view_of())
+        let meta_expr = an_push(mut a, .Map(me_sp), light_cljs.tokenizer.Span { start: 0, end: map_end }, .Value)
+        let prov: Vec<light_cljs.ir.ExprId> = []
+        an_definition_provenance(mut a, id, mut prov)
+        let midx = an_expr_idx(a, meta_expr)
+        match a.program.exprs[midx].kind {
+            .Map(existing) => {
+                let out: Vec<light_cljs.ir.ExprId> = Vec.with_capacity(existing.len.to_u64() + prov.len())
+                let s = existing.start.to_u64()
+                for ei in 0..existing.len.to_u64() { out.push(a.program.extra_exprs[s + ei]) }
+                for pi in 0..prov.len() { out.push(prov[pi]) }
+                let next_sp = a.program.replace_expr_slice(existing, out.view_of())
+                a.program.exprs[midx].kind = .Map(next_sp)
+            }
+            _ => ()
+        }
+        an_set_global_metadata(mut a, factory.index, .Some(meta_expr))
+    }
+    let prev_scopes = std.mem.take(mut a.scopes)
+    let method_fields = clone_type_fields(fields)
+    if record {
+        method_fields.push(TypeField { name: "__meta", mutable: false })
+        method_fields.push(TypeField { name: "__extmap", mutable: false })
+        method_fields.push(TypeField { name: "__hash", mutable: true })
+    }
+    let prev_fields = std.mem.replace(mut a.type_fields, .Some(clone_type_fields(method_fields)))
+    let prev_raw = std.mem.replace(mut a.raw_type, false)
+    let method_args: Vec<light_cljs.parser.NodeId> = Vec.with_capacity(args.len() - 2)
+    for i in 2..args.len() { method_args.push(args[i]) }
+    let res = try an_object_methods(mut a, id, method_args, method_fields, true, false)
+    a.raw_type = prev_raw
+    a.scopes = move prev_scopes
+    a.type_fields = move prev_fields
+    let methods = res?
+    let any_mut = for i in 0..fields.len() { if fields[i].mutable { break true } } else { false }
+    let fnames: Vec<str> = Vec.with_capacity(fields.len())
+    for i in 0..fields.len() { fnames.push(fields[i].name.clone()) }
+    let layout = Box.new(light_cljs.ir.TypeLayout {
+        constructor: .Some(constructor),
+        body: .None,
+        masks: .None,
+        map_constructor,
+        fields: move fnames,
+        mutable: any_mut
+    })
+    if an_record_field_count(a, global).is_none() {
+        a.record_field_counts.insert(global.index, fields.len())
+    }
+    let dtid = a.program.push_def_type_data(light_cljs.ir.DefTypeData { record, global, methods: move methods, layout: move layout })
+    an_push(mut a, .DefType(dtid), a.nodes[id.index].span, context)
+}
+
+priv fn an_raw_type_form(
+    mut a: Analyzer,
+    id: light_cljs.parser.NodeId,
+    args: [light_cljs.parser.NodeId],
+    context: light_cljs.ir.ExprContext,
+    record: bool
+) -> light_cljs.ir.ExprId needs { ResolutionBase, light_cljs.build_services.ResourceIo, light_cljs.host_evaluator.ScriptHost } fails { light_cljs.ir.AnalysisError } {
+    if a.base_active { a.local_defs_dirty = true }
+    if args.len() < 3 || args.len() > 4 {
+        fail an_error(a, id, .InvalidForm("deftype* requires a name, fields, protocol masks and optional body"))
+    }
+    let global = an_declare_global(mut a, args[0], false)?
+    an_set_global_type_descriptor(mut a, global.index, true)
+    let masks = an_datum(mut a, args[2], .Value)?
+    if record {
+        an_insert_record_constructor(mut a, global)
+    } else {
+        an_remove_record_constructor(mut a, global)
+    }
+    let fields = an_type_field_names(mut a, args[1])?
+    for i in 0..fields.len() {
+        for j in 0..i {
+            if fields[j].name == fields[i].name {
+                fail an_error(a, args[1], .InvalidForm("duplicate type field"))
+            }
+        }
+    }
+    let prev_scopes = std.mem.take(mut a.scopes)
+    let method_fields = clone_type_fields(fields)
+    if record {
+        method_fields.push(TypeField { name: "__meta", mutable: false })
+        method_fields.push(TypeField { name: "__extmap", mutable: false })
+        method_fields.push(TypeField { name: "__hash", mutable: true })
+    }
+    let prev_fields = std.mem.replace(mut a.type_fields, .Some(method_fields))
+    let prev_raw = std.mem.replace(mut a.raw_type, true)
+    let body_nodes: Vec<light_cljs.parser.NodeId> = []
+    if args.len() > 3 { body_nodes.push(args[3]) }
+    let res = try an_body(mut a, body_nodes, a.nodes[id.index].span, .Value)
+    a.raw_type = prev_raw
+    a.scopes = move prev_scopes
+    a.type_fields = move prev_fields
+    let body = res?
+    let any_mut = for i in 0..fields.len() { if fields[i].mutable { break true } } else { false }
+    let fnames: Vec<str> = Vec.with_capacity(fields.len())
+    for i in 0..fields.len() { fnames.push(fields[i].name.clone()) }
+    let layout = Box.new(light_cljs.ir.TypeLayout {
+        constructor: .None,
+        map_constructor: .None,
+        body: .Some(body),
+        masks: .Some(masks),
+        fields: move fnames,
+        mutable: any_mut
+    })
+    if an_record_field_count(a, global).is_none() {
+        a.record_field_counts.insert(global.index, fields.len())
+    }
+    let dtid = a.program.push_def_type_data(light_cljs.ir.DefTypeData { record, global, methods: [], layout: move layout })
+    an_push(mut a, .DefType(dtid), a.nodes[id.index].span, context)
+}
+
+priv fn an_reify_form(
+    mut a: Analyzer,
+    id: light_cljs.parser.NodeId,
+    args: [light_cljs.parser.NodeId],
+    context: light_cljs.ir.ExprContext
+) -> light_cljs.ir.ExprId needs { ResolutionBase, light_cljs.build_services.ResourceIo, light_cljs.host_evaluator.ScriptHost } fails { light_cljs.ir.AnalysisError } {
+    let captures: Vec<light_cljs.ir.LocalId> = []
+    let seen_names: Set<str> = Set.new()
+    let si = a.scopes.len()
+    while si > 0 {
+        si -= 1
+        let li = a.scopes[si].len()
+        while li > 0 {
+            li -= 1
+            let lid = a.scopes[si][li]
+            let nm = a.program.locals[an_local_idx(a, lid)].name.clone()
+            if seen_names.insert(nm) {
+                captures.push(lid)
+            }
+        }
+    }
+    let rev_caps: Vec<light_cljs.ir.LocalId> = Vec.with_capacity(captures.len())
+    let ci = captures.len()
+    while ci > 0 {
+        ci -= 1
+        rev_caps.push(captures[ci])
+    }
+    for ai in 0..args.len() {
+        let arg = args[ai]
+        match a.nodes[arg.index].kind {
+            .Collection { kind: .List, children } => {
+                if children.len() > 1 {
+                    match a.nodes[children[1].index].kind {
+                        .Collection { kind: .List, .. } => fail an_error(a, arg, .InvalidForm("reify overloads must use separate method forms"))
+                        _ => ()
+                    }
+                }
+            }
+            _ => ()
+        }
+    }
+    let methods = an_object_methods(mut a, id, args, [], true, false)?
+    let rid = a.program.push_reify_data(light_cljs.ir.ReifyData { metadata: .None, captures: move rev_caps, methods: move methods })
+    an_push(mut a, .Reify(rid), a.nodes[id.index].span, context)
+}

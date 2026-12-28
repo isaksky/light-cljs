@@ -1,0 +1,725 @@
+;; Self-contained CoreFnId metadata table (decoupled from src/analyzer.rs).
+;; Columns: variant	resolve_names	runtime_name	direct_arity
+;; resolve_names: space-separated Clojure names that resolve to this variant.
+;; direct_arity: predicate expression over `arity`, or `-` for any arity.
+ExecTapFn	*exec-tap-fn*	execTapFn	-
+NamespaceClass	Namespace	Namespace	arity == 2
+TaggedLiteralType	TaggedLiteral	TaggedLiteral	-
+IteratorInit	INIT	iteratorInit	-
+IteratorStart	START	iteratorStart	-
+IndexedSeqFactory	->IndexedSeq	IndexedSeqFactory	-
+UUIDFactory	->UUID	UUIDFactory	-
+RangeFactory	->Range	RangeFactory	-
+IntegerRangeFactory	->IntegerRange	IntegerRangeFactory	-
+PersistentTreeMapFactory	->PersistentTreeMap	PersistentTreeMapFactory	-
+PersistentTreeSetFactory	->PersistentTreeSet	PersistentTreeSetFactory	-
+PersistentTreeMapSeqFactory	->PersistentTreeMapSeq	PersistentTreeMapSeqFactory	-
+EductionFactory	->Eduction	EductionFactory	-
+MultiFnFactory	->MultiFn	MultiFnFactory	-
+SeqIterFactory	->SeqIter	SeqIterFactory	-
+RangedIteratorFactory	->RangedIterator	RangedIteratorFactory	-
+SeqIterHelper	seq-iter	seqIter	-
+RangedIteratorHelper	ranged-iterator	rangedIterator	-
+NamespaceFactory	->Namespace	NamespaceFactory	-
+TaggedLiteralFactory	->TaggedLiteral	TaggedLiteralFactory	-
+CreateNs	create-ns	createNs	arity == 1 || arity == 2
+FindNs	find-ns	findNs	arity == 1
+NsName	ns-name	nsName	arity == 1
+TheNs	the-ns	theNs	arity == 1
+AllNs	all-ns	allNs	arity == 0
+CurrentNs	*ns*	currentNs	-
+Assertions	*assert*	assertions	-
+CompilerMacroVar	compiler-macro-var*	compilerMacroVar	arity == 2
+SystemTime	system-time	systemTime	arity == 0
+AddTap	add-tap	addTap	arity == 1
+RemoveTap	remove-tap	removeTap	arity == 1
+TapGreater	tap>	tapGreater	arity == 1
+LoadFile	load-file	loadFile	arity == 1
+PrintMeta	*print-meta*	printMeta	-
+PrintDup	*print-dup*	printDup	-
+FlushOnNewline	*flush-on-newline*	flushOnNewline	-
+SetPrintFn	set-print-fn!	setPrintFn	arity == 1
+SetPrintErrFn	set-print-err-fn!	setPrintErrFn	arity == 1
+StringPrint	string-print	stringPrint	arity == 1
+Flush	flush	flush	arity == 0
+PrStrWithOpts	pr-str-with-opts	prStrWithOpts	-
+PrnStrWithOpts	prn-str-with-opts	prnStrWithOpts	-
+PrSequentialWriter	pr-sequential-writer	prSequentialWriter	-
+PrSeqWriter	pr-seq-writer	prSeqWriter	-
+PrWriterFn	pr-writer	prWriterFn	-
+PrintMap	print-map	printMap	-
+PrintPrefixMap	print-prefix-map	printPrefixMap	-
+PrintMetaQ	print-meta?	printMetaQ	-
+EnableConsolePrint	enable-console-print!	enableConsolePrint	arity == 0
+PrintFnBodies	*print-fn-bodies*	printFnBodies	-
+MultiFn	MultiFn	MultiFn	-
+IMultiFn	IMultiFn	IMultiFn	-
+MakeHierarchy	make-hierarchy	makeHierarchy	-
+GetGlobalHierarchy	get-global-hierarchy	getGlobalHierarchy	-
+Isa	isa?	isa	-
+Derive	derive	derive	-
+Underive	underive	underive	-
+Parents	parents	parents	-
+Ancestors	ancestors	ancestors	-
+Descendants	descendants	descendants	-
+Bases	bases	bases	-
+Supers	supers	supers	-
+RemoveAllMethods	remove-all-methods	removeAllMethods	-
+ResetMultiFnProtocol	-reset	removeAllMethods	-
+AddMethod	-add-method	addMethod	-
+RemoveMethod	remove-method	removeMethod	-
+RemoveMethodProtocol	-remove-method	removeMethod	-
+PreferMethod	prefer-method	preferMethod	-
+PreferMethodProtocol	-prefer-method	preferMethod	-
+Methods	methods	methods	-
+MethodsProtocol	-methods	methods	-
+GetMethod	get-method	getMethod	-
+GetMethodProtocol	-get-method	getMethod	-
+Prefers	prefers	prefers	-
+PrefersProtocol	-prefers	prefers	-
+DefaultDispatchVal	default-dispatch-val	defaultDispatchVal	-
+DefaultDispatchValProtocol	-default-dispatch-val	defaultDispatchVal	-
+DispatchFn	dispatch-fn	dispatchFn	-
+DispatchFnProtocol	-dispatch-fn	dispatchFn	-
+EdnReadString	compiler-edn-read-string	ednReadString	-
+EdnRead	compiler-edn-read	ednRead	-
+ReaderReadString	compiler-reader-read-string	readerReadString	-
+ReaderRead	compiler-reader-read	readerRead	-
+ReaderStringReader	compiler-reader-string-reader	readerStringReader	-
+ReaderReadLine	compiler-reader-read-line	readerReadLine	-
+ReaderInputProvider	compiler-reader-input-provider	readerInputProvider	-
+ReaderParseTimestampFields	compiler-reader-parse-timestamp-fields	readerParseTimestampFields	-
+ReaderParseTimestamp	compiler-reader-parse-timestamp	readerParseTimestamp	-
+ReaderInitialTagTable	compiler-reader-initial-tag-table	readerInitialTagTable	-
+ReaderRegisterTagParser	compiler-reader-register-tag-parser	readerRegisterTagParser	-
+ReaderDeregisterTagParser	compiler-reader-deregister-tag-parser	readerDeregisterTagParser	-
+ReaderRegisterDefaultTagParser	compiler-reader-register-default-tag-parser	readerRegisterDefaultTagParser	-
+ReaderDeregisterDefaultTagParser	compiler-reader-deregister-default-tag-parser	readerDeregisterDefaultTagParser	-
+ReaderCurrentInputValue	*in*	readerCurrentInputValue	-
+ReaderCurrentInput	compiler-reader-current-input	readerCurrentInput	-
+ReaderWithInput	compiler-reader-with-input	readerWithInput	-
+ReaderClose	compiler-reader-close	readerClose	-
+ReadString	read-string	readString	-
+Read	read	read	-
+ReadLine	read-line	readLine	-
+Gensym	gensym	gensym	arity <= 1
+CommandLineArgs	*command-line-args*	commandLineArgs	-
+PrintErrFn	*print-err-fn*	printErrFn	-
+ReplOne	*1	replOne	-
+ReplTwo	*2	replTwo	-
+ReplThree	*3	replThree	-
+ReplError	*e	replError	-
+SourceFile	*file*	sourceFile	-
+Eval	eval	eval	arity == 1
+Macroexpand	macroexpand	macroexpand	arity == 1
+Macroexpand1	macroexpand-1	macroexpand1	arity == 1
+Keyword	keyword	keyword	-
+Symbol	symbol	symbol	-
+Vector	vector	vector	-
+List	list	list	-
+HashMap	hash-map	hashMap	-
+ArrayMap	array-map	arrayMap	-
+HashSet	hash-set	hashSet	-
+Dissoc	dissoc	dissoc	-
+Disj	disj	disj	-
+Conj	conj	conj	-
+Transient	transient	transient	-
+PersistentBang	persistent!	persistentBang	-
+ConjBang	conj!	conjBang	-
+AssocBang	assoc!	assocBang	-
+DissocBang	dissoc!	dissocBang	-
+DisjBang	disj!	disjBang	-
+PopBang	pop!	popBang	-
+IEditableCollection	IEditableCollection	IEditableCollection	-
+ITransientCollection	ITransientCollection	ITransientCollection	-
+ITransientAssociative	ITransientAssociative	ITransientAssociative	-
+ITransientMap	ITransientMap	ITransientMap	-
+ITransientVector	ITransientVector	ITransientVector	-
+ITransientSet	ITransientSet	ITransientSet	-
+AsTransientProtocol	-as-transient	asTransientProtocol	-
+PersistentBangProtocol	-persistent!	persistentBangProtocol	-
+ConjBangProtocol	-conj!	conjBangProtocol	-
+AssocBangProtocol	-assoc!	assocBangProtocol	-
+DissocBangProtocol	-dissoc!	dissocBangProtocol	-
+DisjoinBangProtocol	-disjoin!	disjoinBangProtocol	-
+PopBangProtocol	-pop!	popBangProtocol	-
+AssocNBangProtocol	-assoc-n!	assocNBangProtocol	-
+Assoc	assoc	assoc	-
+Seq	seq	seq	-
+SeqToMap	seq-to-map-for-destructuring	seqToMap	-
+First	first	first	-
+Rest	rest	rest	-
+Next	next	next	-
+Name	name	name	-
+Namespace	namespace	namespace	-
+Subs	subs	subs	-
+Count	count	count	-
+Nth	nth	nth	-
+Get	get	get	-
+GetIn	get-in	getIn	-
+AssocIn	assoc-in	assocIn	-
+UpdateIn	update-in	updateIn	-
+SelectKeys	select-keys	selectKeys	-
+Merge	merge	merge	-
+MergeWith	merge-with	mergeWith	-
+SomeVals	some-vals	someVals	-
+RequiredGet	req!	requiredGet	-
+MinKey	min-key	minKey	-
+MaxKey	max-key	maxKey	-
+Reductions	reductions	reductions	-
+Replace	replace	replace	-
+Distinct	distinct	distinct	-
+IsDistinct	distinct?	isDistinct	-
+Sort	sort	sort	-
+SortBy	sort-by	sortBy	-
+SomeFn	some-fn	someFn	-
+EveryPred	every-pred	everyPred	-
+Memoize	memoize	memoize	-
+Rand	rand	rand	-
+RandInt	rand-int	randInt	-
+RandNth	rand-nth	randNth	-
+ParseLong	parse-long	parseLong	-
+ParseDouble	parse-double	parseDouble	-
+ParseUuid	parse-uuid	parseUuid	-
+ParseBoolean	parse-boolean	parseBoolean	-
+IsJsSymbol	js-symbol?	isJsSymbol	-
+IsSpecialSymbol	special-symbol?	isSpecialSymbol	-
+ToArray2d	to-array-2d	toArray2d	-
+IntArray	int-array	intArray	-
+LongArray	long-array	longArray	-
+DoubleArray	double-array	doubleArray	-
+ObjectArray	object-array	objectArray	-
+GroupBy	group-by	groupBy	-
+Frequencies	frequencies	frequencies	-
+Trampoline	trampoline	trampoline	-
+Comparator	comparator	comparator	-
+UpdateVals	update-vals	updateVals	-
+UpdateKeys	update-keys	updateKeys	-
+Zipmap	zipmap	zipmap	-
+Contains	contains?	contains	-
+Find	find	find	-
+IsCloneable	cloneable?	isCloneable	-
+Every	every?	every	-
+Set	set	set	-
+Equal	=	equal	-
+Reduce	reduce	reduce	-
+Add	+	add	-
+Subtract	-	subtract	arity >= 1
+Multiply	*	multiply	-
+Divide	/	divide	arity >= 1
+Inc	inc	inc	arity == 1
+Dec	dec	dec	arity == 1
+Less	<	less	arity >= 1
+LessEqual	<=	lessEqual	arity >= 1
+Greater	>	greater	arity >= 1
+GreaterEqual	>=	greaterEqual	arity >= 1
+NumericEqual	==	numericEqual	arity >= 1
+Max	max	max	-
+Min	min	min	-
+Abs	abs	abs	-
+Int	int	int	arity == 1
+Long	long	long	-
+Byte	byte	byte	arity == 1
+Short	short	short	arity == 1
+Float	float	float	arity == 1
+Double	double	double	arity == 1
+Char	char	char	-
+Longs	longs	longs	-
+Doubles	doubles	doubles	-
+Floats	floats	floats	-
+Ints	ints	ints	-
+Shorts	shorts	shorts	-
+Chars	chars	chars	-
+Bytes	bytes	bytes	-
+Booleans	booleans	booleans	-
+UncheckedInt	unchecked-int	uncheckedInt	-
+UncheckedLong	unchecked-long	uncheckedLong	-
+UncheckedByte	unchecked-byte	uncheckedByte	arity == 1
+UncheckedChar	unchecked-char	uncheckedChar	arity == 1
+UncheckedShort	unchecked-short	uncheckedShort	arity == 1
+UncheckedFloat	unchecked-float	uncheckedFloat	arity == 1
+UncheckedDouble	unchecked-double	uncheckedDouble	arity == 1
+UncheckedAdd	unchecked-add	uncheckedAdd	-
+UncheckedAddInt	unchecked-add-int	uncheckedAddInt	-
+UncheckedSubtract	unchecked-subtract	uncheckedSubtract	arity >= 1
+UncheckedSubtractInt	unchecked-subtract-int	uncheckedSubtractInt	arity >= 1
+UncheckedMultiply	unchecked-multiply	uncheckedMultiply	-
+UncheckedMultiplyInt	unchecked-multiply-int	uncheckedMultiplyInt	-
+UncheckedDivideInt	unchecked-divide-int	uncheckedDivideInt	arity >= 1
+UncheckedInc	unchecked-inc	uncheckedInc	arity == 1
+UncheckedIncInt	unchecked-inc-int	uncheckedIncInt	arity == 1
+UncheckedDec	unchecked-dec	uncheckedDec	arity == 1
+UncheckedDecInt	unchecked-dec-int	uncheckedDecInt	arity == 1
+UncheckedNegate	unchecked-negate	uncheckedNegate	arity == 1
+UncheckedNegateInt	unchecked-negate-int	uncheckedNegateInt	arity == 1
+UncheckedRemainderInt	unchecked-remainder-int	uncheckedRemainderInt	arity == 2
+JsMod	js-mod	jsMod	arity == 2
+Mod	mod	mod	-
+Quot	quot	quot	-
+Rem	rem	rem	-
+BitXor	bit-xor	bitXor	arity >= 2
+BitAnd	bit-and	bitAnd	arity >= 2
+BitOr	bit-or	bitOr	arity >= 2
+BitAndNot	bit-and-not	bitAndNot	arity >= 2
+BitNot	bit-not	bitNot	arity == 1
+BitClear	bit-clear	bitClear	arity == 2
+BitFlip	bit-flip	bitFlip	arity == 2
+BitSet	bit-set	bitSet	arity == 2
+BitTest	bit-test	bitTest	arity == 2
+BitShiftLeft	bit-shift-left	bitShiftLeft	arity == 2
+BitShiftRight	bit-shift-right	bitShiftRight	arity == 2
+BitShiftRightZeroFill	bit-shift-right-zero-fill	bitShiftRightZeroFill	arity == 2
+UnsignedBitShiftRight	unsigned-bit-shift-right	unsignedBitShiftRight	arity == 2
+BitCount	bit-count	bitCount	-
+IsZero	zero?	isZero	arity == 1
+IsPositive	pos?	isPositive	arity == 1
+IsNegative	neg?	isNegative	arity == 1
+IsEven	even?	isEven	-
+IsOdd	odd?	isOdd	-
+IsInteger	integer?	isInteger	-
+IsInt	int?	isInt	-
+IsPositiveInt	pos-int?	isPositiveInt	-
+IsNegativeInt	neg-int?	isNegativeInt	-
+IsNaturalInt	nat-int?	isNaturalInt	-
+IsNumber	number?	isNumber	arity == 1
+IsFloat	float?	isFloat	-
+IsDouble	double?	isDouble	-
+IsInfinite	infinite?	isInfinite	-
+IsNaN	NaN?	isNaN	-
+Boolean	boolean	boolean	-
+IsBoolean	boolean?	isBoolean	-
+IsTrue	true?	isTrue	arity == 1
+IsFalse	false?	isFalse	arity == 1
+IsNil	nil?	isNil	arity == 1
+IsSome	some?	isSome	arity == 1
+IsUndefined	undefined?	isUndefined	arity == 1
+Not	not	not	-
+NotEqual	not=	notEqual	-
+Identity	identity	identity	-
+IsAny	any?	isAny	-
+IsString	string?	isString	arity == 1
+IsChar	char?	isChar	-
+IsKeyword	keyword?	isKeyword	-
+IsSymbol	symbol?	isSymbol	-
+IsIdent	ident?	isIdent	-
+IsSimpleIdent	simple-ident?	isSimpleIdent	-
+IsQualifiedIdent	qualified-ident?	isQualifiedIdent	-
+IsSimpleKeyword	simple-keyword?	isSimpleKeyword	-
+IsQualifiedKeyword	qualified-keyword?	isQualifiedKeyword	-
+IsSimpleSymbol	simple-symbol?	isSimpleSymbol	-
+IsQualifiedSymbol	qualified-symbol?	isQualifiedSymbol	-
+KeywordIdentical	keyword-identical?	keywordIdentical	-
+SymbolIdentical	symbol-identical?	symbolIdentical	-
+IsFn	fn?	isFn	-
+IsIFn	ifn?	isIFn	-
+IsArray	array?	isArray	-
+IsObject	object?	isObject	-
+IsColl	coll?	isColl	-
+IsList	list?	isList	-
+IsSeq	seq?	isSeq	-
+IsSeqable	seqable?	isSeqable	-
+IsSequential	sequential?	isSequential	-
+IsVector	vector?	isVector	-
+IsMap	map?	isMap	-
+IsSet	set?	isSet	-
+IsAssociative	associative?	isAssociative	-
+IsIFind	ifind?	isIFind	-
+IsCounted	counted?	isCounted	-
+IsIndexed	indexed?	isIndexed	-
+IsReduceable	reduceable?	isReduceable	-
+IsReversible	reversible?	isReversible	-
+IsSorted	sorted?	isSorted	-
+IsRecord	record?	isRecord	-
+IsMapEntry	map-entry?	isMapEntry	-
+IsChunkedSeq	chunked-seq?	isChunkedSeq	-
+IsEmpty	empty?	isEmpty	-
+Completing	completing	completing	-
+Transduce	transduce	transduce	-
+EnsureReduced	ensure-reduced	ensureReduced	-
+HaltWhen	halt-when	haltWhen	-
+Dedupe	dedupe	dedupe	-
+RandomSample	random-sample	randomSample	-
+Reduced	reduced	reduced	-
+IsReduced	reduced?	isReduced	-
+Unreduced	unreduced	unreduced	-
+Deref	deref	deref	-
+Delay	Delay	Delay	-
+DelayFactory	->Delay	Delay	-
+LazySeqFactory	->LazySeq	LazySeq	-
+IsDelay	delay?	isDelay	-
+Force	force	force	-
+Realized	realized?	realized	-
+IPending	IPending	IPending	-
+RealizedProtocol	-realized?	realized	-
+Nthrest	nthrest	nthrest	-
+Nthnext	nthnext	nthnext	-
+Meta	meta	meta	-
+WithMeta	with-meta	withMeta	-
+SortedMap	sorted-map	sortedMap	-
+SortedMapBy	sorted-map-by	sortedMapBy	-
+SortedSet	sorted-set	sortedSet	-
+SortedSetBy	sorted-set-by	sortedSetBy	-
+Subseq	subseq	subseq	-
+Rsubseq	rsubseq	rsubseq	-
+MkBoundFn	mk-bound-fn	mkBoundFn	-
+VaryMeta	vary-meta	varyMeta	-
+ResetMeta	reset-meta!	resetMeta	-
+AlterMeta	alter-meta!	alterMeta	-
+IMeta	IMeta	IMeta	-
+IWithMeta	IWithMeta	IWithMeta	-
+IMapEntry	IMapEntry	IMapEntry	-
+IFind	IFind	IFind	-
+ISorted	ISorted	ISorted	-
+IChunkedSeq	IChunkedSeq	IChunkedSeq	-
+KeyProtocol	-key key	keyProtocol	-
+ValProtocol	-val val	valProtocol	-
+FindProtocol	-find	findProtocol	-
+SortedSeqProtocol	-sorted-seq	sortedSeqProtocol	-
+SortedSeqFromProtocol	-sorted-seq-from	sortedSeqFromProtocol	-
+EntryKeyProtocol	-entry-key	entryKeyProtocol	-
+ComparatorProtocol	-comparator	comparatorProtocol	-
+ChunkedFirstProtocol	-chunked-first	chunkedFirstProtocol	-
+ChunkedRestProtocol	-chunked-rest	chunkedRestProtocol	-
+InvokeProtocol	-invoke	invokeProtocol	-
+WriteAll	write-all	writeAll	-
+IsIterable	iterable?	isIterable	-
+PersistentVector	->PersistentVector PersistentVector	PersistentVector	-
+SubvecType	->Subvec Subvec	Subvec	-
+PersistentArrayMap	->PersistentArrayMap PersistentArrayMap	PersistentArrayMap	-
+PersistentHashMap	->PersistentHashMap PersistentHashMap	PersistentHashMap	-
+PersistentTreeMap	PersistentTreeMap	PersistentTreeMap	-
+PersistentTreeSet	PersistentTreeSet	PersistentTreeSet	-
+PersistentTreeMapSeq	PersistentTreeMapSeq	PersistentTreeMapSeq	-
+PersistentHashSet	->PersistentHashSet PersistentHashSet	PersistentHashSet	-
+CycleType	->Cycle Cycle	Cycle	-
+RepeatType	->Repeat Repeat	Repeat	-
+IterateType	->Iterate Iterate	Iterate	-
+ListType	->List List	List	-
+EmptyList	->EmptyList EmptyList	EmptyList	-
+ConsType	->Cons Cons	Cons	-
+IndexedSeq	IndexedSeq	IndexedSeq	-
+LazySeq	LazySeq	LazySeq	-
+PersistentQueue	->PersistentQueue PersistentQueue	PersistentQueue	-
+KeywordType	->Keyword Keyword	Keyword	-
+SymbolType	->Symbol Symbol	Symbol	-
+ReducedType	->Reduced Reduced	Reduced	-
+UUID	UUID	UUID	-
+MapEntry	->MapEntry MapEntry	MapEntry	-
+IRecord	IRecord	IRecord	-
+ICloneable	ICloneable	ICloneable	-
+IPrintWithWriter	IPrintWithWriter	IPrintWithWriter	-
+IWriter	IWriter	IWriter	-
+Clone	-clone clone	clone	-
+PrWriter	-pr-writer	prWriter	-
+Write	-write	write	-
+FlushWriter	-flush	flushWriter	-
+Satisfies	satisfies?	satisfies	-
+Implements	implements?	implements	-
+ProtocolSentinel	PROTOCOL_SENTINEL	protocolSentinel	-
+FnMarker	Fn	Fn	-
+IList	IList	IList	-
+IFn	IFn	IFn	-
+ISeqable	ISeqable	ISeqable	-
+ISeq	ISeq	ISeq	-
+INext	INext	INext	-
+ICounted	ICounted	ICounted	-
+IIndexed	IIndexed	IIndexed	-
+ILookup	ILookup	ILookup	-
+ISequential	ISequential	ISequential	-
+IAssociative	IAssociative	IAssociative	-
+IReduce	IReduce	IReduce	-
+IKVReduce	IKVReduce	IKVReduce	-
+IVector	IVector	IVector	-
+IMap	IMap	IMap	-
+ICollection	ICollection	ICollection	-
+IEmptyableCollection	IEmptyableCollection	IEmptyableCollection	-
+ISet	ISet	ISet	-
+IStack	IStack	IStack	-
+IReversible	IReversible	IReversible	-
+IComparable	IComparable	IComparable	-
+IIterable	IIterable	IIterable	-
+ReduceProtocol	-reduce	reduceProtocol	-
+KvReduceProtocol	-kv-reduce	kvReduceProtocol	-
+AssocProtocol	-assoc	assocProtocol	-
+AssocNProtocol	-assoc-n	assocNProtocol	-
+DissocProtocol	-dissoc	dissocProtocol	-
+ConjProtocol	-conj	conjProtocol	-
+EmptyProtocol	-empty	emptyProtocol	-
+DisjoinProtocol	-disjoin	disjoinProtocol	-
+PeekProtocol	-peek	peekProtocol	-
+PopProtocol	-pop	popProtocol	-
+RseqProtocol	-rseq	rseqProtocol	-
+CompareProtocol	-compare	compareProtocol	-
+Compare	compare	compare	-
+IteratorProtocol	-iterator	iteratorProtocol	-
+ReduceKv	reduce-kv	reduceKv	-
+Subvec	subvec	subvec	-
+EquivMap	equiv-map	equivMap	-
+SeqIter	SeqIter	SeqIter	-
+RangedIterator	RangedIterator	RangedIterator	-
+IHash	IHash	IHash	-
+IEquiv	IEquiv	IEquiv	-
+HashProtocol	-hash	hashProtocol	-
+EquivProtocol	-equiv	equivProtocol	-
+Type	type	type	-
+SeqProtocol	-seq	seqProtocol	-
+FirstProtocol	-first	firstProtocol	-
+RestProtocol	-rest	restProtocol	-
+NextProtocol	-next	nextProtocol	-
+CountProtocol	-count	countProtocol	-
+NthProtocol	-nth	nthProtocol	-
+LookupProtocol	-lookup	lookupProtocol	-
+ContainsProtocol	-contains-key?	containsProtocol	-
+MetaProtocol	-meta	metaProtocol	-
+WithMetaProtocol	-with-meta	withMetaProtocol	-
+Empty	empty	empty	-
+Peek	peek	peek	-
+Pop	pop	pop	-
+Rseq	rseq	rseq	-
+Keys	keys	keys	-
+Vals	vals	vals	-
+Repeat	repeat	repeat	-
+Cycle	cycle	cycle	-
+Atom	atom	atom	-
+Reset	reset!	reset	-
+Swap	swap!	swap	-
+ResetVals	reset-vals!	resetVals	-
+SwapVals	swap-vals!	swapVals	-
+CompareAndSet	compare-and-set!	compareAndSet	-
+SetValidator	set-validator!	setValidator	-
+GetValidator	get-validator	getValidator	-
+AddWatch	add-watch	addWatch	-
+RemoveWatch	remove-watch	removeWatch	-
+NotifyWatches	-notify-watches	notifyWatches	-
+AddWatchProtocol	-add-watch	addWatchProtocol	-
+RemoveWatchProtocol	-remove-watch	removeWatchProtocol	-
+DerefProtocol	-deref	derefProtocol	-
+ResetProtocol	-reset!	resetProtocol	-
+SwapProtocol	-swap!	swapProtocol	-
+Volatile	volatile!	volatile	-
+IsVolatile	volatile?	isVolatile	-
+VReset	vreset!	vreset	-
+VResetProtocol	-vreset!	vresetProtocol	-
+AtomType	Atom	Atom	-
+AtomFactory	->Atom	atomFactory	-
+VolatileType	Volatile	Volatile	-
+VolatileFactory	->Volatile	volatileFactory	-
+IDeref	IDeref	IDeref	-
+IDerefWithTimeout	IDerefWithTimeout	IDerefWithTimeout	-
+DerefWithTimeoutProtocol	-deref-with-timeout	derefWithTimeoutProtocol	-
+Inst	Inst	Inst	-
+InstMsProtocol	inst-ms*	instMsProtocol	-
+IUUID	IUUID	IUUID	-
+ASeq	ASeq	ASeq	-
+IAtom	IAtom	IAtom	-
+IReset	IReset	IReset	-
+ISwap	ISwap	ISwap	-
+IVolatile	IVolatile	IVolatile	-
+IWatchable	IWatchable	IWatchable	-
+Update	update	update	-
+PrStr	pr-str	prStr	-
+PrStrStar	pr-str*	prStrStar	-
+StringBufferWriter	->StringBufferWriter StringBufferWriter	StringBufferWriter	-
+Str	str str_	str	-
+Identical	identical?	identical	arity == 2
+IsUuid	uuid?	isUuid	-
+IsInst	inst?	isInst	-
+InstMs	inst-ms	instMs	-
+Uuid	uuid	uuid	-
+RePattern	re-pattern	rePattern	-
+ReFind	re-find	reFind	-
+ReMatches	re-matches	reMatches	-
+ReSeq	re-seq	reSeq	-
+IsRegex	regexp?	isRegex	-
+Vec	vec	vec	-
+Concat	concat	concat	-
+Sequence	sequence	sequence	-
+Eduction	eduction	eduction	-
+EductionType	Eduction	Eduction	-
+Apply	apply	apply	-
+ArraySeq	array-seq	arraySeq	-
+PrimSeq	prim-seq	primSeq	arity == 1 || arity == 2
+ApplyTo	apply-to	applyTo	-
+Constantly	constantly	constantly	-
+Complement	complement	complement	-
+Comp	comp	comp	-
+Partial	partial	partial	-
+Juxt	juxt	juxt	-
+Fnil	fnil	fnil	-
+Cons	cons	cons	-
+ListStar	list*	listStar	-
+Iterate	iterate	iterate	-
+Take	take	take	-
+Range	range	range	-
+ToArray	to-array	toArray	-
+Array	array	array	-
+AGet	aget	aget	arity >= 2
+ASet	aset	aset	arity >= 3
+ALength	alength	alength	arity == 1
+AClone	aclone	aclone	-
+MakeArray	make-array	makeArray	-
+IntoArray	into-array	intoArray	-
+JsObj	js-obj	jsObj	-
+JsKeys	js-keys	jsKeys	-
+JsDelete	js-delete	jsDelete	arity == 2
+JsIn	js-in	jsIn	arity == 2
+JsInvoke	js-invoke	jsInvoke	-
+UncheckedGet	unchecked-get	uncheckedGet	arity == 2
+UncheckedSet	unchecked-set	uncheckedSet	arity == 3
+CheckedAGet	checked-aget	checkedAget	-
+CheckedASet	checked-aset	checkedAset	-
+CheckedAGetStrict	checked-aget'	checkedAgetStrict	-
+CheckedASetStrict	checked-aset'	checkedAsetStrict	-
+Second	second	second	-
+Ffirst	ffirst	ffirst	-
+Nfirst	nfirst	nfirst	-
+Fnext	fnext	fnext	-
+Nnext	nnext	nnext	-
+Reverse	reverse	reverse	-
+Some	some	some	-
+NotEvery	not-every?	notEvery	-
+NotAny	not-any?	notAny	-
+NotEmpty	not-empty	notEmpty	-
+Run	run!	run	-
+MapSeq	map	mapSeq	-
+Drop	drop	drop	-
+Repeatedly	repeatedly	repeatedly	-
+Replicate	replicate	replicate	-
+MapIndexed	map-indexed	mapIndexed	-
+Mapcat	mapcat	mapcat	-
+Filter	filter	filter	-
+Remove	remove	remove	-
+Keep	keep	keep	-
+KeepIndexed	keep-indexed	keepIndexed	-
+TakeWhile	take-while	takeWhile	-
+DropWhile	drop-while	dropWhile	-
+TakeLast	take-last	takeLast	-
+DropLast	drop-last	dropLast	-
+TakeNth	take-nth	takeNth	-
+SplitAt	split-at	splitAt	-
+SplitWith	split-with	splitWith	-
+Partition	partition	partition	-
+PartitionAll	partition-all	partitionAll	-
+PartitionBy	partition-by	partitionBy	-
+Interleave	interleave	interleave	-
+Interpose	interpose	interpose	-
+Dorun	dorun	dorun	-
+Doall	doall	doall	-
+BoundedCount	bounded-count	boundedCount	-
+Last	last	last	-
+Butlast	butlast	butlast	-
+Mapv	mapv	mapv	-
+Filterv	filterv	filterv	-
+ChunkFirst	chunk-first	chunkFirst	-
+ChunkRest	chunk-rest	chunkRest	-
+ChunkNext	chunk-next	chunkNext	-
+ChunkCons	chunk-cons	chunkCons	-
+ChunkedConsClass	->ChunkedCons ChunkedCons	ChunkedCons	-
+ChunkBuffer	chunk-buffer	chunkBuffer	-
+ChunkBufferClass	->ChunkBuffer ChunkBuffer	ChunkBuffer	-
+ChunkAppend	chunk-append	chunkAppend	-
+Chunk	chunk	chunk	-
+ArrayChunk	->ArrayChunk ArrayChunk array-chunk	arrayChunk	-
+IChunk	IChunk	IChunk	-
+IChunkedNext	IChunkedNext	IChunkedNext	-
+IDrop	IDrop	IDrop	-
+DropProtocol	-drop	dropProtocol	-
+DropFirstProtocol	-drop-first	dropFirstProtocol	-
+ChunkedNextProtocol	-chunked-next	chunkedNextProtocol	-
+ChunkedSeq	->ChunkedSeq ChunkedSeq	ChunkedSeq	-
+Into	into	into	-
+IsVar	var?	isVar	-
+Hash	hash	hash	-
+HashCombine	hash-combine	hashCombine	-
+MixCollectionHash	mix-collection-hash	mixCollectionHash	-
+HashOrderedColl	hash-ordered-coll	hashOrderedColl	-
+HashUnorderedColl	hash-unordered-coll	hashUnorderedColl	-
+HashDouble	hash-double	hashDouble	-
+HashString	hash-string	stringHash	-
+IntRotateLeft	int-rotate-left	rotateLeft	-
+Imul	imul	imul	-
+INamed	INamed	INamed	-
+NameProtocol	-name	nameProtocol	-
+NamespaceProtocol	-namespace	namespaceProtocol	-
+VarClass	->Var Var	Var	-
+Test	test	test	-
+Print	print	printCore	-
+Out	*out*	out	-
+PrintFn	*print-fn*	printFn	-
+UncheckedArrays	*unchecked-arrays*	uncheckedArrays	-
+PrintNewline	*print-newline*	printNewline	-
+PrintReadably	*print-readably*	printReadably	-
+PrintLength	*print-length*	printLength	-
+RandomUuid	random-uuid	randomUuid	-
+IsUri	uri?	isUri	-
+Cat	cat	cat	-
+RangeClass	Range	Range	-
+IntegerRangeClass	IntegerRange	IntegerRange	-
+NodeSeqClass	NodeSeq	NodeSeq	-
+PersistentArrayMapSeqClass	PersistentArrayMapSeq	PersistentArrayMapSeq	-
+ArrayNodeSeqClass	ArrayNodeSeq	ArrayNodeSeq	-
+RSeqClass	RSeq	RSeq	-
+BlackNodeClass	BlackNode	BlackNode	-
+RedNodeClass	RedNode	RedNode	-
+TransientVectorClass	TransientVector	TransientVector	-
+TransientArrayMapClass	TransientArrayMap	TransientArrayMap	-
+TransientHashMapClass	TransientHashMap	TransientHashMap	-
+TransientHashSetClass	TransientHashSet	TransientHashSet	-
+ArrayList	array-list	arrayList	-
+ArrayListClass	ArrayList	ArrayList	-
+ArrayNodeClass	ArrayNode	ArrayNode	-
+ArrayNodeIteratorClass	ArrayNodeIterator	ArrayNodeIterator	-
+BitmapIndexedNodeClass	BitmapIndexedNode	BitmapIndexedNode	-
+BoxClass	Box	Box	-
+HashCollisionNodeClass	HashCollisionNode	HashCollisionNode	-
+HashMapIterClass	HashMapIter	HashMapIter	-
+HashMapLiteClass	HashMapLite	HashMapLite	-
+HashSetIterClass	HashSetIter	HashSetIter	-
+NeverEquivClass	NeverEquiv	NeverEquiv	-
+ObjMapClass	ObjMap	ObjMap	-
+ObjMapIteratorClass	ObjMapIterator	ObjMapIterator	-
+SetLiteClass	SetLite	SetLite	-
+VectorLiteClass	VectorLite	VectorLite	-
+VectorLiteIteratorClass	VectorLiteIterator	VectorLiteIterator	-
+VectorNodeClass	VectorNode	VectorNode	-
+TreeSeq	tree-seq	treeSeq	-
+Flatten	flatten	flatten	-
+Iter	iter	iter	-
+Es6IteratorSeq	es6-iterator-seq	es6IteratorSeq	-
+Es6Iterator	es6-iterator	es6Iterator	-
+Es6EntriesIterator	es6-entries-iterator	es6EntriesIterator	-
+Demunge	demunge	demunge	-
+MungeStr	munge-str	mungeStr	-
+Munge	munge	munge	-
+EncodeClojureProtocol	-js->clj	encodeClojureProtocol	-
+EncodeKeyProtocol	-key->js	encodeKeyProtocol	-
+EncodeJsProtocol	-clj->js	encodeJsProtocol	-
+IEncodeClojure	IEncodeClojure	IEncodeClojure	-
+IEncodeJs	IEncodeJS	IEncodeJS	-
+KeyToJs	key->js	keyToJs	-
+JsToClj	js->clj	jsToClj	-
+CljToJs	clj->js	cljToJs	-
+IsTaggedLiteral	tagged-literal?	isTaggedLiteral	-
+TaggedLiteral	tagged-literal	taggedLiteral	-
+PrintlnStr	println-str	printlnStr	-
+PrintStr	print-str	printStr	-
+PrnStr	prn-str	prnStr	-
+Newline	newline	newline	-
+Pr	pr	pr	-
+Prn	prn	prn	-
+Println	println	println	-
+PrintNamespaceMaps	*print-namespace-maps*	printNamespaceMaps	-
+PrintLevel	*print-level*	printLevel	-
+Iteration	iteration	iteration	-
+JsIterable	js-iterable?	jsIterable	-
+Shuffle	shuffle	shuffle	-
+PartitionVAll	partitionv-all	partitionVAll	-
+PartitionV	partitionv	partitionV	-
+SplitVAt	splitv-at	splitVAt	-
+ExceptionInfo	ExceptionInfo	ExceptionInfo	-
+ExInfo	ex-info	exInfo	-
+ExData	ex-data	exData	-
+ExMessage	ex-message	exMessage	-
+ExCause	ex-cause	exCause	-
+IsInstance	instance?	isInstance	arity == 2
+ThrowableToMap	Throwable->map	throwableToMap	-

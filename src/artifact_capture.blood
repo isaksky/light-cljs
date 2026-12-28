@@ -1,0 +1,2430 @@
+namespace light_cljs.artifact_capture
+
+// Port of `src/artifact_capture.rs`: captures a completed namespace from
+// `light_cljs.ir.Program` into an owned, relocatable `NamespaceArtifact`.
+// Keeps `ir.Program` unchanged by snapshotting mutable side tables in `begin`.
+
+@derive(Copy, Eq)
+pub struct GlobalSnap {
+    pub type_descriptor: bool
+    pub declared: bool
+    pub constant: bool
+    pub define: bool
+    pub boolean_tag: bool
+    pub metadata: Option<light_cljs.ir.ExprId>
+    pub span_start: u64
+    pub span_end: u64
+    pub source_index: u64
+}
+
+priv fn snap_global(g: light_cljs.ir.GlobalBinding) -> GlobalSnap {
+    GlobalSnap {
+        type_descriptor: g.type_descriptor
+        declared: g.declared
+        constant: g.constant
+        define: g.define
+        boolean_tag: g.boolean_tag
+        metadata: g.metadata
+        span_start: g.span.start
+        span_end: g.span.end
+        source_index: g.source_index
+    }
+}
+
+pub struct CaptureTracker {
+    pub initialized: bool
+    global_snaps: Vec<GlobalSnap>
+    fn_globals: Set<u64>
+    fn_exprs_indexed: u64
+    known_protocols: Map<u64, Vec<light_cljs.ir.ProtocolMethod>>
+    known_protocols_len: u64
+    known_record_constructors: Set<u64>
+}
+
+pub fn CaptureTracker.new() -> CaptureTracker {
+    CaptureTracker {
+        initialized: false
+        global_snaps: []
+        fn_globals: Set.new()
+        fn_exprs_indexed: 0
+        known_protocols: Map.new()
+        known_protocols_len: 0
+        known_record_constructors: Set.new()
+    }
+}
+
+priv fn update_fn_globals_range(
+    program: light_cljs.ir.Program
+    from_expr: u64
+    mut fn_globals: Set<u64>
+) {
+    for ei in from_expr..program.exprs.len() {
+        match program.exprs[ei].kind {
+            .Def { global, init, .. } => {
+                if init.to_opt() is .Some(init_id) {
+                    if expr_is_fn_init(program, init_id) {
+                        let _ = fn_globals.insert(global.index)
+                    } else {
+                        let _ = fn_globals.remove(global.index)
+                    }
+                }
+            }
+            .DefProtocol(dpid) => {
+                let d = program.def_protocol_data(dpid)
+                for mi in 0..d.methods.len() {
+                    let _ = fn_globals.insert(d.methods[mi].global.index)
+                }
+            }
+            .DefType(dtid) => {
+                let d = program.def_type_data(dtid)
+                if d.record && program.record_constructors.contains(d.global) {
+                    let _ = fn_globals.insert(d.global.index)
+                }
+                let lv = d.layout.view()
+                if lv.constructor is .Some(cid) { let _ = fn_globals.insert(cid.index) }
+                if lv.map_constructor is .Some(mcid) { let _ = fn_globals.insert(mcid.index) }
+            }
+            _ => ()
+        }
+    }
+}
+
+pub fn CaptureTracker.sync_range(
+    mut t: CaptureTracker
+    program: light_cljs.ir.Program
+    from_expr: u64
+    from_global: u64
+    patched_globals: [u64]
+) {
+    if !t.initialized { return }
+    for i in 0..patched_globals.len() {
+        let gi = patched_globals[i]
+        if gi < t.global_snaps.len() && gi < program.globals.len() {
+            t.global_snaps[gi] = snap_global(program.globals[gi])
+        }
+    }
+    let glen = program.globals.len()
+    if t.global_snaps.len() < from_global {
+        for gi in t.global_snaps.len()..from_global {
+            t.global_snaps.push(snap_global(program.globals[gi]))
+        }
+    }
+    while t.global_snaps.len() < glen {
+        t.global_snaps.push(snap_global(program.globals[t.global_snaps.len()]))
+    }
+    if program.protocols.len() > t.known_protocols_len {
+        let pkeys = program.protocols.keys_view()
+        for i in t.known_protocols_len..pkeys.len() {
+            let gid = pkeys[i]
+            if program.protocols.get_view(gid) is .Some(ms) {
+                for mi in 0..ms.len() {
+                    let _ = t.fn_globals.insert(ms[mi].global.index)
+                }
+                t.known_protocols.insert(gid.index, clone_proto_methods(ms.view_of()))
+            }
+        }
+        t.known_protocols_len = pkeys.len()
+    }
+    for ei in from_expr..program.exprs.len() {
+        if program.exprs[ei].kind is .DefType(dtid) {
+            let d = program.def_type_data(dtid)
+            if d.record && program.record_constructors.contains(d.global) {
+                let _ = t.known_record_constructors.insert(d.global.index)
+                let _ = t.fn_globals.insert(d.global.index)
+            }
+        }
+    }
+    let start_fn = if from_expr < t.fn_exprs_indexed { from_expr } else { t.fn_exprs_indexed }
+    update_fn_globals_range(program, start_fn, mut t.fn_globals)
+    t.fn_exprs_indexed = program.exprs.len()
+}
+
+pub fn CaptureTracker.sync_up_to_seeded(
+    mut t: CaptureTracker
+    program: light_cljs.ir.Program
+    fn_globals: [(u64, bool)]
+    seeded_exprs_end: u64
+) {
+    if t.initialized || seeded_exprs_end == 0 || seeded_exprs_end > program.exprs.len() {
+        t.sync_up_to(program)
+        return
+    }
+    t.initialized = true
+    t.global_snaps = Vec.with_capacity(program.globals.len())
+    for i in 0..program.globals.len() {
+        t.global_snaps.push(snap_global(program.globals[i]))
+    }
+    t.fn_globals = Set.new()
+    let rkeys = program.record_constructors.items_view()
+    for i in 0..rkeys.len() {
+        let _ = t.fn_globals.insert(rkeys[i].index)
+    }
+    let pkeys = program.protocols.keys_view()
+    t.known_protocols = Map.new()
+    for i in 0..pkeys.len() {
+        let gid = pkeys[i]
+        if program.protocols.get_view(gid) is .Some(ms) {
+            for mi in 0..ms.len() {
+                let _ = t.fn_globals.insert(ms[mi].global.index)
+            }
+            t.known_protocols.insert(gid.index, clone_proto_methods(ms.view_of()))
+        }
+    }
+    t.known_protocols_len = pkeys.len()
+    t.known_record_constructors = Set.new()
+    for i in 0..rkeys.len() {
+        let _ = t.known_record_constructors.insert(rkeys[i].index)
+    }
+    for i in 0..fn_globals.len() {
+        let (gi, is_fn) = fn_globals[i]
+        if is_fn {
+            let _ = t.fn_globals.insert(gi)
+        } else {
+            let _ = t.fn_globals.remove(gi)
+        }
+    }
+    if program.exprs.len() > seeded_exprs_end {
+        update_fn_globals_range(program, seeded_exprs_end, mut t.fn_globals)
+    }
+    t.fn_exprs_indexed = program.exprs.len()
+}
+
+pub fn CaptureTracker.sync_up_to(mut t: CaptureTracker, program: light_cljs.ir.Program) {
+    if !t.initialized {
+        t.initialized = true
+        t.global_snaps = Vec.with_capacity(program.globals.len())
+        for i in 0..program.globals.len() {
+            t.global_snaps.push(snap_global(program.globals[i]))
+        }
+        t.fn_globals = collect_fn_globals(program)
+        t.fn_exprs_indexed = program.exprs.len()
+        t.known_protocols = Map.new()
+        let pkeys = program.protocols.keys_view()
+        for i in 0..pkeys.len() {
+            let gid = pkeys[i]
+            if program.protocols.get_view(gid) is .Some(ms) {
+                t.known_protocols.insert(gid.index, clone_proto_methods(ms.view_of()))
+            }
+        }
+        t.known_protocols_len = pkeys.len()
+        t.known_record_constructors = Set.new()
+        let rkeys = program.record_constructors.items_view()
+        for i in 0..rkeys.len() {
+            let _ = t.known_record_constructors.insert(rkeys[i].index)
+        }
+        return
+    }
+    let glen = program.globals.len()
+    if t.global_snaps.len() < glen {
+        t.global_snaps.reserve(glen - t.global_snaps.len())
+        for i in t.global_snaps.len()..glen {
+            t.global_snaps.push(snap_global(program.globals[i]))
+        }
+    }
+    if program.protocols.len() > t.known_protocols_len {
+        let pkeys = program.protocols.keys_view()
+        for i in t.known_protocols_len..pkeys.len() {
+            let gid = pkeys[i]
+            if program.protocols.get_view(gid) is .Some(ms) {
+                for mi in 0..ms.len() {
+                    let _ = t.fn_globals.insert(ms[mi].global.index)
+                }
+                t.known_protocols.insert(gid.index, clone_proto_methods(ms.view_of()))
+            }
+        }
+        t.known_protocols_len = pkeys.len()
+    }
+    if program.exprs.len() > t.fn_exprs_indexed {
+        for ei in t.fn_exprs_indexed..program.exprs.len() {
+            if program.exprs[ei].kind is .DefType(dtid) {
+                let d = program.def_type_data(dtid)
+                if d.record && program.record_constructors.contains(d.global) {
+                    let _ = t.known_record_constructors.insert(d.global.index)
+                }
+            }
+        }
+        update_fn_globals_range(program, t.fn_exprs_indexed, mut t.fn_globals)
+        t.fn_exprs_indexed = program.exprs.len()
+    }
+}
+
+pub struct CaptureStart {
+    pub exprs: u64
+    pub locals: u64
+    pub recur_targets: u64
+    pub strings: u64
+    pub named_literals: u64
+    pub globals: u64
+    pub lazy_targets: u64
+    pub namespaces: u64
+    pub warnings: u64
+    pub fast: bool
+    protocols_len: u64
+    field_bindings_len: u64
+    type_methods_len: u64
+    macro_functions_len: u64
+    reader_contexts_len: u64
+    globals_before: Vec<light_cljs.ir.GlobalBinding>
+    protocols_before: Map<u64, Vec<light_cljs.ir.ProtocolMethod>>
+    record_constructors_before: Set<u64>
+    field_bindings_before: Map<u64, light_cljs.ir.FieldBindingInfo>
+    type_methods_before: Set<u64>
+    macro_functions_before: Set<u64>
+    reader_contexts_before: Map<str, light_cljs.ir.RuntimeReaderNamespace>
+}
+
+pub struct CaptureInput {
+    pub ns_name: str
+    pub path: str
+    pub source_length: u64
+    pub compile_half: Option<(str, u64)>
+    pub entry: bool
+    pub resolution: light_cljs.analyzer.NamespaceResolution
+    pub aliases: Vec<light_cljs.analyzer.AliasPair>
+    pub names_from: light_cljs.generated_names.Counters
+    pub names_to: light_cljs.generated_names.Counters
+    pub reqs: Vec<str>
+    pub options: light_cljs.ir.AnalysisOptions
+    pub accounting: Option<light_cljs.namespace_artifact.Accounting>
+}
+
+pub fn default_accounting() -> light_cljs.namespace_artifact.Accounting {
+    light_cljs.namespace_artifact.Accounting {
+        expansions: 0
+        generated_nodes: 0
+        node_peak: 0
+        macro_depth: 0
+        analysis_depth: 0
+        unit_depth: 0
+        conversion_peak: 0
+    }
+}
+
+pub fn analysis_policy(
+    options: light_cljs.ir.AnalysisOptions
+) -> light_cljs.namespace_artifact.AnalysisPolicy {
+    let ac: light_cljs.namespace_artifact.ArrayChecks = match options.array_checks {
+        .Off => .Off
+        .Warn => .Warn
+        .Error => .Error
+    }
+    light_cljs.namespace_artifact.AnalysisPolicy {
+        warning_mode: options.warning_mode
+        checked_arrays: options.checked_arrays
+        array_checks: ac
+    }
+}
+
+priv fn clone_u16s(src: [u16]) -> Vec<u16> {
+    let out: Vec<u16> = Vec.with_capacity(src.len())
+    for i in 0..src.len() { out.push(src[i]) }
+    out
+}
+
+priv fn clone_u64s(src: [u64]) -> Vec<u64> {
+    let out: Vec<u64> = Vec.with_capacity(src.len())
+    for i in 0..src.len() { out.push(src[i]) }
+    out
+}
+
+priv fn clone_strs(src: [str]) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity(src.len())
+    for i in 0..src.len() { out.push(src[i].clone()) }
+    out
+}
+
+priv fn clone_global_binding(g: light_cljs.ir.GlobalBinding) -> light_cljs.ir.GlobalBinding {
+    light_cljs.ir.GlobalBinding {
+        type_descriptor: g.type_descriptor
+        declared: g.declared
+        unbound: g.unbound
+        constant: g.constant
+        define: g.define
+        boolean_tag: g.boolean_tag
+        metadata: g.metadata
+        ns: g.ns.clone()
+        name: g.name.clone()
+        span: g.span
+        source_index: g.source_index
+    }
+}
+
+priv fn clone_proto_methods(
+    src: [light_cljs.ir.ProtocolMethod]
+) -> Vec<light_cljs.ir.ProtocolMethod> {
+    let out: Vec<light_cljs.ir.ProtocolMethod> = Vec.with_capacity(src.len())
+    for i in 0..src.len() {
+        let pm = src[i]
+        out.push(light_cljs.ir.ProtocolMethod {
+            global: pm.global
+            key: pm.key.clone()
+            arities: clone_u64s(pm.arities.view_of())
+            variadic: pm.variadic
+        })
+    }
+    out
+}
+
+priv fn clone_reader_ctx(
+    c: light_cljs.ir.RuntimeReaderNamespace
+) -> light_cljs.ir.RuntimeReaderNamespace {
+    let aliases: Vec<(str, str)> = Vec.with_capacity(c.aliases.len())
+    for i in 0..c.aliases.len() {
+        aliases.push((c.aliases[i].0.clone(), c.aliases[i].1.clone()))
+    }
+    let refers: Vec<(str, str, str)> = Vec.with_capacity(c.refers.len())
+    for i in 0..c.refers.len() {
+        refers.push((c.refers[i].0.clone(), c.refers[i].1.clone(), c.refers[i].2.clone()))
+    }
+    light_cljs.ir.RuntimeReaderNamespace {
+        aliases
+        refers
+        excludes: clone_strs(c.excludes.view_of())
+        macros: clone_strs(c.macros.view_of())
+    }
+}
+
+priv fn global_flags(g: light_cljs.ir.GlobalBinding) -> light_cljs.namespace_artifact.GlobalFlags {
+    light_cljs.namespace_artifact.GlobalFlags {
+        type_descriptor: g.type_descriptor
+        declared: g.declared
+        constant: g.constant
+        define: g.define
+        boolean_tag: g.boolean_tag
+    }
+}
+
+priv fn to_bytes(sp: light_cljs.tokenizer.Span) -> light_cljs.namespace_artifact.Bytes {
+    light_cljs.namespace_artifact.Bytes {
+        start: sp.start.to_u32()
+        end: sp.end.to_u32()
+    }
+}
+
+priv fn to_reader_ctx(
+    c: light_cljs.ir.RuntimeReaderNamespace
+) -> light_cljs.namespace_artifact.ReaderContext {
+    let aliases: Vec<light_cljs.namespace_artifact.StrPair> = Vec.with_capacity(c.aliases.len())
+    for i in 0..c.aliases.len() {
+        aliases.push(light_cljs.namespace_artifact.StrPair {
+            first: c.aliases[i].0.clone()
+            second: c.aliases[i].1.clone()
+        })
+    }
+    let refers: Vec<light_cljs.namespace_artifact.StrTriple> = Vec.with_capacity(c.refers.len())
+    for i in 0..c.refers.len() {
+        refers.push(light_cljs.namespace_artifact.StrTriple {
+            first: c.refers[i].0.clone()
+            second: c.refers[i].1.clone()
+            third: c.refers[i].2.clone()
+        })
+    }
+    light_cljs.namespace_artifact.ReaderContext {
+        aliases
+        refers
+        excludes: clone_strs(c.excludes.view_of())
+        macros: clone_strs(c.macros.view_of())
+    }
+}
+
+priv fn u16_eq(a: [u16], b: [u16]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+@overflow(wrap)
+priv fn u16_hash(units: [u16]) -> u64 {
+    let h: u64 = 14695981039346656037
+    for i in 0..units.len() {
+        let v = units[i].to_u64()
+        h = (h ^ (v & 0xFF)) * 1099511628211
+        h = (h ^ ((v >> 8) & 0xFF)) * 1099511628211
+    }
+    h
+}
+
+priv fn global_order_lt(
+    a: light_cljs.namespace_artifact.GlobalRef
+    b: light_cljs.namespace_artifact.GlobalRef
+) -> bool {
+    let (ao, ai): (bool, u32) = match a {
+        .External(i) => (false, i)
+        .Own(i) => (true, i)
+    }
+    let (bo, bi): (bool, u32) = match b {
+        .External(i) => (false, i)
+        .Own(i) => (true, i)
+    }
+    if ao != bo { !ao } else { ai < bi }
+}
+
+priv fn global_order_cmp(
+    a: light_cljs.namespace_artifact.GlobalRef
+    b: light_cljs.namespace_artifact.GlobalRef
+) -> std.Ordering {
+    if global_order_lt(a, b) { .Less }
+    else if a == b { .Equal }
+    else { .Greater }
+}
+
+priv fn proto_methods_eq(
+    a: [light_cljs.ir.ProtocolMethod]
+    b: [light_cljs.ir.ProtocolMethod]
+) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+pub fn begin_tracked_seeded(
+    program: light_cljs.ir.Program
+    source_index: u64
+    warnings: [light_cljs.ir.AnalysisWarning]
+    mut tracker: CaptureTracker
+    fn_globals: [(u64, bool)]
+    seeded_exprs_end: u64
+) -> CaptureStart {
+    let _ = source_index
+    tracker.sync_up_to_seeded(program, fn_globals, seeded_exprs_end)
+    CaptureStart {
+        exprs: program.exprs.len()
+        locals: program.locals.len()
+        recur_targets: program.recur_targets.len()
+        strings: program.strings.len()
+        named_literals: program.named_literals.len()
+        globals: program.globals.len()
+        lazy_targets: program.lazy_targets.len()
+        namespaces: program.namespaces.len()
+        warnings: warnings.len()
+        fast: true
+        protocols_len: program.protocols.len()
+        field_bindings_len: program.field_bindings.len()
+        type_methods_len: program.type_methods.len()
+        macro_functions_len: program.macro_functions.len()
+        reader_contexts_len: program.reader_contexts.len()
+        globals_before: []
+        protocols_before: Map.new()
+        record_constructors_before: Set.new()
+        field_bindings_before: Map.new()
+        type_methods_before: Set.new()
+        macro_functions_before: Set.new()
+        reader_contexts_before: Map.new()
+    }
+}
+
+pub fn begin_tracked(
+    program: light_cljs.ir.Program
+    source_index: u64
+    warnings: [light_cljs.ir.AnalysisWarning]
+    mut tracker: CaptureTracker
+) -> CaptureStart {
+    let _ = source_index
+    tracker.sync_up_to(program)
+    CaptureStart {
+        exprs: program.exprs.len()
+        locals: program.locals.len()
+        recur_targets: program.recur_targets.len()
+        strings: program.strings.len()
+        named_literals: program.named_literals.len()
+        globals: program.globals.len()
+        lazy_targets: program.lazy_targets.len()
+        namespaces: program.namespaces.len()
+        warnings: warnings.len()
+        fast: true
+        protocols_len: program.protocols.len()
+        field_bindings_len: program.field_bindings.len()
+        type_methods_len: program.type_methods.len()
+        macro_functions_len: program.macro_functions.len()
+        reader_contexts_len: program.reader_contexts.len()
+        globals_before: []
+        protocols_before: Map.new()
+        record_constructors_before: Set.new()
+        field_bindings_before: Map.new()
+        type_methods_before: Set.new()
+        macro_functions_before: Set.new()
+        reader_contexts_before: Map.new()
+    }
+}
+
+priv fn begin(
+    program: light_cljs.ir.Program
+    source_index: u64
+    warnings: [light_cljs.ir.AnalysisWarning]
+) -> CaptureStart {
+    let _ = source_index
+    let globals_before: Vec<light_cljs.ir.GlobalBinding> = Vec.with_capacity(program.globals.len())
+    for i in 0..program.globals.len() {
+        globals_before.push(clone_global_binding(program.globals[i]))
+    }
+    let protocols_before: Map<u64, Vec<light_cljs.ir.ProtocolMethod>> = Map.new()
+    let pkeys = program.protocols.keys_view()
+    for i in 0..pkeys.len() {
+        let gid = pkeys[i]
+        if program.protocols.get_view(gid) is .Some(ms) {
+            protocols_before.insert(gid.index, clone_proto_methods(ms.view_of()))
+        }
+    }
+    let record_constructors_before: Set<u64> = Set.new()
+    let rkeys = program.record_constructors.items_view()
+    for i in 0..rkeys.len() {
+        let _ = record_constructors_before.insert(rkeys[i].index)
+    }
+    let field_bindings_before: Map<u64, light_cljs.ir.FieldBindingInfo> = Map.new()
+    let fkeys = program.field_bindings.keys_view()
+    for i in 0..fkeys.len() {
+        let lid = fkeys[i]
+        if program.field_bindings.get_view(lid) is .Some(info) {
+            field_bindings_before.insert(lid.index, light_cljs.ir.FieldBindingInfo { target: info.target, mutable: info.mutable })
+        }
+    }
+    let type_methods_before: Set<u64> = Set.new()
+    let tkeys = program.type_methods.items_view()
+    for i in 0..tkeys.len() {
+        let _ = type_methods_before.insert(tkeys[i].index)
+    }
+    let macro_functions_before: Set<u64> = Set.new()
+    let mkeys = program.macro_functions.items_view()
+    for i in 0..mkeys.len() {
+        let _ = macro_functions_before.insert(mkeys[i].index)
+    }
+    let reader_contexts_before: Map<str, light_cljs.ir.RuntimeReaderNamespace> = Map.new()
+    let ckeys = program.reader_contexts.keys_view()
+    for i in 0..ckeys.len() {
+        let k = ckeys[i]
+        if program.reader_contexts.get_view(k) is .Some(ctx) {
+            reader_contexts_before.insert(k.clone(), clone_reader_ctx(ctx))
+        }
+    }
+    CaptureStart {
+        exprs: program.exprs.len()
+        locals: program.locals.len()
+        recur_targets: program.recur_targets.len()
+        strings: program.strings.len()
+        named_literals: program.named_literals.len()
+        globals: program.globals.len()
+        lazy_targets: program.lazy_targets.len()
+        namespaces: program.namespaces.len()
+        warnings: warnings.len()
+        fast: false
+        protocols_len: program.protocols.len()
+        field_bindings_len: program.field_bindings.len()
+        type_methods_len: program.type_methods.len()
+        macro_functions_len: program.macro_functions.len()
+        reader_contexts_len: program.reader_contexts.len()
+        globals_before
+        protocols_before
+        record_constructors_before
+        field_bindings_before
+        type_methods_before
+        macro_functions_before
+        reader_contexts_before
+    }
+}
+
+struct Converter {
+    start_exprs: u64
+    start_locals: u64
+    start_recurs: u64
+    start_strings: u64
+    start_named: u64
+    start_globals: u64
+    start_lazy: u64
+    source_index: u64
+    refs: light_cljs.namespace_artifact.References
+    ext_globals: Map<u64, u32>
+    ns_map: Map<u64, u32>
+    strings: Vec<Vec<u16>>
+    ext_strings: Map<u64, u32>
+    u16_intern: Map<u64, u32>
+    u16_collisions: Vec<(u64, u32)>
+    named_literals: Vec<light_cljs.namespace_artifact.NamedLiteral>
+    ext_named: Map<u64, u32>
+    js_map: Map<u64, u32>
+    js_table: Vec<Vec<str>>
+    deferred_units: Vec<light_cljs.namespace_artifact.Unit>
+    deferred_regs: Vec<light_cljs.namespace_artifact.Registration>
+    fn_globals: Set<u64>
+    extra_exprs: Vec<light_cljs.namespace_artifact.ExprRef>
+    extra_local_exprs: Vec<light_cljs.namespace_artifact.LocalExpr>
+    extra_expr_pairs: Vec<light_cljs.namespace_artifact.ExprPair>
+}
+
+priv fn expr_is_fn_init(program: light_cljs.ir.Program, id: light_cljs.ir.ExprId) -> bool {
+    let cur = id
+    for _ in 0..32 {
+        if cur.index >= program.exprs.len() { return false }
+        match program.exprs[cur.index].kind {
+            .Fn(_) => return true
+            .WithMeta { value, .. } => { cur = value }
+            .Let { body, .. } => { cur = body }
+            .LetFn { body, .. } => { cur = body }
+            .Do(items) => {
+                if items.is_empty() { return false }
+                cur = program.extra_exprs[items.start.to_u64() + items.len.to_u64() - 1]
+            }
+            _ => return false
+        }
+    }
+    false
+}
+
+priv fn collect_fn_globals(program: light_cljs.ir.Program) -> Set<u64> {
+    let out: Set<u64> = Set.new()
+    let rkeys = program.record_constructors.items_view()
+    for i in 0..rkeys.len() {
+        let _ = out.insert(rkeys[i].index)
+    }
+    let pkeys = program.protocols.keys_view()
+    for i in 0..pkeys.len() {
+        if program.protocols.get_view(pkeys[i]) is .Some(ms) {
+            for mi in 0..ms.len() {
+                let _ = out.insert(ms[mi].global.index)
+            }
+        }
+    }
+    for ei in 0..program.exprs.len() {
+        match program.exprs[ei].kind {
+            .Def { global, init, .. } => {
+                if init.to_opt() is .Some(init_id) {
+                    if expr_is_fn_init(program, init_id) {
+                        let _ = out.insert(global.index)
+                    } else {
+                        let _ = out.remove(global.index)
+                    }
+                }
+            }
+            .DefType(dtid) => {
+                let lv = program.def_type_data(dtid).layout.view()
+                if lv.constructor is .Some(cid) { let _ = out.insert(cid.index) }
+                if lv.map_constructor is .Some(mcid) { let _ = out.insert(mcid.index) }
+            }
+            _ => ()
+        }
+    }
+    out
+}
+
+priv fn c_source(
+    mut c: Converter
+    program: light_cljs.ir.Program
+    si: u64
+) -> light_cljs.namespace_artifact.SourceRef {
+    if si == c.source_index { return .Own }
+    if c.ns_map.lookup(si) is .Some(idx) {
+        return .Namespace(idx)
+    }
+    let idx = c.refs.namespaces.len().to_u32()
+    let name = if si < program.namespaces.len() { program.namespaces[si].clone() } else { "" }
+    c.refs.namespaces.push(move name)
+    c.ns_map.insert(si, idx)
+    .Namespace(idx)
+}
+
+priv fn c_expr(c: Converter, id: light_cljs.ir.ExprId) -> Result<light_cljs.namespace_artifact.ExprRef, str> {
+    if id.index < c.start_exprs {
+        return .Err("the IR refers to expression ${id.index} of an earlier namespace")
+    }
+    .Ok(light_cljs.namespace_artifact.ExprRef { index: (id.index - c.start_exprs).to_u32() })
+}
+
+priv fn c_exprs_span(
+    mut c: Converter
+    program: light_cljs.ir.Program
+    sp: light_cljs.ir.ExprSpan
+) -> Result<light_cljs.ir.ExprSpan, str> {
+    let start = c.extra_exprs.len().to_u32()
+    let s = sp.start.to_u64()
+    let end = s + sp.len.to_u64()
+    for i in s..end {
+        c.extra_exprs.push(c_expr(c, program.extra_exprs[i])?)
+    }
+    .Ok(light_cljs.ir.ExprSpan { start, len: sp.len })
+}
+
+priv fn c_opt_expr(c: Converter, id: Option<light_cljs.ir.ExprId>) -> Result<Option<light_cljs.namespace_artifact.ExprRef>, str> {
+    match id {
+        .Some(e) => .Ok(.Some(c_expr(c, e)?))
+        .None => .Ok(.None)
+    }
+}
+
+priv fn c_local(c: Converter, id: light_cljs.ir.LocalId) -> Result<light_cljs.namespace_artifact.LocalRef, str> {
+    if id.index < c.start_locals {
+        return .Err("the IR refers to binding ${id.index} of an earlier namespace")
+    }
+    .Ok(light_cljs.namespace_artifact.LocalRef { index: (id.index - c.start_locals).to_u32() })
+}
+
+priv fn c_locals(c: Converter, ids: [light_cljs.ir.LocalId]) -> Result<Vec<light_cljs.namespace_artifact.LocalRef>, str> {
+    let out: Vec<light_cljs.namespace_artifact.LocalRef> = Vec.with_capacity(ids.len())
+    for i in 0..ids.len() {
+        out.push(c_local(c, ids[i])?)
+    }
+    .Ok(move out)
+}
+
+priv fn c_recur(c: Converter, id: light_cljs.ir.RecurTargetId) -> Result<light_cljs.namespace_artifact.RecurRef, str> {
+    if id.index < c.start_recurs {
+        return .Err("the IR refers to recur target ${id.index} of an earlier namespace")
+    }
+    .Ok(light_cljs.namespace_artifact.RecurRef { index: (id.index - c.start_recurs).to_u32() })
+}
+
+priv fn c_register_u16_hash(mut c: Converter, h: u64, idx: u32) {
+    if !c.u16_intern.contains(h) {
+        c.u16_intern.insert(h, idx)
+    } else {
+        c.u16_collisions.push((h, idx))
+    }
+}
+
+priv fn c_string(
+    mut c: Converter
+    program: light_cljs.ir.Program
+    id: light_cljs.ir.StringId
+) -> light_cljs.namespace_artifact.StringRef {
+    if id.index >= c.start_strings {
+        return light_cljs.namespace_artifact.StringRef { index: (id.index - c.start_strings).to_u32() }
+    }
+    if c.ext_strings.lookup(id.index) is .Some(idx) {
+        return light_cljs.namespace_artifact.StringRef { index: idx }
+    }
+    let idx = c.strings.len().to_u32()
+    let units = clone_u16s(program.strings[id.index].view_of())
+    let h = u16_hash(units.view_of())
+    c_register_u16_hash(mut c, h, idx)
+    c.strings.push(move units)
+    c.ext_strings.insert(id.index, idx)
+    light_cljs.namespace_artifact.StringRef { index: idx }
+}
+
+priv fn c_intern_u16(
+    mut c: Converter
+    units: [u16]
+) -> light_cljs.namespace_artifact.StringRef {
+    let h = u16_hash(units)
+    if c.u16_intern.lookup(h) is .Some(idx) {
+        if u16_eq(c.strings[idx.to_u64()].view_of(), units) {
+            return light_cljs.namespace_artifact.StringRef { index: idx }
+        }
+        for ci in 0..c.u16_collisions.len() {
+            if c.u16_collisions[ci].0 == h {
+                let cidx = c.u16_collisions[ci].1
+                if u16_eq(c.strings[cidx.to_u64()].view_of(), units) {
+                    return light_cljs.namespace_artifact.StringRef { index: cidx }
+                }
+            }
+        }
+    }
+    let idx = c.strings.len().to_u32()
+    c.strings.push(clone_u16s(units))
+    c_register_u16_hash(mut c, h, idx)
+    light_cljs.namespace_artifact.StringRef { index: idx }
+}
+
+priv fn c_named(
+    mut c: Converter
+    program: light_cljs.ir.Program
+    id: light_cljs.ir.NamedLiteralId
+) -> light_cljs.namespace_artifact.NamedRef {
+    if id.index >= c.start_named {
+        return light_cljs.namespace_artifact.NamedRef { index: (id.index - c.start_named).to_u32() }
+    }
+    if c.ext_named.lookup(id.index) is .Some(idx) {
+        return light_cljs.namespace_artifact.NamedRef { index: idx }
+    }
+    let lit = program.named_literals[id.index]
+    let ns_ref: Option<light_cljs.namespace_artifact.StringRef> = match lit.ns {
+        .Some(nsu) => .Some(c_intern_u16(mut c, nsu.view_of()))
+        .None => .None
+    }
+    let name_ref = c_intern_u16(mut c, lit.name.view_of())
+    let idx = c.named_literals.len().to_u32()
+    c.named_literals.push(light_cljs.namespace_artifact.NamedLiteral { ns_ref, name: name_ref })
+    c.ext_named.insert(id.index, idx)
+    light_cljs.namespace_artifact.NamedRef { index: idx }
+}
+
+priv fn c_js_global(
+    mut c: Converter
+    program: light_cljs.ir.Program
+    id: light_cljs.ir.JsGlobalId
+) -> light_cljs.namespace_artifact.JsGlobalRef {
+    if c.js_map.lookup(id.index) is .Some(idx) {
+        return light_cljs.namespace_artifact.JsGlobalRef { index: idx }
+    }
+    let idx = c.js_table.len().to_u32()
+    c.js_table.push(clone_strs(program.js_globals[id.index].path.view_of()))
+    c.js_map.insert(id.index, idx)
+    light_cljs.namespace_artifact.JsGlobalRef { index: idx }
+}
+
+priv fn c_global_is_fn(c: Converter, tracker: CaptureTracker, use_tracker: bool, gi: u64) -> bool {
+    if use_tracker { tracker.fn_globals.contains(gi) } else { c.fn_globals.contains(gi) }
+}
+
+priv fn c_global(
+    mut c: Converter
+    program: light_cljs.ir.Program
+    store: light_cljs.name_index.NameIndexStore
+    names: light_cljs.name_index.NameIndex
+    tracker: CaptureTracker
+    use_tracker: bool
+    id: light_cljs.ir.GlobalId
+) -> Result<light_cljs.namespace_artifact.GlobalRef, str> {
+    if id.index >= c.start_globals {
+        return .Ok(.Own((id.index - c.start_globals).to_u32()))
+    }
+    if c.ext_globals.lookup(id.index) is .Some(idx) {
+        return .Ok(.External(idx))
+    }
+    let b = program.globals[id.index]
+    if store.get_str(names, b.ns, b.name) != .Some(id) {
+        return .Err("${b.ns}/${b.name} names more than one global")
+    }
+    let idx = c.refs.globals.len().to_u32()
+    c.refs.globals.push(light_cljs.namespace_artifact.ExternalGlobal {
+        ns_name: b.ns.clone()
+        name: b.name.clone()
+        declared: b.declared
+        priv_flag: .None
+        function: c_global_is_fn(c, tracker, use_tracker, id.index)
+    })
+    c.ext_globals.insert(id.index, idx)
+    .Ok(.External(idx))
+}
+
+priv fn c_opt_global(
+    mut c: Converter
+    program: light_cljs.ir.Program
+    store: light_cljs.name_index.NameIndexStore
+    names: light_cljs.name_index.NameIndex
+    tracker: CaptureTracker
+    use_tracker: bool
+    id: Option<light_cljs.ir.GlobalId>
+) -> Result<Option<light_cljs.namespace_artifact.GlobalRef>, str> {
+    match id {
+        .Some(g) => .Ok(.Some(c_global(mut c, program, store, names, tracker, use_tracker, g)?))
+        .None => .Ok(.None)
+    }
+}
+
+priv fn c_proto_method(
+    mut c: Converter
+    program: light_cljs.ir.Program
+    store: light_cljs.name_index.NameIndexStore
+    names: light_cljs.name_index.NameIndex
+    tracker: CaptureTracker
+    use_tracker: bool
+    pm: light_cljs.ir.ProtocolMethod
+) -> Result<light_cljs.namespace_artifact.ProtocolMethod, str> {
+    let arities: Vec<u32> = Vec.with_capacity(pm.arities.len())
+    for i in 0..pm.arities.len() { arities.push(pm.arities[i].to_u32()) }
+    let variadic: Option<u32> = match pm.variadic {
+        .Some(v) => .Some(v.to_u32())
+        .None => .None
+    }
+    .Ok(light_cljs.namespace_artifact.ProtocolMethod {
+        global: c_global(mut c, program, store, names, tracker, use_tracker, pm.global)?
+        key: pm.key.clone()
+        arities
+        variadic
+    })
+}
+
+priv fn c_method(
+    c: Converter
+    m: light_cljs.ir.FnMethod
+) -> Result<light_cljs.namespace_artifact.FnMethod, str> {
+    let rest: Option<light_cljs.namespace_artifact.LocalRef> = match m.rest {
+        .Some(r) => .Some(c_local(c, r)?)
+        .None => .None
+    }
+    .Ok(light_cljs.namespace_artifact.FnMethod {
+        params: c_locals(c, m.params.view_of())?
+        rest
+        body: c_expr(c, m.body)?
+        target: c_recur(c, m.target)?
+        captures: c_locals(c, m.captures.view_of())?
+        asynchronous: m.asynchronous
+    })
+}
+
+priv fn c_methods(
+    c: Converter
+    methods: [light_cljs.ir.DispatchMethod]
+) -> Result<Vec<light_cljs.namespace_artifact.DispatchMethod>, str> {
+    let out: Vec<light_cljs.namespace_artifact.DispatchMethod> = Vec.with_capacity(methods.len())
+    for i in 0..methods.len() {
+        let dm = methods[i]
+        let disp: light_cljs.ir.MethodDispatch = match dm.dispatch {
+            .Protocol(s) => .Protocol(s.clone())
+            .Builtin(s) => .Builtin(s.clone())
+        }
+        out.push(light_cljs.namespace_artifact.DispatchMethod {
+            dispatch: move disp
+            method: c_method(c, dm.method)?
+        })
+    }
+    .Ok(move out)
+}
+
+priv fn c_bindings_span(
+    mut c: Converter
+    program: light_cljs.ir.Program
+    sp: light_cljs.ir.LocalInitSpan
+) -> Result<light_cljs.ir.LocalInitSpan, str> {
+    let start = c.extra_local_exprs.len().to_u32()
+    let s = sp.start.to_u64()
+    let end = s + sp.len.to_u64()
+    for i in s..end {
+        let b = program.extra_local_inits[i]
+        c.extra_local_exprs.push(light_cljs.namespace_artifact.LocalExpr {
+            local: c_local(c, b.local)?
+            expr: c_expr(c, b.init)?
+        })
+    }
+    .Ok(light_cljs.ir.LocalInitSpan { start, len: sp.len })
+}
+
+priv fn c_pairs_span(
+    mut c: Converter
+    program: light_cljs.ir.Program
+    sp: light_cljs.ir.ExprPairSpan
+) -> Result<light_cljs.ir.ExprPairSpan, str> {
+    let start = c.extra_expr_pairs.len().to_u32()
+    let s = sp.start.to_u64()
+    let end = s + sp.len.to_u64()
+    for i in s..end {
+        let p = program.extra_expr_pairs[i]
+        c.extra_expr_pairs.push(light_cljs.namespace_artifact.ExprPair {
+            first: c_expr(c, p.first)?
+            second: c_expr(c, p.second)?
+        })
+    }
+    .Ok(light_cljs.ir.ExprPairSpan { start, len: sp.len })
+}
+
+priv fn c_var_meta(
+    mut c: Converter
+    start: CaptureStart
+    program: light_cljs.ir.Program
+    store: light_cljs.name_index.NameIndexStore
+    names: light_cljs.name_index.NameIndex
+    tracker: CaptureTracker
+    value: light_cljs.ir.ExprId
+    metadata: Option<light_cljs.ir.ExprId>
+) -> Result<light_cljs.namespace_artifact.VarMeta, str> {
+    let .Some(mid) = metadata else {
+        return .Ok(light_cljs.namespace_artifact.VarMeta.none())
+    }
+    if mid.index >= c.start_exprs {
+        return .Ok(light_cljs.namespace_artifact.VarMeta.expr(c_expr(c, mid)?))
+    }
+    if value.index < program.exprs.len() {
+        if program.exprs[value.index].kind is .Global(gid) {
+            let match_prev = if start.fast {
+                gid.index < tracker.global_snaps.len() && tracker.global_snaps[gid.index].metadata == .Some(mid)
+            } else {
+                gid.index < start.globals && start.globals_before[gid.index].metadata == .Some(mid)
+            }
+            if gid.index < start.globals && match_prev {
+                let gr = c_global(mut c, program, store, names, tracker, start.fast, gid)?
+                return .Ok(light_cljs.namespace_artifact.VarMeta.global(gr))
+            }
+        }
+    }
+    .Err("a var form refers to expression ${mid.index} of an earlier namespace")
+}
+
+priv fn c_kind(
+    mut c: Converter
+    start: CaptureStart
+    program: light_cljs.ir.Program
+    store: light_cljs.name_index.NameIndexStore
+    names: light_cljs.name_index.NameIndex
+    tracker: CaptureTracker
+    kind: light_cljs.ir.ExprKind
+) -> Result<light_cljs.namespace_artifact.ExprKind, str> {
+    match kind {
+        .Nil => .Ok(.Nil)
+        .Bool(v) => .Ok(.Bool(v))
+        .Number(v) => .Ok(.Number(v))
+        .String(id) => .Ok(.String(c_string(mut c, program, id)))
+        .ReaderLiteral { kind: lk, items, quoted } => .Ok(.ReaderLiteral {
+            kind: lk
+            items: c_exprs_span(mut c, program, items)?
+            quoted
+        })
+        .DefinitionTest { value, unit } => {
+            let _ = unit
+            let uid = c.deferred_units.len().to_u32()
+            c.deferred_units.push(light_cljs.namespace_artifact.Unit {
+                name: .Test("")
+                generation: 0
+                analyses: 0
+                emitted: false
+                code: light_cljs.namespace_artifact.RelocatableCode.empty()
+                view: light_cljs.namespace_artifact.RegistrationView.empty()
+                extension_frontier: 0
+            })
+            c.deferred_regs.push(.Root {
+                name: ""
+                unit: .Some(light_cljs.namespace_artifact.UnitRef { index: uid })
+                test_unit: .None
+                once: false
+                location: ""
+            })
+            .Ok(.DefinitionTest {
+                value: c_expr(c, value)?
+                unit: light_cljs.namespace_artifact.UnitRef { index: uid }
+            })
+        }
+        .NamespaceView { ns, value } => .Ok(.NamespaceView {
+            ns_ref: c_string(mut c, program, ns)
+            value: c_expr(c, value)?
+        })
+        .WithMeta { value, metadata } => .Ok(.WithMeta {
+            value: c_expr(c, value)?
+            metadata: c_expr(c, metadata)?
+        })
+        .Var { definition, value, symbol, metadata } => .Ok(.Var {
+            definition
+            value: c_expr(c, value)?
+            symbol: c_named(mut c, program, symbol)
+            metadata: c_var_meta(mut c, start, program, store, names, tracker, value, metadata.to_opt())?
+        })
+        .Keyword(id) => .Ok(.Keyword(c_named(mut c, program, id)))
+        .Symbol(id) => .Ok(.Symbol(c_named(mut c, program, id)))
+        .List(items) => .Ok(.List(c_exprs_span(mut c, program, items)?))
+        .Vector(items) => .Ok(.Vector(c_exprs_span(mut c, program, items)?))
+        .Map(items) => .Ok(.Map(c_exprs_span(mut c, program, items)?))
+        .Set(items) => .Ok(.Set(c_exprs_span(mut c, program, items)?))
+        .LiteralMap(items) => .Ok(.LiteralMap(c_exprs_span(mut c, program, items)?))
+        .LiteralSet(items) => .Ok(.LiteralSet(c_exprs_span(mut c, program, items)?))
+        .CoreFn(id) => .Ok(.CoreFn(id))
+        .Local(id) => .Ok(.Local(c_local(c, id)?))
+        .Global(id) => .Ok(.Global(c_global(mut c, program, store, names, tracker, start.fast, id)?))
+        .JsGlobal(id) => .Ok(.JsGlobal(c_js_global(mut c, program, id)))
+        .ThisAs { binding, body } => .Ok(.ThisAs {
+            binding: c_local(c, binding)?
+            body: c_expr(c, body)?
+        })
+        .JsArguments => .Ok(.JsArguments)
+        .JsTemplate(tid) => {
+            let d = program.js_template_data(tid)
+            .Ok(.JsTemplate {
+                segments: clone_strs(d.segments.view_of())
+                args: c_exprs_span(mut c, program, d.args)?
+            })
+        }
+        .JsIndex { receiver, indices } => .Ok(.JsIndex {
+            receiver: c_expr(c, receiver)?
+            indices: c_exprs_span(mut c, program, indices)?
+        })
+        .JsDelete { receiver, key } => .Ok(.JsDelete {
+            receiver: c_expr(c, receiver)?
+            key: c_expr(c, key)?
+        })
+        .QualifiedMethod { class, method } => {
+            let mopt: Option<str> = match program.opt_extra_str(method) {
+                .Some(s) => .Some(s.to_owned())
+                .None => .None
+            }
+            .Ok(.QualifiedMethod {
+                class: c_expr(c, class)?
+                method: move mopt
+            })
+        }
+        .CopyArguments(id) => .Ok(.CopyArguments(c_expr(c, id)?))
+        .DefProtocol(dpid) => {
+            let d = program.def_protocol_data(dpid)
+            let mg = c_global(mut c, program, store, names, tracker, start.fast, d.global)?
+            let pms: Vec<light_cljs.namespace_artifact.ProtocolMethod> = Vec.with_capacity(d.methods.len())
+            for i in 0..d.methods.len() {
+                pms.push(c_proto_method(mut c, program, store, names, tracker, start.fast, d.methods[i])?)
+            }
+            .Ok(.DefProtocol { global: mg, methods: move pms, via_metadata: d.via_metadata })
+        }
+        .ProtocolPredicate { protocol, value, key, direct } => .Ok(.ProtocolPredicate {
+            protocol: c_expr(c, protocol)?
+            value: c_expr(c, value)?
+            key: program.extra_str(key).to_owned()
+            direct
+        })
+        .ExtendType(etid) => {
+            let d = program.extend_type_data(etid)
+            .Ok(.ExtendType {
+                instance: d.instance
+                return_target: d.return_target
+                target: c_expr(c, d.target)?
+                methods: c_methods(c, d.methods.view_of())?
+            })
+        }
+        .Reify(rid) => {
+            let d = program.reify_data(rid)
+            .Ok(.Reify {
+                metadata: c_opt_expr(c, d.metadata)?
+                captures: c_locals(c, d.captures.view_of())?
+                methods: c_methods(c, d.methods.view_of())?
+            })
+        }
+        .DefType(dtid) => {
+            let d = program.def_type_data(dtid)
+            let lv = d.layout.view()
+            let mg = c_global(mut c, program, store, names, tracker, start.fast, d.global)?
+            let ctor = c_opt_global(mut c, program, store, names, tracker, start.fast, lv.constructor)?
+            let mctor = c_opt_global(mut c, program, store, names, tracker, start.fast, lv.map_constructor)?
+            let body = c_opt_expr(c, lv.body)?
+            let masks = c_opt_expr(c, lv.masks)?
+            let lay = light_cljs.namespace_artifact.TypeLayout {
+                constructor: ctor
+                body
+                masks
+                map_constructor: mctor
+                fields: clone_strs(lv.fields.view_of())
+                is_mut: lv.mutable
+            }
+            .Ok(.DefType {
+                record: d.record
+                global: mg
+                methods: c_methods(c, d.methods.view_of())?
+                layout: Box.new(move lay)
+            })
+        }
+        .Construct { callee, args } => .Ok(.Construct {
+            callee: c_expr(c, callee)?
+            args: c_exprs_span(mut c, program, args)?
+        })
+        .Assert { test_expr, message, form } => .Ok(.Assert {
+            test_expr: c_expr(c, test_expr)?
+            message: c_opt_expr(c, message.to_opt())?
+            form: c_string(mut c, program, form)
+        })
+        .Def { global, init, test_expr, once } => .Ok(.Def {
+            global: c_global(mut c, program, store, names, tracker, start.fast, global)?
+            init: c_opt_expr(c, init.to_opt())?
+            test_expr: c_opt_expr(c, test_expr.to_opt())?
+            once
+        })
+        .SetGlobal { target, value } => .Ok(.SetGlobal {
+            target: c_expr(c, target)?
+            value: c_expr(c, value)?
+        })
+        .Binding { bindings, body } => .Ok(.Binding {
+            bindings: c_pairs_span(mut c, program, bindings)?
+            body: c_expr(c, body)?
+        })
+        .WithOutStr(id) => .Ok(.WithOutStr(c_expr(c, id)?))
+        .Exists(id) => .Ok(.Exists(c_expr(c, id)?))
+        .Loadable { target, class } => {
+            if target.index < c.start_lazy {
+                return .Err("the IR refers to a lazy target of an earlier namespace")
+            }
+            .Ok(.Loadable {
+                target: light_cljs.namespace_artifact.LazyRef { index: (target.index - c.start_lazy).to_u32() }
+                class: c_expr(c, class)?
+            })
+        }
+        .LoadableType => .Ok(.LoadableType)
+        .BindingExists(id) => .Ok(.BindingExists(c_expr(c, id)?))
+        .BooleanHint(id) => .Ok(.BooleanHint(c_expr(c, id)?))
+        .Property { receiver, property } => .Ok(.Property {
+            receiver: c_expr(c, receiver)?
+            property: program.extra_str(property).to_owned()
+        })
+        .MethodCall { receiver, method, args } => .Ok(.MethodCall {
+            receiver: c_expr(c, receiver)?
+            method: program.extra_str(method).to_owned()
+            args: c_exprs_span(mut c, program, args)?
+        })
+        .If { test_expr, yes, no } => .Ok(.If {
+            test_expr: c_expr(c, test_expr)?
+            yes: c_expr(c, yes)?
+            no: c_expr(c, no)?
+        })
+        .Do(items) => .Ok(.Do(c_exprs_span(mut c, program, items)?))
+        .Let { bindings, body } => .Ok(.Let {
+            bindings: c_bindings_span(mut c, program, bindings)?
+            body: c_expr(c, body)?
+        })
+        .LetFn { bindings, body } => .Ok(.LetFn {
+            bindings: c_bindings_span(mut c, program, bindings)?
+            body: c_expr(c, body)?
+        })
+        .Loop { target, bindings, body } => .Ok(.Loop {
+            target: c_recur(c, target)?
+            bindings: c_bindings_span(mut c, program, bindings)?
+            body: c_expr(c, body)?
+        })
+        .Recur { target, args } => .Ok(.Recur {
+            target: c_recur(c, target)?
+            args: c_exprs_span(mut c, program, args)?
+        })
+        .Throw(id) => .Ok(.Throw(c_expr(c, id)?))
+        .Await(id) => .Ok(.Await(c_expr(c, id)?))
+        .Try(tid) => {
+            let d = program.try_data(tid)
+            let cs: Vec<light_cljs.namespace_artifact.CatchClause> = Vec.with_capacity(d.catches.len())
+            for i in 0..d.catches.len() {
+                cs.push(light_cljs.namespace_artifact.CatchClause {
+                    class: c_opt_expr(c, d.catches[i].class)?
+                    binding: c_local(c, d.catches[i].binding)?
+                    body: c_expr(c, d.catches[i].body)?
+                })
+            }
+            .Ok(.Try {
+                body: c_expr(c, d.body)?
+                catches: move cs
+                finally: c_opt_expr(c, d.finally_expr)?
+            })
+        }
+        .Case { strict, keyword_tests, test_expr, branches, default_branch } => .Ok(.Case {
+            strict
+            keyword_tests
+            test_expr: c_expr(c, test_expr)?
+            branches: c_pairs_span(mut c, program, branches)?
+            default: c_opt_expr(c, default_branch.to_opt())?
+        })
+        .Fn(fid) => {
+            let d = program.fn_data(fid)
+            let nopt: Option<light_cljs.namespace_artifact.LocalRef> = match d.name {
+                .Some(nid) => .Some(c_local(c, nid)?)
+                .None => .None
+            }
+            let ms: Vec<light_cljs.namespace_artifact.FnMethod> = Vec.with_capacity(d.methods.len())
+            for i in 0..d.methods.len() {
+                ms.push(c_method(c, d.methods[i])?)
+            }
+            .Ok(.Fn { name: nopt, methods: move ms })
+        }
+        .Call { callee, args } => .Ok(.Call {
+            callee: c_expr(c, callee)?
+            args: c_exprs_span(mut c, program, args)?
+        })
+        .InstanceOf { class, value } => .Ok(.InstanceOf {
+            class: c_expr(c, class)?
+            value: c_expr(c, value)?
+        })
+    }
+}
+
+priv fn sort_dedup_u64(mut xs: Vec<u64>) {
+    if xs.len() <= 1 { return }
+    xs.sort()
+    let write: u64 = 0
+    for read in 1..xs.len() {
+        if xs[read] != xs[write] {
+            write += 1
+            xs[write] = xs[read]
+        }
+    }
+    let keep = write + 1
+    while xs.len() > keep {
+        let popped = try xs.pop()
+        assert popped.is_ok()
+    }
+}
+
+priv fn c_tables(
+    mut c: Converter
+    start: CaptureStart
+    program: light_cljs.ir.Program
+    store: light_cljs.name_index.NameIndexStore
+    names: light_cljs.name_index.NameIndex
+    mut tracker: CaptureTracker
+    touched_globals: [u64]
+    ns_name: str
+) -> Result<light_cljs.namespace_artifact.Declarations, str> {
+    let decls = light_cljs.namespace_artifact.Declarations.empty()
+    let use_t = start.fast
+    for gi in start.globals..program.globals.len() {
+        let g = program.globals[gi]
+        decls.globals.push(light_cljs.namespace_artifact.Global {
+            ns_name: g.ns.clone()
+            name: g.name.clone()
+            flags: global_flags(g)
+            metadata: c_opt_expr(c, g.metadata)?
+            span: to_bytes(g.span)
+            source: c_source(mut c, program, g.source_index)
+            priv_flag: .None
+            function: c_global_is_fn(c, tracker, use_t, gi)
+            binding: .None
+        })
+    }
+    if use_t {
+        let pkeys = program.protocols.keys_view()
+        if pkeys.len() > start.protocols_len {
+            for i in start.protocols_len..pkeys.len() {
+                let gid = pkeys[i]
+                let .Some(methods) = program.protocols.get_view(gid) else { continue }
+                let conv_ms: Vec<light_cljs.namespace_artifact.ProtocolMethod> = Vec.with_capacity(methods.len())
+                for mi in 0..methods.len() {
+                    conv_ms.push(c_proto_method(mut c, program, store, names, tracker, true, methods[mi])?)
+                }
+                let gr = c_global(mut c, program, store, names, tracker, true, gid)?
+                decls.protocols.push(light_cljs.namespace_artifact.ProtocolDecl { global: gr, methods: move conv_ms })
+                tracker.known_protocols.insert(gid.index, clone_proto_methods(methods.view_of()))
+            }
+        }
+        tracker.known_protocols_len = pkeys.len()
+        for ei in start.exprs..program.exprs.len() {
+            if program.exprs[ei].kind is .DefProtocol(dpid) {
+                let global = program.def_protocol_data(dpid).global
+                if global.index < start.globals {
+                    if program.protocols.get_view(global) is .Some(now_ms) {
+                        match tracker.known_protocols.get_view(global.index) {
+                            .Some(before) => {
+                                if !proto_methods_eq(before.view_of(), now_ms.view_of()) {
+                                    return .Err("the namespace changed an earlier protocol's methods")
+                                }
+                            }
+                            .None => {
+                                let conv_ms: Vec<light_cljs.namespace_artifact.ProtocolMethod> = Vec.with_capacity(now_ms.len())
+                                for mi in 0..now_ms.len() {
+                                    conv_ms.push(c_proto_method(mut c, program, store, names, tracker, true, now_ms[mi])?)
+                                }
+                                let gr = c_global(mut c, program, store, names, tracker, true, global)?
+                                decls.protocols.push(light_cljs.namespace_artifact.ProtocolDecl { global: gr, methods: move conv_ms })
+                                tracker.known_protocols.insert(global.index, clone_proto_methods(now_ms.view_of()))
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        decls.protocols.sort_by { a, b => global_order_cmp(a.global, b.global) }
+
+        let rc_cands: Vec<u64> = []
+        for ei in start.exprs..program.exprs.len() {
+            if program.exprs[ei].kind is .DefType(dtid) {
+                let global = program.def_type_data(dtid).global
+                rc_cands.push(global.index)
+            }
+        }
+        for ti in 0..touched_globals.len() {
+            rc_cands.push(touched_globals[ti])
+        }
+        sort_dedup_u64(mut rc_cands)
+        for ri in 0..rc_cands.len() {
+            let gid = light_cljs.ir.GlobalId { index: rc_cands[ri] }
+            if program.record_constructors.contains(gid) {
+                if tracker.known_record_constructors.insert(gid.index) {
+                    decls.record_constructors.push(c_global(mut c, program, store, names, tracker, true, gid)?)
+                }
+            } else {
+                let _ = tracker.known_record_constructors.remove(gid.index)
+            }
+        }
+        decls.record_constructors.sort_by { a, b => global_order_cmp(a, b) }
+
+        let fkeys = program.field_bindings.keys_view()
+        if fkeys.len() > start.field_bindings_len {
+            for i in start.field_bindings_len..fkeys.len() {
+                let lid = fkeys[i]
+                let .Some(info) = program.field_bindings.get_view(lid) else { continue }
+                if lid.index < start.locals {
+                    return .Err("the namespace changed an earlier type's fields")
+                }
+                decls.field_bindings.push(light_cljs.namespace_artifact.FieldBinding {
+                    binding: c_local(c, lid)?
+                    target: c_recur(c, info.target)?
+                    is_mut: info.mutable
+                })
+            }
+        }
+        decls.field_bindings.sort_by { a, b =>
+            if a.binding.index < b.binding.index { .Less }
+            else if a.binding.index == b.binding.index { .Equal }
+            else { .Greater }
+        }
+
+        let tkeys = program.type_methods.items_view()
+        if tkeys.len() > start.type_methods_len {
+            for i in start.type_methods_len..tkeys.len() {
+                let tid = tkeys[i]
+                if tid.index < start.recur_targets {
+                    return .Err("the namespace changed an earlier type's methods")
+                }
+                decls.type_methods.push(c_recur(c, tid)?)
+            }
+        }
+        decls.type_methods.sort_by { a, b =>
+            if a.index < b.index { .Less }
+            else if a.index == b.index { .Equal }
+            else { .Greater }
+        }
+
+        let mkeys = program.macro_functions.items_view()
+        if mkeys.len() > start.macro_functions_len {
+            for i in start.macro_functions_len..mkeys.len() {
+                let eid = mkeys[i]
+                if eid.index < start.exprs {
+                    return .Err("the namespace made an earlier function a macro")
+                }
+                decls.macro_functions.push(c_expr(c, eid)?)
+            }
+        }
+        decls.macro_functions.sort_by { a, b =>
+            if a.index < b.index { .Less }
+            else if a.index == b.index { .Equal }
+            else { .Greater }
+        }
+
+        let ckeys = program.reader_contexts.keys_view()
+        if ckeys.len() > start.reader_contexts_len {
+            for i in start.reader_contexts_len..ckeys.len() {
+                let other = ckeys[i]
+                if other == ns_name { continue }
+                for ni in 0..start.namespaces {
+                    if program.namespaces[ni] == other {
+                        return .Err("the namespace changed the reader context of $other")
+                    }
+                }
+            }
+        }
+    } else {
+        let pkeys = program.protocols.keys_view()
+        for i in 0..pkeys.len() {
+            let gid = pkeys[i]
+            let .Some(methods) = program.protocols.get_view(gid) else { continue }
+            match start.protocols_before.get_view(gid.index) {
+                .Some(before) => {
+                    if proto_methods_eq(before.view_of(), methods.view_of()) { continue }
+                    return .Err("the namespace changed an earlier protocol's methods")
+                }
+                .None => ()
+            }
+            let conv_ms: Vec<light_cljs.namespace_artifact.ProtocolMethod> = Vec.with_capacity(methods.len())
+            for mi in 0..methods.len() {
+                conv_ms.push(c_proto_method(mut c, program, store, names, tracker, false, methods[mi])?)
+            }
+            let gr = c_global(mut c, program, store, names, tracker, false, gid)?
+            decls.protocols.push(light_cljs.namespace_artifact.ProtocolDecl { global: gr, methods: move conv_ms })
+        }
+        decls.protocols.sort_by { a, b => global_order_cmp(a.global, b.global) }
+
+        let rkeys = program.record_constructors.items_view()
+        for i in 0..rkeys.len() {
+            let gid = rkeys[i]
+            if start.record_constructors_before.contains(gid.index) { continue }
+            decls.record_constructors.push(c_global(mut c, program, store, names, tracker, false, gid)?)
+        }
+        decls.record_constructors.sort_by { a, b => global_order_cmp(a, b) }
+
+        let fkeys = program.field_bindings.keys_view()
+        for i in 0..fkeys.len() {
+            let lid = fkeys[i]
+            let .Some(info) = program.field_bindings.get_view(lid) else { continue }
+            if lid.index < start.locals {
+                match start.field_bindings_before.get_view(lid.index) {
+                    .Some(b) => {
+                        if b == info { continue }
+                        return .Err("the namespace changed an earlier type's fields")
+                    }
+                    .None => return .Err("the namespace changed an earlier type's fields")
+                }
+            }
+            decls.field_bindings.push(light_cljs.namespace_artifact.FieldBinding {
+                binding: c_local(c, lid)?
+                target: c_recur(c, info.target)?
+                is_mut: info.mutable
+            })
+        }
+        decls.field_bindings.sort_by { a, b =>
+            if a.binding.index < b.binding.index { .Less }
+            else if a.binding.index == b.binding.index { .Equal }
+            else { .Greater }
+        }
+
+        let tkeys = program.type_methods.items_view()
+        for i in 0..tkeys.len() {
+            let tid = tkeys[i]
+            if tid.index < start.recur_targets {
+                if !start.type_methods_before.contains(tid.index) {
+                    return .Err("the namespace changed an earlier type's methods")
+                }
+                continue
+            }
+            decls.type_methods.push(c_recur(c, tid)?)
+        }
+        decls.type_methods.sort_by { a, b =>
+            if a.index < b.index { .Less }
+            else if a.index == b.index { .Equal }
+            else { .Greater }
+        }
+
+        let mkeys = program.macro_functions.items_view()
+        for i in 0..mkeys.len() {
+            let eid = mkeys[i]
+            if eid.index < start.exprs {
+                if !start.macro_functions_before.contains(eid.index) {
+                    return .Err("the namespace made an earlier function a macro")
+                }
+                continue
+            }
+            decls.macro_functions.push(c_expr(c, eid)?)
+        }
+        decls.macro_functions.sort_by { a, b =>
+            if a.index < b.index { .Less }
+            else if a.index == b.index { .Equal }
+            else { .Greater }
+        }
+
+        let ckeys = program.reader_contexts.keys_view()
+        for i in 0..ckeys.len() {
+            let other = ckeys[i]
+            if other == ns_name { continue }
+            let .Some(now_ctx) = program.reader_contexts.get_view(other) else { continue }
+            let changed = match start.reader_contexts_before.get_view(other) {
+                .Some(prev) => prev != now_ctx
+                .None => true
+            }
+            if changed {
+                for ni in 0..start.namespaces {
+                    if program.namespaces[ni] == other {
+                        return .Err("the namespace changed the reader context of $other")
+                    }
+                }
+            }
+        }
+    }
+    if program.reader_contexts.get_view(ns_name) is .Some(own_ctx) {
+        decls.reader_context = to_reader_ctx(own_ctx)
+    }
+
+    for li in start.lazy_targets..program.lazy_targets.len() {
+        let lt = program.lazy_targets[li]
+        decls.lazy_targets.push(light_cljs.namespace_artifact.LazyTarget {
+            site: c_expr(c, lt.site)?
+            ns_name: program.lazy_namespaces[lt.ns_index].clone()
+            global: c_opt_global(mut c, program, store, names, tracker, use_t, lt.global)?
+        })
+    }
+
+    if program.namespace_imports.get_view(ns_name) is .Some(imps) {
+        for ii in 0..imps.len() {
+            decls.namespace_imports.push(light_cljs.namespace_artifact.StrPair {
+                first: imps[ii].0.clone()
+                second: imps[ii].1.clone()
+            })
+        }
+    }
+    .Ok(move decls)
+}
+
+priv fn c_patches(
+    mut c: Converter
+    start: CaptureStart
+    program: light_cljs.ir.Program
+    store: light_cljs.name_index.NameIndexStore
+    names: light_cljs.name_index.NameIndex
+    mut tracker: CaptureTracker
+    touched_globals: [u64]
+) -> Result<Vec<light_cljs.namespace_artifact.GlobalPatch>, str> {
+    let patches: Vec<light_cljs.namespace_artifact.GlobalPatch> = []
+    if start.fast {
+        let cands: Vec<u64> = []
+        for i in 0..touched_globals.len() {
+            if touched_globals[i] < start.globals {
+                cands.push(touched_globals[i])
+            }
+        }
+        for ei in start.exprs..program.exprs.len() {
+            match program.exprs[ei].kind {
+                .Def { global, .. } => {
+                    if global.index < start.globals { cands.push(global.index) }
+                }
+                .DefProtocol(dpid) => {
+                    let d = program.def_protocol_data(dpid)
+                    if d.global.index < start.globals { cands.push(d.global.index) }
+                    for mi in 0..d.methods.len() {
+                        if d.methods[mi].global.index < start.globals {
+                            cands.push(d.methods[mi].global.index)
+                        }
+                    }
+                }
+                .DefType(dtid) => {
+                    let d = program.def_type_data(dtid)
+                    if d.global.index < start.globals { cands.push(d.global.index) }
+                    let lv = d.layout.view()
+                    if lv.constructor is .Some(cid) {
+                        if cid.index < start.globals { cands.push(cid.index) }
+                    }
+                    if lv.map_constructor is .Some(mcid) {
+                        if mcid.index < start.globals { cands.push(mcid.index) }
+                    }
+                }
+                _ => ()
+            }
+        }
+        sort_dedup_u64(mut cands)
+        for ci in 0..cands.len() {
+            let i = cands[ci]
+            let before = tracker.global_snaps[i]
+            let after = program.globals[i]
+            let same_flags = before.type_descriptor == after.type_descriptor
+                && before.declared == after.declared
+                && before.constant == after.constant
+                && before.define == after.define
+                && before.boolean_tag == after.boolean_tag
+            let same_meta = before.metadata == after.metadata
+            if same_flags && same_meta { continue }
+            if before.span_start != after.span.start || before.span_end != after.span.end
+                || before.source_index != after.source_index {
+                return .Err("the namespace changed the identity of ${after.ns}/${after.name}")
+            }
+            let meta_patch: Option<light_cljs.namespace_artifact.ExprRef> = if same_meta {
+                .None
+            } else {
+                let .Some(mid) = after.metadata else {
+                    return .Err("the namespace removed ${after.ns}/${after.name}'s metadata")
+                }
+                .Some(c_expr(c, mid)?)
+            }
+            let gr = c_global(mut c, program, store, names, tracker, true, light_cljs.ir.GlobalId { index: i })?
+            patches.push(light_cljs.namespace_artifact.GlobalPatch {
+                global: gr
+                flags: global_flags(after)
+                metadata: meta_patch
+            })
+            tracker.global_snaps[i] = snap_global(after)
+        }
+    } else {
+        for i in 0..start.globals {
+            let before = start.globals_before[i]
+            let after = program.globals[i]
+            let same_flags = before.type_descriptor == after.type_descriptor
+                && before.declared == after.declared
+                && before.constant == after.constant
+                && before.define == after.define
+                && before.boolean_tag == after.boolean_tag
+            let same_meta = before.metadata == after.metadata
+            if same_flags && same_meta { continue }
+            if before.ns != after.ns || before.name != after.name
+                || before.span != after.span || before.source_index != after.source_index {
+                return .Err("the namespace changed the identity of ${before.ns}/${before.name}")
+            }
+            let meta_patch: Option<light_cljs.namespace_artifact.ExprRef> = if same_meta {
+                .None
+            } else {
+                let .Some(mid) = after.metadata else {
+                    return .Err("the namespace removed ${after.ns}/${after.name}'s metadata")
+                }
+                .Some(c_expr(c, mid)?)
+            }
+            let gr = c_global(mut c, program, store, names, tracker, false, light_cljs.ir.GlobalId { index: i })?
+            patches.push(light_cljs.namespace_artifact.GlobalPatch {
+                global: gr
+                flags: global_flags(after)
+                metadata: meta_patch
+            })
+        }
+    }
+    .Ok(move patches)
+}
+
+priv fn finish(
+    start: CaptureStart
+    program: light_cljs.ir.Program
+    store: light_cljs.name_index.NameIndexStore
+    names: light_cljs.name_index.NameIndex
+    warnings: [light_cljs.ir.AnalysisWarning]
+    root: light_cljs.ir.ExprId
+    source_index: u64
+    input: CaptureInput
+    move gensyms: Vec<Vec<u16>>
+    gensym_to: u64
+) -> Result<light_cljs.namespace_artifact.NamespaceArtifact, str> {
+    finish_with_macros(start, program, store, names, warnings, root, source_index, input, move gensyms, gensym_to, [])
+}
+
+priv fn finish_with_macros(
+    start: CaptureStart
+    program: light_cljs.ir.Program
+    store: light_cljs.name_index.NameIndexStore
+    names: light_cljs.name_index.NameIndex
+    warnings: [light_cljs.ir.AnalysisWarning]
+    root: light_cljs.ir.ExprId
+    source_index: u64
+    input: CaptureInput
+    move gensyms: Vec<Vec<u16>>
+    gensym_to: u64
+    move macros: Vec<light_cljs.namespace_artifact.MacroDeclaration>
+) -> Result<light_cljs.namespace_artifact.NamespaceArtifact, str> {
+    let dummy = CaptureTracker.new()
+    finish_impl(start, program, store, names, warnings, root, source_index, input, move gensyms, gensym_to, move macros, mut dummy, [])
+}
+
+pub fn finish_tracked_with_macros(
+    start: CaptureStart
+    program: light_cljs.ir.Program
+    store: light_cljs.name_index.NameIndexStore
+    names: light_cljs.name_index.NameIndex
+    warnings: [light_cljs.ir.AnalysisWarning]
+    root: light_cljs.ir.ExprId
+    source_index: u64
+    input: CaptureInput
+    move gensyms: Vec<Vec<u16>>
+    gensym_to: u64
+    move macros: Vec<light_cljs.namespace_artifact.MacroDeclaration>
+    mut tracker: CaptureTracker
+    touched_globals: [u64]
+) -> Result<light_cljs.namespace_artifact.NamespaceArtifact, str> {
+    let res = finish_impl(start, program, store, names, warnings, root, source_index, input, move gensyms, gensym_to, move macros, mut tracker, touched_globals)
+    if res is .Err(_) {
+        tracker.initialized = false
+    }
+    move res
+}
+
+pub fn finish_bodies_tracked(
+    start: CaptureStart
+    top_exprs: u64
+    placeholders: [(u64, u64)]
+    program: light_cljs.ir.Program
+    store: light_cljs.name_index.NameIndexStore
+    names: light_cljs.name_index.NameIndex
+    ns_name: str
+    source_index: u64
+    mut tracker: CaptureTracker
+    touched_globals: [u64]
+) -> Result<light_cljs.namespace_artifact.Bodies, str> {
+    let res = finish_bodies_impl(
+        start, top_exprs, placeholders, program, store, names, ns_name, source_index, mut tracker, touched_globals
+    )
+    if res is .Err(_) {
+        tracker.initialized = false
+    }
+    move res
+}
+
+priv fn finish_bodies_impl(
+    start: CaptureStart
+    top_exprs: u64
+    placeholders: [(u64, u64)]
+    program: light_cljs.ir.Program
+    store: light_cljs.name_index.NameIndexStore
+    names: light_cljs.name_index.NameIndex
+    ns_name: str
+    source_index: u64
+    mut tracker: CaptureTracker
+    touched_globals: [u64]
+) -> Result<light_cljs.namespace_artifact.Bodies, str> {
+    if source_index >= program.namespaces.len() || program.namespaces[source_index] != ns_name {
+        return .Err("the namespace's source index is not its position in the program")
+    }
+    if program.namespaces.len() != start.namespaces {
+        return .Err("the deferred drain added another namespace to the program")
+    }
+    let use_t = start.fast
+    if use_t {
+        if program.protocols.len() > tracker.known_protocols_len {
+            let pkeys = program.protocols.keys_view()
+            for i in tracker.known_protocols_len..pkeys.len() {
+                if program.protocols.get_view(pkeys[i]) is .Some(ms) {
+                    for mi in 0..ms.len() {
+                        let _ = tracker.fn_globals.insert(ms[mi].global.index)
+                    }
+                }
+            }
+        }
+        update_fn_globals_range(program, start.exprs, mut tracker.fn_globals)
+    }
+    let c = Converter {
+        start_exprs: start.exprs
+        start_locals: start.locals
+        start_recurs: start.recur_targets
+        start_strings: start.strings
+        start_named: start.named_literals
+        start_globals: start.globals
+        start_lazy: start.lazy_targets
+        source_index
+        refs: light_cljs.namespace_artifact.References.empty()
+        ext_globals: Map.new()
+        ns_map: Map.new()
+        strings: []
+        ext_strings: Map.new()
+        u16_intern: Map.new()
+        u16_collisions: []
+        named_literals: []
+        ext_named: Map.new()
+        js_map: Map.new()
+        js_table: []
+        deferred_units: []
+        deferred_regs: []
+        fn_globals: if use_t { Set.new() } else { collect_fn_globals(program) }
+        extra_exprs: []
+        extra_local_exprs: []
+        extra_expr_pairs: []
+    }
+    let own_str_count = program.strings.len() - start.strings
+    if own_str_count > 0 {
+        c.strings.reserve(own_str_count)
+        for si in start.strings..program.strings.len() {
+            let units = clone_u16s(program.strings[si].view_of())
+            let idx = c.strings.len().to_u32()
+            let h = u16_hash(units.view_of())
+            c_register_u16_hash(mut c, h, idx)
+            c.strings.push(move units)
+        }
+    }
+    let own_named_count = program.named_literals.len() - start.named_literals
+    if own_named_count > 0 {
+        c.named_literals.reserve(own_named_count)
+        for ni in start.named_literals..program.named_literals.len() {
+            let lit = program.named_literals[ni]
+            let ns_ref: Option<light_cljs.namespace_artifact.StringRef> = match lit.ns {
+                .Some(nsu) => .Some(c_intern_u16(mut c, nsu.view_of()))
+                .None => .None
+            }
+            let name_ref = c_intern_u16(mut c, lit.name.view_of())
+            c.named_literals.push(light_cljs.namespace_artifact.NamedLiteral { ns_ref, name: name_ref })
+        }
+    }
+    let exprs: Vec<light_cljs.namespace_artifact.Expr> = Vec.with_capacity(program.exprs.len() - start.exprs)
+    for ei in start.exprs..program.exprs.len() {
+        let ex = program.exprs[ei]
+        let kind = c_kind(mut c, start, program, store, names, tracker, ex.kind)?
+        let src = c_source(mut c, program, ex.source_index)
+        exprs.push(light_cljs.namespace_artifact.Expr {
+            kind: move kind
+            span: to_bytes(ex.span)
+            context: ex.context
+            source: src
+            compile_half: ex.compile_half
+        })
+    }
+    let locals: Vec<light_cljs.namespace_artifact.LocalBinding> = Vec.with_capacity(program.locals.len() - start.locals)
+    for li in start.locals..program.locals.len() {
+        let loc = program.locals[li]
+        let src = c_source(mut c, program, loc.source_index)
+        locals.push(light_cljs.namespace_artifact.LocalBinding {
+            name: loc.name.clone()
+            span: to_bytes(loc.span)
+            source: src
+        })
+    }
+    let recur_targets: Vec<light_cljs.namespace_artifact.RecurTarget> = Vec.with_capacity(program.recur_targets.len() - start.recur_targets)
+    for ri in start.recur_targets..program.recur_targets.len() {
+        let rt = program.recur_targets[ri]
+        let slots: Vec<Option<u32>> = Vec.with_capacity(rt.argument_slots.len())
+        for si in 0..rt.argument_slots.len() {
+            let sopt: Option<u32> = match rt.argument_slots[si] {
+                .Some(v) => .Some(v.to_u32())
+                .None => .None
+            }
+            slots.push(sopt)
+        }
+        recur_targets.push(light_cljs.namespace_artifact.RecurTarget {
+            params: c_locals(c, rt.params.view_of())?
+            protocol_impl: rt.protocol_impl
+            receiver_from_this: rt.receiver_from_this
+            used: rt.used
+            argument_slots: move slots
+        })
+    }
+    let decls = c_tables(mut c, start, program, store, names, mut tracker, touched_globals, ns_name)?
+    let patches = c_patches(mut c, start, program, store, names, mut tracker, touched_globals)?
+    let ph_pairs: Vec<light_cljs.namespace_artifact.PlaceholderPair> = Vec.with_capacity(placeholders.len())
+    for phi in 0..placeholders.len() {
+        let (ph_abs, root_abs) = placeholders[phi]
+        if ph_abs < top_exprs {
+            return .Err("deferred placeholder is before namespace top expressions")
+        }
+        let ph_ref = light_cljs.namespace_artifact.ExprRef { index: (ph_abs - top_exprs).to_u32() }
+        let root_ref = c_expr(c, light_cljs.ir.ExprId { index: root_abs })?
+        ph_pairs.push(light_cljs.namespace_artifact.PlaceholderPair {
+            placeholder: ph_ref
+            root: root_ref
+        })
+    }
+    if use_t {
+        if tracker.global_snaps.len() < program.globals.len() {
+            tracker.global_snaps.reserve(program.globals.len() - tracker.global_snaps.len())
+            for gi in tracker.global_snaps.len()..program.globals.len() {
+                tracker.global_snaps.push(snap_global(program.globals[gi]))
+            }
+        }
+        tracker.fn_exprs_indexed = program.exprs.len()
+    }
+    .Ok(light_cljs.namespace_artifact.Bodies {
+        ir: light_cljs.namespace_artifact.SemanticIr {
+            exprs
+            extra_exprs: move c.extra_exprs
+            extra_local_exprs: move c.extra_local_exprs
+            extra_expr_pairs: move c.extra_expr_pairs
+            locals
+            recur_targets
+            strings: move c.strings
+            named_literals: move c.named_literals
+            js_globals: move c.js_table
+        }
+        declarations: move decls
+        patches
+        references: move c.refs
+        placeholders: move ph_pairs
+        charges: []
+    })
+}
+
+pub fn append_warnings_to_artifact(
+    mut art: light_cljs.namespace_artifact.NamespaceArtifact
+    warnings: [light_cljs.ir.AnalysisWarning]
+    source_index: u64
+    from_warning: u64
+) -> Result<(), str> {
+    for wi in from_warning..warnings.len() {
+        let w = warnings[wi]
+        if w.source_index != source_index { continue }
+        let limit = if w.compile_half {
+            let .Some(half) = art.header.compile_half else {
+                return .Err("a warning names a compile-time half the artifact lacks")
+            }
+            half.view().source_length
+        } else {
+            art.header.source_length
+        }
+        if w.span.start > w.span.end || w.span.end > limit.to_u64() {
+            return .Err("warning span ${w.span.start}..${w.span.end} is outside its source")
+        }
+        art.diagnostics.warnings.push(light_cljs.namespace_artifact.Warning {
+            kind: w.kind.clone()
+            message: w.message.clone()
+            span: to_bytes(w.span)
+            source: .Own
+            compile_half: w.compile_half
+        })
+    }
+    .Ok(())
+}
+
+priv fn finish_impl(
+    start: CaptureStart
+    program: light_cljs.ir.Program
+    store: light_cljs.name_index.NameIndexStore
+    names: light_cljs.name_index.NameIndex
+    warnings: [light_cljs.ir.AnalysisWarning]
+    root: light_cljs.ir.ExprId
+    source_index: u64
+    input: CaptureInput
+    move gensyms: Vec<Vec<u16>>
+    gensym_to: u64
+    move macros: Vec<light_cljs.namespace_artifact.MacroDeclaration>
+    mut tracker: CaptureTracker
+    touched_globals: [u64]
+) -> Result<light_cljs.namespace_artifact.NamespaceArtifact, str> {
+    if source_index >= program.namespaces.len() || program.namespaces[source_index] != input.ns_name {
+        return .Err("the namespace's source index is not its position in the program")
+    }
+    let expected_ns_len = if start.namespaces > source_index + 1 { start.namespaces } else { source_index + 1 }
+    if program.namespaces.len() != expected_ns_len {
+        return .Err("the analysis added another namespace to the program")
+    }
+    let use_t = start.fast
+    if use_t {
+        if program.protocols.len() > tracker.known_protocols_len {
+            let pkeys = program.protocols.keys_view()
+            for i in tracker.known_protocols_len..pkeys.len() {
+                if program.protocols.get_view(pkeys[i]) is .Some(ms) {
+                    for mi in 0..ms.len() {
+                        let _ = tracker.fn_globals.insert(ms[mi].global.index)
+                    }
+                }
+            }
+        }
+        update_fn_globals_range(program, start.exprs, mut tracker.fn_globals)
+    }
+    let c = Converter {
+        start_exprs: start.exprs
+        start_locals: start.locals
+        start_recurs: start.recur_targets
+        start_strings: start.strings
+        start_named: start.named_literals
+        start_globals: start.globals
+        start_lazy: start.lazy_targets
+        source_index
+        refs: light_cljs.namespace_artifact.References.empty()
+        ext_globals: Map.new()
+        ns_map: Map.new()
+        strings: []
+        ext_strings: Map.new()
+        u16_intern: Map.new()
+        u16_collisions: []
+        named_literals: []
+        ext_named: Map.new()
+        js_map: Map.new()
+        js_table: []
+        deferred_units: []
+        deferred_regs: []
+        fn_globals: if use_t { Set.new() } else { collect_fn_globals(program) }
+        extra_exprs: []
+        extra_local_exprs: []
+        extra_expr_pairs: []
+    }
+    // Copy own strings first so string indices match `start_strings..program.strings.len()`.
+    let own_str_count = program.strings.len() - start.strings
+    if own_str_count > 0 {
+        c.strings.reserve(own_str_count)
+        for si in start.strings..program.strings.len() {
+            let units = clone_u16s(program.strings[si].view_of())
+            let idx = c.strings.len().to_u32()
+            let h = u16_hash(units.view_of())
+            c_register_u16_hash(mut c, h, idx)
+            c.strings.push(move units)
+        }
+    }
+    // Copy own named literals first (interning their UTF-16 parts into `c.strings`).
+    let own_named_count = program.named_literals.len() - start.named_literals
+    if own_named_count > 0 {
+        c.named_literals.reserve(own_named_count)
+        for ni in start.named_literals..program.named_literals.len() {
+            let lit = program.named_literals[ni]
+            let ns_ref: Option<light_cljs.namespace_artifact.StringRef> = match lit.ns {
+                .Some(nsu) => .Some(c_intern_u16(mut c, nsu.view_of()))
+                .None => .None
+            }
+            let name_ref = c_intern_u16(mut c, lit.name.view_of())
+            c.named_literals.push(light_cljs.namespace_artifact.NamedLiteral { ns_ref, name: name_ref })
+        }
+    }
+    let exprs: Vec<light_cljs.namespace_artifact.Expr> = Vec.with_capacity(program.exprs.len() - start.exprs)
+    for ei in start.exprs..program.exprs.len() {
+        let ex = program.exprs[ei]
+        let kind = c_kind(mut c, start, program, store, names, tracker, ex.kind)?
+        let src = c_source(mut c, program, ex.source_index)
+        exprs.push(light_cljs.namespace_artifact.Expr {
+            kind: move kind
+            span: to_bytes(ex.span)
+            context: ex.context
+            source: src
+            compile_half: ex.compile_half
+        })
+    }
+    let locals: Vec<light_cljs.namespace_artifact.LocalBinding> = Vec.with_capacity(program.locals.len() - start.locals)
+    for li in start.locals..program.locals.len() {
+        let loc = program.locals[li]
+        let src = c_source(mut c, program, loc.source_index)
+        locals.push(light_cljs.namespace_artifact.LocalBinding {
+            name: loc.name.clone()
+            span: to_bytes(loc.span)
+            source: src
+        })
+    }
+    let recur_targets: Vec<light_cljs.namespace_artifact.RecurTarget> = Vec.with_capacity(program.recur_targets.len() - start.recur_targets)
+    for ri in start.recur_targets..program.recur_targets.len() {
+        let rt = program.recur_targets[ri]
+        let slots: Vec<Option<u32>> = Vec.with_capacity(rt.argument_slots.len())
+        for si in 0..rt.argument_slots.len() {
+            let sopt: Option<u32> = match rt.argument_slots[si] {
+                .Some(v) => .Some(v.to_u32())
+                .None => .None
+            }
+            slots.push(sopt)
+        }
+        recur_targets.push(light_cljs.namespace_artifact.RecurTarget {
+            params: c_locals(c, rt.params.view_of())?
+            protocol_impl: rt.protocol_impl
+            receiver_from_this: rt.receiver_from_this
+            used: rt.used
+            argument_slots: move slots
+        })
+    }
+    let root_ref = c_expr(c, root)?
+    let decls = c_tables(mut c, start, program, store, names, mut tracker, touched_globals, input.ns_name)?
+    decls.macros = move macros
+    let patches = c_patches(mut c, start, program, store, names, mut tracker, touched_globals)?
+    if use_t {
+        if tracker.global_snaps.len() < program.globals.len() {
+            tracker.global_snaps.reserve(program.globals.len() - tracker.global_snaps.len())
+            for gi in tracker.global_snaps.len()..program.globals.len() {
+                tracker.global_snaps.push(snap_global(program.globals[gi]))
+            }
+        }
+        tracker.fn_exprs_indexed = program.exprs.len()
+    }
+    for ai in 0..input.aliases.len() {
+        decls.aliases.push(light_cljs.namespace_artifact.StrPair {
+            first: input.aliases[ai].alias.clone()
+            second: input.aliases[ai].target.clone()
+        })
+    }
+    decls.reqs = clone_strs(input.reqs.view_of())
+    for ri in 0..input.resolution.refers.len() {
+        let r = input.resolution.refers[ri]
+        decls.refers.push(light_cljs.namespace_artifact.StrTriple {
+            first: r.local.clone()
+            second: r.ns.clone()
+            third: r.original.clone()
+        })
+    }
+    decls.excludes = clone_strs(input.resolution.excludes.view_of())
+    for ji in 0..input.resolution.js_refers.len() {
+        let jr = input.resolution.js_refers[ji]
+        let mapped: light_cljs.namespace_artifact.JsRefer = match jr.target {
+            .Global(p) => .Global(p.clone())
+            .Package { name, member } => .Package { pkg: name.clone(), export_name: member.clone() }
+        }
+        decls.js_refers.push(light_cljs.namespace_artifact.JsReferEntry {
+            local: jr.local.clone()
+            refer: move mapped
+        })
+    }
+    if warnings.len() < start.warnings {
+        return .Err("the analysis removed earlier warnings")
+    }
+    let out_warnings: Vec<light_cljs.namespace_artifact.Warning> = Vec.with_capacity(warnings.len() - start.warnings)
+    for wi in start.warnings..warnings.len() {
+        let w = warnings[wi]
+        if w.source_index != source_index {
+            return .Err("the analysis reported warnings about another source")
+        }
+        let ws = c_source(mut c, program, w.source_index)
+        out_warnings.push(light_cljs.namespace_artifact.Warning {
+            kind: w.kind.clone()
+            message: w.message.clone()
+            span: to_bytes(w.span)
+            source: ws
+            compile_half: w.compile_half
+        })
+    }
+    let half_hdr: Option<Box<light_cljs.namespace_artifact.CompileHalfHeader>> = match input.compile_half {
+        .Some((cp, clen)) => .Some(Box.new(light_cljs.namespace_artifact.CompileHalfHeader {
+            path: cp.clone()
+            source_length: clen.to_u32()
+            extension: light_cljs.namespace_artifact.SourceExtension.from_path(cp)
+        }))
+        .None => .None
+    }
+    let art = light_cljs.namespace_artifact.NamespaceArtifact {
+        header: light_cljs.namespace_artifact.Header {
+            ns_name: input.ns_name.clone()
+            path: input.path.clone()
+            source_length: input.source_length.to_u32()
+            extension: light_cljs.namespace_artifact.SourceExtension.from_path(input.path)
+            reader_conditionals: input.resolution.reader_conditionals
+            compile_half: move half_hdr
+            source_name: input.resolution.source_name.clone()
+            entry: input.entry
+            root: root_ref
+            policy: analysis_policy(input.options)
+        }
+        declarations: move decls
+        ir: light_cljs.namespace_artifact.SemanticIr {
+            exprs
+            extra_exprs: move c.extra_exprs
+            extra_local_exprs: move c.extra_local_exprs
+            extra_expr_pairs: move c.extra_expr_pairs
+            locals
+            recur_targets
+            strings: move c.strings
+            named_literals: move c.named_literals
+            js_globals: move c.js_table
+        }
+        patches
+        units: light_cljs.namespace_artifact.DeferredUnits {
+            units: move c.deferred_units
+            registrations: move c.deferred_regs
+        }
+        diagnostics: light_cljs.namespace_artifact.Diagnostics {
+            warnings: move out_warnings
+            expansions: []
+        }
+        references: move c.refs
+        names: light_cljs.generated_names.GeneratedNames {
+            from: input.names_from
+            to: input.names_to
+            gensym_to
+            gensyms
+        }
+        accounting: input.accounting
+        registry: []
+        bodies: .None
+    }
+    art.validate() catch {
+        light_cljs.namespace_artifact.ArtifactError { msg } => return .Err(move msg)
+    }
+    .Ok(move art)
+}
+
+priv fn mk_cap_pair(ns: str, path: str, src: str, src_idx: u64, entry: bool, reqs: Vec<str>) -> Result<(light_cljs.analyzer.NamespaceInput, CaptureInput), str> {
+    let tree = match try light_cljs.parser.parse(src) {
+        .Ok(t) => move t
+        .Err(e) => return .Err("parse failed: ${e.kind}")
+    }
+    let res = light_cljs.analyzer.NamespaceResolution.empty()
+    res.source_name = .Some(path.clone())
+    let reqs1: Vec<str> = []
+    let reqs2: Vec<str> = []
+    for i in 0..reqs.len() {
+        reqs1.push(reqs[i].clone())
+        reqs2.push(reqs[i].clone())
+    }
+    let ni = light_cljs.analyzer.NamespaceInput {
+        name: ns.clone()
+        source: src.clone()
+        syntax: move tree
+        compile_half: .None
+        aliases: []
+        r#requires: move reqs1
+        resolution: res.duplicate()
+        source_index: src_idx
+        drain_before: false
+    }
+    let ci = CaptureInput {
+        ns_name: ns.clone()
+        path: path.clone()
+        source_length: src.len()
+        compile_half: .None
+        entry
+        resolution: move res
+        aliases: []
+        names_from: light_cljs.generated_names.Counters.zero()
+        names_to: light_cljs.generated_names.Counters.zero()
+        reqs: move reqs2
+        options: light_cljs.analyzer.default_options()
+        accounting: .Some(default_accounting())
+    }
+    .Ok((move ni, move ci))
+}
+
+priv fn run_tracked_capture_parity_case() -> Result<(), str> {
+    let s0 = "(ns app.proto)\n(defprotocol Greet (greet [this who]))\n(defrecord Person [name] Greet (greet [_ who] (str name \" hi \" who)))\n(defn f0 [x] (+ x 1))\n"
+    let s1 = "(ns app.mid (:require [app.proto :as p]))\n(defn f1 [x] (p/greet (p/->Person \"Ada\") x))\n"
+    let s2 = "(ns app.main (:require [app.mid :as m]))\n(def out (m/f1 \"Bob\"))\n"
+    let opts = light_cljs.analyzer.default_options()
+    let na_full = light_cljs.analyzer.NamespaceAnalysis.new(opts, .None, true)
+    let na_trk = light_cljs.analyzer.NamespaceAnalysis.new(opts, .None, true)
+    let tracker = CaptureTracker.new()
+
+    let sources: Vec<(str, str, str, bool, Vec<str>)> = [
+        ("app.proto", "src/app/proto.cljs", s0, false, []),
+        ("app.mid", "src/app/mid.cljs", s1, false, ["app.proto"]),
+        ("app.main", "src/app/main.cljs", s2, true, ["app.mid"])
+    ]
+    let trk_arts: Vec<light_cljs.namespace_artifact.NamespaceArtifact> = []
+    for i in 0..sources.len() {
+        let (ns, path, src, entry, reqs) = sources[i]
+        let (ni_f, ci_f) = mk_cap_pair(ns, path, src, i, entry, reqs)?
+        let (ni_t, ci_t) = mk_cap_pair(ns, path, src, i, entry, reqs)?
+        if i == 1 {
+            ni_f.aliases.push(light_cljs.analyzer.AliasPair { alias: "p", target: "app.proto" })
+            ci_f.aliases.push(light_cljs.analyzer.AliasPair { alias: "p", target: "app.proto" })
+            ni_t.aliases.push(light_cljs.analyzer.AliasPair { alias: "p", target: "app.proto" })
+            ci_t.aliases.push(light_cljs.analyzer.AliasPair { alias: "p", target: "app.proto" })
+        } else if i == 2 {
+            ni_f.aliases.push(light_cljs.analyzer.AliasPair { alias: "m", target: "app.mid" })
+            ci_f.aliases.push(light_cljs.analyzer.AliasPair { alias: "m", target: "app.mid" })
+            ni_t.aliases.push(light_cljs.analyzer.AliasPair { alias: "m", target: "app.mid" })
+            ci_t.aliases.push(light_cljs.analyzer.AliasPair { alias: "m", target: "app.mid" })
+        }
+
+        let sf = begin(na_full.program, i, na_full.warnings.view_of())
+        let st = begin_tracked(na_trk.program, i, na_trk.warnings.view_of(), mut tracker)
+
+        if (try na_full.analyze_one(ni_f, false)) is .Err(le) { return .Err("full analyze $i: ${le.error.message()}") }
+        while (match try na_full.drain_front() { .Ok(o) => o, .Err(le) => return .Err("full drain $i: ${le.error.message()}") }) is .Some(_) {}
+        let art_f = finish_with_macros(
+            sf, na_full.program, na_full.store, na_full.globals, na_full.warnings.view_of(),
+            na_full.roots[i], i, ci_f, [], 0, []
+        )?
+
+        let t_start_g = st.globals
+        if (try na_trk.analyze_one(ni_t, false)) is .Err(le) { return .Err("trk analyze $i: ${le.error.message()}") }
+        while (match try na_trk.drain_front() { .Ok(o) => o, .Err(le) => return .Err("trk drain $i: ${le.error.message()}") }) is .Some(_) {}
+        let touched: Vec<u64> = []
+        for gi in 0..t_start_g { touched.push(gi) }
+        let art_t = finish_tracked_with_macros(
+            st, na_trk.program, na_trk.store, na_trk.globals, na_trk.warnings.view_of(),
+            na_trk.roots[i], i, ci_t, [], 0, [], mut tracker, touched.view_of()
+        )?
+
+        let sum_f = light_cljs.namespace_artifact.describe_summary(art_f)
+        let sum_t = light_cljs.namespace_artifact.describe_summary(art_t)
+        if sum_f != sum_t {
+            return .Err("summary mismatch at ns $i:\nfull:\n$sum_f\ntrk:\n$sum_t")
+        }
+        trk_arts.push(move art_t)
+    }
+
+    let na_inst = light_cljs.analyzer.NamespaceAnalysis.new(opts, .None, true)
+    let idx = light_cljs.artifact_install.InstallIndex.new()
+    for i in 0..sources.len() {
+        let (ns, path, src, entry, _) = sources[i]
+        let isrc = light_cljs.artifact_install.InstallSource {
+            ns_name: ns.clone()
+            path: path.clone()
+            text: src.clone()
+            compile_half: .None
+            entry
+            options: opts
+        }
+        let _ = na_inst.install_cached_namespace(trk_arts[i], isrc, i, mut idx)?
+    }
+
+    let gf = na_full.program.globals.len()
+    let gt = na_trk.program.globals.len()
+    if gf != gt || gf == 0 { return .Err("global count mismatch before patch test: $gf vs $gt") }
+    let pf_start = begin(na_full.program, 3, na_full.warnings.view_of())
+    let pt_start = begin_tracked(na_trk.program, 3, na_trk.warnings.view_of(), mut tracker)
+    na_full.program.namespaces.push("app.patch")
+    na_trk.program.namespaces.push("app.patch")
+    na_full.program.globals[0].constant = !na_full.program.globals[0].constant
+    na_trk.program.globals[0].constant = !na_trk.program.globals[0].constant
+    let root_f = light_cljs.ir.ExprId { index: na_full.program.exprs.len() }
+    let root_t = light_cljs.ir.ExprId { index: na_trk.program.exprs.len() }
+    na_full.program.exprs.push(light_cljs.ir.Expr {
+        kind: .Global(light_cljs.ir.GlobalId { index: 0 })
+        span: light_cljs.tokenizer.Span { start: 0, end: 1 }
+        context: .Return, source_index: 3, compile_half: false
+    })
+    na_trk.program.exprs.push(light_cljs.ir.Expr {
+        kind: .Global(light_cljs.ir.GlobalId { index: 0 })
+        span: light_cljs.tokenizer.Span { start: 0, end: 1 }
+        context: .Return, source_index: 3, compile_half: false
+    })
+    let (_, ci_pf) = mk_cap_pair("app.patch", "src/app/patch.cljs", "(ns app.patch)\n", 3, false, [])?
+    let (_, ci_pt) = mk_cap_pair("app.patch", "src/app/patch.cljs", "(ns app.patch)\n", 3, false, [])?
+    let art_pf = finish_with_macros(
+        pf_start, na_full.program, na_full.store, na_full.globals, na_full.warnings.view_of(),
+        root_f, 3, ci_pf, [], 0, []
+    )?
+    let art_pt = finish_tracked_with_macros(
+        pt_start, na_trk.program, na_trk.store, na_trk.globals, na_trk.warnings.view_of(),
+        root_t, 3, ci_pt, [], 0, [], mut tracker, [0]
+    )?
+    if art_pf.patches.len() != 1 || art_pt.patches.len() != 1 {
+        return .Err("expected 1 GlobalPatch each, got ${art_pf.patches.len()} and ${art_pt.patches.len()}")
+    }
+    if light_cljs.namespace_artifact.describe_summary(art_pf) != light_cljs.namespace_artifact.describe_summary(art_pt) {
+        return .Err("GlobalPatch summary mismatch")
+    }
+
+    let bad_st = begin_tracked(na_trk.program, 99, na_trk.warnings.view_of(), mut tracker)
+    let (_, bad_ci) = mk_cap_pair("app.wrong", "src/app/wrong.cljs", "(ns app.wrong)\n", 99, false, [])?
+    let bad_res = finish_tracked_with_macros(
+        bad_st, na_trk.program, na_trk.store, na_trk.globals, na_trk.warnings.view_of(),
+        na_trk.roots[0], 99, bad_ci, [], 0, [], mut tracker, []
+    )
+    if bad_res.is_ok() { return .Err("expected bad tracked capture to fail") }
+    if tracker.initialized { return .Err("expected tracker.initialized to reset to false on error") }
+    let (ni3, ci3) = mk_cap_pair("app.after", "src/app/after.cljs", "(ns app.after)\n(def z 42)\n", 4, false, [])?
+    let st3 = begin_tracked(na_trk.program, 4, na_trk.warnings.view_of(), mut tracker)
+    if (try na_trk.analyze_one(ni3, false)) is .Err(le) { return .Err("after analyze: ${le.error.message()}") }
+    while (match try na_trk.drain_front() { .Ok(o) => o, .Err(le) => return .Err("after drain: ${le.error.message()}") }) is .Some(_) {}
+    let _ = finish_tracked_with_macros(
+        st3, na_trk.program, na_trk.store, na_trk.globals, na_trk.warnings.view_of(),
+        na_trk.roots[3], 4, ci3, [], 0, [], mut tracker, []
+    )?
+    .Ok(())
+}
+
+test "tracked artifact_capture matches full capture, round-trips install, and resets on error" {
+    let res = run_tracked_capture_parity_case()
+    assert res.is_ok()
+}

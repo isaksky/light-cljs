@@ -1,0 +1,2378 @@
+namespace light_cljs.compiler_reader
+
+// =============================================================================
+// Part A: Parsing retaining discards & CLJC reader conditional selection
+// =============================================================================
+
+pub struct ParsedWithDiscards {
+    pub tree: light_cljs.parser.SyntaxTree
+    pub discards: Vec<light_cljs.parser.NodeId>
+}
+
+@overflow(wrap)
+pub fn parse_retaining_discards(bytes: [u8]) -> ParsedWithDiscards fails { light_cljs.parser.ParseError } {
+    let p = light_cljs.parser.Parser.with_capacity(bytes.len() / 6 + 8).retaining_discards()
+    let roots: Vec<light_cljs.parser.NodeId> = Vec.with_capacity(bytes.len() / 128 + 4)
+    while p.read_form(bytes)? is .Some(id) {
+        roots.push(id)
+    }
+    let discards = std.mem.take(mut p.discarded)
+    let nodes = p.into_nodes()
+    ParsedWithDiscards {
+        tree: light_cljs.parser.SyntaxTree { nodes, roots },
+        discards
+    }
+}
+
+@derive(Eq, Show)
+pub struct ReaderWarning {
+    pub kind: str
+    pub message: str
+    pub span: light_cljs.tokenizer.Span
+}
+
+@derive(Eq, Show)
+pub struct SelectionError {
+    pub span: light_cljs.tokenizer.Span
+    pub message: str
+}
+
+/// Whether a reader conditional's branch with this feature keyword is selected.
+pub fn selects(feature: str) -> bool {
+    feature == ":lcljs" || feature == ":cljs" || feature == ":default"
+}
+
+priv struct SelectionState {
+    suppressed: Vec<light_cljs.tokenizer.Span>
+    discards: Vec<light_cljs.parser.NodeId>
+    discard_pos: u64
+    selected_discards: Vec<light_cljs.parser.NodeId>
+    discard_depth: u64
+}
+
+priv fn span_contains(outer: light_cljs.tokenizer.Span, pos: u64) -> bool {
+    pos >= outer.start && pos < outer.end
+}
+
+priv fn is_suppressed(st: SelectionState, pos: u64) -> bool {
+    for i in 0..st.suppressed.len() {
+        if span_contains(st.suppressed[i], pos) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn sel_error(tree: light_cljs.parser.SyntaxTree, id: light_cljs.parser.NodeId, message: str) -> SelectionError {
+    SelectionError { span: tree.nodes[id.index].span, message: message.clone() }
+}
+
+priv fn init_rev_stack(ids: [light_cljs.parser.NodeId]) -> Vec<light_cljs.parser.NodeId> {
+    let out: Vec<light_cljs.parser.NodeId> = Vec.with_capacity(ids.len())
+    let i = ids.len()
+    while i > 0 {
+        i -= 1
+        out.push(ids[i])
+    }
+    out
+}
+
+priv fn discard_before(
+    mut st: SelectionState,
+    source: str,
+    mut tree: light_cljs.parser.SyntaxTree,
+    mut warnings: Vec<ReaderWarning>,
+    end: u64,
+    mut input: Vec<light_cljs.parser.NodeId>,
+    collection: bool
+) fails { SelectionError } {
+    while st.discard_pos < st.discards.len() {
+        let id = st.discards[st.discard_pos]
+        let span = tree.nodes[id.index].span
+        if span.start >= end {
+            break
+        }
+        st.discard_pos += 1
+        if is_suppressed(st, span.start) {
+            continue
+        }
+        let form: light_cljs.parser.NodeId = match tree.nodes[id.index].kind {
+            .Discard { form: f } => f
+            _ => fail SelectionError { span, message: "internal: expected discard node" }
+        }
+        st.discard_depth += 1
+        let selected_res = try sel_one(mut st, source, mut tree, mut warnings, form, mut input, collection)
+        st.discard_depth -= 1
+        let selected = match selected_res {
+            .Ok(s) => s
+            .Err(e) => fail e
+        }
+        tree.nodes[id.index].span.end = tree.nodes[selected.index].span.end
+        tree.nodes[id.index].kind = .Discard { form: selected }
+        st.selected_discards.push(id)
+    }
+}
+
+priv fn sel_next(
+    mut st: SelectionState,
+    source: str,
+    mut tree: light_cljs.parser.SyntaxTree,
+    mut warnings: Vec<ReaderWarning>,
+    mut input: Vec<light_cljs.parser.NodeId>,
+    collection: bool
+) -> Option<light_cljs.parser.NodeId> fails { SelectionError } {
+    while input.len() > 0 {
+        let peek = input[input.len() - 1]
+        discard_before(mut st, source, mut tree, mut warnings, tree.nodes[peek.index].span.start, mut input, collection)?
+        if input.len() == 0 {
+            break
+        }
+        let .Ok(id) = try input.pop() else {
+            break
+        }
+        let nodes = sel_form(mut st, source, mut tree, mut warnings, id, mut input, collection)?
+        if nodes.len() > 0 {
+            let first = nodes[0]
+            let i = nodes.len()
+            while i > 1 {
+                i -= 1
+                input.push(nodes[i])
+            }
+            return .Some(first)
+        }
+    }
+    .None
+}
+
+priv fn sel_one(
+    mut st: SelectionState,
+    source: str,
+    mut tree: light_cljs.parser.SyntaxTree,
+    mut warnings: Vec<ReaderWarning>,
+    id: light_cljs.parser.NodeId,
+    mut input: Vec<light_cljs.parser.NodeId>,
+    collection: bool
+) -> light_cljs.parser.NodeId fails { SelectionError } {
+    input.push(id)
+    match sel_next(mut st, source, mut tree, mut warnings, mut input, collection)? {
+        .Some(v) => v
+        .None => fail sel_error(tree, id, "reader prefix requires one selected form")
+    }
+}
+
+priv fn sel_forms(
+    mut st: SelectionState,
+    source: str,
+    mut tree: light_cljs.parser.SyntaxTree,
+    mut warnings: Vec<ReaderWarning>,
+    ids: [light_cljs.parser.NodeId],
+    collection: bool,
+    end: u64
+) -> Vec<light_cljs.parser.NodeId> fails { SelectionError } {
+    let input = init_rev_stack(ids)
+    let result: Vec<light_cljs.parser.NodeId> = []
+    while sel_next(mut st, source, mut tree, mut warnings, mut input, collection)? is .Some(id) {
+        result.push(id)
+    }
+    discard_before(mut st, source, mut tree, mut warnings, end, mut input, collection)?
+    while sel_next(mut st, source, mut tree, mut warnings, mut input, collection)? is .Some(id) {
+        result.push(id)
+    }
+    result
+}
+
+priv fn copy_node_ids(src: [light_cljs.parser.NodeId]) -> Vec<light_cljs.parser.NodeId> {
+    let out: Vec<light_cljs.parser.NodeId> = Vec.with_capacity(src.len())
+    for i in 0..src.len() {
+        out.push(src[i])
+    }
+    out
+}
+
+priv fn sel_form(
+    mut st: SelectionState,
+    source: str,
+    mut tree: light_cljs.parser.SyntaxTree,
+    mut warnings: Vec<ReaderWarning>,
+    id: light_cljs.parser.NodeId,
+    mut input: Vec<light_cljs.parser.NodeId>,
+    collection: bool
+) -> Vec<light_cljs.parser.NodeId> fails { SelectionError } {
+    let node_span = tree.nodes[id.index].span
+    match tree.nodes[id.index].kind {
+        .Conditional { splicing, branches } => {
+            let children: Vec<light_cljs.parser.NodeId> = match tree.nodes[branches.index].kind {
+                .Collection { children: cs, .. } => copy_node_ids(cs)
+                _ => fail SelectionError { span: node_span, message: "internal: conditional branches not collection" }
+            }
+            let selected_feature: str = ""
+            let selected_id: Option<light_cljs.parser.NodeId> = .None
+            let pair_count = children.len() / 2
+            for p in 0..pair_count {
+                let k_id = children[p * 2]
+                let v_id = children[p * 2 + 1]
+                let k_span = tree.nodes[k_id.index].span
+                let v_span = tree.nodes[v_id.index].span
+                let is_kw: bool = match tree.nodes[k_id.index].kind {
+                    .Keyword { auto_resolve } => !auto_resolve
+                    _ => false
+                }
+                let feature: view str = source[k_span.start..k_span.end]
+                if selected_id.is_none() && is_kw && selects(feature.to_owned()) {
+                    selected_feature = feature.to_owned()
+                    selected_id = .Some(v_id)
+                } else {
+                    if selected_id.is_some() && is_kw && feature == ":lcljs" && st.discard_depth == 0 {
+                        let msg = if selected_feature == ":lcljs" {
+                            ":lcljs reader conditional branch after :lcljs is never read"
+                        } else {
+                            ":lcljs reader conditional branch after $selected_feature is never read; place :lcljs before $selected_feature"
+                        }
+                        warnings.push(ReaderWarning {
+                            kind: "unreachable-reader-branch",
+                            message: msg,
+                            span: k_span
+                        })
+                    }
+                    st.suppressed.push(light_cljs.tokenizer.Span { start: k_span.start, end: v_span.end })
+                }
+            }
+            let .Some(chosen_raw) = selected_id else {
+                return []
+            }
+            st.suppressed.push(light_cljs.tokenizer.Span {
+                start: tree.nodes[chosen_raw.index].span.end,
+                end: tree.nodes[branches.index].span.end
+            })
+            let empty_in: Vec<light_cljs.parser.NodeId> = []
+            let chosen = sel_one(mut st, source, mut tree, mut warnings, chosen_raw, mut empty_in, collection)?
+            if !splicing {
+                return [chosen]
+            }
+            if !collection {
+                fail sel_error(tree, id, "reader conditional splicing requires a collection")
+            }
+            match tree.nodes[chosen.index].kind {
+                .Collection { kind: .List, children: cs } | .Collection { kind: .Vector, children: cs } => {
+                    return copy_node_ids(cs)
+                }
+                _ => fail sel_error(tree, id, "reader conditional splicing requires a sequential value")
+            }
+        }
+        .Collection { kind, children } => {
+            let saved = copy_node_ids(children)
+            let next_children = sel_forms(mut st, source, mut tree, mut warnings, saved, true, node_span.end)?
+            if kind == .Map && (next_children.len() % 2) != 0 {
+                fail sel_error(tree, id, "map requires an even number of selected forms")
+            }
+            tree.nodes[id.index].kind = .Collection { kind, children: next_children }
+            [id]
+        }
+        .Prefix { kind, form } => {
+            let next_form = sel_one(mut st, source, mut tree, mut warnings, form, mut input, collection)?
+            tree.nodes[id.index].span.end = tree.nodes[next_form.index].span.end
+            tree.nodes[id.index].kind = .Prefix { kind, form: next_form }
+            [id]
+        }
+        .Metadata { metadata, target } => {
+            let empty_in: Vec<light_cljs.parser.NodeId> = []
+            let next_meta = sel_one(mut st, source, mut tree, mut warnings, metadata, mut empty_in, collection)?
+            let next_target = sel_one(mut st, source, mut tree, mut warnings, target, mut input, collection)?
+            tree.nodes[id.index].span.end = tree.nodes[next_target.index].span.end
+            tree.nodes[id.index].kind = .Metadata { metadata: next_meta, target: next_target }
+            [id]
+        }
+        .Tagged { tag, form } => {
+            let next_form = sel_one(mut st, source, mut tree, mut warnings, form, mut input, collection)?
+            tree.nodes[id.index].span.end = tree.nodes[next_form.index].span.end
+            tree.nodes[id.index].kind = .Tagged { tag, form: next_form }
+            [id]
+        }
+        .NamespacedMap { auto_resolve, namespace_span, map } => {
+            let empty_in: Vec<light_cljs.parser.NodeId> = []
+            let next_map = sel_one(mut st, source, mut tree, mut warnings, map, mut empty_in, collection)?
+            tree.nodes[id.index].kind = .NamespacedMap { auto_resolve, namespace_span, map: next_map }
+            [id]
+        }
+        .ReadEval { form } => {
+            let next_form = sel_one(mut st, source, mut tree, mut warnings, form, mut input, collection)?
+            tree.nodes[id.index].span.end = tree.nodes[next_form.index].span.end
+            tree.nodes[id.index].kind = .ReadEval { form: next_form }
+            [id]
+        }
+        _ => [id]
+    }
+}
+
+priv fn sort_discards_by_start(tree: light_cljs.parser.SyntaxTree, mut discards: Vec<light_cljs.parser.NodeId>) {
+    discards.sort_by { a, b =>
+        let sa = tree.nodes[a.index].span.start
+        let sb = tree.nodes[b.index].span.start
+        if sa < sb { .Less } else if sa > sb { .Greater } else { .Equal }
+    }
+}
+
+priv fn sort_warnings_range(mut warnings: Vec<ReaderWarning>, start: u64) {
+    if warnings.len() <= start + 1 {
+        return
+    }
+    let tail: Vec<ReaderWarning> = Vec.with_capacity(warnings.len() - start)
+    for i in start..warnings.len() {
+        tail.push(warnings[i].clone())
+    }
+    tail.sort_by { a, b =>
+        if a.span.start < b.span.start {
+            .Less
+        } else if a.span.start > b.span.start {
+            .Greater
+        } else {
+            .Equal
+        }
+    }
+    warnings.truncate(start)
+    for i in 0..tail.len() {
+        warnings.push(tail[i].clone())
+    }
+}
+
+pub fn select_cljs(
+    source: str,
+    mut tree: light_cljs.parser.SyntaxTree,
+    mut discards: Vec<light_cljs.parser.NodeId>
+) fails { SelectionError } {
+    let warnings: Vec<ReaderWarning> = []
+    select_cljs_with_warnings(source, mut tree, mut discards, mut warnings)?
+}
+
+pub fn select_cljs_with_warnings(
+    source: str,
+    mut tree: light_cljs.parser.SyntaxTree,
+    mut discards: Vec<light_cljs.parser.NodeId>,
+    mut warnings: Vec<ReaderWarning>
+) fails { SelectionError } {
+    if discards.len() == 0 {
+        let has_cond = for i in 0..tree.nodes.len() {
+            if tree.nodes[i].kind is .Conditional { .. } {
+                break true
+            }
+        } else {
+            false
+        }
+        if !has_cond {
+            return
+        }
+    }
+    let roots = copy_node_ids(tree.roots)
+    let warnings_start = warnings.len()
+    sort_discards_by_start(tree, mut discards)
+    let dcopy = copy_node_ids(discards)
+    let st = SelectionState {
+        suppressed: [],
+        discards: dcopy,
+        discard_pos: 0,
+        selected_discards: [],
+        discard_depth: 0
+    }
+    let next_roots = sel_forms(mut st, source, mut tree, mut warnings, roots, false, source.len())?
+    tree.roots = next_roots
+    sort_discards_by_start(tree, mut st.selected_discards)
+    sort_warnings_range(mut warnings, warnings_start)
+    discards = st.selected_discards
+}
+
+// =============================================================================
+// Part B: NameGen, NamespaceView, Lowerer (semantic reader)
+// =============================================================================
+
+/// Generated-name counters matching `src/generated_names.rs` (scoped or unscoped).
+@derive(Copy, Eq, Show)
+pub struct NameGen {
+    pub scope: Option<u64>
+    pub sub: u64
+    pub syntax_quote: u64
+    pub anonymous: u64
+    pub binding: u64
+    pub destructure: u64
+}
+
+pub fn NameGen.new() -> NameGen {
+    NameGen { scope: .None, sub: 0, syntax_quote: 1, anonymous: 1, binding: 0, destructure: 0 }
+}
+
+pub fn NameGen.scoped(discriminator: u64) -> NameGen {
+    NameGen { scope: .Some(discriminator), sub: 0, syntax_quote: 1, anonymous: 1, binding: 1, destructure: 1 }
+}
+
+pub fn NameGen.scoped_child(discriminator: u64, sub: u64) -> NameGen {
+    NameGen { scope: .Some(discriminator), sub, syntax_quote: 1, anonymous: 1, binding: 1, destructure: 1 }
+}
+
+pub fn NameGen.next_syntax_quote(mut g: NameGen) -> u64 {
+    let n = g.syntax_quote
+    g.syntax_quote += 1
+    n
+}
+
+pub fn NameGen.next_anonymous(mut g: NameGen) -> u64 {
+    let n = g.anonymous
+    g.anonymous += 1
+    n
+}
+
+pub fn NameGen.next_binding(mut g: NameGen) -> u64 {
+    let n = g.binding
+    g.binding += 1
+    n
+}
+
+pub fn NameGen.next_destructure(mut g: NameGen) -> u64 {
+    let n = g.destructure
+    g.destructure += 1
+    n
+}
+
+pub fn NameGen.next_syntax_quote_id(mut g: NameGen) -> str {
+    let n = g.next_syntax_quote()
+    match g.scope {
+        .Some(d) => if g.sub > 0 { "${d}_${g.sub}_${n}" } else { "${d}_${n}" }
+        .None => "$n"
+    }
+}
+
+pub fn NameGen.next_anonymous_id(mut g: NameGen) -> str {
+    let n = g.next_syntax_quote()
+    match g.scope {
+        .Some(d) => if g.sub > 0 { "${d}_${g.sub}_${n}" } else { "${d}_${n}" }
+        .None => {
+            // Unscoped uses its own `anonymous` counter.
+            g.syntax_quote -= 1
+            let a = g.next_anonymous()
+            "$a"
+        }
+    }
+}
+
+pub fn NameGen.next_binding_id(mut g: NameGen) -> str {
+    let n = g.next_binding()
+    match g.scope {
+        .Some(d) => if g.sub > 0 { "${d}_${g.sub}_0_${n}" } else { "${d}_0_${n}" }
+        .None => "$n"
+    }
+}
+
+pub fn NameGen.next_destructure_id(mut g: NameGen) -> str {
+    match g.scope {
+        .Some(d) => {
+            let n = g.next_binding()
+            if g.sub > 0 { "${d}_${g.sub}_0_${n}" } else { "${d}_0_${n}" }
+        }
+        .None => {
+            let n = g.next_destructure()
+            "$n"
+        }
+    }
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct BindingId {
+    pub index: u64
+}
+
+@derive(Copy, Eq, Show)
+pub enum BindingKind {
+    Value
+    Macro
+    Protocol
+    Type
+    Record
+}
+
+@derive(Eq, Show)
+pub struct ResolvedBinding {
+    pub id: BindingId
+    pub kind: BindingKind
+    pub name: light_cljs.compiler_data.Name
+}
+
+priv fn binding_kind_from_tag(tag: u8) -> BindingKind {
+    match tag {
+        1 => .Macro
+        2 => .Protocol
+        3 => .Type
+        4 => .Record
+        _ => .Value
+    }
+}
+
+/// Precomputed immutable `cljs.core` binding table (built once, borrowed everywhere).
+pub struct CoreBindings {
+    pub entries: Map<light_cljs.compiler_data.Name, ResolvedBinding>
+}
+
+pub fn CoreBindings.empty() -> CoreBindings {
+    CoreBindings { entries: Map.new() }
+}
+
+pub fn CoreBindings.new() -> CoreBindings {
+    let raw = light_cljs.core_tables.core_public_bindings()
+    let entries: Map<light_cljs.compiler_data.Name, ResolvedBinding> = Map.new()
+    for i in 0..raw.len() {
+        let name_s = raw[i].name
+        let has_fn = light_cljs.core_tables.has_core_fn(name_s)
+        let is_mac = light_cljs.compiler_names.core_macro(name_s)
+            || light_cljs.compiler_names.is_definition_macro("cljs.core", name_s)
+        if !has_fn && !is_mac {
+            continue
+        }
+        let kind: BindingKind = if !has_fn && is_mac {
+            .Macro
+        } else {
+            binding_kind_from_tag(raw[i].kind_tag)
+        }
+        let qualified = light_cljs.compiler_data.Name.new(.Some("cljs.core"), name_s)
+        entries.insert(qualified.clone(), ResolvedBinding {
+            id: BindingId { index: std.u64.MAX - i },
+            kind,
+            name: qualified
+        })
+    }
+    CoreBindings { entries }
+}
+
+/// Immutable definition-site name resolution.
+pub struct NamespaceView {
+    pub ns: light_cljs.compiler_data.Name
+    pub aliases: Map<light_cljs.compiler_data.Name, light_cljs.compiler_data.Name>
+    pub session_namespaces: Option<Set<str>>
+    pub refers: Map<light_cljs.compiler_data.Name, light_cljs.compiler_data.Name>
+    pub excludes: Set<light_cljs.compiler_data.Name>
+    pub bindings: Map<light_cljs.compiler_data.Name, ResolvedBinding>
+    pub macro_bindings: Map<light_cljs.compiler_data.Name, ResolvedBinding>
+    pub declaration_frontier: u64
+    pub source_id: light_cljs.compiler_data.SourceId
+}
+
+pub fn NamespaceView.new(ns: str, source_id: light_cljs.compiler_data.SourceId) -> NamespaceView {
+    NamespaceView {
+        ns: light_cljs.compiler_data.Name.new(.None, ns),
+        aliases: Map.new(),
+        session_namespaces: .None,
+        refers: Map.new(),
+        excludes: Set.new(),
+        bindings: Map.new(),
+        macro_bindings: Map.new(),
+        declaration_frontier: 0,
+        source_id
+    }
+}
+
+priv fn own_binding(view_ns: NamespaceView, n: light_cljs.compiler_data.Name) -> Option<ResolvedBinding> {
+    if view_ns.bindings.get_cloned(n) is .Some(b) {
+        return .Some(b)
+    }
+    view_ns.macro_bindings.get_cloned(n)
+}
+
+pub fn NamespaceView.binding(
+    view_ns: NamespaceView,
+    core: CoreBindings,
+    n: light_cljs.compiler_data.Name
+) -> Option<ResolvedBinding> {
+    if own_binding(view_ns, n) is .Some(b) {
+        return .Some(b)
+    }
+    let q = view_ns.qualify(core, n)
+    if own_binding(view_ns, q) is .Some(b) {
+        return .Some(b)
+    }
+    core.entries.get_cloned(q)
+}
+
+priv fn is_java_lang(text: str) -> bool {
+    match text {
+        "AssertionError" | "Exception" | "String" | "ArithmeticException"
+        | "Integer" | "Number" | "Double" | "Object" => true
+        _ => false
+    }
+}
+
+pub fn NamespaceView.qualify(
+    view_ns: NamespaceView,
+    core: CoreBindings,
+    n: light_cljs.compiler_data.Name
+) -> light_cljs.compiler_data.Name {
+    if own_binding(view_ns, n) is .Some(b) {
+        return b.name
+    }
+    if view_ns.refers.get_cloned(n) is .Some(r) {
+        return r
+    }
+    if n.ns is .Some(ns_u16) {
+        let ns_copy = light_cljs.compiler_data.u16_slice_clone(ns_u16)
+        let alias_key = light_cljs.compiler_data.Name.from_utf16(.None, move ns_copy)
+        if view_ns.aliases.get_view(alias_key) is .Some(target) {
+            let t_copy = light_cljs.compiler_data.u16_slice_clone(target.name)
+            let n_copy = light_cljs.compiler_data.u16_slice_clone(n.name)
+            return light_cljs.compiler_data.Name.from_utf16(.Some(move t_copy), move n_copy)
+        }
+        return n.clone()
+    }
+    let text = light_cljs.compiler_data.utf16_to_utf8_lossy(n.name)
+    let core_qualified = light_cljs.compiler_data.Name.new(.Some("cljs.core"), text)
+    if !view_ns.excludes.contains(n)
+        && (light_cljs.compiler_names.core_macro(text)
+            || light_cljs.compiler_names.is_definition_macro("cljs.core", text)
+            || light_cljs.compiler_names.is_declaration_macro(text)
+            || light_cljs.core_tables.core_metadata(text).is_some()
+            || core.entries.contains(core_qualified))
+    {
+        return core_qualified
+    }
+    if is_java_lang(text) {
+        return light_cljs.compiler_data.Name.new(.None, "java.lang.$text")
+    }
+    if text.contains(".") {
+        if !text.starts_with(".") && text.ends_with(".") {
+            let trimmed: view str = text[..(text.len() - 1)]
+            let base = view_ns.qualify(core, light_cljs.compiler_data.Name.new(.None, trimmed.to_owned()))
+            let suffix = light_cljs.compiler_data.u16_slice_clone(base.name)
+            suffix.push('.')
+            let base_ns: Option<Vec<u16>> = match base.ns {
+                .Some(bns) => .Some(light_cljs.compiler_data.u16_slice_clone(bns))
+                .None => .None
+            }
+            return light_cljs.compiler_data.Name.from_utf16(move base_ns, move suffix)
+        }
+        return n.clone()
+    }
+    let vns_copy = light_cljs.compiler_data.u16_slice_clone(view_ns.ns.name)
+    let nm_copy = light_cljs.compiler_data.u16_slice_clone(n.name)
+    light_cljs.compiler_data.Name.from_utf16(.Some(move vns_copy), move nm_copy)
+}
+
+// =============================================================================
+// Lowerer
+// =============================================================================
+
+priv fn split_name(text: str) -> light_cljs.compiler_data.Name {
+    if text == "/" {
+        return light_cljs.compiler_data.Name.new(.None, text)
+    }
+    let bytes: [u8] = text
+    for i in 0..bytes.len() {
+        if bytes[i] == '/' {
+            let ns: view str = text[..i]
+            let nm: view str = text[(i + 1)..]
+            return light_cljs.compiler_data.Name.new(.Some(ns.to_owned()), nm.to_owned())
+        }
+    }
+    light_cljs.compiler_data.Name.new(.None, text)
+}
+
+priv fn rust_fmt_name_debug(n: light_cljs.compiler_data.Name) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("Name { namespace: ")
+    match n.ns {
+        .None => out.push_str("None")
+        .Some(ns) => {
+            out.push_str("Some([")
+            for i in 0..ns.len() {
+                if i > 0 { out.push_str(", ") }
+                out.push_u64(ns[i].to_u64())
+            }
+            out.push_str("])")
+        }
+    }
+    out.push_str(", name: [")
+    for i in 0..n.name.len() {
+        if i > 0 { out.push_str(", ") }
+        out.push_u64(n.name[i].to_u64())
+    }
+    out.push_str("] }")
+    out.to_str() ?? ""
+}
+
+priv struct AnonState {
+    unique: str
+    names: Map<i64, light_cljs.compiler_data.DatumId>
+    rest: Option<light_cljs.compiler_data.DatumId>
+    max: u64
+}
+
+priv struct LowererState {
+    arena: light_cljs.compiler_data.DatumArena
+    splices: Set<u64>
+    discarded: Vec<light_cljs.parser.NodeId>
+    next_discard: u64
+    discard_depth: u64
+    suppress_arguments: u64
+    anonymous: Option<AnonState>
+    gensyms: Map<light_cljs.compiler_data.Name, light_cljs.compiler_data.DatumId>
+    max_anonymous_parameters: u64
+    nodes: Vec<light_cljs.compiler_data.FormNode>
+    values: Vec<light_cljs.compiler_data.DatumId>
+    spans: Vec<light_cljs.compiler_data.SpanRef>
+}
+
+priv fn make_span_ref(source_id: light_cljs.compiler_data.SourceId, start: u64, end: u64) -> light_cljs.compiler_data.SpanRef {
+    light_cljs.compiler_data.SpanRef { source_id, start, end }
+}
+
+priv fn lower_err(source: light_cljs.compiler_data.Source, start: u64, end: u64, message: str) -> light_cljs.compiler_data.ReadError {
+    let s = if end <= source.text.len() && start <= end { start } else { 0 }
+    let e = if end <= source.text.len() && start <= end { end } else { 0 }
+    light_cljs.compiler_data.ReadError {
+        message: message.clone(),
+        span: make_span_ref(source.id, s, e),
+        related: .None
+    }
+}
+
+priv fn read_eval_supported() -> str {
+    "only +, -, *, inc and dec (unqualified or cljs.core-qualified) over safe integer literals and nested #= integer forms in [-9007199254740991, 9007199254740991] are supported; write the value as a literal or compute it in a macro or def"
+}
+
+priv fn read_eval_err(source: light_cljs.compiler_data.Source, span: light_cljs.tokenizer.Span, reason: str) -> light_cljs.compiler_data.ReadError {
+    lower_err(source, span.start, span.end, "unsupported reader evaluation (#=): $reason; ${read_eval_supported()}")
+}
+
+priv fn slice_eq_range(text: str, start: u64, end: u64) -> Option<str> {
+    if start > end || end > text.len() {
+        return .None
+    }
+    if !text.is_char_boundary(start) || !text.is_char_boundary(end) {
+        return .None
+    }
+    let v: view str = text[start..end]
+    .Some(v.to_owned())
+}
+
+priv fn non_integral_ratio_text(
+    st: LowererState,
+    source: light_cljs.compiler_data.Source,
+    syntax: light_cljs.parser.SyntaxTree,
+    fid: light_cljs.compiler_data.FormId
+) -> Option<str> {
+    if st.discard_depth == 0 {
+        return .None
+    }
+    let sp = st.spans[fid.index]
+    let .Some(text) = slice_eq_range(source.text, sp.start, sp.end) else {
+        return .None
+    }
+    for i in 0..syntax.nodes.len() {
+        let node = syntax.nodes[i]
+        if node.span.start == sp.start && node.span.end == sp.end {
+            match node.kind {
+                .Number(.Ratio) => {
+                    if light_cljs.reader_literals.number_key(text, .Ratio).is_none() {
+                        return .Some(text)
+                    }
+                }
+                _ => ()
+            }
+        }
+    }
+    .None
+}
+
+priv fn number_key_for_form(
+    st: LowererState,
+    source: light_cljs.compiler_data.Source,
+    syntax: light_cljs.parser.SyntaxTree,
+    fid: light_cljs.compiler_data.FormId
+) -> Option<light_cljs.reader_literals.NumberKey> {
+    if st.nodes[fid.index].origin == .ReadEval {
+        match st.arena.entries[st.values[fid.index].index].kind {
+            .Integer(n) => {
+                let s: str = ""
+                std.text.push_i64(mut s, n)
+                return .Some(light_cljs.reader_literals.NumberKey { category: 0, key: s })
+            }
+            _ => ()
+        }
+    }
+    let sp = st.spans[fid.index]
+    let .Some(text) = slice_eq_range(source.text, sp.start, sp.end) else {
+        return .None
+    }
+    for i in 0..syntax.nodes.len() {
+        let node = syntax.nodes[i]
+        if node.span.start == sp.start && node.span.end == sp.end {
+            match node.kind {
+                .Number(nk) => {
+                    if light_cljs.reader_literals.number_key(text, nk) is .Some(key) {
+                        return .Some(key)
+                    }
+                }
+                _ => ()
+            }
+        }
+    }
+    .None
+}
+
+priv fn reader_equal(
+    st: LowererState,
+    source: light_cljs.compiler_data.Source,
+    syntax: light_cljs.parser.SyntaxTree,
+    a: light_cljs.compiler_data.FormId,
+    b: light_cljs.compiler_data.FormId
+) -> bool {
+    let ra = non_integral_ratio_text(st, source, syntax, a)
+    let rb = non_integral_ratio_text(st, source, syntax, b)
+    match (ra, rb) {
+        (.Some(sa), .Some(sb)) => return light_cljs.reader_literals.ratio_equal(sa, sb)
+        (.Some(_), .None) | (.None, .Some(_)) => return false
+        (.None, .None) => ()
+    }
+    let na = number_key_for_form(st, source, syntax, a)
+    let nb = number_key_for_form(st, source, syntax, b)
+    match (na, nb) {
+        (.Some(ka), .Some(kb)) => return ka == kb
+        _ => ()
+    }
+    match (st.nodes[a.index].kind, st.nodes[b.index].kind) {
+        (.List(ac), .List(bc)) | (.List(ac), .Vector(bc)) | (.Vector(ac), .List(bc)) | (.Vector(ac), .Vector(bc)) => {
+            if ac.len() != bc.len() { return false }
+            for i in 0..ac.len() {
+                if !reader_equal(st, source, syntax, ac[i], bc[i]) { return false }
+            }
+            true
+        }
+        (.Map(ac), .Map(bc)) => {
+            if ac.len() != bc.len() { return false }
+            let pc = ac.len() / 2
+            for i in 0..pc {
+                let found = for j in 0..pc {
+                    if reader_equal(st, source, syntax, ac[i * 2], bc[j * 2])
+                        && reader_equal(st, source, syntax, ac[i * 2 + 1], bc[j * 2 + 1])
+                    {
+                        break true
+                    }
+                } else {
+                    false
+                }
+                if !found { return false }
+            }
+            true
+        }
+        (.Set(ac), .Set(bc)) => {
+            if ac.len() != bc.len() { return false }
+            for i in 0..ac.len() {
+                let found = for j in 0..bc.len() {
+                    if reader_equal(st, source, syntax, ac[i], bc[j]) {
+                        break true
+                    }
+                } else {
+                    false
+                }
+                if !found { return false }
+            }
+            true
+        }
+        (.Scalar, .Scalar) => st.arena.value_eq(st.values[a.index], st.values[b.index])
+        _ => false
+    }
+}
+
+priv fn reader_namespace(
+    view_ns: NamespaceView,
+    alias: Option<light_cljs.compiler_data.Name>
+) -> Option<light_cljs.compiler_data.Name> {
+    match alias {
+        .None => .Some(view_ns.ns.clone())
+        .Some(a) => {
+            if view_ns.aliases.get_cloned(a) is .Some(t) {
+                return .Some(t)
+            }
+            match view_ns.session_namespaces {
+                .Some(session) => {
+                    let s = light_cljs.compiler_data.utf16_to_utf8_lossy(a.name)
+                    if !light_cljs.compiler_data.Name.eq_name(a, view_ns.ns) && session.contains(s) {
+                        .Some(a.clone())
+                    } else {
+                        .None
+                    }
+                }
+                .None => .None
+            }
+        }
+    }
+}
+
+priv fn add_form_node(
+    mut st: LowererState,
+    source: light_cljs.compiler_data.Source,
+    datum: light_cljs.compiler_data.DatumId,
+    move kind: light_cljs.compiler_data.FormKind,
+    metadata: Option<light_cljs.compiler_data.FormId>,
+    span: light_cljs.tokenizer.Span,
+    origin: light_cljs.compiler_data.Origin
+) -> light_cljs.compiler_data.FormId {
+    let id = light_cljs.compiler_data.FormId { index: st.nodes.len() }
+    st.nodes.push(light_cljs.compiler_data.FormNode {
+        kind: move kind,
+        metadata,
+        compiler_payload: .None,
+        origin: origin.clone()
+    })
+    st.values.push(datum)
+    st.spans.push(make_span_ref(source.id, span.start, span.end))
+    id
+}
+
+priv fn add_scalar(
+    mut st: LowererState,
+    source: light_cljs.compiler_data.Source,
+    datum: light_cljs.compiler_data.DatumId,
+    span: light_cljs.tokenizer.Span,
+    origin: light_cljs.compiler_data.Origin
+) -> light_cljs.compiler_data.FormId {
+    add_form_node(mut st, source, datum, .Scalar, .None, span, origin)
+}
+
+priv fn add_symbol(
+    mut st: LowererState,
+    source: light_cljs.compiler_data.Source,
+    text: str,
+    span: light_cljs.tokenizer.Span,
+    origin: light_cljs.compiler_data.Origin
+) -> light_cljs.compiler_data.FormId {
+    let datum = st.arena.symbol(split_name(text))
+    add_scalar(mut st, source, datum, span, origin)
+}
+
+priv fn add_collection(
+    mut st: LowererState,
+    source: light_cljs.compiler_data.Source,
+    syntax: light_cljs.parser.SyntaxTree,
+    kind: light_cljs.parser.CollectionKind,
+    move children: Vec<light_cljs.compiler_data.FormId>,
+    span: light_cljs.tokenizer.Span,
+    origin: light_cljs.compiler_data.Origin
+) -> light_cljs.compiler_data.FormId fails { light_cljs.compiler_data.ReadError } {
+    if kind == .Map {
+        if (children.len() % 2) != 0 {
+            fail lower_err(source, span.start, span.end, "Lower(InvalidSyntax)")
+        }
+        let seen: Map<u64, Vec<u64>> = Map.new()
+        let pair_count = children.len() / 2
+        for pi in 0..pair_count {
+            let i = pi * 2
+            let h: u64 = if non_integral_ratio_text(st, source, syntax, children[i]).is_some() {
+                0
+            } else {
+                st.arena.value_hash(st.values[children[i].index])
+            }
+            if seen.get_view(h) is .Some(bucket) {
+                for bi in 0..bucket.len() {
+                    let j = bucket[bi]
+                    if reader_equal(st, source, syntax, children[i], children[j]) {
+                        let dup_sp = st.spans[children[i].index]
+                        let first_sp = st.spans[children[j].index]
+                        fail light_cljs.compiler_data.ReadError {
+                            message: "Lower(DuplicateMapKey)",
+                            span: dup_sp,
+                            related: .Some(first_sp)
+                        }
+                    }
+                }
+                let updated: Vec<u64> = Vec.with_capacity(bucket.len() + 1)
+                for bi in 0..bucket.len() { updated.push(bucket[bi]) }
+                updated.push(i)
+                seen.insert(h, move updated)
+            } else {
+                let single: Vec<u64> = [i]
+                seen.insert(h, move single)
+            }
+        }
+    }
+    let vals: Vec<light_cljs.compiler_data.DatumId> = Vec.with_capacity(children.len())
+    for i in 0..children.len() {
+        vals.push(st.values[children[i].index])
+    }
+    let (datum, fkind): (light_cljs.compiler_data.DatumId, light_cljs.compiler_data.FormKind) = match kind {
+        .List => (st.arena.list(move vals), .List(move children))
+        .Vector => (st.arena.vector(move vals), .Vector(move children))
+        .Map => (st.arena.map(move vals), .Map(move children))
+        .Set => (st.arena.set(move vals), .Set(move children))
+        .AnonymousFn => fail lower_err(source, span.start, span.end, "Lower(InvalidSyntax)")
+    }
+    add_form_node(mut st, source, datum, move fkind, .None, span, origin)
+}
+
+priv fn discarded_ratio(mut st: LowererState, n: str, d: str) -> light_cljs.compiler_data.DatumId {
+    match (light_cljs.reader_literals.parse_i128_parts(n), light_cljs.reader_literals.parse_i128_parts(d)) {
+        (.Some((n_neg, n_mag)), .Some((d_neg, d_mag))) => {
+            if !d_neg && !d_mag.is_zero() {
+                let g = light_cljs.reader_literals.U128.gcd(n_mag, d_mag)
+                match (light_cljs.reader_literals.U128.div_exact(n_mag, g), light_cljs.reader_literals.U128.div_exact(d_mag, g)) {
+                    (.Some(num_mag), .Some(den_mag)) => {
+                        let i64_max_u: u64 = 9_223_372_036_854_775_807
+                        let i64_min_mag: u64 = 9_223_372_036_854_775_808
+                        match (num_mag.to_u64_checked(), den_mag.to_u64_checked()) {
+                            (.Some(nu), .Some(du)) => {
+                                if du <= i64_max_u {
+                                    let num_ok = if n_neg { nu <= i64_min_mag } else { nu <= i64_max_u }
+                                    if num_ok {
+                                        let num_i: i64 = if n_neg {
+                                            if nu == i64_min_mag { std.i64.MIN } else { -nu.cast_signed() }
+                                        } else {
+                                            nu.cast_signed()
+                                        }
+                                        return st.arena.ratio(num_i, du.cast_signed())
+                                    }
+                                }
+                            }
+                            _ => ()
+                        }
+                    }
+                    _ => ()
+                }
+            }
+        }
+        _ => ()
+    }
+    st.arena.double(light_cljs.reader_literals.ratio_f64(n, d))
+}
+
+priv fn lower_number(
+    mut st: LowererState,
+    source: light_cljs.compiler_data.Source,
+    text: str,
+    kind: light_cljs.literals.NumberKind,
+    span: light_cljs.tokenizer.Span
+) -> light_cljs.compiler_data.DatumId fails { light_cljs.compiler_data.ReadError } {
+    if kind == .Ratio {
+        let bytes: [u8] = text
+        let slash: Option<u64> = .None
+        for i in 0..bytes.len() {
+            if bytes[i] == '/' {
+                slash = .Some(i)
+                break
+            }
+        }
+        let .Some(si) = slash else {
+            fail lower_err(source, span.start, span.end, "non-integral ratio literal $text is not a valid ClojureScript constant")
+        }
+        let nv: view str = text[..si]
+        let dv: view str = text[(si + 1)..]
+        let ns = nv.to_owned()
+        let ds = dv.to_owned()
+        if light_cljs.reader_literals.integral_ratio_text(ns, ds) is .Some(exact) {
+            if light_cljs.reader_literals.opt_parse_i64(exact) is .Some(iv) {
+                return st.arena.integer(iv)
+            }
+            let payload = st.arena.string(light_cljs.compiler_data.utf8_to_utf16(exact))
+            return st.arena.compiler_literal(.BigInteger, payload)
+        }
+        if st.discard_depth > 0 {
+            return discarded_ratio(mut st, ns, ds)
+        }
+        fail lower_err(source, span.start, span.end, "non-integral ratio literal $text is not a valid ClojureScript constant")
+    }
+    if kind == .Integer || kind == .BigInteger {
+        let body: str = if kind == .BigInteger {
+            if text.len() == 0 || text.byte(text.len() - 1) != 'N' {
+                fail lower_err(source, span.start, span.end, "number literal $text is not a valid ClojureScript constant")
+            }
+            let bv: view str = text[..(text.len() - 1)]
+            bv.to_owned()
+        } else {
+            text
+        }
+        if light_cljs.reader_literals.parse_cljs_i64(body) is .Some(iv) {
+            return st.arena.integer(iv)
+        }
+        let exact = light_cljs.reader_literals.integer_key(body)
+        let payload = st.arena.string(light_cljs.compiler_data.utf8_to_utf16(exact))
+        return st.arena.compiler_literal(.BigInteger, payload)
+    }
+    match light_cljs.reader_literals.parse_number_f64(text, kind) {
+        .Some(v) => st.arena.double(v)
+        .None => fail lower_err(source, span.start, span.end, "number literal $text is not a valid ClojureScript constant")
+    }
+}
+
+priv fn source_scalar(
+    mut st: LowererState,
+    source: light_cljs.compiler_data.Source,
+    view_ns: NamespaceView,
+    node: light_cljs.parser.Node
+) -> Option<light_cljs.compiler_data.DatumId> fails { light_cljs.compiler_data.ReadError } {
+    let span = node.span
+    let .Some(text) = slice_eq_range(source.text, span.start, span.end) else {
+        fail lower_err(source, span.start, span.end, "Lower(InvalidSyntax)")
+    }
+    match node.kind {
+        .Nil => .Some(st.arena.nil())
+        .Boolean(v) => .Some(st.arena.boolean(v))
+        .Symbol => .Some(st.arena.symbol(split_name(text)))
+        .Keyword { auto_resolve: false } => {
+            if !text.starts_with(":") {
+                fail lower_err(source, span.start, span.end, "Lower(InvalidSyntax)")
+            }
+            let rest: view str = text[1..]
+            .Some(st.arena.keyword(split_name(rest.to_owned())))
+        }
+        .Keyword { auto_resolve: true } => {
+            if !text.starts_with("::") {
+                fail lower_err(source, span.start, span.end, "Lower(InvalidSyntax)")
+            }
+            let rest: view str = text[2..]
+            let raw = split_name(rest.to_owned())
+            let alias: Option<light_cljs.compiler_data.Name> = match raw.ns {
+                .Some(ans) => {
+                    let ans_copy = light_cljs.compiler_data.u16_slice_clone(ans)
+                    .Some(light_cljs.compiler_data.Name.from_utf16(.None, move ans_copy))
+                }
+                .None => .None
+            }
+            let .Some(target_ns) = reader_namespace(view_ns, alias) else {
+                let .Some(missing) = alias else {
+                    fail lower_err(source, span.start, span.end, "Lower(InvalidSyntax)")
+                }
+                fail lower_err(source, span.start, span.end, "Lower(MissingAlias(${rust_fmt_name_debug(missing)}))")
+            }
+            let tns_copy = light_cljs.compiler_data.u16_slice_clone(target_ns.name)
+            let rn_copy = light_cljs.compiler_data.u16_slice_clone(raw.name)
+            .Some(st.arena.keyword(light_cljs.compiler_data.Name.from_utf16(.Some(move tns_copy), move rn_copy)))
+        }
+        .Regex => {
+            if text.len() < 3 {
+                fail lower_err(source, span.start, span.end, "Lower(InvalidSyntax)")
+            }
+            let pat: view str = text[2..(text.len() - 1)]
+            let payload = st.arena.string(light_cljs.compiler_data.utf8_to_utf16(pat.to_owned()))
+            .Some(st.arena.compiler_literal(.Regex, payload))
+        }
+        .Number(nk) => .Some(lower_number(mut st, source, text, nk, span)?)
+        .String(sv) => {
+            match sv {
+                .Source(s_sp) => {
+                    if slice_eq_range(source.text, s_sp.start, s_sp.end).is_none() {
+                        fail lower_err(source, span.start, span.end, "Lower(InvalidSyntax)")
+                    }
+                }
+                _ => ()
+            }
+            let bytes: [u8] = source.text
+            let units = sv.to_utf16(bytes)
+            .Some(st.arena.string(move units))
+        }
+        .Character(cp) => .Some(st.arena.character(cp.to_u16()))
+        .SymbolicValue(sv) => {
+            let fv: f64 = match sv {
+                .Infinity => std.f64.INFINITY
+                .NegativeInfinity => std.f64.NEG_INFINITY
+                .NaN => std.f64.NAN
+            }
+            .Some(st.arena.double(fv))
+        }
+        _ => .None
+    }
+}
+
+pub service TagReader {
+    fn read_tag(
+        tag: light_cljs.compiler_data.Name,
+        arena: light_cljs.compiler_data.DatumArena,
+        val_id: light_cljs.compiler_data.DatumId,
+        span: light_cljs.compiler_data.SpanRef
+    ) -> Result<Option<(light_cljs.compiler_data.DatumArena, light_cljs.compiler_data.DatumId)>, str>
+}
+
+pub layer TagReader.None: TagReader {
+    fn read_tag(
+        _tag: light_cljs.compiler_data.Name,
+        _arena: light_cljs.compiler_data.DatumArena,
+        _val_id: light_cljs.compiler_data.DatumId,
+        _span: light_cljs.compiler_data.SpanRef
+    ) -> Result<Option<(light_cljs.compiler_data.DatumArena, light_cljs.compiler_data.DatumId)>, str> {
+        .Ok(.None)
+    }
+}
+
+priv fn discard_before_input(
+    mut st: LowererState,
+    source: light_cljs.compiler_data.Source,
+    syntax: light_cljs.parser.SyntaxTree,
+    view_ns: NamespaceView,
+    core: CoreBindings,
+    mut name_gen: NameGen,
+    end: u64,
+    depth: u64,
+    mut input: Vec<light_cljs.parser.NodeId>
+) needs { TagReader } fails { light_cljs.compiler_data.ReadError } {
+    while st.next_discard < st.discarded.len() {
+        let id = st.discarded[st.next_discard]
+        let d_span = syntax.nodes[id.index].span
+        if d_span.start >= end {
+            break
+        }
+        st.next_discard += 1
+        let mark = st.nodes.len()
+        st.discard_depth += 1
+        input.push(id)
+        let res = try lower_required(mut st, source, syntax, view_ns, core, mut name_gen, mut input, depth, d_span)
+        st.discard_depth -= 1
+        match res {
+            .Ok(_) => ()
+            .Err(e) => fail e
+        }
+        st.nodes.truncate(mark)
+        st.values.truncate(mark)
+        st.spans.truncate(mark)
+        // Retain splices below mark
+        let keep: Vec<u64> = []
+        st.splices.for_each { s =>
+            if s < mark { keep.push(s) }
+        }
+        let next_splices: Set<u64> = Set.new()
+        for i in 0..keep.len() { next_splices.insert(keep[i]) }
+        st.splices = next_splices
+    }
+}
+
+priv fn lower_read_next(
+    mut st: LowererState,
+    source: light_cljs.compiler_data.Source,
+    syntax: light_cljs.parser.SyntaxTree,
+    view_ns: NamespaceView,
+    core: CoreBindings,
+    mut name_gen: NameGen,
+    mut input: Vec<light_cljs.parser.NodeId>,
+    depth: u64
+) -> Option<light_cljs.compiler_data.FormId> needs { TagReader } fails { light_cljs.compiler_data.ReadError } {
+    loop {
+        if input.len() == 0 {
+            break .None
+        }
+        let .Ok(id) = try input.pop() else {
+            break .None
+        }
+        let span = syntax.nodes[id.index].span
+        if st.next_discard < st.discarded.len() {
+            let d_id = st.discarded[st.next_discard]
+            if syntax.nodes[d_id.index].span.start < span.start {
+                input.push(id)
+                discard_before_input(mut st, source, syntax, view_ns, core, mut name_gen, span.start, depth, mut input)?
+                continue
+            }
+        }
+        match syntax.nodes[id.index].kind {
+            .Conditional { .. } => {
+                fail lower_err(source, span.start, span.end, "Lower(Unsupported(ReaderConditional))")
+            }
+            _ => ()
+        }
+        break .Some(lower_node(mut st, source, syntax, view_ns, core, mut name_gen, id, depth, mut input)?)
+    }
+}
+
+priv fn lower_required(
+    mut st: LowererState,
+    source: light_cljs.compiler_data.Source,
+    syntax: light_cljs.parser.SyntaxTree,
+    view_ns: NamespaceView,
+    core: CoreBindings,
+    mut name_gen: NameGen,
+    mut input: Vec<light_cljs.parser.NodeId>,
+    depth: u64,
+    span: light_cljs.tokenizer.Span
+) -> light_cljs.compiler_data.FormId needs { TagReader } fails { light_cljs.compiler_data.ReadError } {
+    match lower_read_next(mut st, source, syntax, view_ns, core, mut name_gen, mut input, depth)? {
+        .Some(fid) => fid
+        .None => fail lower_err(source, span.start, span.end, "Lower(MissingReaderForm)")
+    }
+}
+
+priv fn lower_children(
+    mut st: LowererState,
+    source: light_cljs.compiler_data.Source,
+    syntax: light_cljs.parser.SyntaxTree,
+    view_ns: NamespaceView,
+    core: CoreBindings,
+    mut name_gen: NameGen,
+    children: [light_cljs.parser.NodeId],
+    depth: u64
+) -> Vec<light_cljs.compiler_data.FormId> needs { TagReader } fails { light_cljs.compiler_data.ReadError } {
+    let input = init_rev_stack(children)
+    let out: Vec<light_cljs.compiler_data.FormId> = []
+    while lower_read_next(mut st, source, syntax, view_ns, core, mut name_gen, mut input, depth)? is .Some(fid) {
+        out.push(fid)
+    }
+    out
+}
+
+priv fn check_safe_int(v: i64) -> Option<i64> {
+    let min_safe: i64 = -9_007_199_254_740_991
+    let max_safe: i64 = 9_007_199_254_740_991
+    if v >= min_safe && v <= max_safe { .Some(v) } else { .None }
+}
+
+priv fn fold_read_eval(
+    source: light_cljs.compiler_data.Source,
+    syntax: light_cljs.parser.SyntaxTree,
+    id: light_cljs.parser.NodeId,
+    depth: u64
+) -> i64 fails { light_cljs.compiler_data.ReadError } {
+    if id.index >= syntax.nodes.len() {
+        fail lower_err(source, 0, 0, "Lower(InvalidSyntax)")
+    }
+    let span = syntax.nodes[id.index].span
+    if depth >= 128 || slice_eq_range(source.text, span.start, span.end).is_none() {
+        fail lower_err(source, span.start, span.end, "Lower(InvalidSyntax)")
+    }
+    let form_id: light_cljs.parser.NodeId = match syntax.nodes[id.index].kind {
+        .ReadEval { form } => form
+        _ => fail lower_err(source, span.start, span.end, "Lower(InvalidSyntax)")
+    }
+    if form_id.index >= syntax.nodes.len() {
+        fail lower_err(source, span.start, span.end, "Lower(InvalidSyntax)")
+    }
+    let fnode = syntax.nodes[form_id.index]
+    let args: Vec<light_cljs.parser.NodeId> = match fnode.kind {
+        .Collection { kind: .List, children } => copy_node_ids(children)
+        _ => {
+            let text = slice_eq_range(source.text, fnode.span.start, fnode.span.end) ?? "form"
+            fail read_eval_err(source, span, "expected a list call, got `$text`")
+        }
+    }
+    if args.len() == 0 {
+        fail read_eval_err(source, span, "empty list has no operator")
+    }
+    let head = args[0]
+    if head.index >= syntax.nodes.len() {
+        fail lower_err(source, span.start, span.end, "Lower(InvalidSyntax)")
+    }
+    let hnode = syntax.nodes[head.index]
+    if hnode.kind != .Symbol {
+        fail read_eval_err(source, span, "call head must be a symbol")
+    }
+    let .Some(head_text) = slice_eq_range(source.text, hnode.span.start, hnode.span.end) else {
+        fail lower_err(source, span.start, span.end, "Lower(InvalidSyntax)")
+    }
+    // 0=Add, 1=Sub, 2=Mul, 3=Inc, 4=Dec
+    let op: u8 = match head_text {
+        "+" | "cljs.core/+" => 0
+        "-" | "cljs.core/-" => 1
+        "*" | "cljs.core/*" => 2
+        "inc" | "cljs.core/inc" => 3
+        "dec" | "cljs.core/dec" => 4
+        _ => fail read_eval_err(source, span, "operator `$head_text` is not supported")
+    }
+    let nargs = args.len() - 1
+    if op == 1 && nargs == 0 {
+        fail read_eval_err(source, span, "operator `$head_text` requires at least 1 argument, got 0")
+    }
+    if (op == 3 || op == 4) && nargs != 1 {
+        fail read_eval_err(source, span, "operator `$head_text` requires exactly 1 argument, got $nargs")
+    }
+    let operands: Vec<i64> = Vec.with_capacity(nargs)
+    for i in 1..args.len() {
+        let aid = args[i]
+        if aid.index >= syntax.nodes.len() {
+            fail lower_err(source, span.start, span.end, "Lower(InvalidSyntax)")
+        }
+        let anode = syntax.nodes[aid.index]
+        let .Some(atext) = slice_eq_range(source.text, anode.span.start, anode.span.end) else {
+            fail lower_err(source, span.start, span.end, "Lower(InvalidSyntax)")
+        }
+        let val: i64 = match anode.kind {
+            .Number(.Integer) => {
+                match light_cljs.reader_literals.parse_cljs_i64(atext) {
+                    .Some(iv) => match check_safe_int(iv) {
+                        .Some(sv) => sv
+                        .None => fail read_eval_err(source, span, "integer literal `$atext` is outside the safe integer range [-9007199254740991, 9007199254740991]")
+                    }
+                    .None => fail read_eval_err(source, span, "integer literal `$atext` is outside the safe integer range [-9007199254740991, 9007199254740991]")
+                }
+            }
+            .ReadEval { .. } => fold_read_eval(source, syntax, aid, depth + 2)?
+            .Number(.Float) => fail read_eval_err(source, span, "floating-point literal `$atext` is not a safe integer literal")
+            .Number(.Decimal) => fail read_eval_err(source, span, "decimal literal `$atext` is not a safe integer literal")
+            .Number(.BigInteger) => fail read_eval_err(source, span, "big-integer literal `$atext` is not a safe integer literal")
+            .Number(.Ratio) => fail read_eval_err(source, span, "ratio literal `$atext` is not a safe integer literal")
+            .Collection { kind: .List, .. } => fail read_eval_err(source, span, "nested call `$atext` is not a safe integer literal or #= form")
+            .Tagged { .. } => fail read_eval_err(source, span, "tagged literal `$atext` is not a safe integer literal or #= form")
+            _ => fail read_eval_err(source, span, "argument `$atext` is not a safe integer literal or #= form")
+        }
+        operands.push(val)
+    }
+    let ovf_msg = "arithmetic overflow in `$head_text` outside the safe integer range [-9007199254740991, 9007199254740991]"
+    let result: i64 = match op {
+        0 => {
+            let acc: i64 = 0
+            for i in 0..operands.len() {
+                let s_opt: Option<i64> = try acc.checked_add(operands[i])
+                let .Some(s) = s_opt else { fail read_eval_err(source, span, ovf_msg) }
+                acc = check_safe_int(s) ?? fail read_eval_err(source, span, ovf_msg)
+            }
+            acc
+        }
+        2 => {
+            let acc: i64 = 1
+            for i in 0..operands.len() {
+                let p_opt: Option<i64> = try acc.checked_mul(operands[i])
+                let .Some(p) = p_opt else { fail read_eval_err(source, span, ovf_msg) }
+                acc = check_safe_int(p) ?? fail read_eval_err(source, span, ovf_msg)
+            }
+            acc
+        }
+        1 => {
+            if operands.len() == 1 {
+                let n_opt: Option<i64> = try operands[0].checked_neg()
+                let .Some(neg) = n_opt else { fail read_eval_err(source, span, ovf_msg) }
+                check_safe_int(neg) ?? fail read_eval_err(source, span, ovf_msg)
+            } else {
+                let acc = operands[0]
+                for i in 1..operands.len() {
+                    let d_opt: Option<i64> = try acc.checked_sub(operands[i])
+                    let .Some(d) = d_opt else { fail read_eval_err(source, span, ovf_msg) }
+                    acc = check_safe_int(d) ?? fail read_eval_err(source, span, ovf_msg)
+                }
+                acc
+            }
+        }
+        3 => {
+            let s_opt: Option<i64> = try operands[0].checked_add(1)
+            let .Some(s) = s_opt else { fail read_eval_err(source, span, ovf_msg) }
+            check_safe_int(s) ?? fail read_eval_err(source, span, ovf_msg)
+        }
+        _ => {
+            let s_opt: Option<i64> = try operands[0].checked_sub(1)
+            let .Some(s) = s_opt else { fail read_eval_err(source, span, ovf_msg) }
+            check_safe_int(s) ?? fail read_eval_err(source, span, ovf_msg)
+        }
+    }
+    check_safe_int(result) ?? fail read_eval_err(source, span, ovf_msg)
+}
+
+priv fn quote_call(
+    mut st: LowererState,
+    source: light_cljs.compiler_data.Source,
+    syntax: light_cljs.parser.SyntaxTree,
+    nm: str,
+    move args: Vec<light_cljs.compiler_data.FormId>,
+    span: light_cljs.tokenizer.Span
+) -> light_cljs.compiler_data.FormId fails { light_cljs.compiler_data.ReadError } {
+    let head = add_symbol(mut st, source, nm, span, .SyntaxQuote)
+    let children: Vec<light_cljs.compiler_data.FormId> = Vec.with_capacity(args.len() + 1)
+    children.push(head)
+    Vec.append_copy(mut children, args)
+    add_collection(mut st, source, syntax, .List, move children, span, .SyntaxQuote)?
+}
+
+priv fn unquote_operand(st: LowererState, fid: light_cljs.compiler_data.FormId, splice: bool) -> Option<Option<light_cljs.compiler_data.FormId>> {
+    match st.nodes[fid.index].kind {
+        .List(cs) => {
+            if cs.len() == 0 {
+                return .None
+            }
+            let head_d = st.values[cs[0].index]
+            let target = if splice { "unquote-splicing" } else { "unquote" }
+            match st.arena.entries[head_d.index].kind {
+                .Symbol(n) => {
+                    if light_cljs.compiler_data.Name.eq_name(n, light_cljs.compiler_data.Name.new(.Some("clojure.core"), target)) {
+                        if cs.len() >= 2 { .Some(.Some(cs[1])) } else { .Some(.None) }
+                    } else {
+                        .None
+                    }
+                }
+                _ => .None
+            }
+        }
+        _ => .None
+    }
+}
+
+priv fn is_special_form(n: light_cljs.compiler_data.Name) -> bool {
+    if n.ns is .Some(_) {
+        return light_cljs.compiler_data.Name.eq_name(n, light_cljs.compiler_data.Name.new(.Some("clojure.core"), "import*"))
+    }
+    let text = light_cljs.compiler_data.utf16_to_utf8_lossy(n.name)
+    match text {
+        "&" | "." | "case*" | "catch" | "def" | "deftype*" | "do" | "finally"
+        | "fn*" | "if" | "let*" | "letfn*" | "loop*" | "monitor-enter"
+        | "monitor-exit" | "new" | "quote" | "recur" | "reify*" | "set!"
+        | "throw" | "try" | "var" => true
+        _ => false
+    }
+}
+
+priv fn is_pos_meta_key(st: LowererState, datum: light_cljs.compiler_data.DatumId) -> bool {
+    match st.arena.entries[datum.index].kind {
+        .Keyword(n) => {
+            if n.ns.is_some() { return false }
+            let s = light_cljs.compiler_data.utf16_to_utf8_lossy(n.name)
+            s == "line" || s == "column" || s == "end-line" || s == "end-column"
+        }
+        _ => false
+    }
+}
+
+priv fn lower_syntax_quote(
+    mut st: LowererState,
+    source: light_cljs.compiler_data.Source,
+    syntax: light_cljs.parser.SyntaxTree,
+    view_ns: NamespaceView,
+    core: CoreBindings,
+    mut name_gen: NameGen,
+    fid: light_cljs.compiler_data.FormId,
+    depth: u64
+) -> light_cljs.compiler_data.FormId fails { light_cljs.compiler_data.ReadError } {
+    let sp_ref = st.spans[fid.index]
+    let span = light_cljs.tokenizer.Span { start: sp_ref.start, end: sp_ref.end }
+    if depth >= 128 {
+        fail lower_err(source, span.start, span.end, "Lower(FormNestingLimit)")
+    }
+    let result: light_cljs.compiler_data.FormId = if unquote_operand(st, fid, false) is .Some(op) {
+        match op {
+            .Some(inner) => inner
+            .None => {
+                let nil_d = st.arena.nil()
+                add_scalar(mut st, source, nil_d, span, .SyntaxQuote)
+            }
+        }
+    } else if unquote_operand(st, fid, true).is_some() {
+        fail lower_err(source, span.start, span.end, "Lower(InvalidSplice)")
+    } else {
+        let sym_opt: Option<light_cljs.compiler_data.Name> = match st.arena.entries[st.values[fid.index].index].kind {
+            .Symbol(rn) => .Some(rn.clone())
+            _ => .None
+        }
+        let is_js_lit: bool = match st.arena.entries[st.values[fid.index].index].kind {
+            .CompilerLiteral { kind: .JsArray, .. } | .CompilerLiteral { kind: .JsObject, .. } => true
+            _ => false
+        }
+        if sym_opt is .Some(raw_name) {
+            let sym_datum: light_cljs.compiler_data.DatumId = if raw_name.name.len() > 0 && raw_name.name[raw_name.name.len() - 1] == '#' {
+                if st.gensyms.get_cloned(raw_name) is .Some(existing) {
+                    existing
+                } else {
+                    let num = name_gen.next_syntax_quote_id()
+                    let units: Vec<u16> = Vec.with_capacity(raw_name.name.len() + 24)
+                    for i in 0..(raw_name.name.len() - 1) {
+                        units.push(raw_name.name[i])
+                    }
+                    let suffix = "__${num}__auto__"
+                    let sbytes: [u8] = suffix
+                    for i in 0..sbytes.len() { units.push(sbytes[i].to_u16()) }
+                    let gen_d = st.arena.symbol(light_cljs.compiler_data.Name.from_utf16(.None, move units))
+                    st.gensyms.insert(raw_name.clone(), gen_d)
+                    gen_d
+                }
+            } else {
+                let final_name = if is_special_form(raw_name) {
+                    raw_name.clone()
+                } else {
+                    view_ns.qualify(core, raw_name)
+                }
+                st.arena.symbol(final_name)
+            }
+            let sym_fid = add_scalar(mut st, source, sym_datum, span, .SyntaxQuote)
+            quote_call(mut st, source, syntax, "quote", [sym_fid], span)?
+        } else if is_js_lit {
+            return quote_call(mut st, source, syntax, "quote", [fid], span)?
+        } else {
+            match st.nodes[fid.index].kind {
+                .List(cs) | .Vector(cs) | .Map(cs) | .Set(cs) => {
+                    let is_list = match st.nodes[fid.index].kind { .List(_) => true, _ => false }
+                    if is_list && cs.len() == 0 {
+                        quote_call(mut st, source, syntax, "clojure.core/list", [], span)?
+                    } else {
+                        let saved_cs: Vec<light_cljs.compiler_data.FormId> = Vec.with_capacity(cs.len())
+                        for i in 0..cs.len() { saved_cs.push(cs[i]) }
+                        let pieces: Vec<light_cljs.compiler_data.FormId> = Vec.with_capacity(saved_cs.len())
+                        for i in 0..saved_cs.len() {
+                            let child = saved_cs[i]
+                            let csp_ref = st.spans[child.index]
+                            let cspan = light_cljs.tokenizer.Span { start: csp_ref.start, end: csp_ref.end }
+                            if unquote_operand(st, child, true) is .Some(op) {
+                                let piece = match op {
+                                    .Some(inner) => inner
+                                    .None => {
+                                        let nil_d = st.arena.nil()
+                                        add_scalar(mut st, source, nil_d, cspan, .SyntaxQuote)
+                                    }
+                                }
+                                pieces.push(piece)
+                            } else {
+                                let val = if unquote_operand(st, child, false) is .Some(op) {
+                                    match op {
+                                        .Some(inner) => inner
+                                        .None => {
+                                            let nil_d = st.arena.nil()
+                                            add_scalar(mut st, source, nil_d, cspan, .SyntaxQuote)
+                                        }
+                                    }
+                                } else {
+                                    lower_syntax_quote(mut st, source, syntax, view_ns, core, mut name_gen, child, depth + 1)?
+                                }
+                                pieces.push(quote_call(mut st, source, syntax, "clojure.core/list", [val], cspan)?)
+                            }
+                        }
+                        let joined = quote_call(mut st, source, syntax, "clojure.core/concat", move pieces, span)?
+                        let seq_fid = quote_call(mut st, source, syntax, "clojure.core/seq", [joined], span)?
+                        let sequence = quote_call(mut st, source, syntax, "clojure.core/sequence", [seq_fid], span)?
+                        match st.nodes[fid.index].kind {
+                            .List(_) => sequence
+                            .Vector(_) => quote_call(mut st, source, syntax, "clojure.core/vec", [sequence], span)?
+                            .Set(_) => {
+                                let ctor = add_symbol(mut st, source, "clojure.core/hash-set", span, .SyntaxQuote)
+                                quote_call(mut st, source, syntax, "clojure.core/apply", [ctor, sequence], span)?
+                            }
+                            .Map(_) => {
+                                let ctor_name = if saved_cs.len() < 32 {
+                                    "clojure.core/array-map"
+                                } else {
+                                    "clojure.core/hash-map"
+                                }
+                                let ctor = add_symbol(mut st, source, ctor_name, span, .SyntaxQuote)
+                                quote_call(mut st, source, syntax, "clojure.core/apply", [ctor, sequence], span)?
+                            }
+                            .Scalar => sequence
+                        }
+                    }
+                }
+                .Scalar => fid
+            }
+        }
+    }
+    if st.nodes[fid.index].metadata is .Some(meta_id) {
+        let .Some(mchildren) = st.arena.map_children(st.values[meta_id.index]) else {
+            fail lower_err(source, span.start, span.end, "Lower(InvalidSyntax)")
+        }
+        let has_user = false
+        let pair_count = mchildren.len() / 2
+        for i in 0..pair_count {
+            if !is_pos_meta_key(st, mchildren[i * 2]) {
+                has_user = true
+                break
+            }
+        }
+        if has_user {
+            let meta_for_quote: light_cljs.compiler_data.FormId = match st.nodes[fid.index].kind {
+                .List(_) => {
+                    let old_meta_cs: Vec<light_cljs.compiler_data.FormId> = match st.nodes[meta_id.index].kind {
+                        .Map(mcs) => {
+                            let tmp: Vec<light_cljs.compiler_data.FormId> = Vec.with_capacity(mcs.len())
+                            for j in 0..mcs.len() { tmp.push(mcs[j]) }
+                            tmp
+                        }
+                        _ => fail lower_err(source, span.start, span.end, "Lower(InvalidSyntax)")
+                    }
+                    let (line, col) = source.line_column(span.start) ?? (1, 1)
+                    let pos_keys: [str; 2] = ["line", "column"]
+                    let pos_vals: [u64; 2] = [line, col]
+                    for pk in 0..2 {
+                        let kname = light_cljs.compiler_data.Name.new(.None, pos_keys[pk])
+                        let present = for j in 0..pair_count {
+                            match st.arena.entries[mchildren[j * 2].index].kind {
+                                .Keyword(kn) => {
+                                    if light_cljs.compiler_data.Name.eq_name(kn, kname) {
+                                        break true
+                                    }
+                                }
+                                _ => ()
+                            }
+                        } else {
+                            false
+                        }
+                        if !present {
+                            let kd = st.arena.keyword(kname)
+                            let kf = add_scalar(mut st, source, kd, span, .SyntaxQuote)
+                            let vd = st.arena.integer(pos_vals[pk].to_i64())
+                            let vf = add_scalar(mut st, source, vd, span, .SyntaxQuote)
+                            old_meta_cs.push(kf)
+                            old_meta_cs.push(vf)
+                        }
+                    }
+                    add_collection(mut st, source, syntax, .Map, move old_meta_cs, span, .SyntaxQuote)?
+                }
+                _ => meta_id
+            }
+            let quoted_meta = lower_syntax_quote(mut st, source, syntax, view_ns, core, mut name_gen, meta_for_quote, depth + 1)?
+            return quote_call(mut st, source, syntax, "clojure.core/with-meta", [result, quoted_meta], span)?
+        }
+    }
+    result
+}
+
+priv fn lower_metadata(
+    mut st: LowererState,
+    source: light_cljs.compiler_data.Source,
+    syntax: light_cljs.parser.SyntaxTree,
+    meta_id: light_cljs.compiler_data.FormId,
+    target_id: light_cljs.compiler_data.FormId,
+    span: light_cljs.tokenizer.Span
+) -> light_cljs.compiler_data.FormId fails { light_cljs.compiler_data.ReadError } {
+    let msp = st.spans[meta_id.index]
+    let mspan = light_cljs.tokenizer.Span { start: msp.start, end: msp.end }
+    let meta_map_id: light_cljs.compiler_data.FormId = match st.arena.entries[st.values[meta_id.index].index].kind {
+        .Keyword(_) => {
+            let td = st.arena.boolean(true)
+            let tf = add_scalar(mut st, source, td, mspan, .Metadata)
+            add_collection(mut st, source, syntax, .Map, [meta_id, tf], mspan, .Metadata)?
+        }
+        .Symbol(_) | .String(_) => {
+            let tag_d = st.arena.keyword(light_cljs.compiler_data.Name.new(.None, "tag"))
+            let tag_f = add_scalar(mut st, source, tag_d, mspan, .Metadata)
+            add_collection(mut st, source, syntax, .Map, [tag_f, meta_id], mspan, .Metadata)?
+        }
+        .Map(_) => meta_id
+        _ => fail lower_err(source, mspan.start, mspan.end, "Lower(InvalidMetadata)")
+    }
+    let merged_meta: light_cljs.compiler_data.FormId = match st.nodes[target_id.index].metadata {
+        .Some(prev_id) => {
+            let merged: Vec<light_cljs.compiler_data.FormId> = match st.nodes[prev_id.index].kind {
+                .Map(old_cs) => {
+                    let tmp: Vec<light_cljs.compiler_data.FormId> = Vec.with_capacity(old_cs.len())
+                    for i in 0..old_cs.len() { tmp.push(old_cs[i]) }
+                    tmp
+                }
+                _ => fail lower_err(source, span.start, span.end, "Lower(InvalidSyntax)")
+            }
+            let new_cs: Vec<light_cljs.compiler_data.FormId> = match st.nodes[meta_map_id.index].kind {
+                .Map(ncs) => {
+                    let tmp: Vec<light_cljs.compiler_data.FormId> = Vec.with_capacity(ncs.len())
+                    for i in 0..ncs.len() { tmp.push(ncs[i]) }
+                    tmp
+                }
+                _ => fail lower_err(source, span.start, span.end, "Lower(InvalidSyntax)")
+            }
+            let npc = new_cs.len() / 2
+            for ni in 0..npc {
+                let nk = new_cs[ni * 2]
+                let nv = new_cs[ni * 2 + 1]
+                let opc = merged.len() / 2
+                let found = for oi in 0..opc {
+                    if st.arena.value_eq(st.values[merged[oi * 2].index], st.values[nk.index]) {
+                        merged[oi * 2 + 1] = nv
+                        break true
+                    }
+                } else {
+                    false
+                }
+                if !found {
+                    merged.push(nk)
+                    merged.push(nv)
+                }
+            }
+            add_collection(mut st, source, syntax, .Map, move merged, span, .Metadata)?
+        }
+        .None => meta_map_id
+    }
+    let .Some(with_meta_datum) = st.arena.with_meta(st.values[target_id.index], st.values[merged_meta.index]) else {
+        let tsp = st.spans[target_id.index]
+        fail light_cljs.compiler_data.ReadError {
+            message: "Lower(InvalidMetadataTarget)",
+            span: tsp,
+            related: .Some(make_span_ref(source.id, span.start, span.end))
+        }
+    }
+    let tkind = clone_form_kind(st.nodes[target_id.index].kind)
+    add_form_node(mut st, source, with_meta_datum, move tkind, .Some(merged_meta), span, .Metadata)
+}
+
+priv fn clone_form_kind(k: light_cljs.compiler_data.FormKind) -> light_cljs.compiler_data.FormKind {
+    match k {
+        .Scalar => .Scalar
+        .List(cs) => .List(clone_form_ids(cs))
+        .Vector(cs) => .Vector(clone_form_ids(cs))
+        .Map(cs) => .Map(clone_form_ids(cs))
+        .Set(cs) => .Set(clone_form_ids(cs))
+    }
+}
+
+priv fn clone_form_ids(cs: [light_cljs.compiler_data.FormId]) -> Vec<light_cljs.compiler_data.FormId> {
+    let out: Vec<light_cljs.compiler_data.FormId> = Vec.with_capacity(cs.len())
+    for i in 0..cs.len() { out.push(cs[i]) }
+    out
+}
+
+priv fn lower_namespaced_map(
+    mut st: LowererState,
+    source: light_cljs.compiler_data.Source,
+    syntax: light_cljs.parser.SyntaxTree,
+    view_ns: NamespaceView,
+    core: CoreBindings,
+    mut name_gen: NameGen,
+    auto_resolve: bool,
+    ns_span: light_cljs.tokenizer.Span,
+    map_id: light_cljs.parser.NodeId,
+    span: light_cljs.tokenizer.Span,
+    depth: u64
+) -> light_cljs.compiler_data.FormId needs { TagReader } fails { light_cljs.compiler_data.ReadError } {
+    let .Some(spelling) = slice_eq_range(source.text, ns_span.start, ns_span.end) else {
+        fail lower_err(source, span.start, span.end, "Lower(InvalidSyntax)")
+    }
+    let target_ns: light_cljs.compiler_data.Name = if auto_resolve {
+        let alias: Option<light_cljs.compiler_data.Name> = if spelling.len() > 0 {
+            .Some(light_cljs.compiler_data.Name.new(.None, spelling))
+        } else {
+            .None
+        }
+        match reader_namespace(view_ns, alias) {
+            .Some(resolved) => resolved
+            .None => {
+                let .Some(missing) = alias else {
+                    fail lower_err(source, span.start, span.end, "Lower(InvalidSyntax)")
+                }
+                fail lower_err(source, ns_span.start, ns_span.end, "Lower(MissingAlias(${rust_fmt_name_debug(missing)}))")
+            }
+        }
+    } else {
+        light_cljs.compiler_data.Name.new(.None, spelling)
+    }
+    let raw_children: Vec<light_cljs.parser.NodeId> = match syntax.nodes[map_id.index].kind {
+        .Collection { kind: .Map, children } => copy_node_ids(children)
+        _ => fail lower_err(source, span.start, span.end, "Lower(InvalidSyntax)")
+    }
+    let lowered = lower_children(mut st, source, syntax, view_ns, core, mut name_gen, raw_children, depth + 1)?
+    let empty_d: Vec<light_cljs.parser.NodeId> = []
+    discard_before_input(mut st, source, syntax, view_ns, core, mut name_gen, span.end, depth + 1, mut empty_d)?
+    // Reject raw duplicates first, before qualification.
+    let _ = add_collection(mut st, source, syntax, .Map, clone_form_ids(lowered), span, .Source)?
+    let rewritten: Vec<light_cljs.compiler_data.FormId> = Vec.with_capacity(lowered.len())
+    let pair_count = lowered.len() / 2
+    for pi in 0..pair_count {
+        let key_fid = lowered[pi * 2]
+        let val_fid = lowered[pi * 2 + 1]
+        let new_key_fid: light_cljs.compiler_data.FormId = match st.arena.entries[st.values[key_fid.index].index].kind {
+            .Symbol(raw) | .Keyword(raw) => {
+                let is_kw = match st.arena.entries[st.values[key_fid.index].index].kind { .Keyword(_) => true, _ => false }
+                let qual: Option<Vec<u16>> = match raw.ns {
+                    .None => .Some(light_cljs.compiler_data.u16_slice_clone(target_ns.name))
+                    .Some(rns) => {
+                        if rns.len() == 1 && rns[0] == 95 {
+                            .None
+                        } else {
+                            .Some(light_cljs.compiler_data.u16_slice_clone(rns))
+                        }
+                    }
+                }
+                let rn_copy = light_cljs.compiler_data.u16_slice_clone(raw.name)
+                let nm = light_cljs.compiler_data.Name.from_utf16(move qual, move rn_copy)
+                let d0 = if is_kw { st.arena.keyword(nm) } else { st.arena.symbol(nm) }
+                let d = match st.arena.metadata(st.values[key_fid.index]) {
+                    .Some(m) => st.arena.with_meta(d0, m) ?? fail lower_err(source, span.start, span.end, "Lower(InvalidSyntax)")
+                    .None => d0
+                }
+                let ksp = st.spans[key_fid.index]
+                add_form_node(mut st, source, d, .Scalar, st.nodes[key_fid.index].metadata, light_cljs.tokenizer.Span { start: ksp.start, end: ksp.end }, .Source)
+            }
+            _ => key_fid
+        }
+        let rpc = rewritten.len() / 2
+        let found = for ri in 0..rpc {
+            if st.arena.value_eq(st.values[rewritten[ri * 2].index], st.values[new_key_fid.index]) {
+                rewritten[ri * 2] = new_key_fid
+                rewritten[ri * 2 + 1] = val_fid
+                break true
+            }
+        } else {
+            false
+        }
+        if !found {
+            rewritten.push(new_key_fid)
+            rewritten.push(val_fid)
+        }
+    }
+    add_collection(mut st, source, syntax, .Map, move rewritten, span, .Source)?
+}
+
+priv fn lower_tagged(
+    mut st: LowererState,
+    source: light_cljs.compiler_data.Source,
+    syntax: light_cljs.parser.SyntaxTree,
+    view_ns: NamespaceView,
+    core: CoreBindings,
+    mut name_gen: NameGen,
+    tag_id: light_cljs.parser.NodeId,
+    form_id: light_cljs.parser.NodeId,
+    span_in: light_cljs.tokenizer.Span,
+    depth: u64,
+    mut input: Vec<light_cljs.parser.NodeId>
+) -> light_cljs.compiler_data.FormId needs { TagReader } fails { light_cljs.compiler_data.ReadError } {
+    let tag_sp = syntax.nodes[tag_id.index].span
+    let .Some(tag_text) = slice_eq_range(source.text, tag_sp.start, tag_sp.end) else {
+        fail lower_err(source, span_in.start, span_in.end, "Lower(InvalidSyntax)")
+    }
+    let tag = split_name(tag_text)
+    input.push(form_id)
+    let data = lower_required(mut st, source, syntax, view_ns, core, mut name_gen, mut input, depth + 1, span_in)?
+    let d_end = st.spans[data.index].end
+    let span = light_cljs.tokenizer.Span {
+        start: span_in.start,
+        end: if span_in.end > d_end { span_in.end } else { d_end }
+    }
+    let loc_span = make_span_ref(source.id, span.start, span.end)
+    match TagReader.read_tag(tag, st.arena, st.values[data.index], loc_span) {
+        .Err(msg) => {
+            fail light_cljs.compiler_data.ReadError {
+                message: "while reading #$tag_text: $msg"
+                span: loc_span
+                related: .None
+            }
+        }
+        .Ok(.Some((out_arena, out_id))) => {
+            let copied = st.arena.import_from(out_arena, out_id)
+            return light_cljs.compiler_data.add_form_from_data(
+                st.arena,
+                copied,
+                loc_span,
+                .DataReader(tag.clone()),
+                mut st.nodes,
+                mut st.values,
+                mut st.spans
+            )
+        }
+        .Ok(.None) => ()
+    }
+    if tag.ns.is_none() {
+        let tag_name = light_cljs.compiler_data.utf16_to_utf8_lossy(tag.name)
+        if tag_name == "inst" || tag_name == "uuid" || tag_name == "js" || tag_name == "queue" {
+            let val_id = st.values[data.index]
+            let kind_opt: Option<light_cljs.compiler_data.CompilerLiteralKind> = match (tag_name, st.arena.entries[val_id.index].kind) {
+                ("inst", .String(units)) => {
+                    let .Some(ts) = light_cljs.compiler_data.utf16_to_utf8_strict(units) else {
+                        fail lower_err(source, span.start, span.end, "Lower(InvalidCompilerLiteral(\"invalid built-in tagged literal\"))")
+                    }
+                    let .Some(millis) = light_cljs.reader_literals.instant(ts) else {
+                        fail lower_err(source, span.start, span.end, "Lower(InvalidCompilerLiteral(\"invalid #inst timestamp\"))")
+                    }
+                    let payload = st.arena.double(millis.to_f64())
+                    let d = st.arena.compiler_literal(.Instant, payload)
+                    return add_scalar(mut st, source, d, span, .Source)
+                }
+                ("uuid", .String(units)) => {
+                    let .Some(us) = light_cljs.compiler_data.utf16_to_utf8_strict(units) else {
+                        fail lower_err(source, span.start, span.end, "Lower(InvalidCompilerLiteral(\"invalid built-in tagged literal\"))")
+                    }
+                    let .Some(canon) = light_cljs.reader_literals.uuid(us) else {
+                        fail lower_err(source, span.start, span.end, "Lower(InvalidCompilerLiteral(\"invalid #uuid representation\"))")
+                    }
+                    let payload = st.arena.string(light_cljs.compiler_data.utf8_to_utf16(canon))
+                    let d = st.arena.compiler_literal(.Uuid, payload)
+                    return add_scalar(mut st, source, d, span, .Source)
+                }
+                ("js", .Vector(_)) => .Some(.JsArray)
+                ("js", .Map(cs)) => {
+                    let pc = cs.len() / 2
+                    for i in 0..pc {
+                        let k_ok = match st.arena.entries[cs[i * 2].index].kind {
+                            .String(_) => true
+                            .Keyword(kn) => kn.ns.is_none()
+                            _ => false
+                        }
+                        if !k_ok {
+                            fail lower_err(source, span.start, span.end, "Lower(InvalidCompilerLiteral(\"invalid built-in tagged literal\"))")
+                        }
+                    }
+                    .Some(.JsObject)
+                }
+                ("queue", .Vector(_)) => {
+                    let empty = add_symbol(mut st, source, "cljs.core.PersistentQueue.EMPTY", span, .Source)
+                    return quote_call(mut st, source, syntax, "cljs.core/into", [empty, data], span)?
+                }
+                _ => .None
+            }
+            let .Some(k) = kind_opt else {
+                fail lower_err(source, span.start, span.end, "Lower(InvalidCompilerLiteral(\"invalid built-in tagged literal\"))")
+            }
+            let d = st.arena.compiler_literal(k, val_id)
+            let fid = add_scalar(mut st, source, d, span, .Source)
+            st.nodes[fid.index].compiler_payload = .Some(data)
+            return fid
+        }
+    }
+    fail lower_err(source, span.start, span.end, "Lower(UnknownTag(${rust_fmt_name_debug(tag)}))")
+}
+
+priv fn lower_anonymous(
+    mut st: LowererState,
+    source: light_cljs.compiler_data.Source,
+    syntax: light_cljs.parser.SyntaxTree,
+    view_ns: NamespaceView,
+    core: CoreBindings,
+    mut name_gen: NameGen,
+    children: [light_cljs.parser.NodeId],
+    span: light_cljs.tokenizer.Span,
+    depth: u64
+) -> light_cljs.compiler_data.FormId needs { TagReader } fails { light_cljs.compiler_data.ReadError } {
+    if st.anonymous.is_some() {
+        fail lower_err(source, span.start, span.end, "Lower(InvalidSyntax)")
+    }
+    let unique = name_gen.next_anonymous_id()
+    st.anonymous = .Some(AnonState { unique, names: Map.new(), rest: .None, max: 0 })
+    let outer_supp = st.suppress_arguments
+    st.suppress_arguments = 0
+    let body_res = try {
+        let b = lower_children(mut st, source, syntax, view_ns, core, mut name_gen, children, depth + 1)?
+        let empty_d: Vec<light_cljs.parser.NodeId> = []
+    discard_before_input(mut st, source, syntax, view_ns, core, mut name_gen, span.end, depth + 1, mut empty_d)?
+        b
+    }
+    st.suppress_arguments = outer_supp
+    let body: Vec<light_cljs.compiler_data.FormId> = match body_res {
+        .Ok(b) => b
+        .Err(e) => {
+            st.anonymous = .None
+            fail e
+        }
+    }
+    let .Some(args) = std.mem.replace(mut st.anonymous, .None) else {
+        fail lower_err(source, span.start, span.end, "Lower(InvalidSyntax)")
+    }
+    let params: Vec<light_cljs.compiler_data.FormId> = []
+    for idx in 1..(args.max + 1) {
+        let d: light_cljs.compiler_data.DatumId = match args.names.get_cloned(idx.to_i64()) {
+            .Some(existing) => existing
+            .None => st.arena.symbol(light_cljs.compiler_data.Name.new(.None, "p${idx}__${args.unique}#"))
+        }
+        params.push(add_scalar(mut st, source, d, span, .AnonymousArgument))
+    }
+    if args.rest is .Some(rd) {
+        params.push(add_symbol(mut st, source, "&", span, .AnonymousArgument))
+        params.push(add_scalar(mut st, source, rd, span, .AnonymousArgument))
+    }
+    let head_fid = add_symbol(mut st, source, "fn*", span, .AnonymousFunction)
+    let params_fid = add_collection(mut st, source, syntax, .Vector, move params, span, .AnonymousFunction)?
+    let body_fid = add_collection(mut st, source, syntax, .List, move body, span, .AnonymousFunction)?
+    add_collection(mut st, source, syntax, .List, [head_fid, params_fid, body_fid], span, .AnonymousFunction)?
+}
+
+priv fn lower_argument(
+    mut st: LowererState,
+    source: light_cljs.compiler_data.Source,
+    rest: bool,
+    index: Option<light_cljs.parser.NodeId>,
+    span: light_cljs.tokenizer.Span
+) -> light_cljs.compiler_data.FormId fails { light_cljs.compiler_data.ReadError } {
+    let .Some(text) = slice_eq_range(source.text, span.start, span.end) else {
+        fail lower_err(source, span.start, span.end, "Lower(InvalidSyntax)")
+    }
+    if st.suppress_arguments != 0 {
+        return add_symbol(mut st, source, text, span, .Source)
+    }
+    let n: i64 = if rest {
+        -1
+    } else if index.is_none() {
+        1
+    } else {
+        if !text.starts_with("%") {
+            fail lower_err(source, span.start, span.end, "Lower(InvalidAnonymousArgument)")
+        }
+        let sv: view str = text[1..]
+        let s = sv.to_owned()
+        if light_cljs.reader_literals.parse_cljs_i64(s) is .Some(iv) {
+            iv
+        } else {
+            let sbytes: [u8] = s
+            let slash: Option<u64> = .None
+            for i in 0..sbytes.len() {
+                if sbytes[i] == '/' {
+                    slash = .Some(i)
+                    break
+                }
+            }
+            let .Some(si) = slash else {
+                fail lower_err(source, span.start, span.end, "Lower(InvalidAnonymousArgument)")
+            }
+            let av: view str = s[..si]
+            let a_str = av.to_owned()
+            let bv: view str = s[(si + 1)..]
+            let b_str = bv.to_owned()
+            let .Some(a) = light_cljs.reader_literals.opt_parse_i64(a_str) else {
+                fail lower_err(source, span.start, span.end, "Lower(InvalidAnonymousArgument)")
+            }
+            let .Some(b) = light_cljs.reader_literals.opt_parse_i64(b_str) else {
+                fail lower_err(source, span.start, span.end, "Lower(InvalidAnonymousArgument)")
+            }
+            if b == 0 || (a % b) != 0 {
+                fail lower_err(source, span.start, span.end, "Lower(InvalidAnonymousArgument)")
+            }
+            a / b
+        }
+    }
+    if n > 0 && n.cast_unsigned() > st.max_anonymous_parameters {
+        fail lower_err(source, span.start, span.end, "Lower(AnonymousParameterLimit)")
+    }
+    let .Some(args) = std.mem.replace(mut st.anonymous, .None) else {
+        fail lower_err(source, span.start, span.end, "Lower(InvalidAnonymousArgument)")
+    }
+    let datum: light_cljs.compiler_data.DatumId = if n == -1 {
+        match args.rest {
+            .Some(existing) => existing
+            .None => {
+                let d = st.arena.symbol(light_cljs.compiler_data.Name.new(.None, "rest__${args.unique}#"))
+                args.rest = .Some(d)
+                d
+            }
+        }
+    } else {
+        let pos: u64 = if n > 0 { n.cast_unsigned() } else { 0 }
+        if pos > args.max {
+            args.max = pos
+        }
+        match args.names.get_cloned(n) {
+            .Some(existing) => existing
+            .None => {
+                let d = st.arena.symbol(light_cljs.compiler_data.Name.new(.None, "p${n}__${args.unique}#"))
+                args.names.insert(n, d)
+                d
+            }
+        }
+    }
+    st.anonymous = .Some(args)
+    add_scalar(mut st, source, datum, span, .AnonymousArgument)
+}
+
+priv fn lower_node(
+    mut st: LowererState,
+    source: light_cljs.compiler_data.Source,
+    syntax: light_cljs.parser.SyntaxTree,
+    view_ns: NamespaceView,
+    core: CoreBindings,
+    mut name_gen: NameGen,
+    id: light_cljs.parser.NodeId,
+    depth: u64,
+    mut input: Vec<light_cljs.parser.NodeId>
+) -> light_cljs.compiler_data.FormId needs { TagReader } fails { light_cljs.compiler_data.ReadError } {
+    if id.index >= syntax.nodes.len() {
+        fail lower_err(source, 0, 0, "Lower(InvalidSyntax)")
+    }
+    let node = syntax.nodes[id.index]
+    let span = node.span
+    if depth >= 128 || slice_eq_range(source.text, span.start, span.end).is_none() {
+        fail lower_err(source, span.start, span.end, "Lower(InvalidSyntax)")
+    }
+    let empty_d0: Vec<light_cljs.parser.NodeId> = []
+    discard_before_input(mut st, source, syntax, view_ns, core, mut name_gen, span.start, depth, mut empty_d0)?
+    if source_scalar(mut st, source, view_ns, node)? is .Some(d) {
+        let empty_d: Vec<light_cljs.parser.NodeId> = []
+    discard_before_input(mut st, source, syntax, view_ns, core, mut name_gen, span.end, depth + 1, mut empty_d)?
+        return add_scalar(mut st, source, d, span, .Source)
+    }
+    match node.kind {
+        .Collection { kind: .AnonymousFn, children } => {
+            lower_anonymous(mut st, source, syntax, view_ns, core, mut name_gen, children, span, depth)?
+        }
+        .Collection { kind, children } => {
+            let lowered = lower_children(mut st, source, syntax, view_ns, core, mut name_gen, children, depth + 1)?
+            let empty_d: Vec<light_cljs.parser.NodeId> = []
+    discard_before_input(mut st, source, syntax, view_ns, core, mut name_gen, span.end, depth + 1, mut empty_d)?
+            add_collection(mut st, source, syntax, kind, move lowered, span, .Source)?
+        }
+        .Prefix { kind: .SyntaxQuote, form } => {
+            input.push(form)
+            let body = lower_required(mut st, source, syntax, view_ns, core, mut name_gen, mut input, depth + 1, span)?
+            let prev_gensyms = std.mem.replace(mut st.gensyms, Map.new())
+            let res = try lower_syntax_quote(mut st, source, syntax, view_ns, core, mut name_gen, body, depth + 1)
+            st.gensyms = prev_gensyms
+            match res {
+                .Ok(fid) => fid
+                .Err(e) => fail e
+            }
+        }
+        .Prefix { kind, form } => {
+            let (head_name, origin): (str, light_cljs.compiler_data.Origin) = match kind {
+                .Quote => ("quote", .Quote)
+                .Deref => ("clojure.core/deref", .Deref)
+                .Unquote => ("clojure.core/unquote", .Unquote)
+                .UnquoteSplicing => ("clojure.core/unquote-splicing", .UnquoteSplicing)
+                _ => ("var", .VarQuote)
+            }
+            let head = add_symbol(mut st, source, head_name, span, origin)
+            input.push(form)
+            let body = lower_required(mut st, source, syntax, view_ns, core, mut name_gen, mut input, depth + 1, span)?
+            let b_end = st.spans[body.index].end
+            let out_span = light_cljs.tokenizer.Span {
+                start: span.start,
+                end: if span.end > b_end { span.end } else { b_end }
+            }
+            add_collection(mut st, source, syntax, .List, [head, body], out_span, origin)?
+        }
+        .Metadata { metadata, target } => {
+            input.push(target)
+            input.push(metadata)
+            let meta_fid = lower_required(mut st, source, syntax, view_ns, core, mut name_gen, mut input, depth + 1, span)?
+            let target_fid = lower_required(mut st, source, syntax, view_ns, core, mut name_gen, mut input, depth + 1, span)?
+            let t_end = st.spans[target_fid.index].end
+            let out_span = light_cljs.tokenizer.Span {
+                start: span.start,
+                end: if span.end > t_end { span.end } else { t_end }
+            }
+            let res = lower_metadata(mut st, source, syntax, meta_fid, target_fid, out_span)?
+            if st.splices.contains(target_fid.index) {
+                st.splices.insert(res.index)
+            }
+            res
+        }
+        .NamespacedMap { auto_resolve, namespace_span, map } => {
+            lower_namespaced_map(mut st, source, syntax, view_ns, core, mut name_gen, auto_resolve, namespace_span, map, span, depth)?
+        }
+        .Discard { form } => {
+            st.discard_depth += 1
+            input.push(form)
+            let res = try lower_required(mut st, source, syntax, view_ns, core, mut name_gen, mut input, depth + 1, span)
+            st.discard_depth -= 1
+            match res {
+                .Ok(fid) => fid
+                .Err(e) => fail e
+            }
+        }
+        .ReadEval { form } => {
+            if st.discard_depth > 0 {
+                input.push(form)
+                lower_required(mut st, source, syntax, view_ns, core, mut name_gen, mut input, depth + 1, span)?
+            } else {
+                let val = fold_read_eval(source, syntax, id, depth)?
+                let empty_d: Vec<light_cljs.parser.NodeId> = []
+                discard_before_input(mut st, source, syntax, view_ns, core, mut name_gen, span.end, depth + 1, mut empty_d)?
+                let d = st.arena.integer(val)
+                add_scalar(mut st, source, d, span, .ReadEval)
+            }
+        }
+        .Tagged { tag, form } => {
+            lower_tagged(mut st, source, syntax, view_ns, core, mut name_gen, tag, form, span, depth, mut input)?
+        }
+        .Argument { rest, index } => {
+            lower_argument(mut st, source, rest, index, span)?
+        }
+        _ => fail lower_err(source, span.start, span.end, "Lower(InvalidSyntax)")
+    }
+}
+
+pub fn lower_form(
+    source: light_cljs.compiler_data.Source,
+    syntax: light_cljs.parser.SyntaxTree,
+    root: light_cljs.parser.NodeId,
+    view_ns: NamespaceView,
+    core: CoreBindings,
+    discards: [light_cljs.parser.NodeId],
+    mut name_gen: NameGen
+) -> light_cljs.compiler_data.Form fails { light_cljs.compiler_data.ReadError } {
+    provide { TagReader.None } {
+        lower_form_with_tag_reader(source, syntax, root, view_ns, core, discards, mut name_gen)?
+    }
+}
+
+pub fn lower_form_with_tag_reader(
+    source: light_cljs.compiler_data.Source,
+    syntax: light_cljs.parser.SyntaxTree,
+    root: light_cljs.parser.NodeId,
+    view_ns: NamespaceView,
+    core: CoreBindings,
+    discards: [light_cljs.parser.NodeId],
+    mut name_gen: NameGen
+) -> light_cljs.compiler_data.Form needs { TagReader } fails { light_cljs.compiler_data.ReadError } {
+    let rspan = syntax.nodes[root.index].span
+    let filtered: Vec<light_cljs.parser.NodeId> = []
+    for i in 0..discards.len() {
+        let did = discards[i]
+        if did.index != root.index && span_contains(rspan, syntax.nodes[did.index].span.start) {
+            filtered.push(did)
+        }
+    }
+    sort_discards_by_start(syntax, mut filtered)
+    let st = LowererState {
+        arena: light_cljs.compiler_data.DatumArena.new(),
+        splices: Set.new(),
+        discarded: filtered,
+        next_discard: 0,
+        discard_depth: 0,
+        suppress_arguments: 0,
+        anonymous: .None,
+        gensyms: Map.new(),
+        max_anonymous_parameters: 1024,
+        nodes: [],
+        values: [],
+        spans: []
+    }
+    let root_in: Vec<light_cljs.parser.NodeId> = [root]
+    let root_fid = lower_required(mut st, source, syntax, view_ns, core, mut name_gen, mut root_in, 0, rspan)?
+    let empty_end: Vec<light_cljs.parser.NodeId> = []
+    discard_before_input(mut st, source, syntax, view_ns, core, mut name_gen, rspan.end, 0, mut empty_end)?
+    light_cljs.compiler_data.Form {
+        arena: st.arena,
+        nodes: st.nodes,
+        data: st.values,
+        spans: st.spans,
+        expansions: [],
+        root: root_fid
+    }
+}
+
+pub fn read_form(
+    source: light_cljs.compiler_data.Source,
+    view_ns: NamespaceView,
+    core: CoreBindings,
+    mut name_gen: NameGen
+) -> Option<light_cljs.compiler_data.Form> fails { light_cljs.compiler_data.ReadError } {
+    let bytes: [u8] = source.text
+    let p = light_cljs.parser.Parser.new().retaining_discards()
+    let root_opt = match try p.read_form(bytes) {
+        .Ok(r) => r
+        .Err(e) => fail light_cljs.compiler_data.ReadError {
+            message: "Syntax(${e.message()})",
+            span: make_span_ref(source.id, e.span.start, e.span.end),
+            related: match e.related {
+                .Some(r) => .Some(make_span_ref(source.id, r.start, r.end))
+                .None => .None
+            }
+        }
+    }
+    let .Some(root) = root_opt else {
+        return .None
+    }
+    let discards = std.mem.take(mut p.discarded)
+    let tree = light_cljs.parser.SyntaxTree { nodes: p.into_nodes(), roots: [root] }
+    .Some(lower_form(source, tree, root, view_ns, core, discards, mut name_gen)?)
+}
+
+test "select_cljs handles :lcljs precedence and unreachable warning" {
+    let src = "[#?(:clj 0 :lcljs 1 :cljs 2 :lcljs 3)]"
+    let bytes: [u8] = src
+    let parsed = try parse_retaining_discards(bytes)
+    let .Ok(p) = parsed else {
+        assert false
+        return
+    }
+    let warnings: Vec<ReaderWarning> = []
+    let sel = try select_cljs_with_warnings(src, mut p.tree, mut p.discards, mut warnings)
+    assert sel.is_ok()
+    assert warnings.len() == 1
+    assert warnings[0].kind == "unreachable-reader-branch"
+}
+
+test "namespace view snapshots keep aliases, excludes, and core qualification" {
+    let src = light_cljs.compiler_data.Source.new(1, "definition.cljs", "`[a/x + same]")
+    let core = CoreBindings.new()
+    let view_ns = NamespaceView.new("definition", src.id)
+    view_ns.aliases.insert(
+        light_cljs.compiler_data.Name.new(.None, "a"),
+        light_cljs.compiler_data.Name.new(.None, "library")
+    )
+    view_ns.excludes.insert(light_cljs.compiler_data.Name.new(.None, "+"))
+    view_ns.bindings.insert(
+        light_cljs.compiler_data.Name.new(.None, "same"),
+        ResolvedBinding {
+            id: BindingId { index: 7 },
+            kind: .Macro,
+            name: light_cljs.compiler_data.Name.new(.Some("definition"), "same")
+        }
+    )
+    let q1 = view_ns.qualify(core, light_cljs.compiler_data.Name.new(.Some("a"), "x"))
+    assert light_cljs.compiler_data.Name.eq_name(q1, light_cljs.compiler_data.Name.new(.Some("library"), "x"))
+    let q2 = view_ns.qualify(core, light_cljs.compiler_data.Name.new(.None, "+"))
+    assert light_cljs.compiler_data.Name.eq_name(q2, light_cljs.compiler_data.Name.new(.Some("definition"), "+"))
+    let q3 = view_ns.qualify(core, light_cljs.compiler_data.Name.new(.None, "inc"))
+    assert light_cljs.compiler_data.Name.eq_name(q3, light_cljs.compiler_data.Name.new(.Some("cljs.core"), "inc"))
+    let gen = NameGen.new()
+    let f = try read_form(src, view_ns, core, mut gen)
+    assert f.is_ok()
+}

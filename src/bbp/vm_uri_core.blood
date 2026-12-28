@@ -1,0 +1,51 @@
+namespace bbp.vm.uri_core
+
+// Pure Heap-independent URI character classes and percent encoding ported from
+// `crates/bbp-vm/src/uri.rs`.
+
+pub fn uri_alpha_num(c: i64) -> bool {
+    (c >= 97 && c <= 122) || (c >= 65 && c <= 90) || (c >= 48 && c <= 57)
+}
+
+pub fn uri_reserved(c: i64) -> bool {
+    match c {
+        59 | 47 | 63 | 58 | 64 | 38 | 61 | 43 | 36 | 44 | 35 => true
+        _ => false
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum UriPlainMode {
+    Full
+    Component
+    Legacy
+}
+
+pub fn uri_plain(c: i64, mode: UriPlainMode) -> bool {
+    if uri_alpha_num(c) || c == 45 || c == 95 || c == 46 || c == 42 {
+        return true
+    }
+    match mode {
+        .Legacy => c == 64 || c == 43 || c == 47
+        .Component => c == 33 || c == 126 || c == 39 || c == 40 || c == 41
+        .Full => c == 33 || c == 126 || c == 39 || c == 40 || c == 41 || uri_reserved(c)
+    }
+}
+
+pub fn uri_hex(c: i64) -> i64 {
+    if c >= 48 && c <= 57 { return c - 48 }
+    if c >= 65 && c <= 70 { return (c - 65) + 10 }
+    if c >= 97 && c <= 102 { return (c - 97) + 10 }
+    -1
+}
+
+pub fn uri_pct(mut out: Vec<u16>, c: i64, n: i64) {
+    out.push(37)
+    if n == 4 { out.push(117) }
+    for j in 0..n {
+        let shift = 4 * ((n - 1) - j)
+        let d = (c >> shift) & 15
+        let code = if d < 10 { 48 + d } else { (65 + d) - 10 }
+        out.push(code.to_u16())
+    }
+}

@@ -1,0 +1,39 @@
+namespace bbp.stage7g_tests
+
+test "gs_std_std parse_digit and parse_int" {
+    assert bbp.vm.gs_std_std.parse_digit('0', 10) == 0
+    assert bbp.vm.gs_std_std.parse_digit('f', 16) == 15
+    assert bbp.vm.gs_std_std.parse_digit('Z', 36) == 35
+    assert bbp.vm.gs_std_std.parse_digit('g', 16) == -1
+    let (v1, ok1) = bbp.vm.gs_std_std.parse_int("-9223372036854775808", 10)
+    assert ok1 && v1 == std.i64.MIN
+    let (_v2, ok2) = bbp.vm.gs_std_std.parse_int("9223372036854775808", 10)
+    assert !ok2
+    let (v3, ok3) = bbp.vm.gs_std_std.parse_int("7fffffffffffffff", 16)
+    assert ok3 && v3 == std.i64.MAX
+}
+
+test "gs_std_std ByteSet find_any and byte_set_pair" {
+    let a = bbp.vm.gs_std_std.ByteSet.default()
+    a.members[0] = true
+    let b = bbp.vm.gs_std_std.ByteSet.default()
+    b.members[2] = true
+    let hay: Vec<u8> = [1, 2, 0, 3, 16]
+    assert bbp.vm.gs_std_std.find_any(hay, a) == 2
+    assert bbp.vm.gs_std_std.byte_set_pair(hay, a, 2, b) == 2
+    assert bbp.vm.gs_std_std.byte_set_pair(hay, a, 1, b) == -1
+}
+
+test "gs_std_std min/max/abs and sort_by/reverse" {
+    assert bbp.vm.gs_std_std.abs_i64(std.i64.MIN) == std.i64.MIN
+    let n = std.f64.NAN
+    assert bbp.vm.gs_std_std.min_f64(n, 1.0f64).is_nan()
+    assert bbp.vm.gs_std_std.min_f64(1.0f64, n) == 1.0f64
+    assert bbp.vm.gs_std_std.max_f64(0.0f64, -0.0f64).to_bits() == (0.0f64).to_bits()
+    let xs: Vec<i64> = [5, 1, 4, 2, 3]
+    bbp.vm.gs_std_std.sort_by(mut xs, { x, y => if x < y { .Less } else if x > y { .Greater } else { .Equal } })
+    assert xs == [1, 2, 3, 4, 5]
+    bbp.vm.gs_std_std.reverse_slice(mut xs)
+    assert xs == [5, 4, 3, 2, 1]
+    assert bbp.vm.gs_std_std.Rng.default().s == 0
+}

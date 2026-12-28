@@ -1,0 +1,2173 @@
+namespace light_cljs.emitter
+
+// Emitter setup, namespace registration, runtime root/cell resolution,
+// protocol fast-path dispatchers, constant pool, and lexical/global/interop
+// emission (`src/emitter.rs` lines 3758–5997).
+
+pub fn Emitter.new(
+    prog: light_cljs.ir.Program
+    app: Application
+    shared: SharedTables
+    setup: Setup
+    register_namespaces: bool
+) -> Emitter {
+    let has_direct = setup.has_direct && setup.has_app
+    let has_constants = has_direct
+    let slice_opt = setup.constant_slice
+    let nlit = prog.named_literals.len()
+    let named_map: NamedConstantMap = if !has_constants {
+        .Dense { kw: [], sym: [] }
+    } else if slice_opt.is_some() {
+        .Sparse { kw: Map.new(), sym: Map.new() }
+    } else {
+        let kw: Vec<Option<u64>> = Vec.with_capacity(nlit)
+        let sym: Vec<Option<u64>> = Vec.with_capacity(nlit)
+        for _ in 0..nlit { kw.push(.None); sym.push(.None) }
+        .Dense { kw, sym }
+    }
+    let use_shared_classes = setup.use_shared_tables && !shared.constant_classes.is_empty()
+    let owned_classes: Vec<ConstantClass> = if has_constants && !use_shared_classes {
+        let cs: Vec<ConstantClass> = Vec.with_capacity(prog.exprs.len())
+        for _ in 0..prog.exprs.len() { cs.push(.Unknown) }
+        cs
+    } else {
+        []
+    }
+    let has_hashes = has_direct && app.has_inference && app.inference.facts().core_protocols_intact()
+    let constants = ConstantTable {
+        declarations: std.bytes.Bytes.new()
+        numbers: Map.new()
+        named: move named_map
+        is_lazy: []
+        lazy_reads: Map.new()
+        lazy_literals: []
+        composites: 0
+        functions: 0
+        owned_classes: move owned_classes
+        use_shared_classes
+        has_hashes
+        hashes: light_cljs.value_hash.ConstantHashes.new()
+        slice_id: slice_opt
+        entries: []
+        next_finalized: 0
+    }
+    let scope_flags_mode: u8 = if setup.use_shared_tables && !shared.scope_flags.is_empty() {
+        FLAG_SHARED
+    } else {
+        FLAG_PENDING
+    }
+    let assignable_mode: u8 = if setup.use_shared_tables && !shared.assignable_locals.is_empty() {
+        FLAG_SHARED
+    } else {
+        FLAG_PENDING
+    }
+    let exposed_mode: u8 = if setup.has_shared_exposed || setup.use_shared_tables {
+        FLAG_SHARED
+    } else {
+        FLAG_PENDING
+    }
+    let owned_exposed: Vec<bool> = if setup.has_shared_exposed {
+        setup.shared_exposed
+    } else {
+        []
+    }
+    let use_shared_dispatchers = setup.use_shared_tables && shared.has_dispatchers
+    let has_dev_keywords = setup.application_roots && !setup.demand_roots && !has_direct
+    Emitter {
+        compiler_edit_active: false
+        compiler_edit_site: light_cljs.ir.ExprId { index: 0 }
+        compiler_edit_target: light_cljs.ir.RecurTargetId { index: 0 }
+        compiler_collections: false
+        native_forms: false
+        native_core_bindings: []
+        native_replaced_core: Set.new()
+        native_protocol_target: .None
+        native_multimethod_function: false
+        native_multimethod_arguments: Set.new()
+        native_arguments: []
+        native_arg_cursor: 0
+        native_temporary: 0
+        native_invoke_temporary: .None
+        native_call_member_temporary: .None
+        struct_targets: Map.new()
+        native_types: []
+        has_unit_reify_sites: false
+        unit_reify_sites: Map.new()
+        registration_chunks: []
+        demand_roots: setup.demand_roots
+        application_roots: setup.application_roots
+        register_namespaces
+        needs_host: false
+        needs_package: false
+        has_imports: setup.module
+        imports: []
+        has_app: setup.has_app
+        has_direct
+        type_basis: !has_direct || !setup.has_app || app.basis
+        lean_multi: has_direct && app.lean_multi
+        keeps_full_filter: !has_direct || app.keeps_full_filter
+        keeps_full_remove: !has_direct || app.keeps_full_remove
+        core_cells: []
+        has_constants
+        constants: move constants
+        output: std.bytes.Bytes.with_capacity(4096)
+        indent: 1
+        captures: []
+        reify_captures: []
+        reify_receivers: []
+        capture_resets: []
+        field_resets: []
+        non_fn_locals: []
+        has_raw_js: false
+        needs_runtime: false
+        returned_definition: .None
+        asynchronous: false
+        boxed_return: false
+        has_operands: false
+        operands: Operands.new(false)
+        this_target: .None
+        self_aliases: []
+        receivers: []
+        dispatchers_ready: use_shared_dispatchers
+        use_shared_dispatchers
+        owned_dispatchers: Map.new()
+        raw_segments: []
+        runtime: light_cljs.runtime_slice.RuntimeRoots.new()
+        track_runtime: setup.track_runtime
+        cell_callee: .None
+        site: .None
+        protocol_operand: .None
+        extended_class: .None
+        truth_used: false
+        record_kit_sites: []
+        constant_record_kit_sites: []
+        has_marks: setup.mapped
+        marks: light_cljs.source_map.Marks.new()
+        constant_marks: []
+        has_function_names: setup.has_function_names
+        scope_flags_mode
+        owned_scope_flags: Map.new()
+        operand_locals: Map.new()
+        operand_undo: []
+        lifts: 0
+        direct_loop: .None
+        loop_labels: []
+        has_substitute: false
+        substitute_expr: light_cljs.ir.ExprId { index: 0 }
+        substitute_op: 0
+        substituted: false
+        assignable_mode
+        owned_assignable: []
+        exposed_mode: if setup.has_shared_exposed { FLAG_OWNED } else { exposed_mode }
+        owned_exposed: move owned_exposed
+        unit_exposed: Set.new()
+        unit_root: setup.unit_root
+        has_declared_in_place: false
+        declared_in_place: Set.new()
+        top_statement: false
+        declaring_type: false
+        core_method_write: false
+        dev_host_ext_flags: 0
+        has_dev_keywords
+        dev_keywords: DevKeywordPool.new()
+        has_chunks: false
+        chunks: ChunkState.empty()
+    }
+}
+
+pub fn Emitter.note_runtime_expr(mut e: Emitter, prog: light_cljs.ir.Program, kind: light_cljs.ir.ExprKind) {
+    if !e.needs_runtime && !e.has_direct && expr_reads_runtime(prog, kind) {
+        e.needs_runtime = true
+    }
+}
+
+pub fn Emitter.populate_local_flags(mut e: Emitter, prog: light_cljs.ir.Program, need_assignable: bool) {
+    let compute_exposed = e.exposed_mode == FLAG_PENDING
+    let compute_assignable = e.assignable_mode == FLAG_PENDING && (need_assignable || e.has_direct)
+    if !compute_exposed && !compute_assignable { return }
+    let (exposed, assignable) = scan_local_flags(prog, LocalScanFlags { compute_exposed, compute_assignable })
+    if compute_exposed {
+        e.owned_exposed = move exposed
+        e.exposed_mode = FLAG_OWNED
+    }
+    if compute_assignable {
+        e.owned_assignable = move assignable
+        e.assignable_mode = FLAG_OWNED
+    }
+}
+
+pub fn Emitter.js_exposed_local(
+    mut e: Emitter
+    prog: light_cljs.ir.Program
+    shared: SharedTables
+    local: light_cljs.ir.LocalId
+) -> bool {
+    if e.exposed_mode == FLAG_PENDING {
+        match e.unit_root {
+            .Some(root) => {
+                e.unit_exposed = scan_unit_js_exposed_locals(prog, root)
+                e.exposed_mode = FLAG_SPARSE
+            }
+            .None => e.populate_local_flags(prog, false)
+        }
+    }
+    if e.exposed_mode == FLAG_SHARED {
+        if local.index < shared.js_exposed_locals.len() { shared.js_exposed_locals[local.index] } else { false }
+    } else if e.exposed_mode == FLAG_OWNED {
+        if local.index < e.owned_exposed.len() { e.owned_exposed[local.index] } else { false }
+    } else {
+        e.unit_exposed.contains(local)
+    }
+}
+
+pub fn Emitter.local_declaration_keyword(
+    mut e: Emitter
+    prog: light_cljs.ir.Program
+    shared: SharedTables
+    local: light_cljs.ir.LocalId
+) -> str {
+    if (e.has_direct && !e.native_forms) || e.js_exposed_local(prog, shared, local) { "let " } else { "const " }
+}
+
+pub fn Emitter.insert_point(e: Emitter) -> InsertPoint {
+    InsertPoint {
+        output: e.output.len()
+        marks: e.marks_len()
+        raw: e.raw_segments.len()
+        record_kits: e.record_kit_sites.len()
+    }
+}
+
+pub fn Emitter.index_native_unit(mut e: Emitter, prog: light_cljs.ir.Program, root: light_cljs.ir.ExprId) {
+    let pending: Vec<light_cljs.ir.ExprId> = [root]
+    let seen: Set<light_cljs.ir.ExprId> = Set.new()
+    while pending.len() > 0 {
+        let id = pending.pop() ?? light_cljs.ir.ExprId { index: 0 }
+        if !seen.insert(id) { continue }
+        match prog.exprs[id.index].kind {
+            .Call { callee, args: args_sp } => {
+                if args_sp.len == 3 {
+                    if prog.exprs[callee.index].kind is .CoreFn(.AddMethod) {
+                        let _ = e.native_multimethod_arguments.insert(prog.expr_at(args_sp, 2))
+                    }
+                }
+            }
+            .SetGlobal { target, .. } => e.index_native_core_target(prog, target)
+            .Binding { bindings: bindings_sp, .. } => {
+                let bindings = prog.expr_pair_slice(bindings_sp)
+                for bi in 0..bindings.len() {
+                    e.index_native_core_target(prog, bindings[bi].first)
+                }
+            }
+            .DefType(dtid) => {
+                let dt = prog.def_type_data(dtid)
+                let lv = dt.layout.view()
+                let is_native = !mutable_type_flag(dt.record, lv)
+                for mi in 0..dt.methods.len() {
+                    e.struct_targets.insert(dt.methods[mi].method.target, is_native)
+                }
+            }
+            .Reify(rid) => {
+                let rd = prog.reify_data(rid)
+                for mi in 0..rd.methods.len() {
+                    e.struct_targets.insert(rd.methods[mi].method.target, false)
+                }
+            }
+            _ => ()
+        }
+        light_cljs.program_fragment.push_children_fast(prog, prog.exprs[id.index].kind, mut pending)
+    }
+}
+
+priv fn Emitter.index_native_core_target(mut e: Emitter, prog: light_cljs.ir.Program, target_in: light_cljs.ir.ExprId) {
+    let target = target_in
+    while true {
+        match prog.exprs[target.index].kind {
+            .Property { receiver, .. } | .JsIndex { receiver, .. } => target = receiver
+            _ => break
+        }
+    }
+    if prog.exprs[target.index].kind is .CoreFn(core) {
+        let _ = e.native_replaced_core.insert(core.runtime_name())
+    }
+}
+
+pub fn Emitter.registration(
+    mut e: Emitter
+    prog: light_cljs.ir.Program
+    manifest: light_cljs.runtime_manifest.RuntimeManifest
+    app: Application
+    flags: RegFlags
+    registered: [str]
+    added: [(str, u64)]
+    ns_globals: Map<str, Vec<light_cljs.ir.GlobalId>>
+    ns_positions: Map<str, u64>
+) -> str {
+    let has_registered = flags.has_registered
+    let current = flags.current
+    let filter_retained = flags.filter_retained
+    let has_indexes = flags.has_indexes
+    let reg = std.bytes.Bytes.new()
+    if !e.register_namespaces { return "" }
+    let bindings: Map<str, Vec<str>> = Map.new()
+    if has_registered && has_indexes {
+        let ns_idx: Map<str, u64> = Map.new()
+        let groups: Vec<Vec<str>> = []
+        let keys: Vec<str> = []
+        for ri in 0..registered.len() {
+            let ns = registered[ri]
+            if ns_idx.contains(ns) { continue }
+            let from = added_from(added, ns) ?? 0
+            if ns_globals.get_view(ns) is .Some(ids) {
+                for i in from..ids.len() {
+                    let gid = ids[i]
+                    let keep = !filter_retained || gid.index >= app.globals.len() || app.globals[gid.index]
+                    if keep && !prog.globals[gid.index].unbound {
+                        let g = prog.globals[gid.index]
+                        match ns_idx.lookup(g.ns) {
+                            .Some(idx) => groups[idx].push(g.name.clone())
+                            .None => {
+                                let idx = groups.len()
+                                let list: Vec<str> = [g.name.clone()]
+                                groups.push(move list)
+                                keys.push(g.ns.clone())
+                                ns_idx.insert(g.ns.clone(), idx)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        for gi in 0..groups.len() {
+            bindings.insert(keys[gi].clone(), std.mem.replace(mut groups[gi], []))
+        }
+    } else {
+        let ns_idx: Map<str, u64> = Map.new()
+        let groups: Vec<Vec<str>> = []
+        let keys: Vec<str> = []
+        for gid in 0..prog.globals.len() {
+            let keep = !filter_retained || gid >= app.globals.len() || app.globals[gid]
+            if keep && !prog.globals[gid].unbound {
+                let g = prog.globals[gid]
+                match ns_idx.lookup(g.ns) {
+                    .Some(idx) => groups[idx].push(g.name.clone())
+                    .None => {
+                        let idx = groups.len()
+                        let list: Vec<str> = [g.name.clone()]
+                        groups.push(move list)
+                        keys.push(g.ns.clone())
+                        ns_idx.insert(g.ns.clone(), idx)
+                    }
+                }
+            }
+        }
+        for gi in 0..groups.len() {
+            bindings.insert(keys[gi].clone(), std.mem.replace(mut groups[gi], []))
+        }
+    }
+    let selected: Vec<str> = []
+    if has_indexes && has_registered {
+        let found: Vec<(u64, str)> = []
+        for ri in 0..registered.len() {
+            let ns = registered[ri]
+            if ns_positions.lookup(ns) is .Some(pos) {
+                found.push((pos, ns.clone()))
+            }
+        }
+        found.sort_by({ a, b =>
+            if a.0 < b.0 { .Less } else if a.0 > b.0 { .Greater } else { cmp_str_bytes(a.1, b.1) }
+        })
+        for fi in 0..found.len() {
+            if fi == 0 || found[fi].0 != found[fi - 1].0 || found[fi].1 != found[fi - 1].1 {
+                selected.push(prog.namespaces[found[fi].0].clone())
+            }
+        }
+    } else {
+        for ni in 0..prog.namespaces.len() {
+            let ns = prog.namespaces[ni]
+            let include = !has_registered || for ri in 0..registered.len() {
+                if registered[ri] == ns { break true }
+            } else { false }
+            if include { selected.push(ns.clone()) }
+        }
+    }
+    for si in 0..selected.len() {
+        let ns = selected[si]
+        let empty_names: [str; 0] = []
+        if added_from(added, ns).is_some() {
+            match bindings.get_view(ns) {
+                .Some(ns_b) => e.namespace_registration(manifest, app, mut reg, ns, ns_b.view_of(), false, false, empty_ctx())
+                .None => e.namespace_registration(manifest, app, mut reg, ns, empty_names, false, false, empty_ctx())
+            }
+            continue
+        }
+        match prog.reader_contexts.get_view(ns) {
+            .Some(ctx) => match bindings.get_view(ns) {
+                .Some(ns_b) => e.namespace_registration(manifest, app, mut reg, ns, ns_b.view_of(), true, true, ctx)
+                .None => e.namespace_registration(manifest, app, mut reg, ns, empty_names, true, true, ctx)
+            }
+            .None => match bindings.get_view(ns) {
+                .Some(ns_b) => e.namespace_registration(manifest, app, mut reg, ns, ns_b.view_of(), true, false, empty_ctx())
+                .None => e.namespace_registration(manifest, app, mut reg, ns, empty_names, true, false, empty_ctx())
+            }
+        }
+    }
+    if current && !prog.namespaces.is_empty() {
+        let last_ns = prog.namespaces[prog.namespaces.len() - 1]
+        let cur_s = e.runtime_read(manifest, app, light_cljs.runtime_slice.RuntimeName.core("currentNs"), .None, .Value)
+        let the_ns_s = e.runtime_read(manifest, app, light_cljs.runtime_slice.RuntimeName.core("theNs"), .None, .Value)
+        let sym_s = e.runtime_read(manifest, app, light_cljs.runtime_slice.RuntimeName.export_name("symbol"), .None, .Value)
+        reg.push_str("  $cur_s = $the_ns_s($sym_s(null, ${quoted(last_ns)}));\n")
+    }
+    std.bytes.Bytes.into_str(move reg) ?? ""
+}
+
+priv fn empty_ctx() -> light_cljs.ir.RuntimeReaderNamespace {
+    light_cljs.ir.RuntimeReaderNamespace { aliases: [], refers: [], excludes: [], macros: [] }
+}
+
+priv fn Emitter.namespace_registration(
+    mut e: Emitter
+    manifest: light_cljs.runtime_manifest.RuntimeManifest
+    app: Application
+    mut reg: std.bytes.Bytes
+    ns: str
+    bindings: [str]
+    has_ctx_slot: bool
+    has_ctx: bool
+    ctx: light_cljs.ir.RuntimeReaderNamespace
+) {
+    let reg_start = reg.len()
+    let saved = std.mem.replace(mut e.output, std.bytes.Bytes.new())
+    let ns_u16 = str_to_utf16(ns)
+    e.string_units(ns_u16.view_of())
+    let literal_bytes = std.mem.replace(mut e.output, move saved)
+    let literal = std.bytes.Bytes.into_str(move literal_bytes) ?? "\"\""
+    let register = e.runtime_read(manifest, app, light_cljs.runtime_slice.RuntimeName.core("registerReaderNamespace"), .None, .Value)
+    if !has_ctx_slot {
+        reg.push_str("  $register($literal, {bindings: [")
+        for i in 0..bindings.len() {
+            if i > 0 { reg.push_byte(',') }
+            reg.push_str(quoted(bindings[i]))
+        }
+        reg.push_str("]}, true);\n")
+        if e.demand_roots {
+            e.registration_chunks.push((ns.clone(), ByteRange { start: reg_start, end: reg.len() }))
+        }
+        return
+    }
+    reg.push_str("  $register($literal, {aliases: [\n")
+    if has_ctx {
+        for i in 0..ctx.aliases.len() {
+            reg.push_str("    [${quoted(ctx.aliases[i].0)}, ${quoted(ctx.aliases[i].1)}],\n")
+        }
+        reg.push_str("  ], refers: [\n")
+        for i in 0..ctx.refers.len() {
+            reg.push_str("    [${quoted(ctx.refers[i].0)}, ${quoted(ctx.refers[i].1)}, ${quoted(ctx.refers[i].2)}],\n")
+        }
+        reg.push_str("  ], excludes: [")
+        for i in 0..ctx.excludes.len() {
+            if i > 0 { reg.push_byte(',') }
+            reg.push_str(quoted(ctx.excludes[i]))
+        }
+        reg.push_str("],\n")
+    } else {
+        reg.push_str("  ],\n")
+    }
+    reg.push_str("  bindings: [")
+    let wrote = false
+    for i in 0..bindings.len() {
+        if wrote { reg.push_byte(',') }
+        wrote = true
+        reg.push_str(quoted(bindings[i]))
+    }
+    if has_ctx {
+        for i in 0..ctx.macros.len() {
+            if wrote { reg.push_byte(',') }
+            wrote = true
+            reg.push_str(quoted(ctx.macros[i]))
+        }
+    }
+    reg.push_str("]});\n")
+    if e.demand_roots {
+        e.registration_chunks.push((ns.clone(), ByteRange { start: reg_start, end: reg.len() }))
+    }
+}
+
+pub fn Emitter.record_application_roots(mut e: Emitter, app: Application) {
+    if !e.has_direct || !e.has_app || e.runtime.is_empty() { return }
+    if e.has_chunks {
+        e.chunks.write_startup()
+    }
+    for i in 0..app.protocol_declarations.len() {
+        let u = app.protocol_declarations[i]
+        e.runtime_root(light_cljs.runtime_slice.RuntimeName.direct(u.unit, .None), .Some(u.site), .Keep)
+    }
+    for i in 0..app.loadable_members.len() {
+        let u = app.loadable_members[i]
+        e.runtime_root(light_cljs.runtime_slice.RuntimeName.direct(u.unit, .None), .Some(u.site), .Keep)
+    }
+    for i in 0..app.member_units.len() {
+        let u = app.member_units[i]
+        e.runtime_root(light_cljs.runtime_slice.RuntimeName.direct(u.unit, .None), .Some(u.site), .Keep)
+    }
+    if app.type_static is .Some(site) {
+        e.runtime_root(light_cljs.runtime_slice.RuntimeName.direct(light_cljs.runtime_slice.TYPE_STATICS_UNIT, .None), .Some(site), .Keep)
+    }
+    if app.has_inference {
+        if app.inference.facts().core_method_write() is .Some(site) {
+            e.runtime_root(light_cljs.runtime_slice.RuntimeName.direct("extendType", .None), .Some(site), .Keep)
+            e.runtime_root(light_cljs.runtime_slice.RuntimeName.direct("slotWrites", .None), .Some(site), .Keep)
+        }
+    }
+    if app.multi_tables is .Some(site) {
+        e.runtime_root(light_cljs.runtime_slice.RuntimeName.direct(light_cljs.runtime_slice.MULTI_TABLES_UNIT, .None), .Some(site), .Keep)
+    }
+}
+
+pub fn Emitter.rt(
+    mut e: Emitter
+    manifest: light_cljs.runtime_manifest.RuntimeManifest
+    app: Application
+    move name: light_cljs.runtime_slice.RuntimeName
+) {
+    e.write_runtime_read(manifest, app, move name, .Value)
+}
+
+pub fn Emitter.write_runtime_read(
+    mut e: Emitter
+    manifest: light_cljs.runtime_manifest.RuntimeManifest
+    app: Application
+    move name: light_cljs.runtime_slice.RuntimeName
+    used: light_cljs.runtime_slice.NameUse
+) {
+    if !e.native_forms {
+        if !e.has_direct {
+            if !e.track_runtime {
+                if e.application_roots && used == .Value {
+                    e.note_dev_host_ext_escape(name, e.site)
+                }
+                write_runtime_name(mut e.output, name)
+                return
+            }
+            if e.demand_roots && !e.application_roots {
+                write_runtime_name(mut e.output, name)
+                e.runtime_root(move name, e.site, used)
+                return
+            }
+        } else {
+            let is_core_hub = name.binding == light_cljs.runtime_manifest.CORE_HUB
+            if is_core_hub && used != .Extend {
+                if name.member is .Some(mem) {
+                    let pub_name = if mem == "PersistentHashSet" { "publicHashSet" }
+                        else if mem == "PersistentArrayMap" { "publicArrayMap" }
+                        else { "" }
+                    if !pub_name.is_empty() {
+                        e.runtime_root(light_cljs.runtime_slice.RuntimeName.direct(pub_name, .None), e.site, .Keep)
+                    }
+                }
+            }
+            let resolved: light_cljs.runtime_slice.RuntimeName = if is_core_hub {
+                if name.member is .Some(mem) {
+                    let cref = core_reference(manifest, mem)
+                    match cref.kind {
+                        .Cell => light_cljs.runtime_slice.RuntimeName.direct(light_cljs.runtime_manifest.CORE_CELLS, .Some(cref.binding))
+                        .Binding => {
+                            let target = light_cljs.runtime_slice.RuntimeName.direct(cref.binding, .None)
+                            if e.replaced(app, mem) {
+                                e.runtime_read_replaced(manifest, mem, move target, e.site, used)
+                                e.output.push_str("core$$")
+                                e.output.push_str(mem)
+                                return
+                            }
+                            move target
+                        }
+                        .Member => {
+                            let target = light_cljs.runtime_slice.RuntimeName.direct(cref.binding, .Some(cref.member.clone()))
+                            if e.replaced(app, mem) {
+                                e.runtime_read_replaced(manifest, mem, move target, e.site, used)
+                                e.output.push_str("core$$")
+                                e.output.push_str(mem)
+                                return
+                            }
+                            move target
+                        }
+                    }
+                } else {
+                    light_cljs.runtime_slice.RuntimeName.direct(name.binding, name.member)
+                }
+            } else {
+                light_cljs.runtime_slice.RuntimeName.direct(name.binding, name.member)
+            }
+            write_runtime_name(mut e.output, resolved)
+            if used == .Value {
+                let rcopy = light_cljs.runtime_slice.RuntimeName.direct(resolved.binding, resolved.member)
+                e.runtime_root(move resolved, e.site, used)
+                e.escaped_dispatcher(manifest, rcopy, e.site, false)
+            } else {
+                e.runtime_root(move resolved, e.site, used)
+            }
+            return
+        }
+    }
+    let text = e.runtime_read(manifest, app, move name, e.site, used)
+    e.output.push_str(text)
+}
+
+pub fn Emitter.keep_edit_batches(mut e: Emitter, core: light_cljs.core_fn_id.CoreFnId, count: Option<u64>) {
+    // An escaped function can be called with any number of arguments.
+    let arity = count ?? 8
+    match core {
+        .Assoc => if arity >= 6 { e.keep_runtime("assocBatches") }
+        .Conj => if arity >= 3 && arity <= 33 { e.keep_runtime("conjBatches") }
+        .Dissoc => if arity >= 4 { e.keep_runtime("dissocBatches") }
+        _ => {}
+    }
+}
+
+pub fn Emitter.keep_runtime(mut e: Emitter, binding: str) {
+    if e.has_direct {
+        e.runtime_root(light_cljs.runtime_slice.RuntimeName.direct(binding, .None), e.site, .Keep)
+    }
+}
+
+pub fn Emitter.runtime_root(
+    mut e: Emitter
+    move name: light_cljs.runtime_slice.RuntimeName
+    site: Option<light_cljs.ir.ExprId>
+    used: light_cljs.runtime_slice.NameUse
+) {
+    if !e.track_runtime { return }
+    if e.has_chunks {
+        e.runtime.record(name, site, used)
+        e.chunks.runtime_root(move name, site, used, false)
+    } else {
+        e.runtime.record(name, site, used)
+    }
+}
+
+pub fn Emitter.startup_root(
+    mut e: Emitter
+    move name: light_cljs.runtime_slice.RuntimeName
+    site: Option<light_cljs.ir.ExprId>
+    used: light_cljs.runtime_slice.NameUse
+) {
+    if !e.track_runtime { return }
+    if e.has_chunks {
+        e.runtime.record(name, site, used)
+        e.chunks.runtime_root(move name, site, used, true)
+    } else {
+        e.runtime.record(name, site, used)
+    }
+}
+
+pub fn Emitter.replaced(e: Emitter, app: Application, name: str) -> bool {
+    if e.native_replaced_core.contains(name) { return true }
+    e.has_direct && e.has_app && str_bsearch(app.direct.view_of(), name)
+}
+
+pub fn Emitter.known_unit(
+    e: Emitter
+    manifest: light_cljs.runtime_manifest.RuntimeManifest
+    app: Application
+    _ops: [light_cljs.core_operations.Operation]
+    core: light_cljs.core_fn_id.CoreFnId
+) -> bool {
+    if !e.has_direct { return false }
+    if !core_value_is_fn(core.table_row()) { return false }
+    let rname = core.runtime_name()
+    let cref = core_reference(manifest, rname)
+    cref.kind == .Binding && !e.replaced(app, rname)
+}
+
+@cold
+priv fn Emitter.runtime_read_native(
+    mut e: Emitter
+    app: Application
+    name: light_cljs.runtime_slice.RuntimeName
+    site: Option<light_cljs.ir.ExprId>
+    used: light_cljs.runtime_slice.NameUse
+) -> Option<str> {
+    if e.native_multimethod_function {
+        let s = name.format()
+        let ncopy = light_cljs.runtime_slice.RuntimeName { direct: name.direct, binding: name.binding.clone(), member: match name.member { .Some(m) => .Some(m.clone()), .None => .None } }
+        e.runtime_root(move ncopy, site, used)
+        if s.starts_with("rt.") {
+            let b: [u8] = s
+            let out = std.bytes.Bytes.new()
+            out.push_str("globalThis.__lightNativeRuntime.")
+            out.push_bytes(b[3..b.len()])
+            return .Some(std.bytes.Bytes.into_str(move out) ?? s)
+        }
+        return .Some(s)
+    }
+    if name.binding == light_cljs.runtime_manifest.CORE_HUB {
+        if name.member is .Some(member) {
+            let is_fn = match light_cljs.core_fn_id.CoreFnId.resolve(member) {
+                .Some(cid) => core_value_is_fn(cid.table_row())
+                .None => for row in 0..light_cljs.core_fn_id.all_count() {
+                    if light_cljs.core_fn_id.CoreFnId.from_row(row) is .Some(cid) {
+                        if cid.runtime_name() == member {
+                            break core_value_is_fn(row)
+                        }
+                    }
+                } else { false }
+            }
+            if is_fn && !e.replaced(app, member) {
+                let mcopy = member.clone()
+                let ncopy = light_cljs.runtime_slice.RuntimeName.direct(name.binding, .Some(member.clone()))
+                e.runtime_root(move ncopy, site, used)
+                if !e.native_core_bindings.contains(member) {
+                    e.native_core_bindings.push(mcopy)
+                }
+                return .Some("(nativeCore$$$member ?? nativeCoreGetter$$$member())")
+            }
+        }
+    }
+    .None
+}
+
+@cold
+priv fn Emitter.runtime_read_replaced(
+    mut e: Emitter
+    manifest: light_cljs.runtime_manifest.RuntimeManifest
+    mem: str
+    move target: light_cljs.runtime_slice.RuntimeName
+    site: Option<light_cljs.ir.ExprId>
+    used: light_cljs.runtime_slice.NameUse
+) {
+    let mem_opt: Option<str> = match target.member { .Some(m) => .Some(m.clone()), .None => .None }
+    e.runtime.record(light_cljs.runtime_slice.RuntimeName.direct(target.binding, mem_opt), site, .Value)
+    if e.has_chunks {
+        let m1: Option<str> = match target.member { .Some(m) => .Some(m.clone()), .None => .None }
+        e.chunks.runtime_root(light_cljs.runtime_slice.RuntimeName.direct(target.binding, m1), site, .Call, true)
+        let c_used = if e.cell_callee.is_some() && e.cell_callee == site { light_cljs.runtime_slice.NameUse.Call } else { used }
+        let m2: Option<str> = match target.member { .Some(m) => .Some(m.clone()), .None => .None }
+        e.chunks.runtime_root(light_cljs.runtime_slice.RuntimeName.direct(target.binding, m2), site, c_used, false)
+    }
+    e.escaped_dispatcher(manifest, target, site, true)
+    let found = for ci in 0..e.core_cells.len() {
+        if e.core_cells[ci].0 == mem { break true }
+    } else { false }
+    if !found { e.core_cells.push((mem.clone(), move target)) }
+}
+
+pub fn Emitter.runtime_read(
+    mut e: Emitter
+    manifest: light_cljs.runtime_manifest.RuntimeManifest
+    app: Application
+    move name: light_cljs.runtime_slice.RuntimeName
+    site: Option<light_cljs.ir.ExprId>
+    used: light_cljs.runtime_slice.NameUse
+) -> str {
+    if e.native_forms {
+        if e.runtime_read_native(app, name, site, used) is .Some(s) {
+            return s
+        }
+    }
+    if !e.has_direct {
+        if e.application_roots && used == .Value {
+            e.note_dev_host_ext_escape(name, site)
+        }
+        let s = name.format()
+        e.runtime_root(move name, site, used)
+        return s
+    }
+    let is_core_hub = name.binding == light_cljs.runtime_manifest.CORE_HUB
+    if is_core_hub && used != .Extend {
+        if name.member is .Some(mem) {
+            let pub_name = if mem == "PersistentHashSet" { "publicHashSet" }
+                else if mem == "PersistentArrayMap" { "publicArrayMap" }
+                else { "" }
+            if !pub_name.is_empty() {
+                e.runtime_root(light_cljs.runtime_slice.RuntimeName.direct(pub_name, .None), site, .Keep)
+            }
+        }
+    }
+    let resolved: light_cljs.runtime_slice.RuntimeName = if is_core_hub {
+        if name.member is .Some(mem) {
+            let cref = core_reference(manifest, mem)
+            match cref.kind {
+                .Cell => light_cljs.runtime_slice.RuntimeName.direct(light_cljs.runtime_manifest.CORE_CELLS, .Some(cref.binding))
+                .Binding => {
+                    let target = light_cljs.runtime_slice.RuntimeName.direct(cref.binding, .None)
+                    if e.replaced(app, mem) {
+                        e.runtime_read_replaced(manifest, mem, move target, site, used)
+                        return "core$$$mem"
+                    }
+                    move target
+                }
+                .Member => {
+                    let target = light_cljs.runtime_slice.RuntimeName.direct(cref.binding, .Some(cref.member.clone()))
+                    if e.replaced(app, mem) {
+                        e.runtime_read_replaced(manifest, mem, move target, site, used)
+                        return "core$$$mem"
+                    }
+                    move target
+                }
+            }
+        } else {
+            light_cljs.runtime_slice.RuntimeName.direct(name.binding, name.member)
+        }
+    } else {
+        light_cljs.runtime_slice.RuntimeName.direct(name.binding, name.member)
+    }
+    let text = resolved.format()
+    if used == .Value {
+        let rcopy = light_cljs.runtime_slice.RuntimeName.direct(resolved.binding, resolved.member)
+        e.runtime_root(move resolved, site, used)
+        e.escaped_dispatcher(manifest, rcopy, site, false)
+    } else {
+        e.runtime_root(move resolved, site, used)
+    }
+    text
+}
+
+pub fn Emitter.escaped_dispatcher(
+    mut e: Emitter
+    manifest: light_cljs.runtime_manifest.RuntimeManifest
+    name: light_cljs.runtime_slice.RuntimeName
+    site: Option<light_cljs.ir.ExprId>
+    startup: bool
+) {
+    if name.member.is_some() { return }
+    let is_disp = manifest.is_core_dispatcher(name.binding)
+    let is_proto_esc = manifest.is_core_protocol(name.binding) && site != e.protocol_operand
+    if !is_disp && !is_proto_esc { return }
+    let extend = light_cljs.runtime_slice.RuntimeName.direct("extendType", .None)
+    if startup { e.startup_root(move extend, site, .Keep) }
+    else { e.runtime_root(move extend, site, .Keep) }
+    let b = name.binding
+    let esc_unit = if (manifest.is_core_protocol(b) && site != e.protocol_operand && (
+        b == "ICounted" || b == "ICollection" || b == "ISeq" || b == "ISeqable" || b == "INext"
+        || b == "IMap" || b == "ISet" || b == "IVector" || b == "IReduce" || b == "ISequential"
+        || b == "IList" || b == "IRecord" || b == "IPrintWithWriter" || b == "IComparable"
+        || b == "IEquiv" || b == "Fn"
+    )) || b == "compareProtocol" || b == "equivProtocol" {
+        "hostExtEscaped"
+    } else if b == "seqProtocol" || b == "firstProtocol" || b == "restProtocol" || b == "nextProtocol" || b == "reduceProtocol" {
+        "hostExtSeqEscaped"
+    } else if b == "prWriter" {
+        "hostExtPrintEscaped"
+    } else {
+        ""
+    }
+    if !esc_unit.is_empty() {
+        let root = light_cljs.runtime_slice.RuntimeName.direct(esc_unit, .None)
+        if startup { e.startup_root(move root, site, .Keep) }
+        else { e.runtime_root(move root, site, .Keep) }
+    }
+}
+
+pub fn Emitter.note_dev_host_ext_escape(
+    mut e: Emitter
+    name: light_cljs.runtime_slice.RuntimeName
+    site: Option<light_cljs.ir.ExprId>
+) {
+    let binding = if name.binding == light_cljs.runtime_manifest.CORE_HUB {
+        match name.member { .Some(m) => m, .None => return }
+    } else if name.member.is_none() {
+        name.binding
+    } else {
+        return
+    }
+    e.dev_host_ext_flags = e.dev_host_ext_flags | dev_host_ext_flag(binding, site == e.protocol_operand)
+}
+
+priv fn push_proto_params(mut out: std.bytes.Bytes, arity: u64, defaulted: bool) {
+    for i in 0..arity {
+        if i > 0 { out.push_str(", ") }
+        if i == 0 { out.push_str("r0") }
+        else if i == 1 && defaulted { out.push_str("a1 = undefined") }
+        else { out.push_byte('a'); out.push_u64(i) }
+    }
+}
+
+pub fn Emitter.protocol_fast_path(mut e: Emitter, arities: [u64]) {
+    e.output.push_str(", (m0")
+    for i in 0..arities.len() {
+        e.output.push_str(", m")
+        e.output.push_u64(i + 1)
+    }
+    let widest: u64 = 1
+    for i in 0..arities.len() { if arities[i] > widest { widest = arities[i] } }
+    e.output.push_str(") => function (")
+    push_proto_params(mut e.output, widest, true)
+    e.output.push_str(") { ")
+    if arities.len() == 1 {
+        let a = arities[0]
+        e.output.push_str("return r0 != null && r0[m1] != null ? r0[m1](")
+        push_proto_params(mut e.output, a, false)
+        e.output.push_str(") : m0(")
+        push_proto_params(mut e.output, a, false)
+        e.output.push_str("); }")
+        return
+    }
+    for i in 0..arities.len() {
+        if i > 0 { e.output.push_str("else ") }
+        let a = arities[i]
+        let slot = i + 1
+        e.output.push_str("if (arguments.length === $a) { if (r0 != null && r0[m$slot] != null) return r0[m$slot](")
+        push_proto_params(mut e.output, a, false)
+        e.output.push_str("); } ")
+    }
+    e.output.push_str("return m0.apply(null, arguments); }")
+}
+
+pub fn Emitter.protocol_named_fast_path(mut e: Emitter, key: str, arities: [u64]) {
+    let widest: u64 = 1
+    for i in 0..arities.len() { if arities[i] > widest { widest = arities[i] } }
+    e.output.push_str(", (m0) => function (")
+    push_proto_params(mut e.output, widest, true)
+    e.output.push_str(") { ")
+    if arities.len() == 1 {
+        let a = arities[0]
+        let slot = light_cljs.analyzer.protocol_slot(key, a)
+        e.output.push_str("const f = r0 == null ? null : r0")
+        e.keyed_member(slot)
+        e.output.push_str("; return f != null ? (f.apply === Function.prototype.apply ? f.call(r0, ")
+        push_proto_params(mut e.output, a, false)
+        e.output.push_str(") : f.apply(r0, [")
+        push_proto_params(mut e.output, a, false)
+        e.output.push_str("])) : m0(")
+        push_proto_params(mut e.output, a, false)
+        e.output.push_str("); }")
+        return
+    }
+    for i in 0..arities.len() {
+        if i > 0 { e.output.push_str("else ") }
+        let a = arities[i]
+        let slot = light_cljs.analyzer.protocol_slot(key, a)
+        e.output.push_str("if (arguments.length === $a) { const f = r0 == null ? null : r0")
+        e.keyed_member(slot)
+        e.output.push_str("; if (f != null) return f.apply === Function.prototype.apply ? f.call(r0, ")
+        push_proto_params(mut e.output, a, false)
+        e.output.push_str(") : f.apply(r0, arguments); } ")
+    }
+    e.output.push_str("return m0.apply(null, arguments); }")
+}
+
+pub fn Emitter.protocol_direct_path(
+    mut e: Emitter
+    prog: light_cljs.ir.Program
+    global: light_cljs.ir.GlobalId
+    key: str
+    arities: [u64]
+) {
+    let widest: u64 = 1
+    for i in 0..arities.len() { if arities[i] > widest { widest = arities[i] } }
+    // The runtime's short dispatcher handles fixed multi-arity methods
+    // through arity three. Keep a named member call for a single arity.
+    if arities.len() > 1 && widest <= 3 {
+        e.output.push_str(", true")
+        return
+    }
+    e.output.push_str(", function (")
+    push_proto_params(mut e.output, widest, true)
+    e.output.push_str(") { ")
+    if arities.len() == 1 {
+        let a = arities[0]
+        let slot = light_cljs.analyzer.protocol_slot(key, a)
+        e.output.push_str("return r0 != null && r0")
+        e.keyed_member(slot)
+        e.output.push_str(" != null ? r0")
+        e.keyed_member(slot)
+        e.output.push_byte('(')
+        push_proto_params(mut e.output, a, false)
+        e.output.push_str(") : ")
+        e.global(prog, global)
+        e.keyed_member("protocolMiss$$LKEY")
+        e.output.push_byte('(')
+        push_proto_params(mut e.output, a, false)
+        e.output.push_str("); }")
+        return
+    }
+    for i in 0..arities.len() {
+        if i > 0 { e.output.push_str("else ") }
+        let a = arities[i]
+        let slot = light_cljs.analyzer.protocol_slot(key, a)
+        e.output.push_str("if (arguments.length === $a) { if (r0 != null && r0")
+        e.keyed_member(slot)
+        e.output.push_str(" != null) return r0")
+        e.keyed_member(slot)
+        e.output.push_byte('(')
+        push_proto_params(mut e.output, a, false)
+        e.output.push_str("); } ")
+    }
+    e.output.push_str("return ")
+    e.global(prog, global)
+    e.keyed_member("protocolMiss$$LKEY")
+    e.output.push_str(".apply(null, arguments); }")
+}
+
+pub fn Emitter.unassigned_dispatcher(e: Emitter, app: Application, global: light_cljs.ir.GlobalId) -> bool {
+    if !app.has_inference || e.demand_roots || e.application_roots { return false }
+    app.inference.facts().definition(global) is .Protocol(_)
+}
+
+pub fn Emitter.this_free_global(
+    e: Emitter
+    prog: light_cljs.ir.Program
+    app: Application
+    callee: light_cljs.ir.ExprId
+) -> bool {
+    if !app.has_inference || e.demand_roots || e.application_roots { return false }
+    let .Global(global) = prog.exprs[callee.index].kind else { return false }
+    if prog.globals[global.index].name.contains(".") { return false }
+    if app.inference.ty(callee) != light_cljs.core_operations.FN { return false }
+    match app.inference.facts().definition(global) {
+        .TypeFactory { .. } | .TypeMapFactory { .. } => true
+        .Protocol(def_id) => {
+            match prog.exprs[def_id.index].kind {
+                .DefProtocol(dpid) => {
+                    let dp = prog.def_protocol_data(dpid)
+                    for i in 0..dp.methods.len() {
+                        if dp.methods[i].global == global { return true }
+                    }
+                    false
+                }
+                _ => false
+            }
+        }
+        _ => false
+    }
+}
+
+pub fn Emitter.keyword_case_name(
+    mut e: Emitter
+    manifest: light_cljs.runtime_manifest.RuntimeManifest
+    app: Application
+    otherwise: str
+) {
+    if !e.has_constants {
+        e.rt(manifest, app, light_cljs.runtime_slice.RuntimeName.core("isKeyword"))
+        e.output.push_str("(caseValue) ? ")
+        e.rt(manifest, app, light_cljs.runtime_slice.RuntimeName.core("str"))
+        e.output.push_str("(caseValue).slice(1) : $otherwise")
+    } else if otherwise == "null" {
+        e.rt(manifest, app, light_cljs.runtime_slice.RuntimeName.export_name("keywordFqn"))
+        e.output.push_str("(caseValue)")
+    } else {
+        e.output.push_byte('(')
+        e.rt(manifest, app, light_cljs.runtime_slice.RuntimeName.export_name("keywordFqn"))
+        e.output.push_str("(caseValue) ?? $otherwise)")
+    }
+}
+
+pub fn Emitter.enter_constant_entry(
+    mut e: Emitter
+    prog: light_cljs.ir.Program
+    origin: Option<light_cljs.ir.ExprId>
+) -> (std.bytes.Bytes, u64, bool, Operands) {
+    let saved_out = std.mem.replace(mut e.output, std.bytes.Bytes.new())
+    let marks_start = e.marks_len()
+    let mark_site: Option<light_cljs.ir.ExprId> = match origin { .Some(o) => .Some(o), .None => e.site }
+    e.mark_at(prog, mark_site)
+    let saved_has_ops = e.has_operands
+    let saved_ops = std.mem.replace(mut e.operands, Operands.new(false))
+    e.has_operands = false
+    if e.has_chunks {
+        let prev_has = e.chunks.has_initializer
+        let prev_init = std.mem.replace(mut e.chunks.initializer, ChunkInitializer.empty())
+        e.chunks.init_stack.push((prev_has, move prev_init))
+        e.chunks.has_initializer = true
+    }
+    (move saved_out, marks_start, saved_has_ops, move saved_ops)
+}
+
+pub fn constant_prefix(mut out: std.bytes.Bytes, app: Application, number: u64, is_lazy: bool) {
+    if is_lazy {
+        // A shared declaration lets the minifier join adjacent memoized constants.
+        out.push_str("  let c")
+        out.push_u64(number)
+        out.push_str(if app.terse { ", k" } else { "; const k" })
+        out.push_u64(number)
+        out.push_str(" = () => c")
+        out.push_u64(number)
+        out.push_str(" ??= ")
+    } else {
+        out.push_str("  const k")
+        out.push_u64(number)
+        out.push_str(" = ")
+    }
+}
+
+priv fn Emitter.finish_constant_entry(
+    mut e: Emitter
+    app: Application
+    move key: ConstantKey
+    is_lazy: bool
+    move saved_out: std.bytes.Bytes
+    marks_start: u64
+    saved_has_ops: bool
+    move saved_ops: Operands
+) -> u64 {
+    e.operands = move saved_ops
+    e.has_operands = saved_has_ops
+    let value_bytes = std.mem.replace(mut e.output, move saved_out)
+    let value_str = std.bytes.Bytes.into_str(move value_bytes) ?? ""
+    let number = e.constants.is_lazy.len()
+    let decl_start: u64 = 0
+    let decl_end: u64 = 0
+    if e.constants.slice_id.is_some() {
+        let entry_marks: Vec<light_cljs.source_map.Mark> = if e.has_marks {
+            e.marks.split_off(marks_start)
+        } else {
+            []
+        }
+        let f_order = e.constants.next_finalized
+        e.constants.next_finalized += 1
+        e.constants.entries.push(LocalConstant {
+            key: ConstantKey.clone_key(key)
+            is_lazy
+            value: move value_str
+            finalized_order: f_order
+            marks: move entry_marks
+            record_kit_sites: []
+        })
+    } else {
+        decl_start = e.constants.declarations.len()
+        constant_prefix(mut e.constants.declarations, app, number, is_lazy)
+        let value = e.constants.declarations.len()
+        e.take_marks(marks_start, value)
+        e.constants.declarations.push_str(value_str)
+        e.constants.declarations.push_str(";\n")
+        decl_end = e.constants.declarations.len()
+        if app.terse && is_lazy && !e.has_chunks && key is .Composite { .. } {
+            e.constants.lazy_literals.push(LazyLiteral { number, start: decl_start, value, end: decl_end })
+        }
+    }
+    if key is .Composite { .. } { e.constants.composites += 1 }
+    e.constants.is_lazy.push(is_lazy)
+    if e.has_chunks {
+        let (prev_has, prev_init) = e.chunks.init_stack.pop() catch {
+            std.NotFound { .. } => (false, ChunkInitializer.empty())
+        }
+        let completed = std.mem.replace(mut e.chunks.initializer, move prev_init)
+        e.chunks.has_initializer = prev_has
+        e.chunks.constant(number, move completed, ConstantKey.label(key))
+        e.chunks.declared(number, decl_start, decl_end)
+    }
+    e.constants.numbers.insert(move key, number)
+    number
+}
+
+pub fn Emitter.constant_reference(mut e: Emitter, number: u64) {
+    if e.has_chunks {
+        e.chunks.read_constant(number, e.site)
+    }
+    let is_lazy = e.constants.is_lazy[number]
+    e.output.push_byte('k')
+    if e.constants.slice_id is .Some(sid) {
+        e.output.push_u64(sid)
+        e.output.push_byte('_')
+    }
+    e.output.push_u64(number)
+    if is_lazy {
+        e.output.push_str("()")
+        if !e.has_chunks {
+            let reads = e.constants.lazy_reads.lookup(number) ?? 0
+            e.constants.lazy_reads.insert(number, reads + 1)
+        }
+    }
+}
+
+pub fn Emitter.construct_named(
+    mut e: Emitter
+    prog: light_cljs.ir.Program
+    manifest: light_cljs.runtime_manifest.RuntimeManifest
+    app: Application
+    literal: light_cljs.ir.NamedLiteralId
+    is_symbol: bool
+) {
+    let nl = prog.named_literals[literal.index]
+    if e.native_forms {
+        e.output.push_str(if is_symbol { "__rt.formSymbol(" } else { "__rt.formKeyword(" })
+    } else {
+        let ctor = if is_symbol { "symbol" } else { "keyword" }
+        e.rt(manifest, app, light_cljs.runtime_slice.RuntimeName.export_name(ctor))
+        e.output.push_byte('(')
+    }
+    match nl.ns {
+        .Some(ns_u16) => e.string_units(ns_u16.view_of())
+        .None => e.output.push_str("null")
+    }
+    e.output.push_str(", ")
+    e.string_units(nl.name.view_of())
+    e.output.push_byte(')')
+}
+
+pub fn Emitter.named_literal(
+    mut e: Emitter
+    prog: light_cljs.ir.Program
+    manifest: light_cljs.runtime_manifest.RuntimeManifest
+    app: Application
+    literal: light_cljs.ir.NamedLiteralId
+    is_symbol: bool
+) {
+    if !e.has_constants {
+        if !is_symbol && !e.native_forms && e.has_dev_keywords {
+            if e.dev_keywords.by_id.lookup(literal) is .Some(n) {
+                e.output.push_byte('k')
+                e.output.push_u64(n)
+                return
+            }
+            let nl = prog.named_literals[literal.index]
+            let key = NamedKwKey {
+                has_ns: nl.ns.is_some()
+                ns: match nl.ns { .Some(v) => clone_u16s(v.view_of()), .None => [] }
+                name: clone_u16s(nl.name.view_of())
+            }
+            let num = match e.dev_keywords.numbers.lookup(key) {
+                .Some(n) => n
+                .None => {
+                    let n = e.dev_keywords.numbers.len()
+                    e.dev_keywords.numbers.insert(move key, n)
+                    let saved = std.mem.replace(mut e.output, std.bytes.Bytes.new())
+                    e.output.push_str("  const k")
+                    e.output.push_u64(n)
+                    e.output.push_str(" = ")
+                    e.construct_named(prog, manifest, app, literal, false)
+                    e.output.push_str(";\n")
+                    let decl = std.mem.replace(mut e.output, move saved)
+                    e.dev_keywords.declarations.push_bytes(decl.view_of())
+                    n
+                }
+            }
+            e.dev_keywords.by_id.insert(literal, num)
+            e.output.push_byte('k')
+            e.output.push_u64(num)
+            return
+        }
+        e.construct_named(prog, manifest, app, literal, is_symbol)
+        return
+    }
+    let num = e.named_entry(prog, manifest, app, literal, is_symbol, .None)
+    e.constant_reference(num)
+}
+
+pub fn Emitter.named_entry(
+    mut e: Emitter
+    prog: light_cljs.ir.Program
+    manifest: light_cljs.runtime_manifest.RuntimeManifest
+    app: Application
+    literal: light_cljs.ir.NamedLiteralId
+    is_symbol: bool
+    origin: Option<light_cljs.ir.ExprId>
+) -> u64 {
+    let existing: Option<u64> = match e.constants.named {
+        .Dense { kw, sym } => if is_symbol { sym[literal.index] } else { kw[literal.index] }
+        .Sparse { kw, sym } => if is_symbol { sym.lookup(literal) } else { kw.lookup(literal) }
+    }
+    if existing is .Some(n) { return n }
+    let nl = prog.named_literals[literal.index]
+    let has_ns = nl.ns.is_some()
+    let ns_u16 = match nl.ns { .Some(v) => clone_u16s(v.view_of()), .None => [] }
+    let name_u16 = clone_u16s(nl.name.view_of())
+    let key: ConstantKey = if is_symbol {
+        .Symbol { has_ns, ns: clone_u16s(ns_u16.view_of()), name: clone_u16s(name_u16.view_of()) }
+    } else {
+        .Keyword { has_ns, ns: clone_u16s(ns_u16.view_of()), name: clone_u16s(name_u16.view_of()) }
+    }
+    let num = match e.constants.numbers.lookup(key) {
+        .Some(existing_num) => existing_num
+        .None => {
+            let (ce_out, ce_marks, ce_has, ce_ops) = e.enter_constant_entry(prog, origin)
+            e.construct_named(prog, manifest, app, literal, is_symbol)
+            e.finish_constant_entry(app, move key, false, move ce_out, ce_marks, ce_has, move ce_ops)
+        }
+    }
+    let named_tbl = std.mem.replace(mut e.constants.named, NamedConstantMap.Dense { kw: [], sym: [] })
+    match named_tbl {
+        .Dense { kw, sym } => {
+            if is_symbol { sym[literal.index] = .Some(num) } else { kw[literal.index] = .Some(num) }
+            e.constants.named = NamedConstantMap.Dense { kw, sym }
+        }
+        .Sparse { kw, sym } => {
+            if is_symbol { sym.insert(literal, num) } else { kw.insert(literal, num) }
+            e.constants.named = NamedConstantMap.Sparse { kw, sym }
+        }
+    }
+    if e.constants.has_hashes {
+        let nk: light_cljs.value_hash.NamedKind = if is_symbol { .Symbol } else { .Keyword }
+        e.constants.hashes.named(num, nk, has_ns, ns_u16.view_of(), name_u16.view_of())
+    }
+    num
+}
+
+pub fn Emitter.constant_nodes(
+    mut e: Emitter
+    prog: light_cljs.ir.Program
+    app: Application
+    shared: SharedTables
+    id: light_cljs.ir.ExprId
+) -> Option<u32> {
+    if !e.has_constants { return .None }
+    if e.constants.use_shared_classes {
+        match shared.constant_classes[id.index] {
+            .Constant(n) => .Some(n)
+            .Variable => .None
+            .Unknown => { assert false; return .None }
+        }
+    } else {
+        constant_nodes_fn(prog, app.direct.view_of(), mut e.constants.owned_classes, id)
+    }
+}
+
+pub fn Emitter.pooled(
+    mut e: Emitter
+    prog: light_cljs.ir.Program
+    manifest: light_cljs.runtime_manifest.RuntimeManifest
+    app: Application
+    shared: SharedTables
+    id: light_cljs.ir.ExprId
+) -> bool {
+    let .Some(nodes) = e.constant_nodes(prog, app, shared, id) else { return false }
+    let part = e.constant_part(prog, manifest, app, shared, id, nodes >= LAZY_CONSTANT_NODES)
+    e.emit_part(prog, manifest, app, part)
+    true
+}
+
+pub fn Emitter.constant_part(
+    mut e: Emitter
+    prog: light_cljs.ir.Program
+    manifest: light_cljs.runtime_manifest.RuntimeManifest
+    app: Application
+    shared: SharedTables
+    id: light_cljs.ir.ExprId
+    is_lazy: bool
+) -> light_cljs.value_hash.ConstantPart {
+    let kind = prog.exprs[id.index].kind
+    if EmptyCollection.of(kind) is .Some(empty) {
+        return match empty {
+            .Vector => .EmptyVector
+            .List => .EmptyList
+            .Map => .EmptyMap
+            .Set => .EmptySet
+        }
+    }
+    match kind {
+        .Nil => .Nil
+        .Bool(v) => .Bool(v)
+        .Number(v) => {
+            let bits = if v.is_nan() { std.f64.NAN.to_bits() } else { v.to_bits() }
+            .Number(bits)
+        }
+        .String(sid) => .String(clone_u16s(prog.strings[sid.index].view_of()))
+        .Keyword(lit) => .Entry(e.named_entry(prog, manifest, app, lit, false, .Some(id)))
+        .Symbol(lit) => .Entry(e.named_entry(prog, manifest, app, lit, true, .Some(id)))
+        _ => {
+            let (ctor, items) = match composite_of(prog, kind) {
+                .Some(pair) => pair
+                .None => { assert false; return .Nil }
+            }
+            let parts: Vec<light_cljs.value_hash.ConstantPart> = Vec.with_capacity(items.len())
+            for i in 0..items.len() {
+                parts.push(e.constant_part(prog, manifest, app, shared, items[i], is_lazy))
+            }
+            let key = ConstantKey.Composite { constructor: ctor, parts: clone_parts(parts.view_of()) }
+            let created = false
+            let computed_hash: Option<i32> = .None
+            let number = match e.constants.numbers.lookup(key) {
+                .Some(existing_num) => existing_num
+                .None => {
+                    let (ce_out, ce_marks, ce_has, ce_ops) = e.enter_constant_entry(prog, .Some(id))
+                    created = true
+                    if e.constants.has_hashes {
+                        computed_hash = e.constants.hashes.composite_hash(ctor, parts.view_of())
+                    }
+                    // Small collections can memoize their hash on first use. Keep
+                    // the seed for large values to avoid traversing an entire tree.
+                    // Children inherit laziness, so check their own size as well.
+                    let seeded: Option<i32> = if ctor == .WithMeta || ctor == .Uuid {
+                        .None
+                    } else if !app.terse || (is_lazy && computed_hash.is_some()
+                        && (e.constant_nodes(prog, app, shared, id) ?? 0) >= LAZY_CONSTANT_NODES) {
+                        computed_hash
+                    } else { .None }
+                    let inline_hash: Option<i32> = if ctor == .Vector { seeded } else { .None }
+                    let wrapped_hash: Option<i32> = if ctor != .Vector { seeded } else { .None }
+                    if wrapped_hash.is_some() {
+                        e.rt(manifest, app, light_cljs.runtime_slice.RuntimeName.export_name("hashed"))
+                        e.output.push_byte('(')
+                    }
+                    e.construct_parts(prog, manifest, app, ctor, parts.view_of(), inline_hash)
+                    if wrapped_hash is .Some(h) {
+                        e.output.push_str(", ")
+                        e.output.push_i64(h.to_i64())
+                        e.output.push_byte(')')
+                    }
+                    e.finish_constant_entry(app, move key, is_lazy, move ce_out, ce_marks, ce_has, move ce_ops)
+                }
+            }
+            if created && e.constants.has_hashes {
+                e.constants.hashes.composite(number, ctor, move parts, computed_hash)
+            }
+            .Entry(number)
+        }
+    }
+}
+
+pub fn Emitter.shaped(
+    mut e: Emitter
+    prog: light_cljs.ir.Program
+    manifest: light_cljs.runtime_manifest.RuntimeManifest
+    app: Application
+    shared: SharedTables
+    fns: FunctionNames
+    id: light_cljs.ir.ExprId
+) -> bool {
+    if !e.has_constants || !e.constants.has_hashes { return false }
+    match prog.exprs[id.index].kind {
+        .Map(items) => e.shaped_map(prog, manifest, app, shared, fns, prog.expr_slice(items))
+        .Set(items) => e.shaped_set(prog, manifest, app, shared, fns, prog.expr_slice(items))
+        _ => false
+    }
+}
+
+priv fn Emitter.shaped_map(
+    mut e: Emitter
+    prog: light_cljs.ir.Program
+    manifest: light_cljs.runtime_manifest.RuntimeManifest
+    app: Application
+    shared: SharedTables
+    fns: FunctionNames
+    items: [light_cljs.ir.ExprId]
+) -> bool {
+    let n = items.len() / 2
+    let lazy_flags: Vec<bool> = Vec.with_capacity(n)
+    let any_lazy = false
+    for i in 0..n {
+        let .Some(nodes) = e.constant_nodes(prog, app, shared, items[i * 2]) else { return false }
+        let lz = nodes >= LAZY_CONSTANT_NODES
+        if lz { any_lazy = true }
+        lazy_flags.push(lz)
+    }
+    let keys: Vec<light_cljs.value_hash.ConstantPart> = Vec.with_capacity(n)
+    for i in 0..n {
+        keys.push(e.constant_part(prog, manifest, app, shared, items[i * 2], lazy_flags[i]))
+    }
+    let key_hashes: Vec<i32> = Vec.with_capacity(n)
+    for i in 0..n {
+        let .Some(kh) = e.constants.hashes.part(keys[i]) else { return false }
+        key_hashes.push(kh)
+    }
+    if !e.constants.hashes.distinct(keys.view_of()) { return false }
+    if n <= 8 {
+        e.write_runtime_read(manifest, app, light_cljs.runtime_slice.RuntimeName.direct("arrayMapOfLiteral", .None), .Call)
+        e.output.push_str("([")
+        for i in 0..n {
+            if i > 0 { e.output.push_str(", ") }
+            e.emit_part(prog, manifest, app, keys[i])
+            e.output.push_str(", ")
+            e.value(prog, manifest, app, shared, fns, items[i * 2 + 1])
+        }
+        e.output.push_str("])")
+        return true
+    }
+    let shape = ConstantKey.Shape { is_set: false, keys: clone_parts(keys.view_of()) }
+    let number = match e.constants.numbers.lookup(shape) {
+        .Some(existing_num) => existing_num
+        .None => {
+            let (ce_out, ce_marks, ce_has, ce_ops) = e.enter_constant_entry(prog, .None)
+            e.rt(manifest, app, light_cljs.runtime_slice.RuntimeName.export_name("hashMapShape"))
+            e.output.push_byte('(')
+            e.emit_parts(prog, manifest, app, keys.view_of())
+            e.output.push_str(", [")
+            for i in 0..key_hashes.len() {
+                if i > 0 { e.output.push_str(", ") }
+                e.output.push_i64(key_hashes[i].to_i64())
+            }
+            e.output.push_str("])")
+            e.finish_constant_entry(app, move shape, any_lazy, move ce_out, ce_marks, ce_has, move ce_ops)
+        }
+    }
+    let vals: Vec<light_cljs.ir.ExprId> = Vec.with_capacity(n)
+    for i in 0..n { vals.push(items[i * 2 + 1]) }
+    e.shaped_site(prog, manifest, app, shared, fns, "hashMapFromShape", number, vals.view_of())
+    true
+}
+
+priv fn Emitter.shaped_set(
+    mut e: Emitter
+    prog: light_cljs.ir.Program
+    manifest: light_cljs.runtime_manifest.RuntimeManifest
+    app: Application
+    shared: SharedTables
+    fns: FunctionNames
+    items: [light_cljs.ir.ExprId]
+) -> bool {
+    let first: u64 = 0
+    while first < items.len() && scalar_constant(prog.exprs[items[first].index].kind) {
+        first += 1
+    }
+    if first == 0 || first == items.len() { return false }
+    let members: Vec<light_cljs.value_hash.ConstantPart> = Vec.with_capacity(first)
+    for i in 0..first {
+        members.push(e.constant_part(prog, manifest, app, shared, items[i], false))
+    }
+    if !e.constants.hashes.distinct(members.view_of()) { return false }
+    let shape = ConstantKey.Shape { is_set: true, keys: clone_parts(members.view_of()) }
+    let number = match e.constants.numbers.lookup(shape) {
+        .Some(existing_num) => existing_num
+        .None => {
+            let (ce_out, ce_marks, ce_has, ce_ops) = e.enter_constant_entry(prog, .None)
+            e.rt(manifest, app, light_cljs.runtime_slice.RuntimeName.export_name("setShape"))
+            e.output.push_byte('(')
+            e.emit_parts(prog, manifest, app, members.view_of())
+            e.output.push_byte(')')
+            e.finish_constant_entry(app, move shape, false, move ce_out, ce_marks, ce_has, move ce_ops)
+        }
+    }
+    e.shaped_site(prog, manifest, app, shared, fns, "setFromShape", number, items[first..items.len()])
+    true
+}
+
+priv fn Emitter.emit_parts(
+    mut e: Emitter
+    prog: light_cljs.ir.Program
+    manifest: light_cljs.runtime_manifest.RuntimeManifest
+    app: Application
+    parts: [light_cljs.value_hash.ConstantPart]
+) {
+    e.output.push_byte('[')
+    for i in 0..parts.len() {
+        if i > 0 { e.output.push_str(", ") }
+        e.emit_part(prog, manifest, app, parts[i])
+    }
+    e.output.push_byte(']')
+}
+
+priv fn Emitter.shaped_site(
+    mut e: Emitter
+    prog: light_cljs.ir.Program
+    manifest: light_cljs.runtime_manifest.RuntimeManifest
+    app: Application
+    shared: SharedTables
+    fns: FunctionNames
+    ctor: str
+    number: u64
+    items: [light_cljs.ir.ExprId]
+) {
+    e.rt(manifest, app, light_cljs.runtime_slice.RuntimeName.export_name(ctor))
+    e.output.push_byte('(')
+    e.constant_reference(number)
+    e.output.push_str(", [")
+    for i in 0..items.len() {
+        if i > 0 { e.output.push_str(", ") }
+        e.value(prog, manifest, app, shared, fns, items[i])
+    }
+    e.output.push_str("])")
+}
+
+pub fn Emitter.emit_part(
+    mut e: Emitter
+    prog: light_cljs.ir.Program
+    manifest: light_cljs.runtime_manifest.RuntimeManifest
+    app: Application
+    part: light_cljs.value_hash.ConstantPart
+) {
+    match part {
+        .Nil => e.output.push_str("null")
+        .Bool(v) => e.output.push_str(if v { "true" } else { "false" })
+        .Number(bits) => e.number(std.f64.from_bits(bits))
+        .String(us) => e.string_units(us.view_of())
+        .EmptyVector => e.empty_collection(manifest, app, .Vector)
+        .EmptyList => e.empty_collection(manifest, app, .List)
+        .EmptyMap => e.empty_collection(manifest, app, .Map)
+        .EmptySet => e.empty_collection(manifest, app, .Set)
+        .Entry(n) => e.constant_reference(n)
+    }
+}
+
+pub fn Emitter.number(mut e: Emitter, value: f64) {
+    rust_f64_into(mut e.output, value)
+}
+
+pub fn Emitter.empty_collection(
+    mut e: Emitter
+    manifest: light_cljs.runtime_manifest.RuntimeManifest
+    app: Application
+    empty: EmptyCollection
+) {
+    if e.native_forms {
+        e.output.push_str(match empty {
+            .Vector => "__rt.formVector()"
+            .Map => "__rt.formReaderCollection(__rt.formLiteralMap(__rt.formVector()))"
+            .Set => "__rt.formReaderCollection(__rt.formSet())"
+            .List => "__rt.formList()"
+        })
+        return
+    }
+    let alt = match empty {
+        .Set => "PersistentHashSetValue"
+        .Map => "PersistentArrayMapValue"
+        _ => ""
+    }
+    if !alt.is_empty() && e.has_direct && !e.replaced(app, empty.core_type()) {
+        e.rt(manifest, app, light_cljs.runtime_slice.RuntimeName.direct(alt, .None))
+    } else {
+        e.rt(manifest, app, light_cljs.runtime_slice.RuntimeName.core(empty.core_type()))
+    }
+    if e.has_direct {
+        e.runtime_root(light_cljs.runtime_slice.RuntimeName.direct(light_cljs.runtime_slice.TYPE_STATICS_UNIT, .None), e.site, .Keep)
+    }
+    e.output.push_str(".EMPTY")
+}
+
+priv fn array_index_u16(units: [u16]) -> Option<u32> {
+    if units.is_empty() || (units.len() > 1 && units[0] == '0') { return .None }
+    let idx: u32 = 0
+    for i in 0..units.len() {
+        let u = units[i]
+        if u < '0' || u > '9' { return .None }
+        let d = (u - '0').to_u32()
+        if idx > (0xFFFFFFFFu32 - d) / 10 { return .None }
+        idx = idx * 10 + d
+    }
+    if idx == 0xFFFFFFFFu32 { .None } else { .Some(idx) }
+}
+
+pub fn Emitter.native_literal_object_items(
+    e: Emitter
+    prog: light_cljs.ir.Program
+    items: [light_cljs.ir.ExprId]
+) -> Vec<light_cljs.ir.ExprId> {
+    let positions: Map<Vec<u16>, u64> = Map.new()
+    let fields: Vec<(bool, u32, light_cljs.ir.ExprId, light_cljs.ir.ExprId)> = []
+    let i: u64 = 0
+    while i + 1 < items.len() {
+        let key = items[i]
+        let val = items[i + 1]
+        i += 2
+        let .String(sid) = prog.exprs[key.index].kind else { assert false; return [] }
+        let units = prog.strings[sid.index]
+        if light_cljs.ir.u16_eq_ascii(units.view_of(), "__proto__") { continue }
+        let kcopy = clone_u16s(units.view_of())
+        match positions.lookup(kcopy) {
+            .Some(pos) => fields[pos] = (fields[pos].0, fields[pos].1, fields[pos].2, val)
+            .None => {
+                let idx_opt = array_index_u16(units.view_of())
+                let is_non = idx_opt.is_none()
+                let idx_v = idx_opt ?? 0
+                positions.insert(move kcopy, fields.len())
+                fields.push((is_non, idx_v, key, val))
+            }
+        }
+    }
+    fields.sort_by({ a, b =>
+        if a.0 != b.0 {
+            if !a.0 { .Less } else { .Greater }
+        } else if a.1 < b.1 { .Less }
+        else if a.1 > b.1 { .Greater }
+        else { .Equal }
+    })
+    let out: Vec<light_cljs.ir.ExprId> = Vec.with_capacity(fields.len() * 2)
+    for fi in 0..fields.len() {
+        out.push(fields[fi].2)
+        out.push(fields[fi].3)
+    }
+    out
+}
+
+priv fn construct_prefix_and_call(
+    mut e: Emitter
+    manifest: light_cljs.runtime_manifest.RuntimeManifest
+    app: Application
+    ctor: light_cljs.value_hash.Composite
+    count: u64
+) {
+    let rn: light_cljs.runtime_slice.RuntimeName = match ctor {
+        .Vector => light_cljs.runtime_slice.RuntimeName.export_name("vectorFromArray")
+        .List => light_cljs.runtime_slice.RuntimeName.export_name("listFromArray")
+        .ArrayMap => if e.has_direct {
+            light_cljs.runtime_slice.RuntimeName.direct("arrayMapFromArray", .None)
+        } else {
+            light_cljs.runtime_slice.RuntimeName.export_name("mapFromArray")
+        }
+        .HashMap => light_cljs.runtime_slice.RuntimeName.export_name("mapFromArrays")
+        .Set => if e.has_direct && count <= 8 {
+            light_cljs.runtime_slice.RuntimeName.export_name("arraySetFromArray")
+        } else {
+            light_cljs.runtime_slice.RuntimeName.export_name("setFromArray")
+        }
+        .CheckedSet => light_cljs.runtime_slice.RuntimeName.export_name("literalSetFromArray")
+        .LiteralMap => light_cljs.runtime_slice.RuntimeName.export_name("constantMapFromArray")
+        .LiteralSet => light_cljs.runtime_slice.RuntimeName.export_name("constantSetFromArray")
+        .WithMeta => if e.has_direct && !e.replaced(app, "withMeta") {
+            light_cljs.runtime_slice.RuntimeName.direct("collectionWithMeta", .None)
+        } else {
+            light_cljs.runtime_slice.RuntimeName.core("withMeta")
+        }
+        .Uuid => light_cljs.runtime_slice.RuntimeName.core("uuid")
+    }
+    e.rt(manifest, app, move rn)
+}
+
+pub fn Emitter.construct_parts(
+    mut e: Emitter
+    prog: light_cljs.ir.Program
+    manifest: light_cljs.runtime_manifest.RuntimeManifest
+    app: Application
+    ctor: light_cljs.value_hash.Composite
+    parts: [light_cljs.value_hash.ConstantPart]
+    inline_hash: Option<i32>
+) {
+    let count = parts.len()
+    construct_prefix_and_call(mut e, manifest, app, ctor, count)
+    match ctor {
+        .HashMap => {
+            e.output.push_str("([")
+            let p: u64 = 0
+            while p < count {
+                if p > 0 { e.output.push_str(", ") }
+                e.emit_part(prog, manifest, app, parts[p])
+                p += 2
+            }
+            e.output.push_str("], [")
+            let q: u64 = 1
+            while q < count {
+                if q > 1 { e.output.push_str(", ") }
+                e.emit_part(prog, manifest, app, parts[q])
+                q += 2
+            }
+            e.output.push_str("])")
+        }
+        .WithMeta | .Uuid => {
+            e.output.push_byte('(')
+            for i in 0..count {
+                if i > 0 { e.output.push_str(", ") }
+                e.emit_part(prog, manifest, app, parts[i])
+            }
+            e.output.push_byte(')')
+        }
+        _ => {
+            e.output.push_str("([")
+            for i in 0..count {
+                if i > 0 { e.output.push_str(", ") }
+                e.emit_part(prog, manifest, app, parts[i])
+            }
+            e.output.push_byte(']')
+            if inline_hash is .Some(h) {
+                e.output.push_str(", $h")
+            }
+            e.output.push_byte(')')
+        }
+    }
+}
+
+pub fn Emitter.construct_exprs(
+    mut e: Emitter
+    prog: light_cljs.ir.Program
+    manifest: light_cljs.runtime_manifest.RuntimeManifest
+    app: Application
+    shared: SharedTables
+    fns: FunctionNames
+    ctor: light_cljs.value_hash.Composite
+    items: [light_cljs.ir.ExprId]
+    inline_hash: Option<i32>
+) {
+    let count = items.len()
+    if e.native_forms && count <= NATIVE_CONSTRUCTOR_LIMIT {
+        let intrinsic = match ctor {
+            .Vector => "formVector"
+            .List => "formList"
+            .ArrayMap => "formArrayMap"
+            .HashMap => "formMap"
+            .Set | .CheckedSet => "formSet"
+            .LiteralMap => "formLiteralMap"
+            .LiteralSet => "formLiteralSet"
+            .WithMeta => "cljWithExportedMeta"
+            .Uuid => "formCompilerLiteral"
+        }
+        if ctor == .HashMap {
+            e.output.push_str("__rt.formReaderCollection(__rt.cljZipMap(__rt.formList(")
+            let p: u64 = 0
+            while p < count {
+                if p > 0 { e.output.push_str(", ") }
+                e.value(prog, manifest, app, shared, fns, items[p])
+                p += 2
+            }
+            e.output.push_str("), __rt.formList(")
+            let q: u64 = 1
+            while q < count {
+                if q > 1 { e.output.push_str(", ") }
+                e.value(prog, manifest, app, shared, fns, items[q])
+                q += 2
+            }
+            e.output.push_str(")))")
+            return
+        }
+        let ordered = ctor == .ArrayMap || ctor == .Set || ctor == .CheckedSet || ctor == .LiteralMap || ctor == .LiteralSet
+        if ordered { e.output.push_str("__rt.formReaderCollection(") }
+        if ctor == .CheckedSet {
+            e.output.push_str("((value, count) => { if (__rt.formCount(value) !== count) throw new Error(\"Duplicate key\"); return value; })(")
+        }
+        e.output.push_str("__rt.$intrinsic(")
+        if ctor == .Uuid { e.output.push_str("\"uuid\", ") }
+        let positional = ctor == .ArrayMap || ctor == .LiteralMap || ctor == .LiteralSet
+        if positional { e.output.push_str("__rt.formVector(") }
+        for i in 0..count {
+            if i > 0 { e.output.push_str(", ") }
+            e.value(prog, manifest, app, shared, fns, items[i])
+        }
+        e.output.push_byte(')')
+        if positional { e.output.push_byte(')') }
+        if ctor == .CheckedSet { e.output.push_str(", $count)") }
+        if ordered { e.output.push_byte(')') }
+        return
+    }
+    construct_prefix_and_call(mut e, manifest, app, ctor, count)
+    match ctor {
+        .HashMap => {
+            e.output.push_str("([")
+            let p: u64 = 0
+            while p < count {
+                if p > 0 { e.output.push_str(", ") }
+                e.value(prog, manifest, app, shared, fns, items[p])
+                p += 2
+            }
+            e.output.push_str("], [")
+            let q: u64 = 1
+            while q < count {
+                if q > 1 { e.output.push_str(", ") }
+                e.value(prog, manifest, app, shared, fns, items[q])
+                q += 2
+            }
+            e.output.push_str("])")
+        }
+        .WithMeta | .Uuid => {
+            e.output.push_byte('(')
+            for i in 0..count {
+                if i > 0 { e.output.push_str(", ") }
+                e.value(prog, manifest, app, shared, fns, items[i])
+            }
+            e.output.push_byte(')')
+        }
+        _ => {
+            e.output.push_str("([")
+            for i in 0..count {
+                if i > 0 { e.output.push_str(", ") }
+                e.value(prog, manifest, app, shared, fns, items[i])
+            }
+            e.output.push_byte(']')
+            if inline_hash is .Some(h) { e.output.push_str(", $h") }
+            e.output.push_byte(')')
+        }
+    }
+}
+
+priv const INDENT_SPACES: str = "                                "
+
+pub fn Emitter.indentation(mut e: Emitter) {
+    let rem = e.indent * 2
+    let sp: [u8] = INDENT_SPACES
+    while rem >= 32 {
+        e.output.push_bytes(sp)
+        rem -= 32
+    }
+    if rem > 0 {
+        e.output.push_bytes(sp[0..rem])
+    }
+}
+
+pub fn Emitter.local(mut e: Emitter, id: light_cljs.ir.LocalId) {
+    if !e.operand_locals.is_empty() {
+        if e.operand_locals.lookup(id) is .Some(op) {
+            e.output.push_str("operand")
+            e.output.push_u64(op.to_u64())
+            return
+        }
+    }
+    for i in 0..e.receivers.len() {
+        if e.receivers[i].0 == id {
+            e.receivers[i] = (e.receivers[i].0, true)
+        }
+    }
+    e.output.push_byte('l')
+    e.output.push_u64(id.index)
+}
+
+pub fn Emitter.receiver(mut e: Emitter, target: light_cljs.ir.RecurTargetId) {
+    if e.this_target == .Some(target) {
+        e.output.push_str("this")
+    } else {
+        if !e.self_aliases.contains(target) {
+            e.self_aliases.push(target)
+        }
+        e.output.push_str("self")
+        e.output.push_u64(target.index)
+    }
+}
+
+pub fn Emitter.local_value(
+    mut e: Emitter
+    prog: light_cljs.ir.Program
+    id: light_cljs.ir.LocalId
+) {
+    let cap_target: Option<light_cljs.ir.RecurTargetId> = .None
+    let ci = e.captures.len()
+    while ci > 0 {
+        ci -= 1
+        if e.captures[ci].0 == id {
+            cap_target = .Some(e.captures[ci].1)
+            break
+        }
+    }
+    if cap_target is .Some(target) {
+        for i in 0..e.receivers.len() {
+            if e.receivers[i].0 == id {
+                e.receivers[i] = (e.receivers[i].0, true)
+            }
+        }
+        e.output.push_str("captures${target.index}.l${id.index}")
+        return
+    }
+    let reify_target: Option<light_cljs.ir.RecurTargetId> = .None
+    let ri = e.reify_captures.len()
+    while ri > 0 {
+        ri -= 1
+        if e.reify_captures[ri].0 == id {
+            reify_target = .Some(e.reify_captures[ri].1)
+            break
+        }
+    }
+    if reify_target.is_none() && !prog.field_bindings.is_empty() {
+        if prog.field_bindings.lookup(id) is .Some(fb) {
+            reify_target = .Some(fb.target)
+        }
+    }
+    if reify_target is .Some(target) {
+        if e.struct_target(prog, target) && prog.field_bindings.contains(id) {
+            e.output.push_str("__rt.structField(")
+            e.receiver(target)
+            e.output.push_str(", ")
+            let us = str_to_utf16(prog.locals[id.index].name)
+            e.string_units(us.view_of())
+            e.output.push_byte(')')
+            return
+        }
+        e.receiver(target)
+        let munged = light_cljs.analyzer.munge_js_member(prog.locals[id.index].name)
+        e.member(munged)
+    } else {
+        e.local(id)
+    }
+}
+
+pub fn Emitter.global(mut e: Emitter, prog: light_cljs.ir.Program, id: light_cljs.ir.GlobalId) {
+    let g = prog.globals[id.index]
+    if g.name.contains(".") {
+        e.needs_host = true
+        let path = light_cljs.analyzer.munge_js_path(g.name)
+        e.output.push_str("host(")
+        e.property_name(path[0])
+        e.output.push_byte(')')
+        for i in 1..path.len() { e.member(path[i]) }
+    } else if e.application_roots {
+        e.output.push_str(APPLICATION_ROOTS)
+        e.output.push_byte('[')
+        write_root_name(mut e.output, g.ns, g.name)
+        e.output.push_byte(']')
+    } else if e.demand_roots {
+        if e.native_forms {
+            e.output.push_str("(__rt.cljReadRoot(globalThis.__lightCompilerRootReceiver ?? globalThis.__lightCompilerRoots, globalThis.__lightCompilerRootContext, ")
+        } else {
+            e.output.push_str("globalThis[\"__lightCompilerRoots\"][")
+        }
+        write_root_name(mut e.output, g.ns, g.name)
+        e.output.push_str(if e.native_forms { "))" } else { "]" })
+    } else {
+        e.output.push_byte('g')
+        e.output.push_u64(id.index)
+    }
+}
+
+pub fn Emitter.declared_product(
+    mut e: Emitter
+    prog: light_cljs.ir.Program
+    id: light_cljs.ir.GlobalId
+    declare: bool
+) {
+    if declare && !prog.globals[id.index].name.contains(".") {
+        e.output.push_str("var ")
+        let _ = e.declared_in_place.insert("g${id.index}")
+    }
+    e.product(prog, id)
+}
+
+pub fn Emitter.product(mut e: Emitter, prog: light_cljs.ir.Program, id: light_cljs.ir.GlobalId) {
+    if e.demand_roots {
+        let g = prog.globals[id.index]
+        if e.native_forms {
+            e.output.push_str("globalThis.__lightCompilerProductTarget(")
+            write_root_name(mut e.output, g.ns, g.name)
+            e.output.push_str(")[")
+        } else {
+            e.output.push_str("globalThis.__lightCompilerBundleProducts[")
+        }
+        write_root_name(mut e.output, g.ns, g.name)
+        e.output.push_byte(']')
+    } else {
+        e.global(prog, id)
+    }
+}
+
+pub fn Emitter.compiler_binding(e: Emitter, prog: light_cljs.ir.Program, id: light_cljs.ir.ExprId) -> bool {
+    if !e.demand_roots { return false }
+    if prog.exprs[id.index].kind is .Global(g) {
+        !prog.globals[g.index].name.contains(".")
+    } else {
+        false
+    }
+}
+
+pub fn Emitter.binding_name(mut e: Emitter, prog: light_cljs.ir.Program, id: light_cljs.ir.ExprId) {
+    let .Global(g) = prog.exprs[id.index].kind else { assert false; return }
+    let gb = prog.globals[g.index]
+    write_root_name(mut e.output, gb.ns, gb.name)
+}
+
+pub fn Emitter.assignment(
+    mut e: Emitter
+    target: (mut Emitter) -> ()
+    value: (mut Emitter) -> ()
+) {
+    let start = e.output.len()
+    target(mut e)
+    if e.assigns_through_setter_at(start) {
+        e.output.push_str("$$(")
+        value(mut e)
+        e.output.push_byte(')')
+    } else {
+        e.output.push_str(" = ")
+        value(mut e)
+    }
+}
+
+pub fn Emitter.assignable(
+    mut e: Emitter
+    prog: light_cljs.ir.Program
+    manifest: light_cljs.runtime_manifest.RuntimeManifest
+    app: Application
+    shared: SharedTables
+    fns: FunctionNames
+    id: light_cljs.ir.ExprId
+) {
+    match prog.exprs[id.index].kind {
+        .JsGlobal(global) => {
+            e.output.push_str("globalThis")
+            let path = prog.js_globals[global.index].path
+            for i in 0..path.len() {
+                e.member(path[i])
+            }
+        }
+        _ => e.value(prog, manifest, app, shared, fns, id)
+    }
+}
+
+pub fn Emitter.member(mut e: Emitter, name: str) {
+    e.output.push_byte('[')
+    e.property_name(name)
+    e.output.push_byte(']')
+}
+
+pub fn Emitter.keyed_member(mut e: Emitter, slot: str) {
+    e.output.push_byte('[')
+    write_string_str(mut e.output, slot, false)
+    e.output.push_byte(']')
+}
+
+pub fn Emitter.positional_params(mut e: Emitter, count: u64) {
+    for i in 0..count {
+        if i > 0 { e.output.push_str(", ") }
+        e.output.push_byte('a')
+        e.output.push_u64(i)
+    }
+}
+
+pub fn Emitter.arguments(
+    mut e: Emitter
+    prog: light_cljs.ir.Program
+    manifest: light_cljs.runtime_manifest.RuntimeManifest
+    app: Application
+    shared: SharedTables
+    fns: FunctionNames
+    args: [light_cljs.ir.ExprId]
+) {
+    for i in 0..args.len() {
+        if i > 0 { e.output.push_str(", ") }
+        e.value(prog, manifest, app, shared, fns, args[i])
+    }
+}
+
+pub fn Emitter.interop_value(
+    mut e: Emitter
+    prog: light_cljs.ir.Program
+    manifest: light_cljs.runtime_manifest.RuntimeManifest
+    app: Application
+    shared: SharedTables
+    fns: FunctionNames
+    value: light_cljs.ir.ExprId
+) {
+    if e.native_forms {
+        e.rt(manifest, app, light_cljs.runtime_slice.RuntimeName.export_name("nativeInterop"))
+        e.output.push_byte('(')
+        e.value(prog, manifest, app, shared, fns, value)
+        e.output.push_byte(')')
+    } else {
+        e.value(prog, manifest, app, shared, fns, value)
+    }
+}
+
+pub fn Emitter.interop_receiver(
+    mut e: Emitter
+    prog: light_cljs.ir.Program
+    manifest: light_cljs.runtime_manifest.RuntimeManifest
+    app: Application
+    shared: SharedTables
+    fns: FunctionNames
+    value: light_cljs.ir.ExprId
+    member: str
+) {
+    if e.native_forms {
+        e.rt(manifest, app, light_cljs.runtime_slice.RuntimeName.export_name("nativeInterop"))
+        e.output.push_byte('(')
+        e.value(prog, manifest, app, shared, fns, value)
+        e.output.push_str(", ")
+        write_string_str(mut e.output, member, true)
+        e.output.push_byte(')')
+    } else {
+        e.value(prog, manifest, app, shared, fns, value)
+    }
+}
+
+pub fn Emitter.is_regexp_global(e: Emitter, prog: light_cljs.ir.Program, callee: light_cljs.ir.ExprId) -> bool {
+    if prog.exprs[callee.index].kind is .JsGlobal(g) {
+        let path = prog.js_globals[g.index].path
+        path.len() == 1 && path[0] == "RegExp"
+    } else {
+        false
+    }
+}
+
+pub fn Emitter.interop_arguments(
+    mut e: Emitter
+    prog: light_cljs.ir.Program
+    manifest: light_cljs.runtime_manifest.RuntimeManifest
+    app: Application
+    shared: SharedTables
+    fns: FunctionNames
+    args: [light_cljs.ir.ExprId]
+    has_member: bool
+    member: str
+) {
+    for i in 0..args.len() {
+        if i > 0 { e.output.push_str(", ") }
+        if has_member {
+            e.interop_receiver(prog, manifest, app, shared, fns, args[i], member)
+        } else {
+            e.interop_value(prog, manifest, app, shared, fns, args[i])
+        }
+    }
+}

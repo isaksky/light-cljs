@@ -1,0 +1,373 @@
+namespace light_cljs.dev_watch_cli
+
+// Port of `SYNOPSIS`, `OPTIONS_HELP`, `PortRule`, `Options`, `port_value`,
+// `poll_value`, and `options_for` flag parsing from `src/dev_watch.rs`.
+
+pub const SYNOPSIS: str = light_cljs.cli_help_data.WATCH_SYNOPSIS
+pub const OPTIONS_HELP: str = light_cljs.cli_help_data.WATCH_OPTIONS_HELP
+pub const DEFAULT_CACHE_DIR: str = ".light-cljs/cache"
+
+@derive(Copy, Eq, Show)
+pub enum PortRule {
+    Exact
+    NextFree
+    Strict
+}
+
+@derive(Copy, Eq, Show)
+pub enum WatchBundler {
+    Host
+    Node
+    Esbuild
+}
+
+pub struct WatchOptions {
+    pub entry: str
+    pub module: light_cljs.module.Module
+    pub roots: Vec<str>
+    pub deps: light_cljs.source_deps.DepsFlag
+    pub out_dir: str
+    pub poll_ms: u64
+    pub assertions: bool
+    pub serve: Option<u16>
+    pub port_rule: PortRule
+    pub serve_host: Option<str>
+    pub reload_dependents: bool
+    pub bundler: WatchBundler
+    pub nrepl: Option<u16>
+    pub no_nrepl: bool
+    pub nrepl_port_dir: str
+    pub http_port_file: Option<str>
+    pub mount: Option<str>
+    pub stats: bool
+    pub configuration: light_cljs.build_config.BuildConfiguration
+    pub blockers: Vec<str>
+    pub cache_dir: Option<str>
+    pub cache_retention: Option<u64>
+    pub macro_limits: light_cljs.cli_help.MacroLimitFlags
+    pub test_build: Option<light_cljs.test_runner.TestBuild>
+}
+
+pub fn WatchOptions.resolve_packages(opts: WatchOptions) -> light_cljs.packages.Packages needs { std.sys.Env, std.sys.Fs } {
+    match opts.bundler {
+        .Host => .Host
+        .Node => .Node
+        .Esbuild => light_cljs.packages.Packages.esbuild_for_project(opts.nrepl_port_dir)
+    }
+}
+
+pub fn watch_help() -> str {
+    "$SYNOPSIS\n\n$OPTIONS_HELP"
+}
+
+pub fn port_value(flag: str, text: str) -> Result<u16, str> {
+    let bs: [u8] = text
+    if bs.is_empty() {
+        return .Err("$flag requires a port number, 0 to 65535")
+    }
+    for b in bs {
+        if b < '0' || b > '9' {
+            return .Err("$flag requires a port number, 0 to 65535")
+        }
+    }
+    let opt: Option<u64> = try std.num.parse_u64(text)
+    match opt {
+        .Some(n) if n <= 65535 => .Ok(n.to_u16())
+        _ => .Err("$flag requires a port number, 0 to 65535")
+    }
+}
+
+pub fn poll_value(text: str) -> Result<u64, str> {
+    let bs: [u8] = text
+    if bs.is_empty() {
+        return .Err("--poll-ms requires a positive integer")
+    }
+    for b in bs {
+        if b < '0' || b > '9' {
+            return .Err("--poll-ms requires a positive integer")
+        }
+    }
+    let opt: Option<u64> = try std.num.parse_u64(text)
+    match opt {
+        .Some(n) if n > 0 => .Ok(n)
+        _ => .Err("--poll-ms requires a positive integer")
+    }
+}
+
+priv fn next_value(args: [str], mut idx: u64, flag: str) -> Result<str, str> {
+    if idx >= args.len() {
+        return .Err("$flag requires a value")
+    }
+    let v = args[idx].clone()
+    idx += 1
+    .Ok(move v)
+}
+
+pub fn wants_help(args: [str]) -> bool {
+    for arg in args {
+        if arg == "--" {
+            return false
+        }
+        if arg == "--help" || arg == "-h" {
+            return true
+        }
+    }
+    false
+}
+
+pub fn parse_watch_args(args: [str]) -> Result<WatchOptions, str> {
+    let roots: Vec<str> = []
+    let out_dir: Option<str> = .None
+    let deps = light_cljs.source_deps.DepsFlag.unset()
+    let module = light_cljs.module.Module.empty()
+    let poll_ms: u64 = 100
+    let assertions = true
+    let load_tests: Option<bool> = .None
+    let serve: Option<u16> = .None
+    let serve_host: Option<str> = .None
+    let reload_dependents = false
+    let nrepl: Option<u16> = .None
+    let no_nrepl = false
+    let stats = false
+    let configuration = light_cljs.build_config.BuildConfiguration.new()
+    let blockers: Vec<str> = []
+    let cache_dir: Option<str> = .None
+    let no_cache = false
+    let cache_retention: Option<u64> = .None
+    let bundler = WatchBundler.Host
+    let macro_limits = light_cljs.cli_help.MacroLimitFlags.empty()
+
+    let idx: u64 = 0
+    while idx < args.len() {
+        let flag = args[idx]
+        idx += 1
+        if flag == "--entry" || flag == "--init-fn" || flag == "--export" {
+            let val = match next_value(args, mut idx, flag) {
+                .Ok(v) => v
+                .Err(e) => return .Err(e)
+            }
+            match light_cljs.cli_help.module_flag(mut module, flag, val) {
+                .Ok(()) => ()
+                .Err(e) => return .Err(e)
+            }
+            continue
+        }
+        if flag == "--source-paths" {
+            match next_value(args, mut idx, flag) {
+                .Ok(v) => roots.push(move v)
+                .Err(e) => return .Err(e)
+            }
+            continue
+        }
+        if flag == "--out-dir" {
+            match next_value(args, mut idx, flag) {
+                .Ok(v) => out_dir = .Some(move v)
+                .Err(e) => return .Err(e)
+            }
+            continue
+        }
+        if flag == "--poll-ms" {
+            let val = match next_value(args, mut idx, flag) {
+                .Ok(v) => v
+                .Err(e) => return .Err(e)
+            }
+            match poll_value(val) {
+                .Ok(n) => poll_ms = n
+                .Err(e) => return .Err(e)
+            }
+            continue
+        }
+        if flag == "--elide-asserts" { assertions = false; continue }
+        if flag == "--no-elide-asserts" { assertions = true; continue }
+        if flag == "--warnings" { continue }
+        if flag == "--reloadable" {
+            return .Err("the command chooses the build: watch --entry ... --out-dir DIR writes and watches the dev build; give no --reloadable")
+        }
+        if flag == "--config-merge" || flag == "--print-config" {
+            return .Err("$flag requires a build id from light-cljs.edn; flag-defined builds read no light-cljs.edn")
+        }
+        if flag == "--load-tests" { load_tests = .Some(true); continue }
+        if flag == "--no-load-tests" { load_tests = .Some(false); continue }
+        if flag == "--serve" {
+            let val = match next_value(args, mut idx, flag) {
+                .Ok(v) => v
+                .Err(e) => return .Err(e)
+            }
+            match port_value(flag, val) {
+                .Ok(p) => serve = .Some(p)
+                .Err(e) => return .Err(e)
+            }
+            continue
+        }
+        if flag == "--serve-host" {
+            match next_value(args, mut idx, flag) {
+                .Ok(v) => serve_host = .Some(move v)
+                .Err(e) => return .Err(e)
+            }
+            continue
+        }
+        if flag == "--bundler" {
+            let val = match next_value(args, mut idx, flag) {
+                .Ok(v) => v
+                .Err(e) => return .Err(e)
+            }
+            if val == "esbuild" {
+                bundler = .Esbuild
+            } else {
+                return .Err("unknown bundler ${light_cljs.build_config.debug_quote(val)}, expected esbuild")
+            }
+            continue
+        }
+        if flag == "--reload-dependents" { reload_dependents = true; continue }
+        if flag == "--nrepl" {
+            let val = match next_value(args, mut idx, flag) {
+                .Ok(v) => v
+                .Err(e) => return .Err(e)
+            }
+            match port_value(flag, val) {
+                .Ok(p) => nrepl = .Some(p)
+                .Err(e) => return .Err(e)
+            }
+            continue
+        }
+        if flag == "--no-nrepl" { no_nrepl = true; continue }
+        if flag == "--stats" { stats = true; continue }
+        if flag == "--config" {
+            let text = match next_value(args, mut idx, flag) {
+                .Ok(v) => v
+                .Err(_) => return .Err("--config requires KEY=EDN")
+            }
+            let res = try configuration.insert_text(text)
+            if res is .Err(err) {
+                return .Err("--config $text: ${err.msg}")
+            }
+            continue
+        }
+        if flag == "--cache-blocker" {
+            match next_value(args, mut idx, flag) {
+                .Ok(v) => blockers.push(move v)
+                .Err(e) => return .Err(e)
+            }
+            continue
+        }
+        if flag == "--cache-dir" {
+            match next_value(args, mut idx, flag) {
+                .Ok(v) => cache_dir = .Some(move v)
+                .Err(e) => return .Err(e)
+            }
+            continue
+        }
+        if flag == "--no-cache" { no_cache = true; continue }
+        if flag == "--cache-retention" {
+            match light_cljs.cli_help.cache_retention(args, mut idx) {
+                .Ok(n) => cache_retention = .Some(n)
+                .Err(e) => return .Err(e)
+            }
+            continue
+        }
+        match macro_limits.accept(flag, args, mut idx) {
+            .Ok(true) => continue
+            .Ok(false) => ()
+            .Err(e) => return .Err(e.clone())
+        }
+        let deps_res = try deps.accept(flag, args, mut idx)
+        match deps_res {
+            .Ok(true) => continue
+            .Ok(false) => ()
+            .Err(e) => return .Err(e.msg.clone())
+        }
+        if light_cljs.cli_help.removed_flag_replacement(flag) is .Some(hint) {
+            return .Err("unexpected watch option: $flag ($hint)")
+        }
+        return .Err("unexpected watch option: $flag\n$SYNOPSIS\n\n$OPTIONS_HELP")
+    }
+
+    let entry = match try module.entry() {
+        .Ok(e) => e
+        .Err(.Bad { message }) => return .Err(message)
+    }
+    if !deps.is_enabled_explicitly() && roots.is_empty() {
+        return .Err("requires --source-paths DIR")
+    }
+    let .Some(resolved_out) = out_dir else {
+        return .Err("requires --out-dir DIR")
+    }
+    if serve_host.is_some() && serve.is_none() {
+        return .Err("--serve-host requires --serve PORT")
+    }
+    if reload_dependents && serve.is_none() {
+        return .Err("--reload-dependents requires --serve PORT")
+    }
+    if nrepl.is_some() && serve.is_none() {
+        return .Err("--nrepl requires --serve PORT")
+    }
+    if no_nrepl && serve.is_none() {
+        return .Err("--no-nrepl requires --serve PORT")
+    }
+    if no_nrepl && nrepl.is_some() {
+        return .Err("--nrepl and --no-nrepl exclude each other")
+    }
+    if no_cache && cache_dir.is_some() {
+        return .Err("--no-cache and --cache-dir exclude each other")
+    }
+    let eff_cache: Option<str> = if no_cache {
+        .None
+    } else if cache_dir is .Some(d) {
+        .Some(move d)
+    } else {
+        .Some(DEFAULT_CACHE_DIR)
+    }
+    if load_tests is .Some(load) {
+        light_cljs.cli_help.apply_load_tests(mut configuration, load)
+    }
+    .Ok(WatchOptions {
+        entry: move entry
+        module: move module
+        roots: move roots
+        deps: move deps
+        out_dir: move resolved_out
+        poll_ms
+        assertions
+        serve
+        port_rule: .Exact
+        serve_host: move serve_host
+        reload_dependents
+        bundler
+        nrepl
+        no_nrepl
+        nrepl_port_dir: "."
+        http_port_file: .None
+        mount: .None
+        stats
+        configuration: move configuration
+        blockers: move blockers
+        cache_dir: move eff_cache
+        cache_retention
+        macro_limits
+        test_build: .None
+    })
+}
+
+pub fn run_watch_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Net, std.sys.Poll, std.tasks.Tasks, std.os.Libc, std.sys.Process, std.sys.Stdio, bbp.host.sys.BbpHostSys, std.Unsafe } {
+    let rest: Vec<str> = []
+    for i in 1..args.len() { rest.push(args[i].clone()) }
+    if wants_help(rest) {
+        return light_cljs.cli_help.print_full_help()
+    }
+    if args.len() > 1 && !args[1].starts_with("-") {
+        return light_cljs.config_cli.run_watch_config_cmd(args.view_of())
+    }
+    let has_flag_entry = for i in 1..args.len() {
+        if args[i] == "--entry" || args[i] == "--init-fn" || args[i] == "--export" { break true }
+    } else { false }
+    if !has_flag_entry {
+        return light_cljs.config_cli.run_missing_build_id("watch")
+    }
+    match parse_watch_args(rest) {
+        .Ok(opts) => light_cljs.dev_watch.run_watch(move opts)
+        .Err(msg) => {
+            std.sys.Stdio.eprintln("light-cljs watch: $msg")
+            1
+        }
+    }
+}

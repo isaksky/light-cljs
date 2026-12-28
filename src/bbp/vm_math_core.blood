@@ -1,0 +1,90 @@
+namespace bbp.vm.math_core
+
+// Pure Heap-independent ECMAScript Math algorithms ported from `crates/bbp-vm/src/math_object.rs`.
+
+@overflow(wrap)
+priv fn u64_shl(a: u64, b: u64) -> u64 { a << (b & 63) }
+@overflow(wrap)
+priv fn u64_shr(a: u64, b: u64) -> u64 { a >> (b & 63) }
+@overflow(wrap)
+priv fn u64_add(a: u64, b: u64) -> u64 { a + b }
+@overflow(wrap)
+priv fn u64_sub(a: u64, b: u64) -> u64 { a - b }
+
+pub fn magnitude(x: f64) -> f64 {
+    if x <= 0.0f64 { 0.0f64 - x } else { x }
+}
+
+pub fn math_round(x: f64) -> f64 {
+    if !((x - x) == 0.0f64) || x == 0.0f64 {
+        return x
+    }
+    let f = bbp.rt.math.floor_f64(x)
+    let r = if (x - f) < 0.5f64 { f } else { f + 1.0f64 }
+    if r == 0.0f64 {
+        if x < 0.0f64 { -0.0f64 } else { 0.0f64 }
+    } else {
+        r
+    }
+}
+
+pub fn math_log2(x: f64) -> f64 {
+    if x > 0.0f64 && (x - x) == 0.0f64 {
+        let bits = bbp.vm.value.f64_bits(x)
+        let e = u64_shr(bits, 52).to_i64()
+        let fraction = bits & 4503599627370495
+        if e != 0 && fraction == 0 {
+            return (e - 1023).to_f64()
+        }
+        if e == 0 && bbp.rt.ops.popcount(fraction) == 1 {
+            return (bbp.rt.ops.ctz(fraction) - 1074).to_f64()
+        }
+    }
+    bbp.rt.math.log2_f64(x)
+}
+
+pub fn fround(x: f64) -> f64 {
+    x.to_f32().to_f64()
+}
+
+pub fn f16round(x: f64) -> f64 {
+    let bits = bbp.vm.value.f64_bits(x)
+    let negative = u64_shr(bits, 63) != 0
+    let e = (u64_shr(bits, 52) & 2047).to_i64()
+    if e == 2047 {
+        return if (bits & 4503599627370495) != 0 {
+            std.f64.NAN
+        } else {
+            x
+        }
+    }
+    let exponent = e - 1023
+    if exponent < -25 {
+        return if negative { -0.0f64 } else { 0.0f64 }
+    }
+    if exponent > 15 {
+        return if negative { std.f64.NEG_INFINITY } else { std.f64.INFINITY }
+    }
+    let significand = (bits & 4503599627370495) | 4503599627370496
+    let shift: u64 = if exponent < -14 { (28 - exponent).to_u64() } else { 42 }
+    let truncated = u64_shr(significand, shift)
+    let remainder = significand & u64_sub(u64_shl(1, shift), 1)
+    let halfway = u64_shl(1, u64_sub(shift, 1))
+    let round_up: u64 = if remainder > halfway || (remainder == halfway && (truncated & 1) != 0) { 1 } else { 0 }
+    let rounded = u64_add(truncated, round_up)
+    let mag: u64 = if exponent < -14 {
+        rounded
+    } else {
+        u64_add(u64_shl((exponent + 14).to_u64(), 10), rounded)
+    }
+    let field = u64_shr(mag, 10) & 31
+    let fraction = mag & 1023
+    let r: f64 = if field == 0 {
+        fraction.to_f64() / 16777216.0f64
+    } else if field == 31 {
+        std.f64.INFINITY
+    } else {
+        bbp.vm.value.bits_f64(u64_shl(u64_add(field, 1008), 52) | u64_shl(fraction, 42))
+    }
+    if negative { -r } else { r }
+}

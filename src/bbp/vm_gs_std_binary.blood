@@ -1,0 +1,104 @@
+namespace bbp.vm.gs_std_binary
+
+@derive(Copy, Eq, Show)
+pub struct Reader {
+    pub pos: i64
+}
+
+pub fn Reader.default() -> Reader {
+    Reader { pos: 0 }
+}
+
+@overflow(wrap)
+pub fn range_ok(data: [u8], at: i64, size: i64) -> bool {
+    let start = at.to_u64()
+    let len = data.len()
+    start <= len && size.to_u64() <= len - start
+}
+
+@overflow(wrap)
+pub fn u16le(data: [u8], at: i64) -> u16 {
+    let i = at.to_u64()
+    data[i].to_u16() | (data[i + 1].to_u16() << 8)
+}
+
+@overflow(wrap)
+pub fn u32le(data: [u8], at: i64) -> u32 {
+    u16le(data, at).to_u32() | (u16le(data, at + 2).to_u32() << 16)
+}
+
+@overflow(wrap)
+pub fn u64le(data: [u8], at: i64) -> u64 {
+    u32le(data, at).to_u64() | (u32le(data, at + 4).to_u64() << 32)
+}
+
+pub fn read_u16le(data: [u8], at: i64) -> (u16, bool) {
+    if !range_ok(data, at, 2) {
+        return (0, false)
+    }
+    (u16le(data, at), true)
+}
+
+pub fn read_u32le(data: [u8], at: i64) -> (u32, bool) {
+    if !range_ok(data, at, 4) {
+        return (0, false)
+    }
+    (u32le(data, at), true)
+}
+
+pub fn read_u64le(data: [u8], at: i64) -> (u64, bool) {
+    if !range_ok(data, at, 8) {
+        return (0, false)
+    }
+    (u64le(data, at), true)
+}
+
+pub fn read_i32le(data: [u8], at: i64) -> (i32, bool) {
+    let (value, ok) = read_u32le(data, at)
+    (value.to_i32(), ok)
+}
+
+pub fn read_f32le(data: [u8], at: i64) -> (f32, bool) {
+    let (bits, ok) = read_u32le(data, at)
+    (f32_of_bits(bits), ok)
+}
+
+pub fn read_f64le(data: [u8], at: i64) -> (f64, bool) {
+    let (bits, ok) = read_u64le(data, at)
+    (f64_of_bits(bits), ok)
+}
+
+@overflow(wrap)
+pub fn write_u16le(mut out: Vec<u8>, v: u16) {
+    out.push(v.to_u8())
+    out.push((v >> 8).to_u8())
+}
+
+@overflow(wrap)
+pub fn write_u32le(mut out: Vec<u8>, v: u32) {
+    write_u16le(mut out, v.to_u16())
+    write_u16le(mut out, (v >> 16).to_u16())
+}
+
+@overflow(wrap)
+pub fn write_u64le(mut out: Vec<u8>, v: u64) {
+    write_u32le(mut out, v.to_u32())
+    write_u32le(mut out, (v >> 32).to_u32())
+}
+
+pub fn write_i32le(mut out: Vec<u8>, v: i32) {
+    write_u32le(mut out, v.to_u32())
+}
+
+pub fn write_i64le(mut out: Vec<u8>, v: i64) {
+    write_u64le(mut out, v.to_u64())
+}
+
+pub fn write_f64le(mut out: Vec<u8>, v: f64) {
+    write_u64le(mut out, bits_of_f64(v))
+}
+
+pub fn f64_of_bits(bits: u64) -> f64 { std.f64.from_bits(bits) }
+pub fn bits_of_f64(v: f64) -> u64 { v.to_bits() }
+pub fn f32_of_bits(bits: u32) -> f32 { std.f32.from_bits(bits) }
+pub fn bits_of_f32(v: f32) -> u32 { v.to_bits() }

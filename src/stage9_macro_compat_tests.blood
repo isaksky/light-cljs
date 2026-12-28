@@ -1,0 +1,292 @@
+namespace light_cljs.stage9_macro_compat_tests
+
+priv fn compile_ns_js(ns_name: str, rel_path: str, src: str, assertions: bool) -> (light_cljs.ir.Program, str) {
+    let dir = "/s9/src"
+    let full = "$dir/$rel_path"
+    let parent = match try std.path.parent_in(std.path.host_flavor(), full) {
+        .Ok(p) => move p
+        .Err(_) => dir.clone()
+    }
+    let m = light_cljs.module.Module {
+        entries: [ns_name.clone()]
+        has_init_fn: false
+        init_fn: ""
+        exports: []
+    }
+    let cfg = light_cljs.compiler.CompileConfig {
+        options: light_cljs.analyzer.default_options()
+        slots: light_cljs.scheduler.SLOTS_ONE
+        assertions_enabled: assertions
+        scope_override: .None
+    }
+    provide { std.sys.MemFs } {
+        provide { light_cljs.program_facts.SerialTasks } {
+            let _ = try std.sys.Fs.make_dir_all(parent)
+            let _ = try std.sys.write_text(full, src)
+            match try light_cljs.compiler.analyze_module_from_roots(m, [dir], cfg) {
+                .Ok(c) => {
+                    let ctx = light_cljs.application.PrepareContext.embedded()
+                    let prog_copy = c.program.clone()
+                    let js = light_cljs.application.prepare_owned_application_ctx(
+                        move c.program,
+                        light_cljs.application.ApplicationOptions.new(.Prepare),
+                        ctx
+                    ).emit_js_ctx(ctx)
+                    (move prog_copy, move js)
+                }
+                .Err(e) => {
+                    dbg(e.format())
+                    assert false
+                    (light_cljs.ir.Program.new(), "")
+                }
+            }
+        }
+    }
+}
+
+test "stage9 BBP Object.create descriptors and catchable vs uncaught TypeError" {
+    let vm = bbp.vm.eval_core.SessionVm.new()
+    let r0 = vm.eval_script(r"
+        const proto = { tag: 'p' };
+        const obj = Object.create(proto, {
+            call: { value: function(x) { return x + 10; }, writable: true, configurable: true, enumerable: false },
+            num: { value: 7, enumerable: true }
+        });
+        let caught = '';
+        try {
+            const f = undefined;
+            f();
+        } catch (e) {
+            caught = e.name;
+        }
+        let refCaught = '';
+        try {
+            missingGlobalXYZ;
+        } catch (e) {
+            refCaught = e.name;
+        }
+        [obj.tag, obj.call(32), obj.num, caught, refCaught].join('|');
+    ", 1000000)
+    assert r0.status == .Returned
+    assert bbp.vm.eval_core.to_str_utf8(vm.heap, r0.value) == "p|42|7|TypeError|ReferenceError"
+
+    let r_uncaught = vm.eval_script("const __bad = undefined; __bad();", 100000)
+    assert r_uncaught.status == .Faulted && r_uncaught.fault == .TypeError
+}
+
+test "stage9 BBP String split regexp/limit, match global, and search" {
+    let vm = bbp.vm.eval_core.SessionVm.new()
+    let r0 = vm.eval_script(r"
+        const s1 = 'a.b.c'.split(/\./).join(',');
+        const s2 = 'icon-id'.split(/[^\p{L}\p{N}\u0027\p{Ps}\p{Pe}]+/u).join('|');
+        const s3 = 'a1b2c'.split(/(\d)/).join(',');
+        const s4 = 'a1b2c'.split(/(\d)/, 3).join(',');
+        const s5 = 'ab'.split(/$/).join(',');
+        const s6 = 'abc'.split(/(?=b)/).join(',');
+        const s7 = ''.split(/,/).join('|');
+        const s8 = ''.split(/(?:)/).length;
+        const s9 = 'a,b,c'.split(',', 2).join('|');
+        const s10 = 'a1b22c'.match(/\d+/g).join(',');
+        const s11 = 'xyz'.match(/\d+/g) === null;
+        const re = /\d+/g;
+        re.lastIndex = 5;
+        const s12 = 'ab12cd'.search(re);
+        const s13 = 'ab12cd'.search(/zz/);
+        const s14 = re.lastIndex;
+        const s15 = 'a.b'.split(/\./, 0).length;
+        [s1, s2, s3, s4, s5, s6, s7, s8, s9, s10, s11, s12, s13, s14, s15].join(';');
+    ", 1000000)
+    assert r0.status == .Returned
+    assert bbp.vm.eval_core.to_str_utf8(vm.heap, r0.value) == "a,b,c;icon|id;a,1,b,2,c;a,1,b;ab;a,bc;;0;a|b;1,22;true;2;-1;5;0"
+}
+
+test "stage9 lazy MacroHost skips browser globals and unparsed ESM import helpers" {
+    let src = r#"
+        (ns app.lazy-demo)
+        (def unused-browser (js* "goog.async.nextTick"))
+        (defn unused-esm [p] (js* "import(~{})" p))
+        (defn helper-val [] "__s9_lazy_ok_99__")
+        (defmacro emit-val [] (helper-val))
+        (def out (emit-val))
+        (prn out)
+    "#
+    let (_, js) = compile_ns_js("app.lazy-demo", "app/lazy_demo.cljs", src, true)
+    assert js.contains("__s9_lazy_ok_99__")
+}
+
+test "stage9 assertions_enabled propagates *assert* to macro host" {
+    let src = r#"
+        (ns app.assert-demo)
+        (defmacro dev-flag [] (if *assert* "__s9_assert_on__" "__s9_assert_off__"))
+        (def flag (dev-flag))
+        (prn flag)
+    "#
+    let (_, js_on) = compile_ns_js("app.assert-demo", "app/assert_demo.cljs", src, true)
+    let (_, js_off) = compile_ns_js("app.assert-demo", "app/assert_demo.cljs", src, false)
+    assert js_on.contains("__s9_assert_on__") && !js_on.contains("__s9_assert_off__")
+    assert js_off.contains("__s9_assert_off__") && !js_off.contains("__s9_assert_on__")
+}
+
+test "stage9 let-wrapped defn helper and forward declare during macro expansion" {
+    let src = r#"
+        (ns app.let-helper)
+        (declare helper-b)
+        (let [base "__s9_let_"]
+          (defn helper-a [x] (str base x)))
+        (defn helper-b [x] (str x "_42__"))
+        (defmacro compute [x] (helper-b (helper-a x)))
+        (def answer (compute "ok"))
+        (prn answer)
+    "#
+    let (_, js) = compile_ns_js("app.let-helper", "app/let_helper.cljs", src, true)
+    assert js.contains("__s9_let_ok_42__")
+}
+
+test "stage9 deferred defprotocol deftype extend-type and defmethod for macros" {
+    let src = r#"
+        (ns app.proto-demo)
+        (defprotocol Schema (-kind [this]))
+        (deftype Box [k]
+          Schema
+          (-kind [_] k))
+        (extend-type string
+          Schema
+          (-kind [s] (str "s:" s)))
+        (defmulti tag identity)
+        (defmethod tag :a [_] "alpha")
+        (defmacro describe []
+          [(-kind (->Box :box)) (-kind "ok") (tag :a)])
+        (def result (describe))
+        (prn result)
+    "#
+    let (_, js) = compile_ns_js("app.proto-demo", "app/proto_demo.cljs", src, true)
+    assert js.contains("s:ok")
+    assert js.contains("alpha")
+}
+
+test "stage9 same-ns defmacro syntax-quote qualifies via reader_view" {
+    let src = r#"
+        (ns app.self-macro)
+        (defn helper [x] (str "__s9_self_" x))
+        (defmacro wrap [x] `(helper ~x))
+        (def out (wrap "ok__"))
+        (prn out)
+    "#
+    let (_, js) = compile_ns_js("app.self-macro", "app/self_macro.cljs", src, true)
+    assert js.contains("__s9_self_")
+    assert js.contains("ok__")
+}
+
+test "stage9 large cljs.core/js-obj fallback (>8 pairs)" {
+    let src = r#"
+        (ns app.jsobj-demo)
+        (def big (cljs.core/js-obj
+                   "__s9_k0__" 0 "__s9_k1__" 1 "__s9_k2__" 2 "__s9_k3__" 3 "__s9_k4__" 4
+                   "__s9_k5__" 5 "__s9_k6__" 6 "__s9_k7__" 7 "__s9_k8__" 8 "__s9_k9__" 9))
+        (prn big)
+    "#
+    let (_, js) = compile_ns_js("app.jsobj-demo", "app/jsobj_demo.cljs", src, true)
+    assert js.contains("__s9_k9__")
+    assert js.contains("__s9_k0__")
+}
+
+test "stage9 unrealized LazySeq macro result and arglists metadata" {
+    let src = r#"
+        (ns app.lazyseq-demo)
+        (defmacro mk-call []
+          (map (fn [x] x) (list 'str "__s9_ls_" "ok__")))
+        (defmacro def-with-lazy-meta [sym]
+          (let [al (map first '(([a b] a)))]
+            (list 'def (vary-meta sym assoc :arglists (list 'quote al)) "__s9_meta_ok__")))
+        (def sum (mk-call))
+        (def-with-lazy-meta target)
+        (prn sum target)
+    "#
+    let (_, js) = compile_ns_js("app.lazyseq-demo", "app/lazyseq_demo.cljs", src, true)
+    assert js.contains("__s9_ls_")
+    assert js.contains("__s9_meta_ok__")
+}
+
+test "stage9 js* var destructuring rewrites existing lexical bindings" {
+    let src = r#"
+        (ns app.destr-demo)
+        (defn f [props]
+          (let [icon-id (js* "undefined")
+                size (js* "undefined")
+                rest (js* "undefined")]
+            (js* "var {\"iconId\": ~{}, \"size\": ~{}, ...~{}} = ~{}" icon-id size rest props)
+            [icon-id size rest]))
+        (f #js {"iconId" 1 "size" 2})
+    "#
+    let (_, js) = compile_ns_js("app.destr-demo", "app/destr_demo.cljs", src, true)
+    assert !js.contains("var {\"iconId\"")
+    assert js.contains("( {\"iconId\":")
+}
+
+test "stage9 #js object and array round-trip through macros as JS literals" {
+    let src = r#"
+        (ns app.jslit-demo)
+        (defmacro check-obj [o] (if (object? o) "__s9_is_obj__" "__s9_not_obj__"))
+        (defmacro check-arr [a] (if (array? a) "__s9_is_arr__" "__s9_not_arr__"))
+        (defmacro pass-through [v] v)
+        (def is-o (check-obj #js {:__html "<b>hi</b>"}))
+        (def is-a (check-arr #js [1 2 3]))
+        (def o (pass-through #js {:__html "<b>ok</b>"}))
+        (def a (pass-through #js [4 5]))
+        (prn is-o is-a o a)
+    "#
+    let (_, js) = compile_ns_js("app.jslit-demo", "app/jslit_demo.cljs", src, true)
+    assert js.contains("__s9_is_obj__") && !js.contains("__s9_not_obj__")
+    assert js.contains("__s9_is_arr__") && !js.contains("__s9_not_arr__")
+    assert !js.contains("keyword(null, \"__html\")")
+    assert js.contains("\"__html\"")
+}
+
+test "stage9 *ns* reflects calling namespace during macro expansion" {
+    let src = r#"
+        (ns app.caller-ns)
+        (defmacro cur-ns [] (str *ns*))
+        (def ns-str (cur-ns))
+        (prn ns-str)
+    "#
+    let (_, js) = compile_ns_js("app.caller-ns", "app/caller_ns.cljs", src, true)
+    assert js.contains("\"app.caller-ns\"")
+    assert !js.contains("ns_str = \"cljs.user\"")
+}
+
+test "stage9 Gap #5 defmacro body does not pollute locals or recur counters" {
+    let without_macro = r#"
+        (ns app.counters)
+        (defn work [n]
+          (loop [i 0 acc 0]
+            (if (< i n)
+              (recur (inc i) (+ acc i))
+              acc)))
+    "#
+    let with_macro = r#"
+        (ns app.counters)
+        (defmacro unused-compile-time [x]
+          (let [a 1 b 2 c 3 d 4 e 5]
+            (loop [i 0 s 0]
+              (if (< i a)
+                (recur (inc i) (+ s b c d e))
+                x))))
+        (defn work [n]
+          (loop [i 0 acc 0]
+            (if (< i n)
+              (recur (inc i) (+ acc i))
+              acc)))
+    "#
+    let (p1, _) = compile_ns_js("app.counters", "app/counters.cljs", without_macro, true)
+    let (p2, _) = compile_ns_js("app.counters", "app/counters.cljs", with_macro, true)
+    assert p1.locals.len() == p2.locals.len()
+    assert p1.recur_targets.len() == p2.recur_targets.len()
+}
+
+test "stage9 Gap #6 lazy MacroHost MAP_JIT stays zero-mmap for ordinary macros and compiles hot loops" {
+    provide { std.Unsafe } {
+        provide { bbp.host.sys.BbpHostSys } {
+            assert light_cljs.macro_host.stage9_jit_smoke_test()
+        }
+    }
+}

@@ -1,0 +1,969 @@
+namespace light_cljs.analyzer
+
+// Pure helper functions, ECMAScript globals, JS munging, numeric lowering,
+// and ReaderDatum hashing/ordering matching `src/analyzer.rs`.
+
+priv fn key_placeholder() -> str { "$$LKEY" }
+priv fn lazy_namespace() -> str { "light.lazy" }
+
+priv fn is_ascii_alpha(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+}
+
+priv fn is_ascii_alnum(b: u8) -> bool {
+    is_ascii_alpha(b) || (b >= '0' && b <= '9')
+}
+
+pub fn valid_namespace(name: str) -> bool {
+    if name == "js" || name.len() == 0 {
+        return false
+    }
+    let bytes: [u8] = name
+    let start: u64 = 0
+    let i: u64 = 0
+    while i <= bytes.len() {
+        if i == bytes.len() || bytes[i] == '.' {
+            if i == start {
+                return false
+            }
+            let first = bytes[start]
+            if !(is_ascii_alpha(first) || first == '_') {
+                return false
+            }
+            for j in (start + 1)..i {
+                let b = bytes[j]
+                if !(is_ascii_alnum(b) || b == '_' || b == '-') {
+                    return false
+                }
+            }
+            start = i + 1
+        }
+        i += 1
+    }
+    true
+}
+
+priv fn is_ecmascript_global(name: str) -> bool {
+    match name {
+        "AggregateError" | "Array" | "ArrayBuffer" | "Atomics" | "BigInt"
+        | "BigInt64Array" | "BigUint64Array" | "Boolean" | "DataView" | "Date"
+        | "Error" | "EvalError" | "FinalizationRegistry" | "Float16Array"
+        | "Float32Array" | "Float64Array" | "Function" | "Infinity"
+        | "Int16Array" | "Int32Array" | "Int8Array" | "Iterator" | "JSON"
+        | "Map" | "Math" | "NaN" | "Number" | "Object" | "Promise" | "Proxy"
+        | "RangeError" | "ReferenceError" | "Reflect" | "RegExp" | "Set"
+        | "SharedArrayBuffer" | "String" | "Symbol" | "SyntaxError"
+        | "TypeError" | "URIError" | "Uint16Array" | "Uint32Array"
+        | "Uint8Array" | "Uint8ClampedArray" | "WeakMap" | "WeakRef"
+        | "WeakSet" | "decodeURI" | "decodeURIComponent" | "encodeURI"
+        | "encodeURIComponent" | "eval" | "globalThis" | "isFinite" | "isNaN"
+        | "parseFloat" | "parseInt" | "undefined" => true
+        _ => false
+    }
+}
+
+@overflow(wrap)
+priv fn js_identifier(name: str) -> bool {
+    let bytes: [u8] = name
+    let n = bytes.len()
+    if n == 0 {
+        return false
+    }
+    let first = bytes[0]
+    if first < 0x80 {
+        if !(is_ascii_alpha(first) || first == '_' || first == '$') {
+            return false
+        }
+        let all_ascii_ok = for i in 1..n {
+            let b = bytes[i]
+            if b >= 0x80 {
+                break false
+            }
+            if !(is_ascii_alnum(b) || b == '_' || b == '$') {
+                return false
+            }
+        } else { true }
+        if all_ascii_ok {
+            return true
+        }
+    }
+    let is_first = true
+    for cp in name.chars() {
+        let ok = if is_first {
+            is_first = false
+            std.text.is_alphabetic(cp) || cp == '_' || cp == '$'
+        } else {
+            std.text.is_alphanumeric(cp) || cp == '_' || cp == '$'
+        }
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn push_munged_cp(mut out: std.bytes.Bytes, cp: u32) {
+    match cp {
+        45 => out.push_str("_")
+        58 => out.push_str("_COLON_")
+        43 => out.push_str("_PLUS_")
+        62 => out.push_str("_GT_")
+        60 => out.push_str("_LT_")
+        61 => out.push_str("_EQ_")
+        126 => out.push_str("_TILDE_")
+        33 => out.push_str("_BANG_")
+        64 => out.push_str("_CIRCA_")
+        35 => out.push_str("_SHARP_")
+        39 => out.push_str("_SINGLEQUOTE_")
+        34 => out.push_str("_DOUBLEQUOTE_")
+        37 => out.push_str("_PERCENT_")
+        94 => out.push_str("_CARET_")
+        38 => out.push_str("_AMPERSAND_")
+        42 => out.push_str("_STAR_")
+        124 => out.push_str("_BAR_")
+        123 => out.push_str("_LBRACE_")
+        125 => out.push_str("_RBRACE_")
+        91 => out.push_str("_LBRACK_")
+        93 => out.push_str("_RBRACK_")
+        47 => out.push_str("$$")
+        92 => out.push_str("_BSLASH_")
+        63 => out.push_str("_QMARK_")
+        _ => {
+            if cp < 0x80 {
+                out.push_byte(cp.to_u8())
+            } else if cp < 0x800 {
+                out.push_byte((0xC0 | (cp >> 6)).to_u8())
+                out.push_byte((0x80 | (cp & 0x3F)).to_u8())
+            } else if cp < 0x10000 {
+                out.push_byte((0xE0 | (cp >> 12)).to_u8())
+                out.push_byte((0x80 | ((cp >> 6) & 0x3F)).to_u8())
+                out.push_byte((0x80 | (cp & 0x3F)).to_u8())
+            } else {
+                out.push_byte((0xF0 | (cp >> 18)).to_u8())
+                out.push_byte((0x80 | ((cp >> 12) & 0x3F)).to_u8())
+                out.push_byte((0x80 | ((cp >> 6) & 0x3F)).to_u8())
+                out.push_byte((0x80 | (cp & 0x3F)).to_u8())
+            }
+        }
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn is_munge_passthrough_ascii(b: u8) -> bool {
+    is_ascii_alnum(b) || b == '_' || b == '$' || b == '.'
+}
+
+@overflow(wrap)
+pub fn munge_js_member(name: str) -> str {
+    let bytes: [u8] = name
+    let n = bytes.len()
+    let i: u64 = 0
+    while i < n {
+        let b = bytes[i]
+        if b < 0x80 && is_munge_passthrough_ascii(b) {
+            i += 1
+        } else {
+            break
+        }
+    }
+    if i == n {
+        return name.clone()
+    }
+    let out = std.bytes.Bytes.with_capacity(n + 8)
+    if i > 0 {
+        out.push_bytes(bytes[0..i])
+    }
+    while i < n {
+        let b = bytes[i]
+        if b < 0x80 {
+            push_munged_cp(mut out, b.to_u32())
+            i += 1
+        } else {
+            let (cp, len) = light_cljs.tokenizer.decode_utf8(bytes, i)
+            push_munged_cp(mut out, cp)
+            i += len
+        }
+    }
+    std.bytes.Bytes.into_str(move out) ?? ""
+}
+
+@overflow(wrap)
+priv fn all_ascii_digits_bytes(bytes: [u8]) -> bool {
+    if bytes.len() == 0 { return false }
+    for i in 0..bytes.len() {
+        if bytes[i] < '0' || bytes[i] > '9' { return false }
+    }
+    true
+}
+
+@overflow(wrap)
+priv fn protocol_segments_ok_bytes(bytes: [u8], at_least: u64) -> bool {
+    let count: u64 = 0
+    let start: u64 = 0
+    let i: u64 = 0
+    while i <= bytes.len() {
+        if i == bytes.len() || bytes[i] == '$' {
+            if i == start { return false }
+            let j = start
+            while j < i {
+                let b = bytes[j]
+                if b < 0x80 {
+                    let ok = b == '_'
+                        || (b >= 'a' && b <= 'z')
+                        || (b >= 'A' && b <= 'Z')
+                        || (b >= '0' && b <= '9')
+                    if !ok { return false }
+                    j += 1
+                } else {
+                    let (_, len) = light_cljs.tokenizer.decode_utf8(bytes, j)
+                    j += len
+                }
+            }
+            count += 1
+            start = i + 1
+        }
+        i += 1
+    }
+    count >= at_least
+}
+
+@overflow(wrap)
+priv fn rfind_bytes(hb: [u8], nb: [u8]) -> Option<u64> {
+    if nb.len() == 0 || nb.len() > hb.len() {
+        return .None
+    }
+    let pos = hb.len() - nb.len() + 1
+    while pos > 0 {
+        pos -= 1
+        let matched = for j in 0..nb.len() {
+            if hb[pos + j] != nb[j] { break false }
+        } else { true }
+        if matched {
+            return .Some(pos)
+        }
+    }
+    .None
+}
+
+@overflow(wrap)
+priv fn protocol_member_bytes(bytes: [u8]) -> bool {
+    let mask_prefix: [u8] = "cljs$$lang$$protocol_mask$$partition"
+    let n = bytes.len()
+    if n > mask_prefix.len() && std.bytes.starts_with(bytes, mask_prefix) && std.bytes.ends_with(bytes, "$$") {
+        return all_ascii_digits_bytes(bytes[mask_prefix.len()..(n - 1)])
+    }
+    let arity_tag: [u8] = "$$arity$$"
+    if rfind_bytes(bytes, arity_tag) is .Some(pos) {
+        let stem = bytes[0..pos]
+        let arity = bytes[(pos + 7)..n]
+        let ifn_inv: [u8] = "cljs$$core$$IFn$$_invoke"
+        return all_ascii_digits_bytes(arity) && !std.bytes.eq(stem, ifn_inv) && protocol_segments_ok_bytes(stem, 3)
+    }
+    if std.bytes.ends_with(bytes, "$$") {
+        return protocol_segments_ok_bytes(bytes[0..(n - 1)], 2)
+    }
+    false
+}
+
+pub fn protocol_member(member: str) -> bool {
+    let bytes: [u8] = member
+    protocol_member_bytes(bytes)
+}
+
+pub fn keyed_js_member(name: str) -> str {
+    let member = munge_js_member(name)
+    if protocol_member(member) {
+        let b = std.bytes.Bytes.with_capacity(member.len() + 5)
+        b.push_str(member)
+        b.push_str(key_placeholder())
+        std.bytes.Bytes.into_str(move b) ?? member
+    } else {
+        member
+    }
+}
+
+/// Whether `name` is a keyed protocol slot, marker, or mask name (`src/analyzer.rs::keyed_name`).
+pub fn keyed_name(name: str) -> bool {
+    let key = light_cljs.ir.RUNTIME_KEY
+    if name.len() < key.len() || !name.ends_with(key) {
+        return false
+    }
+    let bytes: [u8] = name
+    protocol_member_bytes(bytes[0..(bytes.len() - key.len())])
+}
+
+/// `src/rta.rs::protocol_slot_stem`.
+pub fn protocol_slot_stem(key: str, arity: u64) -> str {
+    let bytes: [u8] = key
+    let slash: Option<u64> = for i in 0..bytes.len() {
+        if bytes[i] == '/' { break .Some(i) }
+    } else { .None }
+    let qualified = match slash {
+        .Some(pos) => if arity > 0 {
+            let tail: view str = key[(pos + 1)..]
+            tail.contains("/")
+        } else {
+            true
+        }
+        .None => false
+    }
+    let (ns_part, rem_part): (str, str) = match slash {
+        .Some(pos) => if qualified {
+            let nv: view str = key[..pos]
+            let rv: view str = key[(pos + 1)..]
+            (nv.to_owned(), rv.to_owned())
+        } else {
+            ("cljs.core", key.clone())
+        }
+        .None => ("cljs.core", key.clone())
+    }
+    let separator: Option<u64> = if rem_part.starts_with("//") {
+        .Some(1)
+    } else {
+        let rbytes: [u8] = rem_part
+        for i in 0..rbytes.len() {
+            if rbytes[i] == '/' { break .Some(i) }
+        } else { .None }
+    }
+    let proto_raw: str = if arity == 0 {
+        rem_part.clone()
+    } else {
+        match separator {
+            .Some(sep) => {
+                let pv: view str = rem_part[..sep]
+                pv.to_owned()
+            }
+            .None => rem_part.clone()
+        }
+    }
+    let munged_ns = munge_js_member(ns_part).replace(".", "$$")
+    let munged_proto = munge_js_member(proto_raw)
+    let out = std.bytes.Bytes.with_capacity(munged_ns.len() + munged_proto.len() + 24)
+    out.push_str(munged_ns)
+    out.push_byte('$')
+    out.push_str(munged_proto)
+    out.push_byte('$')
+    if arity == 0 {
+        return out.to_str() ?? ""
+    }
+    let method_raw: str = match separator {
+        .Some(sep) => {
+            let mv: view str = rem_part[(sep + 1)..]
+            mv.to_owned()
+        }
+        .None => rem_part
+    }
+    if method_raw == "/" {
+        out.push_str("_SLASH_")
+    } else {
+        out.push_str(munge_js_member(method_raw))
+    }
+    out.push_str("$$arity$$")
+    out.push_u64(arity)
+    out.to_str() ?? ""
+}
+
+/// `src/rta.rs::protocol_slot`.
+pub fn protocol_slot(key: str, arity: u64) -> str {
+    let stem = protocol_slot_stem(key, arity)
+    if arity != 0 && stem.starts_with("cljs$$core$$IFn$$_invoke$$arity$$") {
+        stem
+    } else {
+        let out = std.bytes.Bytes.with_capacity(stem.len() + light_cljs.ir.RUNTIME_KEY.len())
+        out.push_str(stem)
+        out.push_str(light_cljs.ir.RUNTIME_KEY)
+        out.to_str() ?? stem
+    }
+}
+
+pub fn munge_js_path(name: str) -> Vec<str> {
+    let norm = name.replace("..", "_DOT__DOT_").replace("/", ".")
+    let out: Vec<str> = []
+    let bytes: [u8] = norm
+    let start: u64 = 0
+    for i in 0..(bytes.len() + 1) {
+        if i == bytes.len() || bytes[i] == '.' {
+            out.push(keyed_js_member(norm[start..i].clone()))
+            start = i + 1
+        }
+    }
+    out
+}
+
+// =============================================================================
+// Exact numeric parsing matching `analyzer::number`
+// =============================================================================
+
+priv fn digit_value(b: u8) -> Option<u64> {
+    if b >= '0' && b <= '9' { .Some((b - '0').to_u64()) }
+    else if b >= 'a' && b <= 'z' { .Some((b - 'a').to_u64() + 10) }
+    else if b >= 'A' && b <= 'Z' { .Some((b - 'A').to_u64() + 10) }
+    else { .None }
+}
+
+priv fn u128_to_f64_exact(hi: u64, lo: u64) -> f64 {
+    if hi == 0 {
+        return lo.to_f64()
+    }
+    let lz = hi.leading_zeros()
+    let msb: u64 = 127 - lz
+    // Shift so top bit lands at bit 52 (53-bit significand)
+    let shift = msb - 52
+    let mant: u64 = if shift >= 64 {
+        hi >> (shift - 64)
+    } else {
+        (hi << (64 - shift)) | (lo >> shift)
+    }
+    // IEEE 754 round-to-nearest-even using half bit and sticky bits
+    let half: bool = if shift - 1 >= 64 {
+        ((hi >> (shift - 65)) & 1) == 1
+    } else {
+        ((lo >> (shift - 1)) & 1) == 1
+    }
+    let sticky: bool = if shift - 1 == 0 {
+        false
+    } else if shift - 1 < 64 {
+        (lo & ((1 << (shift - 1)) - 1)) != 0
+    } else if shift - 1 == 64 {
+        lo != 0
+    } else {
+        lo != 0 || (hi & ((1 << (shift - 65)) - 1)) != 0
+    }
+    let rounded = if half && (sticky || (mant & 1) == 1) { mant + 1 } else { mant }
+    let base = rounded.to_f64()
+    let scale: f64 = 1.0
+    let rem = shift
+    while rem > 0 {
+        scale *= 2.0
+        rem -= 1
+    }
+    base * scale
+}
+
+@overflow(wrap)
+priv fn parse_u128_radix_f64(digits: str, radix: u64) -> Option<f64> {
+    if radix < 2 || radix > 36 || digits.len() == 0 {
+        return .None
+    }
+    let hi: u64 = 0
+    let lo: u64 = 0
+    let bytes: [u8] = digits
+    for i in 0..bytes.len() {
+        let .Some(d) = digit_value(bytes[i]) else { return .None }
+        if d >= radix { return .None }
+        let p_lo = std.u64.mul_wide(lo, radix)
+        let p_hi = std.u64.mul_wide(hi, radix)
+        if p_hi.hi != 0 { return .None }
+        let new_hi = p_hi.lo + p_lo.hi
+        if new_hi < p_hi.lo { return .None }
+        let new_lo = p_lo.lo + d
+        if new_lo < p_lo.lo {
+            if new_hi == std.u64.MAX { return .None }
+            new_hi += 1
+        }
+        hi = new_hi
+        lo = new_lo
+    }
+    .Some(u128_to_f64_exact(hi, lo))
+}
+
+priv fn find_byte_opt(s: str, b1: u8, b2: u8) -> Option<u64> {
+    let bytes: [u8] = s
+    for i in 0..bytes.len() {
+        if bytes[i] == b1 || bytes[i] == b2 {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+pub fn analyze_number(text: str, kind: light_cljs.literals.NumberKind) -> Option<f64> {
+    if kind == .Float || kind == .Decimal {
+        let trimmed = if text.ends_with("M") { text[..(text.len() - 1)].clone() } else { text.clone() }
+        return light_cljs.reader_literals.parse_f64_compat(trimmed)
+    }
+    if kind == .Ratio {
+        let slash = find_byte_opt(text, '/', '/') ?? return .None
+        let n = text[..slash].clone()
+        let d = text[(slash + 1)..].clone()
+        return light_cljs.reader_literals.integral_ratio(n, d)
+    }
+    let body = if kind == .BigInteger {
+        if !text.ends_with("N") { return .None }
+        text[..(text.len() - 1)].clone()
+    } else {
+        text.clone()
+    }
+    let neg = body.starts_with("-")
+    let unsigned = if neg || body.starts_with("+") { body[1..].clone() } else { body }
+    let radix: u64 = 10
+    let digits = unsigned.clone()
+    if unsigned.starts_with("0x") || unsigned.starts_with("0X") {
+        radix = 16
+        digits = unsigned[2..].clone()
+    } else if find_byte_opt(unsigned, 'r', 'R') is .Some(rpos) {
+        let base_s = unsigned[..rpos].clone()
+        let .Some(b) = light_cljs.reader_literals.opt_parse_u64(base_s) else { return .None }
+        radix = b
+        digits = unsigned[(rpos + 1)..].clone()
+    } else if unsigned.starts_with("0") {
+        radix = 8
+    }
+    let mag_opt: Option<f64> = if radix == 10 {
+        light_cljs.reader_literals.parse_f64_compat(digits)
+    } else {
+        match parse_u128_radix_f64(digits, radix) {
+            .Some(v) => .Some(v)
+            .None => {
+                let key = light_cljs.reader_literals.integer_key(text)
+                match light_cljs.reader_literals.parse_f64_compat(key) {
+                    .Some(v) => .Some(v.abs())
+                    .None => .None
+                }
+            }
+        }
+    }
+    let .Some(mag) = mag_opt else { return .None }
+    if neg && mag != 0.0 { .Some(-mag) } else { .Some(mag) }
+}
+
+// =============================================================================
+// ReaderDatum (exact parity with `src/analyzer.rs:3136-3248`)
+// =============================================================================
+
+@derive(Show)
+pub struct ReaderPair {
+    pub key: ReaderDatum
+    pub value: ReaderDatum
+}
+
+@derive(Show)
+pub enum ReaderDatum {
+    Nil
+    Bool(bool)
+    Number { category: u8, spelling: str }
+    NonreflexiveNumber(u64)
+    ReaderLiteral { kind: u8, value: str }
+    Character(u16)
+    String(Vec<u16>)
+    Named { keyword: bool, ns: Option<Vec<u16>>, name: Vec<u16> }
+    Sequential(Vec<ReaderDatum>)
+    Map(Vec<ReaderPair>)
+    Set(Vec<ReaderDatum>)
+}
+
+priv fn reader_tag(d: ReaderDatum) -> u8 {
+    match d {
+        .Nil => 0
+        .Bool(_) => 1
+        .Number { .. } => 2
+        .NonreflexiveNumber(_) => 3
+        .ReaderLiteral { .. } => 4
+        .Character(_) => 5
+        .String(_) => 6
+        .Named { .. } => 7
+        .Sequential(_) => 8
+        .Map(_) => 9
+        .Set(_) => 10
+    }
+}
+
+priv fn cmp_u64(a: u64, b: u64) -> Ordering {
+    if a < b { .Less } else if a > b { .Greater } else { .Equal }
+}
+
+priv fn cmp_u8(a: u8, b: u8) -> Ordering {
+    if a < b { .Less } else if a > b { .Greater } else { .Equal }
+}
+
+priv fn cmp_u16(a: u16, b: u16) -> Ordering {
+    if a < b { .Less } else if a > b { .Greater } else { .Equal }
+}
+
+priv fn cmp_bool(a: bool, b: bool) -> Ordering {
+    if a == b { .Equal } else if !a && b { .Less } else { .Greater }
+}
+
+priv fn cmp_str(a: str, b: str) -> Ordering {
+    let ab: [u8] = a
+    let bb: [u8] = b
+    let min_l = if ab.len() < bb.len() { ab.len() } else { bb.len() }
+    for i in 0..min_l {
+        if ab[i] < bb[i] { return .Less }
+        if ab[i] > bb[i] { return .Greater }
+    }
+    cmp_u64(ab.len(), bb.len())
+}
+
+priv fn cmp_u16_slice(a: [u16], b: [u16]) -> Ordering {
+    let min_l = if a.len() < b.len() { a.len() } else { b.len() }
+    for i in 0..min_l {
+        if a[i] < b[i] { return .Less }
+        if a[i] > b[i] { return .Greater }
+    }
+    cmp_u64(a.len(), b.len())
+}
+
+priv fn cmp_opt_u16(a: Option<Vec<u16>>, b: Option<Vec<u16>>) -> Ordering {
+    match (a, b) {
+        (.None, .None) => .Equal
+        (.None, .Some(_)) => .Less
+        (.Some(_), .None) => .Greater
+        (.Some(x), .Some(y)) => cmp_u16_slice(x, y)
+    }
+}
+
+priv fn compare_reader_datum(a: ReaderDatum, b: ReaderDatum) -> Ordering {
+    let ta = reader_tag(a)
+    let tb = reader_tag(b)
+    if ta != tb { return cmp_u8(ta, tb) }
+    match (a, b) {
+        (.Nil, .Nil) => .Equal
+        (.Bool(x), .Bool(y)) => cmp_bool(x, y)
+        (.Number { category: c1, spelling: s1 }, .Number { category: c2, spelling: s2 }) => {
+            let c = cmp_u8(c1, c2)
+            if c != .Equal { c } else { cmp_str(s1, s2) }
+        }
+        (.NonreflexiveNumber(x), .NonreflexiveNumber(y)) => cmp_u64(x, y)
+        (.ReaderLiteral { kind: k1, value: v1 }, .ReaderLiteral { kind: k2, value: v2 }) => {
+            let c = cmp_u8(k1, k2)
+            if c != .Equal { c } else { cmp_str(v1, v2) }
+        }
+        (.Character(x), .Character(y)) => cmp_u16(x, y)
+        (.String(x), .String(y)) => cmp_u16_slice(x, y)
+        (.Named { keyword: k1, ns: ns1, name: n1 }, .Named { keyword: k2, ns: ns2, name: n2 }) => {
+            let c1 = cmp_bool(k1, k2)
+            if c1 != .Equal { return c1 }
+            let c2 = cmp_opt_u16(ns1, ns2)
+            if c2 != .Equal { return c2 }
+            cmp_u16_slice(n1, n2)
+        }
+        (.Sequential(xs), .Sequential(ys)) | (.Set(xs), .Set(ys)) => {
+            let min_l = if xs.len() < ys.len() { xs.len() } else { ys.len() }
+            for i in 0..min_l {
+                let c = compare_reader_datum(xs[i], ys[i])
+                if c != .Equal { return c }
+            }
+            cmp_u64(xs.len(), ys.len())
+        }
+        (.Map(xs), .Map(ys)) => {
+            let min_l = if xs.len() < ys.len() { xs.len() } else { ys.len() }
+            for i in 0..min_l {
+                let ck = compare_reader_datum(xs[i].key, ys[i].key)
+                if ck != .Equal { return ck }
+                let cv = compare_reader_datum(xs[i].value, ys[i].value)
+                if cv != .Equal { return cv }
+            }
+            cmp_u64(xs.len(), ys.len())
+        }
+        _ => .Equal
+    }
+}
+
+priv fn reader_datum_eq(a: ReaderDatum, b: ReaderDatum) -> bool {
+    compare_reader_datum(a, b) == .Equal
+}
+
+priv fn sort_reader_datums(mut items: Vec<ReaderDatum>) {
+    items.sort_by { a, b => compare_reader_datum(a, b) }
+}
+
+priv fn sort_reader_pairs(mut items: Vec<ReaderPair>) {
+    items.sort_by { a, b =>
+        let ck = compare_reader_datum(a.key, b.key)
+        if ck != .Equal { ck } else { compare_reader_datum(a.value, b.value) }
+    }
+}
+
+priv fn push_lower_hex_u64(v: u64) -> str {
+    let digits = b"0123456789abcdef"
+    if v == 0 { return "0" }
+    let rev: Vec<u8> = []
+    let cur = v
+    while cur > 0 {
+        rev.push(digits[cur & 15])
+        cur >>= 4
+    }
+    let buf = std.bytes.Bytes.with_capacity(rev.len())
+    let i = rev.len()
+    while i > 0 {
+        i -= 1
+        buf.push_byte(rev[i])
+    }
+    buf.to_str() ?? "0"
+}
+
+@overflow(wrap)
+priv fn parse_uuid_hash(uuid: str) -> Option<u32> {
+    let stripped = uuid.replace("-", "")
+    let bytes: [u8] = stripped
+    if bytes.len() == 0 { return .None }
+    let hi: u64 = 0
+    let lo: u64 = 0
+    for i in 0..bytes.len() {
+        let .Some(d) = digit_value(bytes[i]) else { return .None }
+        if d >= 16 { return .None }
+        hi = (hi << 4) | (lo >> 60)
+        lo = (lo << 4) | d
+    }
+    let x = hi ^ (hi >> 32) ^ lo ^ (lo >> 32)
+    .Some((x & 0xffff_ffff).to_u32())
+}
+
+@overflow(wrap)
+priv fn reader_hash(d: ReaderDatum) -> Option<u32> {
+    match d {
+        .Nil => .Some(0)
+        .Bool(v) => .Some(if v { 1231 } else { 1237 })
+        .Number { category, spelling } => light_cljs.reader_literals.number_hash(category, spelling)
+        .NonreflexiveNumber(_) => .Some(0x7ff8_0000)
+        .Character(v) => .Some(v.to_u32())
+        .String(units) => .Some(light_cljs.reader_literals.string_hash(units))
+        .Named { keyword, ns, name } => {
+            let kind: light_cljs.reader_literals.HashNameKind = if keyword { .Keyword } else { .Symbol }
+            match ns {
+                .Some(nsu) => .Some(light_cljs.reader_literals.named_hash(kind, true, nsu, name))
+                .None => .Some(light_cljs.reader_literals.named_hash(kind, false, [], name))
+            }
+        }
+        .Sequential(items) => {
+            let h: u32 = 1
+            for i in 0..items.len() {
+                let .Some(ih) = reader_hash(items[i]) else { return .None }
+                h = h * 31 + ih
+            }
+            .Some(light_cljs.reader_literals.collection_hash(h, items.len()))
+        }
+        .Map(items) => {
+            let h: u32 = 0
+            for i in 0..items.len() {
+                let .Some(kh) = reader_hash(items[i].key) else { return .None }
+                let .Some(vh) = reader_hash(items[i].value) else { return .None }
+                let entry: u32 = (31 + kh) * 31 + vh
+                h += light_cljs.reader_literals.collection_hash(entry, 2)
+            }
+            .Some(light_cljs.reader_literals.collection_hash(h, items.len()))
+        }
+        .Set(items) => {
+            let h: u32 = 0
+            for i in 0..items.len() {
+                let .Some(ih) = reader_hash(items[i]) else { return .None }
+                h += ih
+            }
+            .Some(light_cljs.reader_literals.collection_hash(h, items.len()))
+        }
+        .ReaderLiteral { kind: 0, value } => parse_uuid_hash(value)
+        .ReaderLiteral { kind: 1, value } => {
+            let .Some(ms) = light_cljs.reader_literals.opt_parse_i64(value) else { return .None }
+            let bits = ms.to_u64()
+            .Some(((bits ^ (bits >> 32)) & 0xffff_ffff).to_u32())
+        }
+        .ReaderLiteral { .. } => .None
+    }
+}
+
+priv fn lowered_constants(d: ReaderDatum) -> ReaderDatum {
+    match d {
+        .Character(v) => .String([v])
+        .Number { category, spelling } => {
+            let val_opt: Option<f64> = if category == 1 {
+                match light_cljs.reader_literals.opt_parse_u64_radix(spelling, 16) {
+                    .Some(bits) => .Some(std.f64.from_bits(bits))
+                    .None => .None
+                }
+            } else {
+                light_cljs.reader_literals.parse_f64_compat(spelling)
+            }
+            match val_opt {
+                .Some(v) => {
+                    let norm: u64 = if v == 0.0 { 0 } else { v.to_bits() }
+                    .Number { category: 1, spelling: push_lower_hex_u64(norm) }
+                }
+                .None => .Number { category, spelling: spelling.clone() }
+            }
+        }
+        .Sequential(items) => {
+            let out: Vec<ReaderDatum> = Vec.with_capacity(items.len())
+            for i in 0..items.len() {
+                out.push(lowered_constants(items[i]))
+            }
+            .Sequential(move out)
+        }
+        .Map(items) => {
+            let out: Vec<ReaderPair> = Vec.with_capacity(items.len())
+            for i in 0..items.len() {
+                out.push(ReaderPair {
+                    key: lowered_constants(items[i].key),
+                    value: lowered_constants(items[i].value)
+                })
+            }
+            sort_reader_pairs(mut out)
+            .Map(move out)
+        }
+        .Set(items) => {
+            let out: Vec<ReaderDatum> = Vec.with_capacity(items.len())
+            for i in 0..items.len() {
+                out.push(lowered_constants(items[i]))
+            }
+            sort_reader_datums(mut out)
+            .Set(move out)
+        }
+        .Nil => .Nil
+        .Bool(v) => .Bool(v)
+        .NonreflexiveNumber(v) => .NonreflexiveNumber(v)
+        .ReaderLiteral { kind, value } => .ReaderLiteral { kind, value: value.clone() }
+        .String(u) => .String(light_cljs.compiler_data.u16_slice_clone(u))
+        .Named { keyword, ns, name } => .Named {
+            keyword,
+            ns: match ns {
+                .Some(s) => .Some(light_cljs.compiler_data.u16_slice_clone(s))
+                .None => .None
+            },
+            name: light_cljs.compiler_data.u16_slice_clone(name)
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn mix_h64(h: u64, v: u64) -> u64 {
+    (h ^ v) * 0x100000001b3u64
+}
+
+@overflow(wrap)
+priv fn hash_u16_slice64(h_in: u64, xs: [u16]) -> u64 {
+    let h = mix_h64(h_in, xs.len())
+    for i in 0..xs.len() {
+        h = mix_h64(h, xs[i].to_u64())
+    }
+    h
+}
+
+@overflow(wrap)
+priv fn hash_str64(h_in: u64, s: str) -> u64 {
+    let bs: [u8] = s
+    let h = mix_h64(h_in, bs.len())
+    for i in 0..bs.len() {
+        h = mix_h64(h, bs[i].to_u64())
+    }
+    h
+}
+
+@overflow(wrap)
+priv fn reader_datum_hash64(d: ReaderDatum) -> u64 {
+    let h: u64 = 0xcbf29ce484222325u64
+    match d {
+        .Nil => mix_h64(h, 0)
+        .Bool(v) => mix_h64(mix_h64(h, 1), if v { 1 } else { 0 })
+        .Number { category, spelling } => {
+            hash_str64(mix_h64(mix_h64(h, 2), category.to_u64()), spelling)
+        }
+        .NonreflexiveNumber(v) => mix_h64(mix_h64(h, 3), v)
+        .ReaderLiteral { kind, value } => {
+            hash_str64(mix_h64(mix_h64(h, 4), kind.to_u64()), value)
+        }
+        .Character(v) => mix_h64(mix_h64(h, 5), v.to_u64())
+        .String(u) => hash_u16_slice64(mix_h64(h, 6), u)
+        .Named { keyword, ns, name } => {
+            let h1 = mix_h64(mix_h64(h, 7), if keyword { 1 } else { 0 })
+            let h2 = match ns {
+                .Some(nsu) => hash_u16_slice64(mix_h64(h1, 1), nsu)
+                .None => mix_h64(h1, 0)
+            }
+            hash_u16_slice64(h2, name)
+        }
+        .Sequential(xs) => {
+            let hs = mix_h64(mix_h64(h, 8), xs.len())
+            for i in 0..xs.len() {
+                hs = mix_h64(hs, reader_datum_hash64(xs[i]))
+            }
+            hs
+        }
+        .Map(xs) => {
+            let hs = mix_h64(mix_h64(h, 9), xs.len())
+            for i in 0..xs.len() {
+                hs = mix_h64(hs, reader_datum_hash64(xs[i].key))
+                hs = mix_h64(hs, reader_datum_hash64(xs[i].value))
+            }
+            hs
+        }
+        .Set(xs) => {
+            let hs = mix_h64(mix_h64(h, 10), xs.len())
+            for i in 0..xs.len() {
+                hs = mix_h64(hs, reader_datum_hash64(xs[i]))
+            }
+            hs
+        }
+    }
+}
+
+priv struct ReaderSet {
+    items: Vec<ReaderDatum>
+    single: Map<u64, u64>
+    overflow: Map<u64, Vec<u64>>
+}
+
+priv fn reader_set_new() -> ReaderSet {
+    ReaderSet { items: [], single: Map.new(), overflow: Map.new() }
+}
+
+priv fn reader_set_with_capacity(cap: u64) -> ReaderSet {
+    ReaderSet { items: Vec.with_capacity(cap), single: Map.new(), overflow: Map.new() }
+}
+
+priv fn reader_set_put(mut s: ReaderSet, move item: ReaderDatum) -> bool {
+    let h = reader_datum_hash64(item)
+    match s.single.get_view(h) {
+        .None => {
+            let idx = s.items.len()
+            s.items.push(move item)
+            s.single.insert(h, idx)
+            true
+        }
+        .Some(first_idx) => {
+            if reader_datum_eq(s.items[first_idx], item) {
+                return false
+            }
+            if s.overflow.get_view(h) is .Some(bucket) {
+                for bi in 0..bucket.len() {
+                    if reader_datum_eq(s.items[bucket[bi]], item) {
+                        return false
+                    }
+                }
+                let idx = s.items.len()
+                s.items.push(move item)
+                let list = s.overflow.remove(h) ?? []
+                list.push(idx)
+                s.overflow.insert(h, move list)
+                true
+            } else {
+                let idx = s.items.len()
+                s.items.push(move item)
+                s.overflow.insert(h, [idx])
+                true
+            }
+        }
+    }
+}
+
+priv fn reader_set_insert(mut set: Vec<ReaderDatum>, move item: ReaderDatum) -> bool {
+    for i in 0..set.len() {
+        if reader_datum_eq(set[i], item) {
+            return false
+        }
+    }
+    set.push(move item)
+    true
+}
+
+priv fn cmp_hash_trie(a_nil: bool, a_hash: u32, b_nil: bool, b_hash: u32) -> Ordering {
+    if a_nil != b_nil {
+        return if a_nil { .Less } else { .Greater }
+    }
+    for i in 0..7 {
+        let shift = (i * 5).to_u32()
+        let pa = (a_hash >> shift) & 31
+        let pb = (b_hash >> shift) & 31
+        if pa < pb { return .Less }
+        if pa > pb { return .Greater }
+    }
+    .Equal
+}

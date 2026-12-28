@@ -1,0 +1,32 @@
+namespace bbp.stage7i_tests
+
+test "vm_date_core epoch, leap years, make_day, make_time, time_clip" {
+    let (ok, f) = bbp.vm.date_core.date_fields(951782400000.0f64)
+    assert ok && f.year == 2000 && f.month == 1 && f.date == 29 && f.weekday == 2
+    assert bbp.vm.date_core.leap_year(2000) && !bbp.vm.date_core.leap_year(1900)
+    let (ft_ok, ft) = bbp.vm.date_core.fields_time([2000.0f64, 1.0f64, 29.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64])
+    assert ft_ok && ft == 951782400000.0f64
+    assert bbp.vm.date_core.time_clip(-0.0f64).to_bits() == 0
+    assert bbp.vm.date_core.time_clip(8640000000000001.0f64).is_nan()
+}
+
+test "vm_math_core magnitude, round, log2, fround, f16round" {
+    assert bbp.vm.math_core.magnitude(-0.0f64).to_bits() == 0
+    assert bbp.vm.math_core.math_round(-0.5f64).to_bits() == (-0.0f64).to_bits()
+    assert bbp.vm.math_core.math_log2(1024.0f64) == 10.0f64
+    assert bbp.vm.math_core.f16round(65520.0f64) == std.f64.INFINITY
+    assert bbp.vm.math_core.f16round(65504.0f64) == 65504.0f64
+    assert bbp.vm.math_core.fround(1.5f64) == 1.5f64
+}
+
+test "vm_uri_core and vm_unicode_norm" {
+    assert bbp.vm.uri_core.uri_plain('/', .Full)
+    assert !bbp.vm.uri_core.uri_plain('/', .Component)
+    assert bbp.vm.uri_core.uri_hex('f') == 15
+    let out: Vec<u16> = []
+    bbp.vm.uri_core.uri_pct(mut out, 0x1234, 4)
+    assert out == [37, 117, 49, 50, 51, 52]
+    assert bbp.vm.unicode_norm.unicode_compose(0x1100, 0x1161) == 0xAC00
+    assert bbp.vm.unicode_norm.unicode_compose(0x0041, 0x0301) == 0x00C1
+    assert bbp.vm.unicode_norm.unicode_compose(0x0041, 0x0042) == -1
+}

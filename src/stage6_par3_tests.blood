@@ -1,0 +1,276 @@
+namespace light_cljs.compilation_session
+
+// Stage 6PAR-3 tests covering isolate sizing, RootIndex V8-registry parity,
+// transitive environment-data reachability, NamespaceOverlay & SharedCatalog
+// concurrency, Track 1 BBPS v1 fork hook contract, macro-free classifier, and
+// end-to-end heavy-defn multi-namespace `--jobs 1,2,4,8` determinism.
+
+priv fn reg_root(name: str, unit: Option<u64>, once: bool) -> Registration {
+    .Root { name: name.clone(), unit, r#test: .None, once, location: "t:1" }
+}
+
+priv fn reg_bundle(products: [str], unit: u64, once: bool, group: bool, env_data: bool) -> Registration {
+    let ps: Vec<str> = Vec.with_capacity(products.len())
+    for i in 0..products.len() { ps.push(products[i].clone()) }
+    .Bundle(BundleRecord {
+        unit
+        products: move ps
+        extensions: []
+        once
+        group
+        location: "t:1"
+        env_data
+    })
+}
+
+priv fn check_root_case(regs: [Registration], queries: [(str, Result<u64, u64>)]) {
+    let idx = RootIndex.new()
+    for i in 0..regs.len() {
+        let _ = root_index_record(mut idx, i, regs[i])
+    }
+    let pos = regs.len()
+    for qi in 0..queries.len() {
+        let (nm, expected) = queries[qi]
+        let got = root_index_resolve(idx, nm, pos)
+        match expected {
+            .Ok(u) => {
+                assert(got == .Ok(u))
+            }
+            .Err(tag) => {
+                assert(got.is_err())
+                if tag == 1 {
+                    if got is .Err(msg) { assert(msg.contains("declaration-bundle product")) }
+                }
+            }
+        }
+    }
+}
+
+test "isolate_count and pool_isolate_count cap worker isolates at 7" {
+    assert(isolate_count(8, .All, 64u64 << 20) == 1)
+    assert(isolate_count(8, .All, 128u64 << 20) == 2)
+    assert(isolate_count(4, .All, 256u64 << 20) == 4)
+    assert(isolate_count(8, .All, 4_000_000_000) == 1 + MAX_POOL_WORKER_ISOLATES)
+    assert(isolate_count(16, .All, 4_000_000_000) == 1 + MAX_POOL_WORKER_ISOLATES)
+    assert(isolate_count(8, .None, 4_000_000_000) == 1)
+    assert(isolate_count(8, .Capped(3), 4_000_000_000) == 4)
+    assert(pool_isolate_count(PoolPolicy.plain_only(8)) == 1)
+}
+
+test "root_index resolves identically to v8 registry semantics" {
+    // Plain root and unavailable
+    check_root_case([reg_root("t/a", .Some(1), false)], [("t/a", .Ok(1)), ("t/b", .Err(0))])
+    // Redefinition
+    check_root_case([reg_root("t/a", .Some(1), false), reg_root("t/a", .Some(2), false)], [("t/a", .Ok(2))])
+    // defonce over defined keeps original
+    check_root_case([reg_root("t/a", .Some(1), false), reg_root("t/a", .Some(2), true)], [("t/a", .Ok(1))])
+    // defonce over declared takes new unit
+    check_root_case([reg_root("t/a", .None, false), reg_root("t/a", .Some(2), true)], [("t/a", .Ok(2))])
+    // declaration without unit never replaces defined
+    check_root_case([reg_root("t/a", .Some(1), false), reg_root("t/a", .None, false)], [("t/a", .Ok(1))])
+    // bundle over root
+    check_root_case([reg_root("t/a", .Some(1), false), reg_bundle(["t/a", "t/b"], 10, false, false, false)], [("t/a", .Err(1)), ("t/b", .Err(1))])
+    // defonce over group bundle marks over_group
+    check_root_case([reg_bundle(["t/a"], 11, false, true, false), reg_root("t/a", .Some(3), true)], [("t/a", .Err(1))])
+    // redefinition after bundle replaces it
+    check_root_case([reg_bundle(["t/a"], 10, false, false, false), reg_root("t/a", .Some(2), false)], [("t/a", .Ok(2))])
+    // once bundle over all-defined keeps existing
+    check_root_case([reg_root("t/a", .Some(1), false), reg_bundle(["t/a"], 12, true, false, false)], [("t/a", .Ok(1))])
+    // once bundle over partially undefined applies bundle
+    check_root_case([reg_root("t/a", .Some(1), false), reg_root("t/b", .None, false), reg_bundle(["t/a", "t/b"], 12, true, false, false)], [("t/a", .Err(1)), ("t/b", .Err(1))])
+
+    // Stash / restore / commit + bundles_before + new_extended_protocols
+    let idx = RootIndex.new()
+    let _ = root_index_record(mut idx, 0, reg_root("t/x", .Some(5), false))
+    let _ = root_index_record(mut idx, 1, .Bundle(BundleRecord {
+        unit: 20
+        products: ["t/p"]
+        extensions: [BundleExtension { protocol: "t/Proto", target: .Some("js/Object"), method: "m" }]
+        once: false
+        group: false
+        location: "t:2"
+        env_data: false
+    }))
+    assert(root_index_bundles_before(idx, 1) == 0)
+    assert(root_index_bundles_before(idx, 2) == 1)
+    let (synced, ext) = root_index_new_extended_protocols(idx, 0, 2)
+    assert(synced == 1 && ext.len() == 1 && ext[0] == "t/Proto")
+    let stash = root_index_stash_roots(mut idx, ["t/x"], 2)
+    assert(root_index_is_stashed(idx, "t/x"))
+    root_index_restore_root_stash(mut idx, stash)
+    assert(!root_index_is_stashed(idx, "t/x"))
+    let stash2 = root_index_stash_roots(mut idx, ["t/x"], 2)
+    root_index_commit_root_stash(mut idx, stash2)
+    assert(!root_index_is_stashed(idx, "t/x"))
+}
+
+test "reaches_environment_data follows transitive protocol extensions" {
+    let b0 = BundleRecord {
+        unit: 1
+        products: ["a/P"]
+        extensions: []
+        once: false
+        group: false
+        location: "a:1"
+        env_data: true
+    }
+    let b1 = BundleRecord {
+        unit: 2
+        products: ["b/Q"]
+        extensions: [BundleExtension { protocol: "a/P", target: .None, method: "f" }]
+        once: false
+        group: false
+        location: "b:1"
+        env_data: false
+    }
+    let b2 = BundleRecord {
+        unit: 3
+        products: ["c/R"]
+        extensions: [BundleExtension { protocol: "d/Unrelated", target: .None, method: "g" }]
+        once: false
+        group: false
+        location: "c:1"
+        env_data: false
+    }
+    let list = [b0, b1, b2]
+    assert(reaches_environment_data(list, 0))
+    assert(reaches_environment_data(list, 1))
+    assert(!reaches_environment_data(list, 2))
+}
+
+test "shared_catalog overlay publication and concurrent claim settle abandon" {
+    provide { std.tasks.PoolTasks } {
+        let sc = SharedCatalog.new()
+        let _ = catalog_publish_registration(sc, reg_root("app/seed", .Some(0), false))
+        let (p_cur, p_bun, p_env) = catalog_overlay_snapshot_marks(sc)
+        assert(p_cur == 1 && p_bun == 0 && p_env == 0)
+        let ov = overlay_new(p_cur, p_bun, p_env, PoolPolicy.plain_only(4), false)
+        let lid = overlay_register_unit(mut ov, "app", "helper", 1, true, 0)
+        assert(lid == LOCAL_UNIT_BASE)
+        assert(catalog_serve_overlay_root_request(sc, ov, "app/helper") == .Ok(LOCAL_UNIT_BASE))
+        assert(catalog_serve_overlay_root_request(sc, ov, "app/seed") == .Ok(0))
+        let base_id = catalog_publish_overlay(sc, "app", overlay_into_output(move ov))
+        assert(catalog_resolve_root(sc, "app/helper", .None) == .Ok(base_id))
+
+        let u1 = catalog_add_unit(sc, "app", "u1", 1, true)
+        let won = std.sync.Shared.new_atomic(0u64)
+        let share_ch = std.sync.Channel.new<SharedCatalog>(0)
+        let share_sink = share_ch.sink()
+        scope {
+            let tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
+            for _ in 0..4 {
+                let s_ref = catalog_share(sc)
+                match share_sink.send(move s_ref) {
+                    .Ok(_) => ()
+                    .Err(std.sync.SendError.Closed(back)) => back.release()
+                    .Err(std.sync.SendError.Full(back)) => back.release()
+                }
+                let t = fork {
+                    let w_ref = won.share()
+                    match try share_ch.recv() {
+                        .Ok(sc_w) => {
+                            if catalog_claim(sc_w, u1) == .Some(.Running) {
+                                std.sync.Shared.with(w_ref) { a => let _ = a.fetch_add(1u64, .Release) }
+                                catalog_settle(sc_w, u1, .None)
+                            }
+                            sc_w.release()
+                        }
+                        .Err(_) => ()
+                    }
+                    std.sync.Shared.release_atomic(move w_ref)
+                }
+                tasks.push_linear(move t)
+            }
+            std.sync.Sink.close(share_sink)
+            std.sync.Channel.close(share_ch)
+            std.Vec.drain_with(move tasks) { move t => t.join_ok() }
+        }
+        std.sync.Sink.release(move share_sink)
+        std.sync.Channel.close_drain(move share_ch) { move sc_left => sc_left.release() }
+        let winners: u64 = 0
+        std.sync.Shared.with(won) { a => winners = a.load(.Acquire) }
+        assert(winners == 1)
+        std.sync.Shared.release_atomic(move won)
+        let ticket = catalog_forward_build(sc, "root", "app/helper")
+        catalog_answer_request(sc, ticket, "ok")
+        assert(catalog_take_reply(sc, ticket) == .Some("ok"))
+        catalog_abandon(sc, "done")
+        assert(catalog_claim(sc, u1).is_none())
+        sc.release()
+    }
+}
+
+test "engine worker fork hook stays inactive until bbps_fork_available" {
+    let policy = PoolPolicy.plain_only(4)
+    let caps = EngineWorkerCapabilities.plain_only(policy)
+    assert(!caps.bbps_fork_available)
+    let slot = EngineWorkerSlot.inactive(0, caps)
+    let snap = EngineSnapshot.empty(3)
+    assert(!slot.fork_from_snapshot(snap))
+    assert(!slot.can_run_engine())
+    slot.retire()
+    assert(!slot.active)
+}
+
+test "parallel deferred units match serial across jobs 1 2 4 8" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let files: Vec<(str, str)> = []
+        let reqs = std.bytes.Bytes.new()
+        let sum = std.bytes.Bytes.new()
+        for i in 0..12 {
+            let nm = "par3.m$i"
+            let src = "(ns $nm)\n"
+            src.push("(defprotocol P$i (val$i [x]))\n")
+            src.push("(defrecord R$i [a b] P$i (val$i [this] (+ a b)))\n")
+            src.push("(defn f$i [x] (let [y (+ x $i) z (* y 2)] (loop [k 0 acc 0] (if (< k 4) (recur (+ k 1) (+ acc z k)) acc))))\n")
+            src.push("(defn ^{:test (fn [] (= (f$i 1) 12))} g$i [x] (+ (f$i x) (val$i (->R$i x $i))))\n")
+            files.push(("par3/m$i.cljs", move src))
+            reqs.push_str("[$nm :as m$i] ")
+            if i > 0 { sum.push_str(" ") }
+            sum.push_str("(m$i/g$i ${i + 1})")
+        }
+        let req_s = reqs.to_str() ?? ""
+        let sum_s = sum.to_str() ?? ""
+        let main_src = "(ns par3.main (:require $req_s))\n(js/console.log (+ $sum_s))\n"
+        files.push(("par3/main.cljs", move main_src))
+
+        let outs: Vec<str> = []
+        let jobs: [u64; 4] = [1, 2, 4, 8]
+        for ji in 0..jobs.len() {
+            let prov = light_cljs.source_provider.MemorySourceProvider.new(files.view_of())
+            let cfg = light_cljs.compiler.CompileConfig {
+                options: light_cljs.analyzer.default_options()
+                scope_override: .Some(99)
+                assertions_enabled: true
+                slots: light_cljs.scheduler.Slots { count: jobs[ji] }
+            }
+            let compiled = light_cljs.compiler.analyze_entry_with_backend("par3.main", .None, .Memory(move prov), cfg)?
+            let ctx = light_cljs.application.PrepareContext.embedded()
+            let prep = light_cljs.application.prepare_owned_application_ctx(move compiled.program, light_cljs.application.ApplicationOptions.new(.None), ctx)
+            outs.push(prep.emit_js_ctx(ctx))
+        }
+        assert(outs[0] == outs[1])
+        assert(outs[0] == outs[2])
+        assert(outs[0] == outs[3])
+
+        // Warning-mode parity --jobs 1 vs --jobs 4
+        let warn_opts = light_cljs.analyzer.default_options()
+        warn_opts.warning_mode = true
+        let wouts: Vec<str> = []
+        let wjobs: [u64; 2] = [1, 4]
+        for wi in 0..wjobs.len() {
+            let prov = light_cljs.source_provider.MemorySourceProvider.new(files.view_of())
+            let cfg = light_cljs.compiler.CompileConfig {
+                options: warn_opts
+                scope_override: .Some(99)
+                assertions_enabled: true
+                slots: light_cljs.scheduler.Slots { count: wjobs[wi] }
+            }
+            let compiled = light_cljs.compiler.analyze_entry_with_backend("par3.main", .None, .Memory(move prov), cfg)?
+            let ctx = light_cljs.application.PrepareContext.embedded()
+            let prep = light_cljs.application.prepare_owned_application_ctx(move compiled.program, light_cljs.application.ApplicationOptions.new(.None), ctx)
+            wouts.push(prep.emit_js_ctx(ctx))
+        }
+        assert(wouts[0] == wouts[1])
+    }
+}

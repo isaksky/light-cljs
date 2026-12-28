@@ -1,0 +1,1532 @@
+namespace bbp.vm.code
+
+// Port of bytecode loader, verifier, stack-depth analyzer, span codec, and
+// instruction fuser from `crates/bbp-vm/src/source_vm.rs` (lines 1-2972).
+// All enums are flat scalars (no nested enum payloads).
+
+@overflow(wrap)
+priv fn i64_add(a: i64, b: i64) -> i64 { a + b }
+@overflow(wrap)
+priv fn i64_sub(a: i64, b: i64) -> i64 { a - b }
+@overflow(wrap)
+priv fn i64_mul(a: i64, b: i64) -> i64 { a * b }
+@overflow(wrap)
+priv fn i64_shr(a: i64, b: u64) -> i64 { a >> (b & 63).to_i64() }
+@overflow(wrap)
+priv fn u32_add(a: u32, b: u32) -> u32 { a + b }
+@overflow(wrap)
+priv fn u32_sub(a: u32, b: u32) -> u32 { a - b }
+@overflow(wrap)
+priv fn u32_mul(a: u32, b: u32) -> u32 { a * b }
+
+priv fn to_u32_trunc(x: i64) -> u32 {
+    (x.to_u64() & 0xffffffff).to_u32()
+}
+
+priv fn to_u16_trunc(x: u32) -> u16 {
+    (x & 0xffff).to_u16()
+}
+
+priv fn to_u8_trunc(x: u32) -> u8 {
+    (x & 0xff).to_u8()
+}
+
+priv fn to_i32_trunc(x: i64) -> i32 {
+    (x.to_u64() & 0xffffffff).to_u32().to_i32()
+}
+
+@derive(Copy, Eq, Show)
+pub enum HandlerKind {
+    Catch
+    Finally
+    Normal
+    Return
+    Throw
+    Cancel
+    Jump
+    Async
+}
+
+@derive(Copy, Eq, Show)
+pub enum Hint {
+    Default
+    Number
+    String
+}
+
+@derive(Copy, Eq, Show)
+pub enum Ins {
+    Const { k: u16 }
+    ConstTest { k: u16, nullish: bool }
+    Undefined
+    Load { slot: u16 }
+    LoadGetNamed { slot: u16, k: u16 }
+    LoadGetNamedStore { slot: u8, dst: u8, k: u16 }
+    LoadJumpUnless { slot: u16, rel: i16 }
+    LoadLoad { a: u16, b: u16 }
+    LoadConst { slot: u16, k: u16 }
+    Store { slot: u16 }
+    Pop
+    Dup
+    DupGetNamed { k: u16 }
+    DupGetNamedLoad { k: u16, slot: u16 }
+    DupStorePop { slot: u16 }
+    DupAnd { to: u32 }
+    DupOr { to: u32 }
+    DupPresent { to: u32 }
+    DupNullish { to: u32 }
+    Dup2
+    Dup3
+    Binary { op: u8 }
+    StrictEq
+    StrictEqJumpUnless { to: u32 }
+    StrictEqNot
+    StrictEqNotBranch { to: u32 }
+    Not
+    NotBranch { to: u32 }
+    Jump { to: u32 }
+    JumpUnless { to: u32 }
+    Return
+    NewObject { bare: bool }
+    NewArray
+    Try { to: u32 }
+    Throw
+    EndTry
+    Unary { op: u8 }
+    Numeric2
+    Closure { child: u16, home: bool }
+    Call { argc: u16 }
+    CallMethod { argc: u16 }
+    CallIterNext { done_to: u32 }
+    Arguments
+    ArgumentsStore { slot: u16 }
+    MappedArguments
+    Rest { skip: u16, forward: bool }
+    Callee
+    Capture { slot: u16 }
+    CaptureRead { slot: u16 }
+    CaptureReadLoad { slot: u16, local: u16 }
+    CaptureReadConst { slot: u16, k: u16 }
+    CapturePair { a: u16, b: u16 }
+    NewCell { immutable: bool, sealable: bool }
+    InitCell
+    ReadCell
+    WriteCell
+    GetNamed { k: u16 }
+    GetIndexed
+    SetNamed { k: u16, strict: bool }
+    DefineNamed { k: u16, half: u8 }
+    SetIndexed { strict: bool }
+    DefineIndexed { half: u8 }
+    SetProto
+    Delete { strict: bool }
+    In
+    Append
+    ResolveThis
+    This { sloppy: bool }
+    Global
+    GetGlobal { k: u16, throws: bool }
+    Literal { kind: u8, count: u16 }
+    Form { op: u16 }
+    ToString
+    Unsupported { opcode: u8, arg: u16 }
+    Construct { argc: u16 }
+    NewTarget
+    PushFinally { to: u32 }
+    PopFinally
+    EndFinally
+    CallFinally
+    DropCompletion
+    Pending { what: u8 }
+    ForInStart
+    ForInNext
+    OwnKeys
+    IsEnumerable
+    CopyData
+    ToPropertyKey
+    RequireCoercible
+    TypeOf
+    ToObject
+    Instanceof
+    GetIterator { asynchronous: bool }
+    RequireObject
+    AppendHole
+    IsCell
+    IsObject
+    ComputedName { k: u16 }
+    GeneratorStart { asynchronous: bool }
+    GeneratorInitialYield
+    GeneratorYield { star: bool }
+    AsyncStart
+    Await
+    DirectEval { argc: u16, method: bool, spread: bool }
+    SloppyThis
+    CheckSpread
+    CallSpread { method: bool }
+    ConstructSpread
+    GlobalOp { op: u8, k: u16 }
+    ThrowError { kind: u8 }
+    TemplateObject { count: u16 }
+    DefineClass { half: u8 }
+    CheckHeritage
+    InitHeritage
+    SuperConstructor
+    ConstructSuper { argc: u16, spread: bool }
+    BindThis
+    SuperBase
+    GetSuper
+    SetSuper { strict: bool }
+    SuperKey
+    NewPrivate { k: u16 }
+    GetPrivate
+    PutPrivate
+    PrivateIn
+    DefinePrivate { op: u8 }
+    RegExpLiteral { k: u16 }
+}
+
+@derive(Copy, Eq, Show)
+pub enum Fault {
+    None
+    InvalidState
+    StaleID
+    MemoryLimit
+    WorkLimit
+    InstructionLimit
+    StackLimit
+    TypeError
+    ReferenceError
+    ConstAssignment
+    UnsupportedOperand
+    NativeBoundary
+    DependencyNeed
+    EffectContract
+    HostEffect
+    Unsupported
+    Cancelled
+    RangeError
+    UnhandledRejection
+    Unsettled
+    SyntaxError
+    URIError
+}
+
+@derive(Copy, Eq, Show)
+pub enum CoreError {
+    None
+    Boundary
+    OutOfBounds
+    NthIndex
+    NthType
+    CountType
+    NotSeqable
+    AssocType
+    VectorKey
+    ConjType
+    InvokeKey
+    MapEntry
+    Arity
+    PeekType
+    PopType
+    PopEmptyVector
+    PopEmptyList
+    DissocType
+    DisjType
+    KeywordArgs
+    SymbolArgs
+    SymbolConversion
+    CompareTypes
+    CompareValues
+}
+
+@derive(Copy, Eq, Show)
+pub enum ColdExit {
+    Continue
+    Break
+    ResumeFragment
+}
+
+@derive(Eq)
+pub struct Limits {
+    pub nodes: i64
+    pub values: i64
+    pub units: i64
+    pub properties: i64
+    pub work: i64
+    pub steps: i64
+    pub frames: i64
+    pub stack: i64
+    pub shapes: i64
+    pub conts: i64
+    pub code: i64
+    pub buffer_bytes: i64
+}
+
+pub fn Limits.default() -> Limits {
+    Limits {
+        nodes: 100000
+        values: 1048576
+        units: 1048576
+        properties: 1048576
+        work: 10000000
+        steps: 1000000
+        frames: 10000
+        stack: 1048576
+        shapes: 1048576
+        conts: 1048576
+        code: 16777216
+        buffer_bytes: 67108864
+    }
+}
+
+@derive(Copy, Eq)
+pub struct Function {
+    pub start: u32
+    pub count: u32
+    pub constants: u32
+    pub children: u32
+    pub params: u32
+    pub locals: u32
+    pub captures: u32
+    pub strict: bool
+    pub kind: i64
+    pub generator: bool
+    pub asynchronous: bool
+    pub name_start: u32
+    pub name_len: u32
+    pub length: u32
+    pub has_text: bool
+    pub text_start: u32
+    pub text_end: u32
+    pub simple: bool
+    pub eval: bool
+}
+
+@derive(Copy, Eq)
+pub struct Op {
+    pub code: u8
+    pub direct_eval: bool
+    pub arg: u32
+    pub offset: u32
+    pub start: u32
+    pub end: u32
+    pub depth: i32
+}
+
+@derive(Copy, Eq)
+pub struct Str {
+    pub start: u32
+    pub len: u32
+    pub wide: bool
+    pub key: bool
+}
+
+@derive(Copy, Eq)
+pub struct SourceRange {
+    pub start: u32
+    pub count: u32
+    pub identity: i64
+}
+
+@derive(Copy, Eq)
+pub struct Location {
+    pub source: u32
+    pub start: u32
+    pub end: u32
+}
+
+@derive(Copy, Eq)
+pub struct Site {
+    pub op: u32
+    pub sources: u32
+    pub count: u32
+    pub record: u32
+    pub length: u32
+}
+
+@derive(Copy, Eq)
+pub struct SiteSource {
+    pub kind: u8
+    pub role: u8
+    pub cell: bool
+    pub index: u32
+}
+
+@derive(Copy, Eq)
+pub struct Effect {
+    pub pop: i32
+    pub push: i32
+}
+
+@derive(Copy, Eq)
+pub struct SpanMeta {
+    pub offset: u32
+    pub base: u32
+}
+
+@derive(Copy, Eq)
+pub struct DeepDepth {
+    pub pc: u32
+    pub depth: i32
+}
+
+@derive(Copy, Eq)
+pub struct SpanWriter {
+    pub meta: SpanMeta
+    pub previous: i64
+    pub start: u32
+    pub end: u32
+    pub count: i64
+}
+
+@derive(Copy, Eq)
+pub struct SpanReader {
+    pub at: i64
+    pub start: i64
+    pub end: i64
+    pub until: i64
+}
+
+pub struct Code {
+    pub source_bytes: Vec<u8>
+    pub functions: Vec<Function>
+    pub constants: Vec<bbp.vm.value.Value>
+    pub children: Vec<u32>
+    pub units: Vec<u16>
+    pub strings: Vec<Str>
+    pub valid: bool
+    pub error: bbp.vm.core.LoadError
+    pub error_pc: i64
+    pub ins: Vec<Ins>
+    pub decoded: i64
+    pub depths: Vec<u8>
+    pub deep_depths: Vec<DeepDepth>
+    pub spans: Vec<u8>
+    pub span_meta: Vec<SpanMeta>
+    pub image: Vec<u8>
+    pub cold: Vec<u32>
+    pub aot_enabled: bool
+    pub heights: Vec<u32>
+    pub sites: Vec<Site>
+    pub site_sources: Vec<SiteSource>
+    pub site_records: Vec<u8>
+    pub patterns: Vec<bbp.vm.program.Pattern>
+    pub pattern_ops: Vec<bbp.vm.program.PatternOp>
+    pub cold_ins_bytes: Vec<u8>
+    pub cold_fn_offs: Vec<u32>
+    pub cold_fn_lens: Vec<u32>
+}
+
+pub fn Code.default() -> Code {
+    Code {
+        source_bytes: []
+        functions: []
+        constants: []
+        children: []
+        units: []
+        strings: []
+        valid: false
+        error: .None
+        error_pc: -1
+        ins: []
+        decoded: 0
+        depths: []
+        deep_depths: []
+        spans: []
+        span_meta: []
+        image: []
+        cold: []
+        aot_enabled: false
+        heights: []
+        sites: []
+        site_sources: []
+        site_records: []
+        patterns: []
+        pattern_ops: []
+        cold_ins_bytes: []
+        cold_fn_offs: []
+        cold_fn_lens: []
+    }
+}
+
+pub const COLD_THAWED: u32 = 0xffffffff
+
+@overflow(wrap)
+priv fn cold_u8(data: [u8], mut at: u64) -> Option<u8> {
+    if at >= data.len() { return .None }
+    let b = data[at]
+    at += 1
+    .Some(b)
+}
+
+priv fn cold_bool(data: [u8], mut at: u64) -> Option<bool> {
+    let .Some(b) = cold_u8(data, mut at) else { return .None }
+    if b > 1 { return .None }
+    .Some(b == 1)
+}
+
+@overflow(wrap)
+priv fn cold_u16(data: [u8], mut at: u64) -> Option<u16> {
+    if at > data.len() || data.len() - at < 2 { return .None }
+    let v = data[at].to_u16() | (data[at + 1].to_u16() << 8)
+    at += 2
+    .Some(v)
+}
+
+priv fn cold_i16(data: [u8], mut at: u64) -> Option<i16> {
+    let .Some(v) = cold_u16(data, mut at) else { return .None }
+    .Some(v.to_i16())
+}
+
+@overflow(wrap)
+priv fn cold_u32(data: [u8], mut at: u64) -> Option<u32> {
+    if at > data.len() || data.len() - at < 4 { return .None }
+    let v = data[at].to_u32()
+        | (data[at + 1].to_u32() << 8)
+        | (data[at + 2].to_u32() << 16)
+        | (data[at + 3].to_u32() << 24)
+    at += 4
+    .Some(v)
+}
+
+pub fn decode_cold_ins(data: [u8], mut at: u64) -> Option<Ins> {
+    let .Some(tag) = cold_u8(data, mut at) else { return .None }
+    match tag {
+        0 => { let .Some(k) = cold_u16(data, mut at) else { return .None }; .Some(.Const { k }) }
+        1 => {
+            let .Some(k) = cold_u16(data, mut at) else { return .None }
+            let .Some(nullish) = cold_bool(data, mut at) else { return .None }
+            .Some(.ConstTest { k, nullish })
+        }
+        2 => .Some(.Undefined)
+        3 => { let .Some(slot) = cold_u16(data, mut at) else { return .None }; .Some(.Load { slot }) }
+        4 => {
+            let .Some(slot) = cold_u16(data, mut at) else { return .None }
+            let .Some(k) = cold_u16(data, mut at) else { return .None }
+            .Some(.LoadGetNamed { slot, k })
+        }
+        5 => {
+            let .Some(slot) = cold_u8(data, mut at) else { return .None }
+            let .Some(dst) = cold_u8(data, mut at) else { return .None }
+            let .Some(k) = cold_u16(data, mut at) else { return .None }
+            .Some(.LoadGetNamedStore { slot, dst, k })
+        }
+        6 => {
+            let .Some(slot) = cold_u16(data, mut at) else { return .None }
+            let .Some(rel) = cold_i16(data, mut at) else { return .None }
+            .Some(.LoadJumpUnless { slot, rel })
+        }
+        7 => {
+            let .Some(a) = cold_u16(data, mut at) else { return .None }
+            let .Some(b) = cold_u16(data, mut at) else { return .None }
+            .Some(.LoadLoad { a, b })
+        }
+        8 => {
+            let .Some(slot) = cold_u16(data, mut at) else { return .None }
+            let .Some(k) = cold_u16(data, mut at) else { return .None }
+            .Some(.LoadConst { slot, k })
+        }
+        9 => { let .Some(slot) = cold_u16(data, mut at) else { return .None }; .Some(.Store { slot }) }
+        10 => .Some(.Pop)
+        11 => .Some(.Dup)
+        12 => { let .Some(k) = cold_u16(data, mut at) else { return .None }; .Some(.DupGetNamed { k }) }
+        13 => {
+            let .Some(k) = cold_u16(data, mut at) else { return .None }
+            let .Some(slot) = cold_u16(data, mut at) else { return .None }
+            .Some(.DupGetNamedLoad { k, slot })
+        }
+        14 => { let .Some(slot) = cold_u16(data, mut at) else { return .None }; .Some(.DupStorePop { slot }) }
+        15 => { let .Some(to) = cold_u32(data, mut at) else { return .None }; .Some(.DupAnd { to }) }
+        16 => { let .Some(to) = cold_u32(data, mut at) else { return .None }; .Some(.DupOr { to }) }
+        17 => { let .Some(to) = cold_u32(data, mut at) else { return .None }; .Some(.DupPresent { to }) }
+        18 => { let .Some(to) = cold_u32(data, mut at) else { return .None }; .Some(.DupNullish { to }) }
+        19 => .Some(.Dup2)
+        20 => .Some(.Dup3)
+        21 => { let .Some(op) = cold_u8(data, mut at) else { return .None }; .Some(.Binary { op }) }
+        22 => .Some(.StrictEq)
+        23 => { let .Some(to) = cold_u32(data, mut at) else { return .None }; .Some(.StrictEqJumpUnless { to }) }
+        24 => .Some(.StrictEqNot)
+        25 => { let .Some(to) = cold_u32(data, mut at) else { return .None }; .Some(.StrictEqNotBranch { to }) }
+        26 => .Some(.Not)
+        27 => { let .Some(to) = cold_u32(data, mut at) else { return .None }; .Some(.NotBranch { to }) }
+        28 => { let .Some(to) = cold_u32(data, mut at) else { return .None }; .Some(.Jump { to }) }
+        29 => { let .Some(to) = cold_u32(data, mut at) else { return .None }; .Some(.JumpUnless { to }) }
+        30 => .Some(.Return)
+        31 => { let .Some(bare) = cold_bool(data, mut at) else { return .None }; .Some(.NewObject { bare }) }
+        32 => .Some(.NewArray)
+        33 => { let .Some(to) = cold_u32(data, mut at) else { return .None }; .Some(.Try { to }) }
+        34 => .Some(.Throw)
+        35 => .Some(.EndTry)
+        36 => { let .Some(op) = cold_u8(data, mut at) else { return .None }; .Some(.Unary { op }) }
+        37 => .Some(.Numeric2)
+        38 => {
+            let .Some(child) = cold_u16(data, mut at) else { return .None }
+            let .Some(home) = cold_bool(data, mut at) else { return .None }
+            .Some(.Closure { child, home })
+        }
+        39 => { let .Some(argc) = cold_u16(data, mut at) else { return .None }; .Some(.Call { argc }) }
+        40 => { let .Some(argc) = cold_u16(data, mut at) else { return .None }; .Some(.CallMethod { argc }) }
+        41 => { let .Some(done_to) = cold_u32(data, mut at) else { return .None }; .Some(.CallIterNext { done_to }) }
+        42 => .Some(.Arguments)
+        43 => { let .Some(slot) = cold_u16(data, mut at) else { return .None }; .Some(.ArgumentsStore { slot }) }
+        44 => .Some(.MappedArguments)
+        45 => {
+            let .Some(skip) = cold_u16(data, mut at) else { return .None }
+            let .Some(forward) = cold_bool(data, mut at) else { return .None }
+            .Some(.Rest { skip, forward })
+        }
+        46 => .Some(.Callee)
+        47 => { let .Some(slot) = cold_u16(data, mut at) else { return .None }; .Some(.Capture { slot }) }
+        48 => { let .Some(slot) = cold_u16(data, mut at) else { return .None }; .Some(.CaptureRead { slot }) }
+        49 => {
+            let .Some(slot) = cold_u16(data, mut at) else { return .None }
+            let .Some(local) = cold_u16(data, mut at) else { return .None }
+            .Some(.CaptureReadLoad { slot, local })
+        }
+        50 => {
+            let .Some(slot) = cold_u16(data, mut at) else { return .None }
+            let .Some(k) = cold_u16(data, mut at) else { return .None }
+            .Some(.CaptureReadConst { slot, k })
+        }
+        51 => {
+            let .Some(a) = cold_u16(data, mut at) else { return .None }
+            let .Some(b) = cold_u16(data, mut at) else { return .None }
+            .Some(.CapturePair { a, b })
+        }
+        52 => {
+            let .Some(immutable) = cold_bool(data, mut at) else { return .None }
+            let .Some(sealable) = cold_bool(data, mut at) else { return .None }
+            .Some(.NewCell { immutable, sealable })
+        }
+        53 => .Some(.InitCell)
+        54 => .Some(.ReadCell)
+        55 => .Some(.WriteCell)
+        56 => { let .Some(k) = cold_u16(data, mut at) else { return .None }; .Some(.GetNamed { k }) }
+        57 => .Some(.GetIndexed)
+        58 => {
+            let .Some(k) = cold_u16(data, mut at) else { return .None }
+            let .Some(strict) = cold_bool(data, mut at) else { return .None }
+            .Some(.SetNamed { k, strict })
+        }
+        59 => {
+            let .Some(k) = cold_u16(data, mut at) else { return .None }
+            let .Some(half) = cold_u8(data, mut at) else { return .None }
+            .Some(.DefineNamed { k, half })
+        }
+        60 => { let .Some(strict) = cold_bool(data, mut at) else { return .None }; .Some(.SetIndexed { strict }) }
+        61 => { let .Some(half) = cold_u8(data, mut at) else { return .None }; .Some(.DefineIndexed { half }) }
+        62 => .Some(.SetProto)
+        63 => { let .Some(strict) = cold_bool(data, mut at) else { return .None }; .Some(.Delete { strict }) }
+        64 => .Some(.In)
+        65 => .Some(.Append)
+        66 => .Some(.ResolveThis)
+        67 => { let .Some(sloppy) = cold_bool(data, mut at) else { return .None }; .Some(.This { sloppy }) }
+        68 => .Some(.Global)
+        69 => {
+            let .Some(k) = cold_u16(data, mut at) else { return .None }
+            let .Some(throws) = cold_bool(data, mut at) else { return .None }
+            .Some(.GetGlobal { k, throws })
+        }
+        70 => {
+            let .Some(kind) = cold_u8(data, mut at) else { return .None }
+            let .Some(count) = cold_u16(data, mut at) else { return .None }
+            .Some(.Literal { kind, count })
+        }
+        71 => { let .Some(op) = cold_u16(data, mut at) else { return .None }; .Some(.Form { op }) }
+        72 => .Some(.ToString)
+        73 => {
+            let .Some(opcode) = cold_u8(data, mut at) else { return .None }
+            let .Some(arg) = cold_u16(data, mut at) else { return .None }
+            .Some(.Unsupported { opcode, arg })
+        }
+        74 => { let .Some(argc) = cold_u16(data, mut at) else { return .None }; .Some(.Construct { argc }) }
+        75 => .Some(.NewTarget)
+        76 => { let .Some(to) = cold_u32(data, mut at) else { return .None }; .Some(.PushFinally { to }) }
+        77 => .Some(.PopFinally)
+        78 => .Some(.EndFinally)
+        79 => .Some(.CallFinally)
+        80 => .Some(.DropCompletion)
+        81 => { let .Some(what) = cold_u8(data, mut at) else { return .None }; .Some(.Pending { what }) }
+        82 => .Some(.ForInStart)
+        83 => .Some(.ForInNext)
+        84 => .Some(.OwnKeys)
+        85 => .Some(.IsEnumerable)
+        86 => .Some(.CopyData)
+        87 => .Some(.ToPropertyKey)
+        88 => .Some(.RequireCoercible)
+        89 => .Some(.TypeOf)
+        90 => .Some(.ToObject)
+        91 => .Some(.Instanceof)
+        92 => { let .Some(asynchronous) = cold_bool(data, mut at) else { return .None }; .Some(.GetIterator { asynchronous }) }
+        93 => .Some(.RequireObject)
+        94 => .Some(.AppendHole)
+        95 => .Some(.IsCell)
+        96 => .Some(.IsObject)
+        97 => { let .Some(k) = cold_u16(data, mut at) else { return .None }; .Some(.ComputedName { k }) }
+        98 => { let .Some(asynchronous) = cold_bool(data, mut at) else { return .None }; .Some(.GeneratorStart { asynchronous }) }
+        99 => .Some(.GeneratorInitialYield)
+        100 => { let .Some(star) = cold_bool(data, mut at) else { return .None }; .Some(.GeneratorYield { star }) }
+        101 => .Some(.AsyncStart)
+        102 => .Some(.Await)
+        103 => {
+            let .Some(argc) = cold_u16(data, mut at) else { return .None }
+            let .Some(method) = cold_bool(data, mut at) else { return .None }
+            let .Some(spread) = cold_bool(data, mut at) else { return .None }
+            .Some(.DirectEval { argc, method, spread })
+        }
+        104 => .Some(.SloppyThis)
+        105 => .Some(.CheckSpread)
+        106 => { let .Some(method) = cold_bool(data, mut at) else { return .None }; .Some(.CallSpread { method }) }
+        107 => .Some(.ConstructSpread)
+        108 => {
+            let .Some(op) = cold_u8(data, mut at) else { return .None }
+            let .Some(k) = cold_u16(data, mut at) else { return .None }
+            .Some(.GlobalOp { op, k })
+        }
+        109 => { let .Some(kind) = cold_u8(data, mut at) else { return .None }; .Some(.ThrowError { kind }) }
+        110 => { let .Some(count) = cold_u16(data, mut at) else { return .None }; .Some(.TemplateObject { count }) }
+        111 => { let .Some(half) = cold_u8(data, mut at) else { return .None }; .Some(.DefineClass { half }) }
+        112 => .Some(.CheckHeritage)
+        113 => .Some(.InitHeritage)
+        114 => .Some(.SuperConstructor)
+        115 => {
+            let .Some(argc) = cold_u16(data, mut at) else { return .None }
+            let .Some(spread) = cold_bool(data, mut at) else { return .None }
+            .Some(.ConstructSuper { argc, spread })
+        }
+        116 => .Some(.BindThis)
+        117 => .Some(.SuperBase)
+        118 => .Some(.GetSuper)
+        119 => { let .Some(strict) = cold_bool(data, mut at) else { return .None }; .Some(.SetSuper { strict }) }
+        120 => .Some(.SuperKey)
+        121 => { let .Some(k) = cold_u16(data, mut at) else { return .None }; .Some(.NewPrivate { k }) }
+        122 => .Some(.GetPrivate)
+        123 => .Some(.PutPrivate)
+        124 => .Some(.PrivateIn)
+        125 => { let .Some(op) = cold_u8(data, mut at) else { return .None }; .Some(.DefinePrivate { op }) }
+        126 => { let .Some(k) = cold_u16(data, mut at) else { return .None }; .Some(.RegExpLiteral { k }) }
+        _ => .None
+    }
+}
+
+pub fn thaw_fn(mut code: Code, fid: u64) -> bool {
+    if fid >= code.cold_fn_offs.len() { return true }
+    let off = code.cold_fn_offs[fid]
+    if off == COLD_THAWED { return true }
+    let len = code.cold_fn_lens[fid].to_u64()
+    let start = off.to_u64()
+    if start > code.cold_ins_bytes.len() || len > code.cold_ins_bytes.len() - start {
+        return false
+    }
+    let slice = code.cold_ins_bytes[start..(start + len)]
+    let f = code.functions[fid]
+    let fstart = f.start.to_u64()
+    let fcount = f.count.to_u64()
+    let at: u64 = 0
+    for k in 0..fcount {
+        let .Some(op) = decode_cold_ins(slice, mut at) else { return false }
+        code.ins[fstart + k] = op
+    }
+    if at != len { return false }
+    code.cold_fn_offs[fid] = COLD_THAWED
+    true
+}
+
+pub fn reject(mut code: Code, error: bbp.vm.core.LoadError, pc: i64) -> bool {
+    code.error = error
+    code.error_pc = pc
+    false
+}
+
+pub fn load(mut code: Code, image: bbp.vm.program.Image) -> bool {
+    assert code.functions.is_empty() && !code.valid
+    if !image.valid {
+        return reject(mut code, .Empty, -1)
+    }
+    load_bytes(mut code, image.bytes)
+}
+
+pub fn load_bytes(mut code: Code, bytes: [u8]) -> bool {
+    assert code.functions.is_empty() && !code.valid
+    if bbp.vm.program.validate(bytes) != .None {
+        return reject(mut code, .Empty, -1)
+    }
+    let l = bbp.vm.program.layout(bytes)
+    let src_start = l.source.to_u64()
+    let src_end = l.functions.to_u64()
+    code.source_bytes.reserve(src_end - src_start)
+    for idx in src_start..src_end {
+        code.source_bytes.push(bytes[idx])
+    }
+
+    let nf = bbp.vm.program.word(bytes, 12)
+    code.functions.reserve(nf.to_u64())
+    for i in 0..nf {
+        let at = i64_add(l.functions, i64_mul(i, 60))
+        let flags = bbp.vm.program.word(bytes, i64_add(at, 48))
+        code.functions.push(Function {
+            start: to_u32_trunc(bbp.vm.program.word(bytes, at))
+            count: to_u32_trunc(bbp.vm.program.word(bytes, i64_add(at, 4)))
+            constants: to_u32_trunc(bbp.vm.program.word(bytes, i64_add(at, 8)))
+            children: to_u32_trunc(bbp.vm.program.word(bytes, i64_add(at, 16)))
+            params: to_u32_trunc(bbp.vm.program.word(bytes, i64_add(at, 24)))
+            locals: to_u32_trunc(bbp.vm.program.word(bytes, i64_add(at, 28)))
+            captures: to_u32_trunc(bbp.vm.program.word(bytes, i64_add(at, 32)))
+            strict: (flags & 1) == 1
+            kind: i64_shr(flags, 8) & 255
+            generator: (i64_shr(flags, 16) & 1) == 1
+            asynchronous: (i64_shr(flags, 17) & 1) == 1
+            name_start: to_u32_trunc(bbp.vm.program.word(bytes, i64_add(at, 36)))
+            name_len: to_u32_trunc(bbp.vm.program.word(bytes, i64_add(at, 40)))
+            length: to_u32_trunc(bbp.vm.program.word(bytes, i64_add(at, 44)))
+            has_text: (flags & 262144) != 0
+            text_start: to_u32_trunc(bbp.vm.program.word(bytes, i64_add(at, 52)))
+            text_end: to_u32_trunc(bbp.vm.program.word(bytes, i64_add(at, 56)))
+            simple: (flags & 524288) != 0
+            eval: false
+        })
+    }
+
+    let nc = bbp.vm.program.word(bytes, 16)
+    code.constants.reserve(nc.to_u64())
+    for i in 0..nc {
+        let at = i64_add(l.constants, i64_mul(i, 12))
+        let tag = bbp.vm.program.word(bytes, at)
+        let value = match tag {
+            3 => {
+                let (n, ok) = bbp.vm.gs_std_binary.read_f64le(bytes, i64_add(at, 4))
+                assert ok
+                bbp.vm.value.number(n)
+            }
+            6 => {
+                let sym = to_u32_trunc(bbp.vm.program.word(bytes, i64_add(at, 4)))
+                bbp.vm.value.symbol_value(sym.to_i64())
+            }
+            7 => {
+                code.strings.push(Str {
+                    start: to_u32_trunc(bbp.vm.program.word(bytes, i64_add(at, 4)))
+                    len: to_u32_trunc(bbp.vm.program.word(bytes, i64_add(at, 8)))
+                    wide: true
+                    key: false
+                })
+                let sid = to_u32_trunc(i64_sub(code.strings.len().to_i64(), 1))
+                bbp.vm.value.bigint_value(sid.to_i64())
+            }
+            1 => bbp.vm.value.js_null()
+            2 => bbp.vm.value.boolean(bbp.vm.program.word(bytes, i64_add(at, 4)) != 0)
+            4 => {
+                code.strings.push(Str {
+                    start: to_u32_trunc(bbp.vm.program.word(bytes, i64_add(at, 4)))
+                    len: to_u32_trunc(bbp.vm.program.word(bytes, i64_add(at, 8)))
+                    wide: true
+                    key: false
+                })
+                let sid = to_u32_trunc(i64_sub(code.strings.len().to_i64(), 1))
+                bbp.vm.value.string_value(sid.to_i64())
+            }
+            _ => bbp.vm.value.js_undefined()
+        }
+        code.constants.push(value)
+    }
+
+    let nch = bbp.vm.program.word(bytes, 20)
+    code.children.reserve(nch.to_u64())
+    for i in 0..nch {
+        code.children.push(to_u32_trunc(bbp.vm.program.word(bytes, i64_add(l.children, i64_mul(i, 4)))))
+    }
+
+    let nu = bbp.vm.program.word(bytes, 28)
+    code.units.reserve(nu.to_u64())
+    for i in 0..nu {
+        let at = i64_add(l.units, i64_mul(i, 2)).to_u64()
+        let lo = bytes[at].to_u16()
+        let hi = bytes[at + 1].to_u16()
+        code.units.push(lo | (hi << 8))
+    }
+
+    let ns = bbp.vm.program.word(bytes, l.tail)
+    code.sites.reserve(ns.to_u64())
+    for i in 0..ns {
+        let at = i64_add(l.sites, i64_mul(i, 20))
+        code.sites.push(Site {
+            op: to_u32_trunc(bbp.vm.program.word(bytes, at))
+            sources: to_u32_trunc(bbp.vm.program.word(bytes, i64_add(at, 4)))
+            count: to_u32_trunc(bbp.vm.program.word(bytes, i64_add(at, 8)))
+            record: to_u32_trunc(bbp.vm.program.word(bytes, i64_add(at, 12)))
+            length: to_u32_trunc(bbp.vm.program.word(bytes, i64_add(at, 16)))
+        })
+    }
+
+    let nss = bbp.vm.program.word(bytes, i64_add(l.tail, 4))
+    code.site_sources.reserve(nss.to_u64())
+    for i in 0..nss {
+        let at = i64_add(l.sources, i64_mul(i, 12))
+        let role = bbp.vm.program.word(bytes, i64_add(at, 8))
+        code.site_sources.push(SiteSource {
+            kind: (bbp.vm.program.word(bytes, at) & 255).to_u8()
+            role: (role & 255).to_u8()
+            cell: (role & 256) != 0
+            index: to_u32_trunc(bbp.vm.program.word(bytes, i64_add(at, 4)))
+        })
+    }
+
+    let rec_start = l.records.to_u64()
+    let rec_end = l.patterns.to_u64()
+    code.site_records.reserve(rec_end - rec_start)
+    for idx in rec_start..rec_end {
+        code.site_records.push(bytes[idx])
+    }
+
+    let pl = bbp.vm.program.pattern_layout(bytes, l.patterns)
+    let text = code.units.len().to_i64()
+    let npo = bbp.vm.program.word(bytes, i64_add(pl.counts, 4))
+    code.pattern_ops.reserve(npo.to_u64())
+    for i in 0..npo {
+        code.pattern_ops.push(bbp.vm.program.pattern_op(bytes, pl, i))
+    }
+
+    let np = bbp.vm.program.word(bytes, pl.counts)
+    code.patterns.reserve(np.to_u64())
+    for r in 0..np {
+        let p = bbp.vm.program.pattern_at(bytes, pl, r)
+        p.units = u32_add(p.units, to_u32_trunc(text))
+        code.patterns.push(p)
+    }
+
+    let npu = bbp.vm.program.word(bytes, i64_add(pl.counts, 8))
+    code.units.reserve(npu.to_u64())
+    for i in 0..npu {
+        code.units.push((bbp.vm.program.unit(bytes, pl.units, i) & 65535).to_u16())
+    }
+
+    let ni = bbp.vm.program.word(bytes, 24).to_u64()
+    code.ins.reserve(ni)
+    code.depths.reserve(ni)
+    for _ in 0..ni {
+        code.ins.push(.Pop)
+        code.depths.push(0)
+    }
+    let nf_u = code.functions.len()
+    code.span_meta.reserve(nf_u)
+    for _ in 0..nf_u {
+        code.span_meta.push(SpanMeta { offset: 0, base: 0 })
+    }
+    code.heights.reserve(nf_u)
+
+    let fn_code: Vec<u8> = []
+    let fn_arg: Vec<u32> = []
+    let effects: Vec<Effect> = []
+    let fn_depths: Vec<i32> = []
+    let work: Vec<i64> = []
+
+    for fid in 0..nf_u {
+        let f = code.functions[fid]
+        let height: i64 = 0
+        fn_code.clear()
+        fn_arg.clear()
+        effects.clear()
+        fn_depths.clear()
+        work.clear()
+        let spans = SpanWriter {
+            meta: SpanMeta { offset: 0, base: 0 }
+            previous: 0
+            start: 0
+            end: 0
+            count: 0
+        }
+        let fbase = i64_add(l.instructions, u32_mul(f.start, 20).to_i64())
+        for j in 0u32..f.count {
+            let pc = u32_add(f.start, j)
+            let at = i64_add(fbase, u32_mul(j, 20).to_i64())
+            let raw = bbp.vm.program.word(bytes, at)
+            let oc = (raw & 255).to_u8()
+            let de = i64_shr(raw, 24) == 1
+            let arg = to_u32_trunc(bbp.vm.program.word(bytes, i64_add(at, 4)))
+            let (pop, push) = stack_effect_parts(code, f, oc.to_i64(), arg.to_i64())
+            if pop < 0 || push < 0 {
+                return reject(mut code, .Unknown, pc.to_i64())
+            }
+            if branches(oc.to_i64()) {
+                arg = to_u32_trunc(branch_target(bytes, fbase, f.count.to_i64(), f.start.to_i64(), arg.to_i64()))
+            }
+            fn_code.push(oc)
+            fn_arg.push(arg)
+            effects.push(Effect { pop: to_i32_trunc(pop), push: to_i32_trunc(push) })
+            fn_depths.push(-1)
+            let s_start = to_u32_trunc(bbp.vm.program.word(bytes, i64_add(at, 8)))
+            let s_end = to_u32_trunc(bbp.vm.program.word(bytes, i64_add(at, 12)))
+            add_span(mut code.spans, mut spans, s_start, s_end)
+            code.ins[pc.to_u64()] = instruction(Op {
+                code: oc
+                direct_eval: de
+                arg: arg
+                offset: 0
+                start: 0
+                end: 0
+                depth: -1
+            })
+            if oc == 14 {
+                record_branch(mut code, f.start.to_i64(), f.constants.to_i64(), pc.to_i64())
+            }
+        }
+        fuse_function(mut code, f, f.start.to_i64())
+        work.push(0)
+        fn_depths[0] = 0
+        while !work.is_empty() {
+            let rel = work.pop() ?? 0
+            let pc = i64_add(f.start.to_i64(), rel)
+            let d = fn_depths[rel.to_u64()].to_i64()
+            let effect = effects[rel.to_u64()]
+            let pop = effect.pop.to_i64()
+            let push = effect.push.to_i64()
+            if d < pop {
+                return reject(mut code, .Underflow, pc)
+            }
+            let after = i64_add(i64_sub(d, pop), push)
+            if after > 65536 {
+                return reject(mut code, .Limits, pc)
+            }
+            height = bbp.vm.gs_std_std.max_i64(height, bbp.vm.gs_std_std.max_i64(d, after))
+            let next_flow = flow(fn_code[rel.to_u64()].to_i64())
+            if next_flow == 4 {
+                continue
+            }
+            let edges: i64 = if next_flow == 2 || next_flow == 3 { 2 } else { 1 }
+            for edge in 0..edges {
+                let next: i64 = if next_flow != 0 && edge == 0 {
+                    fn_arg[rel.to_u64()].to_i64()
+                } else {
+                    i64_add(pc, 1)
+                }
+                let expected = i64_add(after, if next_flow == 3 && edge == 0 { 1 } else { 0 })
+                if expected > 65536 {
+                    return reject(mut code, .Limits, pc)
+                }
+                if next < f.start.to_i64() || next >= u32_add(f.start, f.count).to_i64() {
+                    return reject(mut code, .Fallthrough, pc)
+                }
+                let nrel = i64_sub(next, f.start.to_i64())
+                let nd = fn_depths[nrel.to_u64()]
+                if nd >= 0 && nd.to_i64() != expected {
+                    return reject(mut code, .Join, next)
+                }
+                if nd < 0 {
+                    fn_depths[nrel.to_u64()] = to_i32_trunc(expected)
+                    work.push(nrel)
+                }
+            }
+        }
+        for j in 0u32..f.count {
+            set_depth(mut code, u32_add(f.start, j).to_i64(), fn_depths[j.to_u64()].to_i64())
+        }
+        flush_span(mut code.spans, mut spans)
+        code.span_meta[fid] = spans.meta
+        code.heights.push(to_u32_trunc(height))
+    }
+
+    if code.deep_depths.len() > 1 {
+        sort_deep_depths(mut code)
+    }
+    code.decoded = code.functions.len().to_i64()
+    code.valid = true
+    true
+}
+
+pub fn stack_effect_parts(code: Code, f: Function, op_code: i64, op_arg: i64) -> (i64, i64) {
+    let e = bbp.tables.export_schema.export_stack_effect(op_code)
+    let captures: u32 = if e >= 0 && (i64_shr(e, 24) & 15) == 2 {
+        let child_idx = code.children[i64_add(f.children.to_i64(), op_arg).to_u64()]
+        code.functions[child_idx.to_u64()].captures
+    } else {
+        0
+    }
+    effect_word_parts(e, op_arg, captures.to_i64())
+}
+
+pub fn effect_word_parts(e: i64, arg: i64, captures: i64) -> (i64, i64) {
+    if e < 0 {
+        return (-1, -1)
+    }
+    let n: i64 = match i64_shr(e, 24) & 15 {
+        1 => arg
+        2 => captures
+        3 => bbp.tables.export_schema.export_form_arity(arg)
+        _ => 0
+    }
+    if n < 0 {
+        return (-1, -1)
+    }
+    (i64_add(e & 255, i64_mul(i64_shr(e, 16) & 255, n)), i64_shr(e, 8) & 255)
+}
+
+pub fn branches(code: i64) -> bool {
+    (i64_shr(bbp.tables.export_schema.export_descriptor(code), 8) & 255) == 3
+}
+
+pub fn branch_target(bytes: [u8], base: i64, count: i64, start: i64, offset: i64) -> i64 {
+    let lo: i64 = 0
+    let hi: i64 = count
+    while lo < hi {
+        let mid = i64_add(lo, i64_sub(hi, lo) / 2)
+        if bbp.vm.program.word(bytes, i64_add(i64_add(base, i64_mul(mid, 20)), 16)) < offset {
+            lo = i64_add(mid, 1)
+        } else {
+            hi = mid
+        }
+    }
+    i64_add(start, lo)
+}
+
+pub fn add_span(mut out: Vec<u8>, mut w: SpanWriter, start: u32, end: u32) {
+    if w.count == 0 {
+        w.meta = SpanMeta { offset: to_u32_trunc(out.len().to_i64()), base: start }
+        w.previous = start.to_i64()
+    } else if start == w.start && end == w.end {
+        w.count = i64_add(w.count, 1)
+        return
+    } else {
+        flush_span(mut out, mut w)
+    }
+    w.start = start
+    w.end = end
+    w.count = 1
+}
+
+pub fn flush_span(mut out: Vec<u8>, mut w: SpanWriter) {
+    if w.count == 0 {
+        return
+    }
+    let delta = i64_sub(w.start.to_i64(), w.previous)
+    let zigzag: i64 = if delta < 0 {
+        i64_sub(i64_mul(-2, delta), 1)
+    } else {
+        i64_mul(2, delta)
+    }
+    write_uvar(mut out, i64_add(i64_mul(2, zigzag), if w.count > 1 { 1 } else { 0 }))
+    write_uvar(mut out, u32_sub(w.end, w.start).to_i64())
+    if w.count > 1 {
+        write_uvar(mut out, i64_sub(w.count, 1))
+    }
+    w.previous = w.start.to_i64()
+}
+
+pub fn write_uvar(mut out: Vec<u8>, value: i64) {
+    let w = value
+    while w >= 128 {
+        out.push(((w & 127) | 128).to_u8())
+        w = i64_shr(w, 7)
+    }
+    out.push((w & 255).to_u8())
+}
+
+pub fn instruction(op: Op) -> Ins {
+    let a = op.arg
+    match op.code {
+        1 => .Const { k: to_u16_trunc(a) }
+        2 => .Undefined
+        3 => .Load { slot: to_u16_trunc(a) }
+        4 => .Store { slot: to_u16_trunc(a) }
+        5 => .Pop
+        6 => .Dup
+        92 => .Dup2
+        167 => .Dup3
+        7 | 8 | 9 | 10 | 33 | 34 | 38 | 39 | 40 | 41 | 73 | 74 | 75 | 76 | 77 => .Binary { op: op.code }
+        11 => .StrictEq
+        63 | 64 | 65 | 66 | 67 | 68 | 70 => .Binary { op: op.code }
+        12 => .Not
+        13 => .Jump { to: a }
+        14 => .JumpUnless { to: a }
+        15 => .Return
+        16 => .NewObject { bare: true }
+        84 => .NewObject { bare: false }
+        87 => .NewArray
+        56 => .Try { to: a }
+        55 => .Throw
+        58 => .EndTry
+        35 | 36 | 112 | 113 | 114 | 69 => .Unary { op: op.code }
+        37 => .Numeric2
+        43 => .Closure { child: to_u16_trunc(a), home: false }
+        102 => .Closure { child: to_u16_trunc(a), home: true }
+        94 => .Construct { argc: to_u16_trunc(a) }
+        44 => if op.direct_eval {
+            .DirectEval { argc: to_u16_trunc(a), method: false, spread: false }
+        } else {
+            .Call { argc: to_u16_trunc(a) }
+        }
+        83 => if op.direct_eval {
+            .DirectEval { argc: to_u16_trunc(a), method: true, spread: false }
+        } else {
+            .CallMethod { argc: to_u16_trunc(a) }
+        }
+        119 | 120 => if op.direct_eval {
+            .DirectEval { argc: 0, method: op.code == 120, spread: true }
+        } else {
+            .CallSpread { method: op.code == 120 }
+        }
+        121 => .ConstructSpread
+        122 => .CheckSpread
+        101 => .Arguments
+        199 => .MappedArguments
+        179 => .Rest { skip: to_u16_trunc(a), forward: false }
+        45 => .Callee
+        46 => .Capture { slot: to_u16_trunc(a) }
+        47 => .NewCell { immutable: false, sealable: false }
+        198 => .NewCell { immutable: false, sealable: true }
+        197 => .NewCell { immutable: true, sealable: false }
+        48 => .InitCell
+        49 => .ReadCell
+        50 => .WriteCell
+        79 => .GetNamed { k: to_u16_trunc(a) }
+        90 => .GetIndexed
+        80 => .SetNamed { k: to_u16_trunc(a), strict: false }
+        151 => .SetNamed { k: to_u16_trunc(a), strict: true }
+        91 => .SetIndexed { strict: false }
+        152 => .SetIndexed { strict: true }
+        88 => .Append
+        81 => .DefineNamed { k: to_u16_trunc(a), half: 0 }
+        103 => .DefineNamed { k: to_u16_trunc(a), half: 1 }
+        104 => .DefineNamed { k: to_u16_trunc(a), half: 2 }
+        130 => .DefineIndexed { half: 0 }
+        133 => .DefineIndexed { half: 1 }
+        134 => .DefineIndexed { half: 2 }
+        95 => .SetProto
+        97 => .Delete { strict: false }
+        153 => .Delete { strict: true }
+        98 => .In
+        161 => .ResolveThis
+        86 => .This { sloppy: true }
+        145 => .This { sloppy: false }
+        105 => .Global
+        106 => .GetGlobal { k: to_u16_trunc(a), throws: true }
+        107 => .GetGlobal { k: to_u16_trunc(a), throws: false }
+        108 | 109 | 110 | 137 | 138 | 139 | 140 | 141 | 142 | 143 | 144 | 150 => .GlobalOp { op: op.code, k: to_u16_trunc(a) }
+        42 => .ThrowError {
+            kind: if op.arg.to_i64() < bbp.tables.export_schema.export_selector_count(42) {
+                to_u8_trunc(op.arg)
+            } else {
+                255
+            }
+        }
+        191 => .Literal { kind: 5, count: to_u16_trunc(a) }
+        192 => .Literal { kind: 6, count: to_u16_trunc(a) }
+        193 => .Literal { kind: 7, count: to_u16_trunc(a) }
+        195 => .Literal { kind: 8, count: to_u16_trunc(a) }
+        196 => .Literal { kind: 32, count: to_u16_trunc(a) }
+        194 => .Form { op: to_u16_trunc(a) }
+        57 => .PushFinally { to: a }
+        59 => .PopFinally
+        60 => .EndFinally
+        71 => .CallFinally
+        72 => .DropCompletion
+        118 | 170 | 172 => .Pending { what: op.code }
+        78 => .TypeOf
+        85 => .ToString
+        99 => .ForInStart
+        100 => .ForInNext
+        128 => .OwnKeys
+        129 => .IsEnumerable
+        180 => .CopyData
+        93 => .ToPropertyKey
+        127 => .RequireCoercible
+        123 => .GeneratorStart { asynchronous: false }
+        181 => .GeneratorStart { asynchronous: true }
+        125 => .GeneratorInitialYield
+        124 => .GeneratorYield { star: false }
+        126 => .GeneratorYield { star: true }
+        131 => .AsyncStart
+        132 => .Await
+        154 => .NewTarget
+        176 => .ToObject
+        96 => .Instanceof
+        116 => .GetIterator { asynchronous: false }
+        182 => .GetIterator { asynchronous: true }
+        117 => .RequireObject
+        89 => .AppendHole
+        174 => .IsCell
+        175 => .IsObject
+        146 => .SloppyThis
+        135 => .ComputedName { k: to_u16_trunc(a) }
+        111 => .TemplateObject { count: to_u16_trunc(a) }
+        115 => .RegExpLiteral { k: to_u16_trunc(a) }
+        147 => .DefineClass { half: 0 }
+        148 => .DefineClass { half: 1 }
+        149 => .DefineClass { half: 2 }
+        155 => .CheckHeritage
+        156 => .InitHeritage
+        157 => .SuperConstructor
+        158 => .ConstructSuper { argc: to_u16_trunc(a), spread: false }
+        159 => .ConstructSuper { argc: 0, spread: true }
+        160 => .BindThis
+        162 => .Rest { skip: 0, forward: true }
+        163 => .SuperBase
+        164 => .GetSuper
+        166 => .SuperKey
+        165 => .SetSuper { strict: false }
+        168 => .SetSuper { strict: true }
+        183 => .NewPrivate { k: to_u16_trunc(a) }
+        184 => .GetPrivate
+        185 => .PutPrivate
+        190 => .PrivateIn
+        186 | 187 | 188 | 189 => .DefinePrivate { op: op.code }
+        _ => .Unsupported { opcode: op.code, arg: to_u16_trunc(a) }
+    }
+}
+
+pub fn record_branch(mut c: Code, start: i64, constants: i64, pc: i64) {
+    if pc <= start {
+        return
+    }
+    let target: u32 = match c.ins[pc.to_u64()] {
+        .JumpUnless { to } => to
+        _ => return
+    }
+    let inverted = c.ins[i64_sub(pc, 1).to_u64()] is .Not
+    let at = i64_sub(pc, 1)
+    if inverted {
+        c.ins[at.to_u64()] = .NotBranch { to: target }
+        at = i64_sub(at, 1)
+    }
+    if at < start {
+        return
+    }
+    let nil = false
+    let is_eq41 = match c.ins[at.to_u64()] {
+        .Binary { op } => op == 41
+        _ => false
+    }
+    if at > start && is_eq41 {
+        let k: i64 = match c.ins[i64_sub(at, 1).to_u64()] {
+            .Const { k } => k.to_i64()
+            _ => -1
+        }
+        let ck = i64_add(constants, k)
+        if k < 0 || ck >= c.constants.len().to_i64() || !bbp.vm.value.is_null(c.constants[ck.to_u64()]) {
+            return
+        }
+        nil = true
+        c.ins[i64_sub(at, 1).to_u64()] = .ConstTest { k: to_u16_trunc(to_u32_trunc(k)), nullish: inverted }
+        at = i64_sub(at, 2)
+    }
+    if at >= start && c.ins[at.to_u64()] is .Dup {
+        c.ins[at.to_u64()] = if nil {
+            if inverted { .DupNullish { to: target } } else { .DupPresent { to: target } }
+        } else if inverted {
+            .DupOr { to: target }
+        } else {
+            .DupAnd { to: target }
+        }
+    }
+}
+
+pub fn fuse_function(mut c: Code, f: Function, start: i64) {
+    let end = i64_add(start, f.count.to_i64())
+    for pc in start..end {
+        if i64_add(pc, 1) >= end {
+            break
+        }
+        let next = c.ins[i64_add(pc, 1).to_u64()]
+        match c.ins[pc.to_u64()] {
+            .Load { slot } => {
+                match next {
+                    .GetNamed { k } => {
+                        let fused: Ins = .LoadGetNamed { slot, k }
+                        if i64_add(pc, 2) < end && slot < 256 {
+                            if c.ins[i64_add(pc, 2).to_u64()] is .Store { slot: dst } {
+                                if dst < 256 {
+                                    fused = .LoadGetNamedStore { slot: slot.to_u8(), dst: dst.to_u8(), k }
+                                }
+                            }
+                        }
+                        c.ins[pc.to_u64()] = fused
+                    }
+                    .JumpUnless { to } => {
+                        let rel = i64_sub(to.to_i64(), i64_add(pc, 1))
+                        if rel >= -32768 && rel <= 32767 {
+                            c.ins[pc.to_u64()] = .LoadJumpUnless { slot, rel: rel.to_i16() }
+                        }
+                    }
+                    .Load { slot: b } => {
+                        c.ins[pc.to_u64()] = .LoadLoad { a: slot, b }
+                    }
+                    .Const { k } => {
+                        c.ins[pc.to_u64()] = .LoadConst { slot, k }
+                    }
+                    _ => {}
+                }
+            }
+            .Dup => {
+                match next {
+                    .GetNamed { k } => {
+                        let fused: Ins = .DupGetNamed { k }
+                        if i64_add(pc, 3) < end && (c.ins[i64_add(pc, 3).to_u64()] is .CallMethod { .. }) {
+                            if c.ins[i64_add(pc, 2).to_u64()] is .Load { slot: l2 } {
+                                fused = .DupGetNamedLoad { k, slot: l2 }
+                            }
+                        }
+                        c.ins[pc.to_u64()] = fused
+                    }
+                    .Store { slot } => {
+                        if i64_add(pc, 2) < end && c.ins[i64_add(pc, 2).to_u64()] is .Pop {
+                            c.ins[pc.to_u64()] = .DupStorePop { slot }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            .StrictEq => {
+                match next {
+                    .JumpUnless { to } => {
+                        c.ins[pc.to_u64()] = .StrictEqJumpUnless { to }
+                    }
+                    .NotBranch { to } => {
+                        c.ins[pc.to_u64()] = .StrictEqNotBranch { to }
+                    }
+                    .Not => {
+                        c.ins[pc.to_u64()] = .StrictEqNot
+                    }
+                    _ => {}
+                }
+            }
+            .Capture { slot } => {
+                match next {
+                    .ReadCell => {
+                        let fused: Ins = .CaptureRead { slot }
+                        if i64_add(pc, 2) < end {
+                            match c.ins[i64_add(pc, 2).to_u64()] {
+                                .Load { slot: l } => {
+                                    if i64_add(pc, 3) < end && (c.ins[i64_add(pc, 3).to_u64()] is .Call { .. }) {
+                                        fused = .CaptureReadLoad { slot, local: l }
+                                    }
+                                }
+                                .Const { k } => {
+                                    fused = .CaptureReadConst { slot, k }
+                                }
+                                _ => {}
+                            }
+                        }
+                        c.ins[pc.to_u64()] = fused
+                    }
+                    .Capture { slot: b } => {
+                        if i64_add(pc, 2) < end && !(c.ins[i64_add(pc, 2).to_u64()] is .ReadCell) {
+                            c.ins[pc.to_u64()] = .CapturePair { a: slot, b }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            .Arguments => {
+                if pc == start && f.strict && !f.generator && !f.asynchronous {
+                    if next is .Store { slot } {
+                        c.ins[pc.to_u64()] = .ArgumentsStore { slot }
+                    }
+                }
+            }
+            .CallMethod { argc } => {
+                if argc == 0 && i64_add(pc, 7) < end && next is .RequireObject {
+                    let is_dup_any = match c.ins[i64_add(pc, 2).to_u64()] {
+                        .Dup | .DupAnd { .. } | .DupOr { .. } | .DupPresent { .. } | .DupNullish { .. } => true
+                        _ => false
+                    }
+                    let jmp_ok = match c.ins[i64_add(pc, 4).to_u64()] {
+                        .JumpUnless { to } => to.to_i64() == i64_add(pc, 7)
+                        _ => false
+                    }
+                    if is_dup_any && jmp_ok && c.ins[i64_add(pc, 5).to_u64()] is .Pop {
+                        let done_k: i64 = match c.ins[i64_add(pc, 3).to_u64()] {
+                            .GetNamed { k } => k.to_i64()
+                            _ => -1
+                        }
+                        let val_k: i64 = match c.ins[i64_add(pc, 7).to_u64()] {
+                            .GetNamed { k } => k.to_i64()
+                            _ => -1
+                        }
+                        let done_to: i64 = match c.ins[i64_add(pc, 6).to_u64()] {
+                            .Jump { to } => to.to_i64()
+                            _ => -1
+                        }
+                        let c_len = c.constants.len().to_i64()
+                        let c_done = i64_add(f.constants.to_i64(), done_k)
+                        let c_val = i64_add(f.constants.to_i64(), val_k)
+                        if done_k >= 0 && val_k >= 0 && done_to >= 0 && c_done < c_len && c_val < c_len {
+                            if code_const_is(c, c.constants[c_done.to_u64()], "done")
+                                && code_const_is(c, c.constants[c_val.to_u64()], "value") {
+                                c.ins[pc.to_u64()] = .CallIterNext { done_to: to_u32_trunc(done_to) }
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+pub fn code_const_is(c: Code, v: bbp.vm.value.Value, name: [u8]) -> bool {
+    if !bbp.vm.value.is_string(v) {
+        return false
+    }
+    let sid = bbp.vm.value.sid(v).to_u64()
+    if sid >= c.strings.len() {
+        return false
+    }
+    let s = c.strings[sid]
+    if s.len.to_u64() != name.len() || u32_add(s.start, s.len).to_u64() > c.units.len() {
+        return false
+    }
+    for i in 0..name.len() {
+        if c.units[s.start.to_u64() + i] != name[i].to_u16() {
+            return false
+        }
+    }
+    true
+}
+
+pub fn flow(code: i64) -> i64 {
+    i64_shr(bbp.tables.export_schema.export_stack_effect(code), 28)
+}
+
+pub fn set_depth(mut code: Code, pc: i64, depth: i64) {
+    if depth < 0 {
+        code.depths[pc.to_u64()] = 0
+    } else if depth < 254 {
+        code.depths[pc.to_u64()] = (depth + 1).to_u8()
+    } else {
+        code.depths[pc.to_u64()] = 255
+        code.deep_depths.push(DeepDepth { pc: to_u32_trunc(pc), depth: to_i32_trunc(depth) })
+    }
+}
+
+pub fn sort_deep_depths(mut code: Code) {
+    bbp.vm.gs_std_std.sort_by(mut code.deep_depths, { a, b =>
+        if a.pc < b.pc { .Less } else if a.pc > b.pc { .Greater } else { .Equal }
+    })
+}
+
+pub fn op_depth(code: Code, pc: i64) -> i64 {
+    if pc < 0 || pc.to_u64() >= code.depths.len() {
+        return -1
+    }
+    let raw = code.depths[pc.to_u64()]
+    if raw == 0 {
+        return -1
+    }
+    if raw < 255 {
+        return raw.to_i64() - 1
+    }
+    let target = pc.to_u32()
+    let lo: u64 = 0
+    let hi = code.deep_depths.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let mp = code.deep_depths[mid].pc
+        if mp == target {
+            return code.deep_depths[mid].depth.to_i64()
+        }
+        if mp < target {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    -1
+}

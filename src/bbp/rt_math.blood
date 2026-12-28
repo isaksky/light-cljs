@@ -1,0 +1,197 @@
+namespace bbp.rt.math
+
+pub const PI: f64 = 3.1415926535897931
+pub const TAU: f64 = 6.2831853071795862
+pub const E: f64 = 2.7182818284590451
+pub const INF: f64 = std.f64.INFINITY
+pub const NAN: f64 = std.f64.NAN
+
+pub fn is_finite(x: f64) -> bool {
+    (x - x) == 0.0
+}
+
+/// Exact IEEE-754 frexp matching C libm `frexp(x, &exp)`.
+@overflow(wrap)
+pub fn frexp(x: f64) -> (f64, i32) {
+    let y = x.to_bits()
+    let ee = ((y >> 52) & 0x7ff).to_i32()
+    if ee == 0 {
+        if x != 0.0 {
+            let (m, e2) = frexp(x * std.f64.from_bits(0x43f0_0000_0000_0000)) // 2^64
+            return (m, e2 - 64)
+        }
+        return (x, 0)
+    }
+    if ee == 0x7ff {
+        return (x, 0)
+    }
+    let mant = (y & 0x800f_ffff_ffff_ffff) | 0x3fe0_0000_0000_0000
+    (std.f64.from_bits(mant), ee - 0x3fe)
+}
+
+/// Exact IEEE-754 ldexp / scalbn matching C libm `ldexp(x, n)` (musl algorithm, 0-ULP).
+@overflow(wrap)
+pub fn ldexp(x: f64, n: i32) -> f64 {
+    let cur_x = x
+    let cur_n = n
+    let p1023 = std.f64.from_bits(0x7fe0_0000_0000_0000) // 2^1023
+    let pm1022 = std.f64.from_bits(0x0010_0000_0000_0000) // 2^-1022
+    let p53 = std.f64.from_bits(0x4340_0000_0000_0000) // 2^53
+
+    if cur_n > 1023 {
+        cur_x *= p1023
+        cur_n -= 1023
+        if cur_n > 1023 {
+            cur_x *= p1023
+            cur_n -= 1023
+            if cur_n > 1023 {
+                cur_n = 1023
+            }
+        }
+    } else if cur_n < -1022 {
+        cur_x *= pm1022 * p53
+        cur_n += 1022 - 53
+        if cur_n < -1022 {
+            cur_x *= pm1022 * p53
+            cur_n += 1022 - 53
+            if cur_n < -1022 {
+                cur_n = -1022
+            }
+        }
+    }
+    let scale = std.f64.from_bits((0x3ff + cur_n).to_u64() << 52)
+    cur_x * scale
+}
+
+/// Exact C `round(x)` (halfway away from zero).
+@overflow(wrap)
+pub fn round_f64(x: f64) -> f64 {
+    if !x.is_finite() { return x }
+    let ax = std.f64.abs(x)
+    if ax >= 4503599627370496.0 { // 2^52
+        return x
+    }
+    let t = std.f64.floor(ax)
+    let r = if ax - t >= 0.5 { t + 1.0 } else { t }
+    std.f64.copysign(r, x)
+}
+
+@overflow(wrap)
+pub fn round_f32(x: f32) -> f32 {
+    if !x.is_finite() { return x }
+    let ax = std.f32.abs(x)
+    if ax >= 8388608.0 { // 2^23
+        return x
+    }
+    let t = std.f32.floor(ax)
+    let r = if ax - t >= 0.5 { t + 1.0 } else { t }
+    std.f32.copysign(r, x)
+}
+
+/// Pure-Blood inverse hyperbolic sine (`asinh`) matching libm branches.
+pub fn asinh(x: f64) -> f64 {
+    if x.is_nan() || x.is_infinite() { return x }
+    let ax = std.f64.abs(x)
+    let ln2 = 0.693147180559945309417232121458176568
+    let mag = if ax < std.f64.from_bits(0x3e30_0000_0000_0000) { // 2^-28
+        ax
+    } else if ax >= std.f64.from_bits(0x41b0_0000_0000_0000) { // 2^28
+        std.f64.ln(ax) + ln2
+    } else if ax > 2.0 {
+        std.f64.ln(2.0 * ax + 1.0 / (std.f64.sqrt(ax * ax + 1.0) + ax))
+    } else {
+        let t = ax * ax
+        std.f64.log1p(ax + t / (1.0 + std.f64.sqrt(1.0 + t)))
+    }
+    std.f64.copysign(mag, x)
+}
+
+/// Pure-Blood inverse hyperbolic cosine (`acosh`) matching libm branches.
+pub fn acosh(x: f64) -> f64 {
+    if x.is_nan() { return x }
+    if x < 1.0 { return std.f64.NAN }
+    if x.is_infinite() { return x }
+    let ln2 = 0.693147180559945309417232121458176568
+    if x >= std.f64.from_bits(0x41b0_0000_0000_0000) { // 2^28
+        std.f64.ln(x) + ln2
+    } else if x == 1.0 {
+        0.0
+    } else if x > 2.0 {
+        let t = x * x
+        std.f64.ln(2.0 * x - 1.0 / (x + std.f64.sqrt(t - 1.0)))
+    } else {
+        let t = x - 1.0
+        std.f64.log1p(t + std.f64.sqrt(2.0 * t + t * t))
+    }
+}
+
+/// Pure-Blood inverse hyperbolic tangent (`atanh`) matching libm branches.
+pub fn atanh(x: f64) -> f64 {
+    if x.is_nan() { return x }
+    let ax = std.f64.abs(x)
+    if ax > 1.0 { return std.f64.NAN }
+    if ax == 1.0 { return std.f64.copysign(std.f64.INFINITY, x) }
+    if ax < std.f64.from_bits(0x3e30_0000_0000_0000) { // 2^-28
+        return x
+    }
+    let mag = if ax < 0.5 {
+        0.5 * std.f64.log1p(2.0 * ax + 2.0 * ax * ax / (1.0 - ax))
+    } else {
+        0.5 * std.f64.log1p(2.0 * ax / (1.0 - ax))
+    }
+    std.f64.copysign(mag, x)
+}
+
+pub fn trunc_f64(x: f64) -> f64 { std.f64.trunc(x) }
+pub fn floor_f64(x: f64) -> f64 { std.f64.floor(x) }
+pub fn ceil_f64(x: f64) -> f64 { std.f64.ceil(x) }
+pub fn copysign_f64(x: f64, y: f64) -> f64 { std.f64.copysign(x, y) }
+pub fn mul_add_f64(x: f64, y: f64, z: f64) -> f64 { std.f64.fma(x, y, z) }
+pub fn sqrt_f64(x: f64) -> f64 { std.f64.sqrt(x) }
+pub fn pow_f64(x: f64, y: f64) -> f64 { std.f64.pow(x, y) }
+pub fn atan2_f64(y: f64, x: f64) -> f64 { std.f64.atan2(y, x) }
+pub fn hypot_f64(x: f64, y: f64) -> f64 { std.f64.hypot(x, y) }
+pub fn acos_f64(x: f64) -> f64 { std.f64.acos(x) }
+pub fn asin_f64(x: f64) -> f64 { std.f64.asin(x) }
+pub fn atan_f64(x: f64) -> f64 { std.f64.atan(x) }
+pub fn sin_f64(x: f64) -> f64 { std.f64.sin(x) }
+pub fn cos_f64(x: f64) -> f64 { std.f64.cos(x) }
+pub fn tan_f64(x: f64) -> f64 { std.f64.tan(x) }
+pub fn sinh_f64(x: f64) -> f64 { std.f64.sinh(x) }
+pub fn cosh_f64(x: f64) -> f64 { std.f64.cosh(x) }
+pub fn tanh_f64(x: f64) -> f64 { std.f64.tanh(x) }
+pub fn exp_f64(x: f64) -> f64 { std.f64.exp(x) }
+pub fn exp2_f64(x: f64) -> f64 { std.f64.exp2(x) }
+pub fn expm1_f64(x: f64) -> f64 { std.f64.expm1(x) }
+pub fn log_f64(x: f64) -> f64 { std.f64.ln(x) }
+pub fn log2_f64(x: f64) -> f64 { std.f64.log2(x) }
+pub fn log10_f64(x: f64) -> f64 { std.f64.log10(x) }
+pub fn log1p_f64(x: f64) -> f64 { std.f64.log1p(x) }
+pub fn cbrt_f64(x: f64) -> f64 { std.f64.cbrt(x) }
+
+pub fn trunc_f32(x: f32) -> f32 { std.f32.trunc(x) }
+pub fn floor_f32(x: f32) -> f32 { std.f32.floor(x) }
+pub fn ceil_f32(x: f32) -> f32 { std.f32.ceil(x) }
+pub fn copysign_f32(x: f32, y: f32) -> f32 { std.f32.copysign(x, y) }
+pub fn mul_add_f32(x: f32, y: f32, z: f32) -> f32 { std.f32.fma(x, y, z) }
+pub fn sqrt_f32(x: f32) -> f32 { std.f32.sqrt(x) }
+pub fn pow_f32(x: f32, y: f32) -> f32 { std.f32.pow(x, y) }
+pub fn atan2_f32(y: f32, x: f32) -> f32 { std.f32.atan2(y, x) }
+pub fn hypot_f32(x: f32, y: f32) -> f32 { std.f32.hypot(x, y) }
+pub fn acos_f32(x: f32) -> f32 { std.f32.acos(x) }
+pub fn asin_f32(x: f32) -> f32 { std.f32.asin(x) }
+pub fn atan_f32(x: f32) -> f32 { std.f32.atan(x) }
+pub fn sin_f32(x: f32) -> f32 { std.f32.sin(x) }
+pub fn cos_f32(x: f32) -> f32 { std.f32.cos(x) }
+pub fn tan_f32(x: f32) -> f32 { std.f32.tan(x) }
+pub fn sinh_f32(x: f32) -> f32 { std.f32.sinh(x) }
+pub fn cosh_f32(x: f32) -> f32 { std.f32.cosh(x) }
+pub fn tanh_f32(x: f32) -> f32 { std.f32.tanh(x) }
+pub fn exp_f32(x: f32) -> f32 { std.f32.exp(x) }
+pub fn exp2_f32(x: f32) -> f32 { std.f32.exp2(x) }
+pub fn expm1_f32(x: f32) -> f32 { std.f32.expm1(x) }
+pub fn log_f32(x: f32) -> f32 { std.f32.ln(x) }
+pub fn log2_f32(x: f32) -> f32 { std.f32.log2(x) }
+pub fn log10_f32(x: f32) -> f32 { std.f32.log10(x) }
+pub fn log1p_f32(x: f32) -> f32 { std.f32.log1p(x) }
+pub fn cbrt_f32(x: f32) -> f32 { std.f32.cbrt(x) }

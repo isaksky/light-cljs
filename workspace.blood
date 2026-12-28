@@ -1,0 +1,7 @@
+Workspace {
+    members: [
+        "."
+        "playground/wasm"
+        "scripter/wasm"
+    ]
+}

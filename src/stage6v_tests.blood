@@ -1,0 +1,101 @@
+namespace light_cljs.stage6v_tests
+
+test "stage6v DevServerState route_path multi-mount routing" {
+    let st = light_cljs.dev_server.DevServerState.new(
+        "out-app",
+        "demo.app",
+        [],
+        light_cljs.dev_server.ServerFlags { loopback_only: true, dependents: false, nrepl_enabled: true }
+    )
+    st.set_mount_on(0, .Some("app"))
+    let m1 = light_cljs.dev_server.MountState.new(.Some("admin"), "out-admin", "demo.admin", [], false)
+    let id1 = st.add_mount(move m1)
+    assert id1 == 1
+
+    let (mid_root, redir_root, p_root) = st.route_path("/")
+    assert mid_root == 0 && !redir_root && p_root == "/"
+
+    let (mid_a0, redir_a0, p_a0) = st.route_path("/app")
+    assert mid_a0 == 0 && redir_a0 && p_a0 == "/app/"
+
+    let (mid_a1, redir_a1, p_a1) = st.route_path("/app/")
+    assert mid_a1 == 0 && !redir_a1 && p_a1 == "/"
+
+    let (mid_a2, redir_a2, p_a2) = st.route_path("/app/demo.app.js")
+    assert mid_a2 == 0 && !redir_a2 && p_a2 == "/demo.app.js"
+
+    let (mid_b0, redir_b0, p_b0) = st.route_path("/admin")
+    assert mid_b0 == 1 && redir_b0 && p_b0 == "/admin/"
+
+    let (mid_b1, redir_b1, p_b1) = st.route_path("/admin/")
+    assert mid_b1 == 1 && !redir_b1 && p_b1 == "/"
+
+    let (mid_b2, redir_b2, p_b2) = st.route_path("/admin/events")
+    assert mid_b2 == 1 && !redir_b2 && p_b2 == "/events"
+
+    let (mid_b3, redir_b3, p_b3) = st.route_path("/admin/repl")
+    assert mid_b3 == 1 && !redir_b3 && p_b3 == "/repl"
+
+    let (mid_e, redir_e, p_e) = st.route_path("/events")
+    assert mid_e == 0 && !redir_e && p_e == "/events"
+
+    let (mid_rp, redir_rp, p_rp) = st.route_path("/reply")
+    assert mid_rp == 0 && !redir_rp && p_rp == "/reply"
+
+    let (mid_rl, redir_rl, p_rl) = st.route_path("/repl")
+    assert mid_rl == 0 && !redir_rl && p_rl == "/repl"
+}
+
+test "stage6v NotifyHub immediate deliver_reply and remove_runtime close" {
+    let hub = light_cljs.dev_server.NotifyHub.new()
+    let ch1 = std.sync.Channel.new<str>(1)
+    let sink1 = ch1.sink()
+    hub.register_reply("r1", 10, move sink1)
+    assert hub.deliver_reply("r1", "{\"value\":\"42\"}")
+    let got1 = std.sync.Channel.recv_timeout(ch1, 500000000)
+    std.sync.Channel.release(move ch1)
+    assert got1 == .Ok("{\"value\":\"42\"}")
+
+    let ch2 = std.sync.Channel.new<str>(1)
+    let sink2 = ch2.sink()
+    hub.register_reply("r2", 20, move sink2)
+    hub.remove_runtime(20)
+    let got2 = std.sync.Channel.recv_timeout(ch2, 500000000)
+    std.sync.Channel.release(move ch2)
+    assert got2 == .Err(.Closed)
+
+    let ch3 = std.sync.Channel.new<str>(1)
+    let sink3 = ch3.sink()
+    hub.register_reply("r3", 30, move sink3)
+    light_cljs.dev_server.NotifyHub.close(move hub)
+    let got3 = std.sync.Channel.recv_timeout(ch3, 500000000)
+    std.sync.Channel.release(move ch3)
+    assert got3 == .Err(.Closed)
+}
+
+test "stage6v multi-mount open_session_on build_names and close_session forget broadcast" {
+    let st = light_cljs.dev_server.DevServerState.new(
+        "out-app",
+        "demo.app",
+        [],
+        light_cljs.dev_server.ServerFlags { loopback_only: true, dependents: false, nrepl_enabled: true }
+    )
+    st.set_mount_on(0, .Some("app"))
+    let m1 = light_cljs.dev_server.MountState.new(.Some("admin"), "out-admin", "demo.admin", [], false)
+    let _ = st.add_mount(move m1)
+    let bnames = st.build_names()
+    assert bnames.len() == 2 && bnames[0] == "app" && bnames[1] == "admin"
+
+    let (s0, ns0) = st.open_session_on(0, .None)
+    assert ns0 == "demo.app" && st.session_mount(s0) == 0
+    let (s1, ns1) = st.open_session_on(1, .None)
+    assert ns1 == "demo.admin" && st.session_mount(s1) == 1
+    let (s2, ns2) = st.open_session_on(0, .Some(s1))
+    assert ns2 == "demo.admin" && st.session_mount(s2) == 1
+
+    assert st.close_session(s0)
+    assert st.mounts[0].events.len() == 1
+    assert st.mounts[1].events.len() == 1
+    assert st.mounts[0].events[0].1.contains("\"op\":\"forget\"")
+    assert st.mounts[1].events[0].1.contains("\"op\":\"forget\"")
+}

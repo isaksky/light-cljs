@@ -8,7 +8,7 @@
 ;;   3. Baseline `light-cljs compile --source-paths` without `:deps`
 ;;
 ;; Usage: bb benchmarks/source_deps_cache.bb [RUNS]
-;; LIGHT_CLJS_BINARY selects the binary (default target/release/light-cljs).
+;; LIGHT_CLJS_BINARY selects the binary (default target/light-cljs).
 
 (require '[babashka.fs :as fs]
          '[babashka.process :as process]
@@ -21,7 +21,7 @@
 (def repo (fs/parent (fs/parent (fs/absolutize *file*))))
 (def runs (max 1 (parse-long (or (first *command-line-args*) "5"))))
 (def binary (or (System/getenv "LIGHT_CLJS_BINARY")
-                (str (fs/path repo "target/release/light-cljs"))))
+                (str (fs/path repo "target/light-cljs"))))
 
 (when-not (fs/exists? binary)
   (throw (ex-info (str "Binary not found: " binary " (run `cargo build --release --bin light-cljs`)")

@@ -4,13 +4,13 @@
 ;; Decides which CI jobs to run based on event type, target ref, PR labels, and
 ;; changed file paths:
 ;;   - push to master, workflow_dispatch, schedule, or PR labeled `full-ci`
-;;     -> run the full suite (all platforms + V8 oracle + wasm + site).
-;;   - PR touching build/CI infrastructure (Cargo.toml, Cargo.lock, build.rs,
-;;     .config/nextest.toml, ci/, .github/workflows/ci.yml) -> full suite.
-;;   - Docs/site-only PRs -> site build & link check only (skip Rust & wasm).
+;;     -> run the full suite (all platforms + wasm + node_runtime + site).
+;;   - PR touching build/CI infrastructure (workspace.blood, package.blood,
+;;     package.lock, blood-lint.json, ci/, .github/workflows/ci.yml,
+;;     .github/actions/setup-blood/action.yml) -> full suite.
+;;   - Docs/site-only PRs -> site build & link check only (skip Blood & wasm).
 ;;   - Wasm-only PRs (playground/, scripter/) -> wasm builds & checks only.
-;;   - Rust/BBP/runtime PRs -> lint + 4-platform BBP matrix + relevant subsets
-;;     (skips slow V8 download unless V8 code changed or `full-ci` is set).
+;;   - Blood/C/runtime PRs -> lint + 4-platform Blood matrix + relevant subsets.
 ;;
 ;; Usage:
 ;;   bb ci/plan.bb --event pull_request --base SHA --head SHA \
@@ -25,52 +25,43 @@
 (defn- any-match? [files pred]
   (boolean (some pred files)))
 
-(defn- prefix? [p]
-  #(str/starts-with? % p))
-
-(defn- exact? [s]
-  #(= % s))
-
 (def full-trigger-files
-  #{"Cargo.toml"
-    "Cargo.lock"
-    "build.rs"
-    ".config/nextest.toml"
+  #{"workspace.blood"
+    "package.blood"
+    "package.lock"
+    "blood-lint.json"
     ".github/workflows/ci.yml"
+    ".github/actions/setup-blood/action.yml"
     "ci/plan.bb"
     "ci/plan-test.bb"})
 
-(defn- rust-path? [f]
+(defn- blood-path? [f]
   (or (full-trigger-files f)
       (str/starts-with? f "src/")
-      (str/starts-with? f "crates/")
+      (str/starts-with? f "c/")
+      (str/starts-with? f "runtime/")
+      (str/starts-with? f "scripts/")
       (str/starts-with? f "tests/")
-      (str/starts-with? f "benches/")
-      (str/starts-with? f "examples/")
-      (str/starts-with? f "vendor/")))
-
-(defn- v8-path? [f]
-  (or (str/starts-with? f "src/v8")
-      (str/starts-with? f "vendor/v8-headers/")
-      (= f "Cargo.toml")
-      (= f "Cargo.lock")
-      (= f "build.rs")))
+      (str/starts-with? f "examples/")))
 
 (defn- wasm-path? [f]
   (or (str/starts-with? f "playground/")
       (str/starts-with? f "scripter/")
       (str/starts-with? f "src/")
-      (= f "Cargo.toml")
-      (= f "Cargo.lock")
-      (= f "build.rs")))
+      (str/starts-with? f "runtime/")
+      (= f "workspace.blood")
+      (= f "package.blood")
+      (= f "package.lock")
+      (= f "blood-lint.json")))
 
 (defn- node-runtime-path? [f]
-  (or (= f "src/js_runtime.js")
-      (str/starts-with? f "src/compiler_")
-      (= f "src/emitter.rs")
-      (= f "src/terse.rs")
-      (= f "src/runtime_manifest.rs")
-      (str/starts-with? f "tests/support/")))
+  (or (= f "runtime/js_runtime.js")
+      (str/starts-with? f "runtime/libraries/")
+      (str/starts-with? f "tests/support/")
+      (= f "src/emitter.blood")
+      (= f "src/terse.blood")
+      (= f "src/runtime_source_data.blood")
+      (= f "src/runtime_manifest.blood")))
 
 (defn- site-path? [f]
   (or (str/starts-with? f "site/")
@@ -92,24 +83,21 @@
           (any-match? files full-trigger-files) "build/CI infrastructure changed"
           :else nil)
         full? (boolean full-reason)
-        rust? (or full? (any-match? files rust-path?))
-        v8? (or full? (any-match? files v8-path?))
+        blood? (or full? (any-match? files blood-path?))
         wasm? (or full? (any-match? files wasm-path?))
-        node-runtime? (or full? rust? (any-match? files node-runtime-path?))
+        node-runtime? (or full? blood? (any-match? files node-runtime-path?))
         site? (or full? (any-match? files site-path?))
         reason (or full-reason
                    (let [selected (cond-> []
-                                    rust? (conj "rust/bbp")
-                                    v8? (conj "v8")
+                                    blood? (conj "blood")
                                     wasm? (conj "wasm")
+                                    (and node-runtime? (not blood?)) (conj "node_runtime")
                                     site? (conj "site"))]
                      (if (seq selected)
                        (str "selective PR plan (" (str/join ", " selected) ")")
                        "no CI-affecting files changed")))]
     {:full full?
-     :rust rust?
-     :bbp rust?
-     :v8 v8?
+     :blood blood?
      :wasm wasm?
      :node_runtime node-runtime?
      :site site?
@@ -144,7 +132,7 @@
 (defn format-outputs [plan]
   (str/join
    "\n"
-   (for [k [:full :rust :bbp :v8 :wasm :node_runtime :site :reason]]
+   (for [k [:full :blood :wasm :node_runtime :site :reason]]
      (str (name k) "=" (get plan k)))))
 
 (defn -main [& args]

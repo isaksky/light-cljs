@@ -1,0 +1,415 @@
+namespace light_cljs.stage11_watch_cli_tests
+
+priv fn analyze_all_forms(mut c: light_cljs.eval_compiler.InteractiveCompiler, file: str, src: str) -> Result<(), str> {
+    let cursor: u64 = 0
+    loop {
+        let input = light_cljs.source_provider.SourceInput.new(file.clone(), src.clone())
+        match c.next_form_with_warnings(input, mut cursor, false) {
+            .Ok(.Some(rf)) => {
+                if c.analyze_form(rf) is .Err(e) {
+                    return .Err(e.format())
+                }
+            }
+            .Ok(.None) => break
+            .Err(e) => return .Err(e.format())
+        }
+    }
+    .Ok(())
+}
+
+priv fn retained_expr_len(c: light_cljs.eval_compiler.InteractiveCompiler) -> u64 {
+    match c.program {
+        .Some(p) => p.exprs.len()
+        .None => 0
+    }
+}
+
+test "stage11 watch reload keeps delta_log empty, retained exprs bounded, and live_counts accurate" {
+    let ic = light_cljs.eval_compiler.InteractiveCompiler.new()
+    ic.set_namespace("demo.reload")
+    let max_exprs: u64 = 0
+    let exprs_after_early: u64 = 0
+    for r in 0..24 {
+        let src = "(def ^{:doc \"a-$r\"} v0 $r)\n"
+        src.push("(def ^{:doc \"b-$r\"} v1 ${r + 1})\n")
+        src.push("(def ^{:doc \"c-$r\"} v2 ${r + 2})\n")
+        src.push("(def ^{:doc \"d-$r\"} v3 ${r + 3})\n")
+        src.push("(def ^{:doc \"e-$r\"} v4 ${r + 4})\n")
+        match analyze_all_forms(mut ic, "demo/reload.cljs", src) {
+            .Ok(()) => ()
+            .Err(e) => {
+                dbg(e)
+                assert false
+                return
+            }
+        }
+        assert ic.state.macro_host.delta_len() == 0
+        let el = retained_expr_len(ic)
+        if r == 2 { exprs_after_early = el }
+        if el > max_exprs { max_exprs = el }
+    }
+    let final_exprs = retained_expr_len(ic)
+    // With 5 metadata-bearing defs overwritten per reload (120 total >= 64 threshold),
+    // compaction must keep retained.exprs strictly bounded instead of growing linearly.
+    assert final_exprs < exprs_after_early * 4
+    assert max_exprs < exprs_after_early * 6
+
+    // Verify real live_counts and value_roots on DevSession after macro expansion + GC.
+    provide { std.sys.MemFs } {
+        provide { std.Unsafe } {
+            provide { bbp.host.sys.BbpHostSys } {
+                let ds = light_cljs.dev_session.DevSession.new(light_cljs.dev_session.DevSessionOptions.default_options())
+                assert ds.live_counts() == light_cljs.compile_stats.LiveCounts.zero()
+                assert ds.value_roots() == 0
+                let acts = ds.source(light_cljs.source_provider.SourceInput.new("demo/m.cljs", "(ns demo.m)\n(defmacro inc3 [x] `(+ ~x 3))\n(inc3 39)\n"))
+                assert !acts.is_empty()
+                ds.collect_garbage_if_dirty()
+                let lc = ds.live_counts()
+                assert lc.engines == 1
+                assert lc.engine_handles == 5
+                assert lc.bridge_payloads == 0
+                assert ds.value_roots() == 0
+            }
+        }
+    }
+}
+
+test "stage11 eval_cli parse_args handles deps flags and conflicts" {
+    let a1: [str] = ["--deps", "-e", "(+ 1 2)"]
+    match light_cljs.eval_cli.parse_args(false, a1) {
+        .Ok(.Some(o)) => {
+            assert o.deps_mode == .Enabled
+            assert o.deps_file.is_none()
+            assert o.deps_aliases.is_empty()
+        }
+        _ => assert false
+    }
+    let a2: [str] = ["--deps-file", "custom.edn", "--deps-alias", ":extra", "--deps-alias", "dev", "-e", "1"]
+    match light_cljs.eval_cli.parse_args(false, a2) {
+        .Ok(.Some(o)) => {
+            assert o.deps_mode == .Enabled
+            assert o.deps_file == .Some("custom.edn")
+            assert o.deps_aliases.len() == 2
+            assert o.deps_aliases[0] == "extra"
+            assert o.deps_aliases[1] == "dev"
+        }
+        _ => assert false
+    }
+    let a3: [str] = ["--no-deps", "-m", "app.main"]
+    match light_cljs.eval_cli.parse_args(false, a3) {
+        .Ok(.Some(o)) => assert o.deps_mode == .Disabled
+        _ => assert false
+    }
+    let c1: [str] = ["--deps", "--no-deps", "-e", "1"]
+    assert (light_cljs.eval_cli.parse_args(false, c1)) is .Err(_)
+    let c2: [str] = ["--deps-file", "custom.edn", "--no-deps", "-e", "1"]
+    assert (light_cljs.eval_cli.parse_args(false, c2)) is .Err(_)
+    let c3: [str] = ["--deps-alias", ":extra", "--no-deps", "-e", "1"]
+    assert (light_cljs.eval_cli.parse_args(false, c3)) is .Err(_)
+}
+
+test "stage11 eval_cli resolve_effective_roots honors deps.edn, light-cljs.edn, and --no-deps" {
+    provide { std.sys.Host } {
+        provide { std.os.Libc } {
+            provide { std.sys.SystemProcess } {
+                provide { std.sys.Clock.Live } {
+                    provide { std.sys.MemFs } {
+                        provide { std.sys.Env.Empty } {
+                            let _ = try std.sys.Fs.make_dir_all("src")
+                            let _ = try std.sys.Fs.make_dir_all("dep-src")
+                            let _ = try std.sys.Fs.make_dir_all("extra-src")
+                            let _ = try std.sys.write_text("deps.edn", "{:paths [\"dep-src\"] :aliases {:extra {:extra-paths [\"extra-src\"]}}}")
+                            let _ = try std.sys.write_text("light-cljs.edn", "{:source-paths [\"src\"] :deps true :builds {:app {:target :esm :output-dir \"out\" :modules {:main {:entries [app.main]}}}}}")
+
+                            // light-cljs.edn {:deps true} auto-activates deps.edn.
+                            let o_auto = light_cljs.eval_cli.EvalCliOptions.new(false)
+                            match light_cljs.eval_cli.resolve_effective_roots(o_auto) {
+                                .Ok(rs) => {
+                                    assert rs.contains("src")
+                                    assert rs.contains("dep-src")
+                                    assert !rs.contains("extra-src")
+                                }
+                                .Err(e) => {
+                                    dbg(e)
+                                    assert false
+                                }
+                            }
+
+                            // --deps-alias :extra adds extra-paths.
+                            let o_alias = light_cljs.eval_cli.EvalCliOptions.new(false)
+                            o_alias.deps_mode = .Enabled
+                            o_alias.deps_aliases = ["extra"]
+                            match light_cljs.eval_cli.resolve_effective_roots(o_alias) {
+                                .Ok(rs) => {
+                                    assert rs.contains("src")
+                                    assert rs.contains("dep-src")
+                                    assert rs.contains("extra-src")
+                                }
+                                .Err(e) => {
+                                    dbg(e)
+                                    assert false
+                                }
+                            }
+
+                            // --no-deps overrides light-cljs.edn {:deps true}.
+                            let o_no = light_cljs.eval_cli.EvalCliOptions.new(false)
+                            o_no.deps_mode = .Disabled
+                            match light_cljs.eval_cli.resolve_effective_roots(o_no) {
+                                .Ok(rs) => {
+                                    assert rs.contains("src")
+                                    assert !rs.contains("dep-src")
+                                    assert !rs.contains("extra-src")
+                                }
+                                .Err(e) => {
+                                    dbg(e)
+                                    assert false
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "stage11 eval_cli eval_cljs_source_mode formats parse and analysis errors cleanly" {
+    provide { std.sys.Host } {
+        provide { std.os.Libc } {
+            provide { std.Unsafe } {
+                provide { bbp.host.sys.BbpHostSys } {
+                    let opts = light_cljs.eval_cli.EvalCliOptions.new(false)
+                    let mode = light_cljs.eval_cli.EvalSourceMode { stdin_eof_only: false, stream_io: false }
+                    match light_cljs.eval_cli.eval_cljs_source_mode("<text>.cljc", "(+ 1", opts, mode) {
+                        .Ok(_) => assert false
+                        .Err((_, _, msg)) => {
+                            assert msg.contains("unexpected end of input")
+                            assert !msg.contains("ParseErrorKind")
+                            assert !msg.contains("AnalysisErrorKind")
+                        }
+                    }
+                    match light_cljs.eval_cli.eval_cljs_source_mode("<text>.cljc", "(def 123 456)", opts, mode) {
+                        .Ok(_) => assert false
+                        .Err((_, _, msg)) => {
+                            assert msg.contains("binding must be an unqualified symbol")
+                            assert !msg.contains("AnalysisErrorKind")
+                            assert !msg.contains("ParseErrorKind")
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "stage11 EvalSession load_file handles multi-form cljc with trailing discard" {
+    provide { std.sys.MemFs } {
+        let _ = try std.sys.Fs.make_dir_all("src/sample")
+        let src = "(ns sample.discard)\n(def answer 42)\n(defn plus1 [x] (+ x 1))\n#_[:discarded {:a 1}]\n"
+        let _ = try std.sys.write_text("src/sample/discard.cljc", src)
+        let opts = light_cljs.eval_session.EvalOptions.default_options()
+        opts.has_provider = true
+        opts.roots = ["src"]
+        let es = match light_cljs.eval_session.EvalSession.new(move opts) {
+            .Ok(s) => move s
+            .Err(e) => {
+                dbg(e.format())
+                assert false
+                return
+            }
+        }
+        match es.load_file("src/sample/discard.cljc") {
+            .Ok(_) => ()
+            .Err(e) => {
+                dbg(e.format())
+                assert false
+                return
+            }
+        }
+        match es.eval_string("(sample.discard/plus1 sample.discard/answer)") {
+            .Ok(er) => {
+                match es.print(er.value) {
+                    .Ok(t) => assert t == "43"
+                    .Err(e) => {
+                        dbg(e.format())
+                        assert false
+                    }
+                }
+            }
+            .Err(e) => {
+                dbg(e.format())
+                assert false
+            }
+        }
+    }
+}
+
+test "stage11 MacroHost elides SetProgKind until classify enabled and backfills delta_log" {
+    let mh = light_cljs.macro_host.MacroHost.new()
+    mh.set_runtime_var_kind("demo/f", true)
+    assert !mh.uses_classify()
+    assert mh.delta_len() == 0
+    mh.set_uses_classify(true)
+    assert mh.uses_classify()
+    assert mh.delta_len() == 1
+    let log = mh.clone_delta_log()
+    match log[0] {
+        .SetProgKind { key, kind } => {
+            assert key == "demo/f"
+            assert kind == "fn-var"
+        }
+        _ => assert false
+    }
+}
+
+test "stage11 MacroHost apply_delta_slice_io stays lazy until macro invocation" {
+    let src_ic = light_cljs.eval_compiler.InteractiveCompiler.new()
+    src_ic.set_namespace("t.lazy")
+    src_ic.state.macro_host.set_record_deltas(true)
+    match analyze_all_forms(mut src_ic, "t/lazy.cljs", "(defmacro add1 [x] (list '+ x 1))\n") {
+        .Ok(()) => ()
+        .Err(e) => {
+            dbg(e)
+            assert false
+            return
+        }
+    }
+    let ops = src_ic.state.macro_host.clone_delta_log()
+    assert !ops.is_empty()
+
+    let child = light_cljs.macro_host.MacroHost.new()
+    provide { light_cljs.build_services.ResourceIo.Absent } {
+        match child.apply_delta_slice_io(ops.view_of()) {
+            .Ok(()) => ()
+            .Err(e) => {
+                dbg(e)
+                assert false
+                return
+            }
+        }
+        // Replay must stay lazy: engine is still unbooted.
+        assert child.live_counts().engines == 0
+
+        let arena = light_cljs.compiler_data.DatumArena.new()
+        let sym_id = arena.symbol(light_cljs.compiler_data.Name.new(.Some("t.lazy"), "add1"))
+        let arg_id = arena.integer(41)
+        let list_id = arena.list([sym_id, arg_id])
+        let form = light_cljs.compiler_data.Form.from_data(
+            move arena,
+            list_id,
+            light_cljs.compiler_data.SpanRef { source_id: light_cljs.compiler_data.SourceId { id: 0 }, start: 0, end: 0 },
+            .Source
+        )
+        let env_st = light_cljs.macro_host.MacroEnvStatic {
+            ns: "t.user"
+            file: "<test>.cljs"
+            req_pairs: []
+            refers: []
+            excludes: []
+            sig: 1
+        }
+        let prog = light_cljs.ir.Program.new()
+        match provide { light_cljs.host_evaluator.ScriptHost.None } { child.expand_macro_fast_sh("t.lazy/add1", prog, form, env_st, [], 0, 1, 1) } {
+            .Ok(expanded) => {
+                assert child.live_counts().engines == 1
+                let root_d = expanded.data[expanded.root.index]
+                match expanded.arena.entries[root_d.index].kind {
+                    .List(items) => assert items.len() == 3
+                    _ => assert false
+                }
+            }
+            .Err(e) => {
+                dbg(e)
+                assert false
+            }
+        }
+    }
+}
+
+test "stage11 BBP accessor clear, monotonic auto-GC, Return try-finally, polymorphic IC, AbstractEq, GetGlobal IC" {
+    // 1. define_accessor_prop_flags clears data .value to undefined so GC can reclaim it.
+    let vm1 = bbp.vm.eval_core.SessionVm.new()
+    let init1 = vm1.eval_script("const o = { a: { payload: 123 } }; o;", 100000)
+    assert init1.status == .Returned
+    let oid = bbp.vm.value.id(init1.value).to_u64()
+    let getter = vm1.eval_script("(function() { return 99; })", 100000)
+    assert getter.status == .Returned
+    vm1.heap.define_accessor_prop_flags(oid, "a", -1, getter.value, bbp.vm.value.js_hole(), true)
+    let pi_opt = vm1.heap.get_prop_own_idx(oid, "a")
+    assert pi_opt.is_some()
+    if pi_opt is .Some(pi) {
+        assert bbp.vm.value.is_undefined(vm1.heap.objs[oid].props[pi].value)
+    }
+
+    // 2. Monotonic next_gc triggers automatic GC inside a tight fused-opcode loop.
+    let vm2 = bbp.vm.eval_core.SessionVm.new()
+    let boot2 = vm2.eval_script("0", 100000)
+    assert boot2.status == .Returned
+    vm2.heap.gc_enabled = true
+    vm2.heap.gc_min_objs = 256
+    vm2.heap.gc_threshold = 256
+    let loop_r = vm2.eval_script(r"
+        let acc = 0;
+        for (let i = 0; i < 4000; i++) {
+            const tmp = { x: i, y: i + 1 };
+            acc += tmp.x;
+        }
+        acc;
+    ", 5000000)
+    assert loop_r.status == .Returned
+    assert bbp.vm.eval_core.to_number(vm2.heap, loop_r.value) == 7998000.0
+    assert vm2.heap.gc_collections > 0
+
+    // 3. Return inside outer try/finally, 2-way polymorphic PropIc + own_key_mask + delete,
+    //    AbstractEq ==/!= with null/undefined/NaN, and GetGlobal IC + ReferenceError.
+    let vm3 = bbp.vm.eval_core.SessionVm.new()
+    let r3 = vm3.eval_script(r"
+        let log = [];
+        function inner(x) { return x + 1; }
+        function withFinally() {
+            try {
+                return inner(41);
+            } finally {
+                log.push('fin');
+            }
+        }
+        const fRes = withFinally();
+
+        function readP(o) { return o.p; }
+        const p1 = { p: 10, a: 1 };
+        const p2 = { q: 2, p: 20 };
+        const pProto = { p: 30 };
+        const p3 = Object.create(pProto);
+        p3.a = 1;
+        const sum1 = readP(p1) + readP(p2) + readP(p1) + readP(p2);
+        const beforeShadow = readP(p3);
+        p3.p = 40;
+        const afterShadow = readP(p3);
+        delete p3.p;
+        const afterDelete = readP(p3);
+
+        const eqChecks = [
+            null == undefined,
+            undefined == null,
+            null == 0,
+            undefined == false,
+            null != undefined,
+            NaN == NaN,
+            NaN != NaN
+        ].join(',');
+
+        globalThis.__s11G = 77;
+        function getG() { return __s11G; }
+        const gSum = getG() + getG();
+        let refErr = false;
+        try {
+            __s11MissingGlobal;
+        } catch (e) {
+            refErr = e instanceof ReferenceError;
+        }
+
+        [fRes, log.join(''), sum1, beforeShadow, afterShadow, afterDelete, eqChecks, gSum, refErr].join('|');
+    ", 5000000)
+    assert r3.status == .Returned
+    assert bbp.vm.eval_core.to_str_utf8(vm3.heap, r3.value) == "42|fin|60|30|40|30|true,true,false,false,false,false,true|154|true"
+}

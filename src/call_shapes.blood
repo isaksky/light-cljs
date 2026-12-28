@@ -1,0 +1,3171 @@
+namespace light_cljs.call_shapes
+
+pub const NONE_U32: u32 = 0xFFFFFFFFu32
+
+pub struct CallShapes {
+    pub functions: Vec<light_cljs.call_shapes_scan.FunctionShape>
+    pub closed_bits: Vec<bool>
+    pub slots: Vec<u32>
+    pub direct_calls_list: Vec<(light_cljs.ir.ExprId, light_cljs.call_shapes_scan.DirectCall)>
+    pub locals_map: Vec<u32>
+    pub local_functions_list: Vec<light_cljs.call_shapes_scan.LocalFunction>
+    pub entry_offsets: Vec<u32>
+    pub selected: Vec<bool>
+    pub once: Vec<bool>
+}
+
+pub fn CallShapes.function(cs: CallShapes, global: light_cljs.ir.GlobalId) -> light_cljs.call_shapes_scan.FunctionShape {
+    if global.index < cs.functions.len() {
+        cs.functions[global.index]
+    } else {
+        .Generic
+    }
+}
+
+pub fn CallShapes.defined_once(cs: CallShapes, global: light_cljs.ir.GlobalId) -> bool {
+    if global.index < cs.once.len() { cs.once[global.index] } else { false }
+}
+
+pub fn CallShapes.call_index(cs: CallShapes, call_id: light_cljs.ir.ExprId) -> Option<u64> {
+    if call_id.index >= cs.slots.len() { return .None }
+    let slot = cs.slots[call_id.index]
+    if slot == NONE_U32 || slot.to_u64() >= cs.direct_calls_list.len() {
+        .None
+    } else {
+        .Some(slot.to_u64())
+    }
+}
+
+pub fn CallShapes.call(cs: CallShapes, call_id: light_cljs.ir.ExprId) -> Option<light_cljs.call_shapes_scan.DirectCall> {
+    let .Some(idx) = cs.call_index(call_id) else { return .None }
+    let (_, d) = cs.direct_calls_list[idx]
+    .Some(light_cljs.call_shapes_scan.DirectCall {
+        function: d.function,
+        method: d.method,
+        entry: d.entry,
+        rest: d.rest,
+        receiver: d.receiver
+    })
+}
+
+pub fn CallShapes.direct_calls(cs: CallShapes) -> u64 {
+    cs.direct_calls_list.len()
+}
+
+pub fn CallShapes.closed(cs: CallShapes, global: light_cljs.ir.GlobalId) -> bool {
+    if global.index < cs.closed_bits.len() { cs.closed_bits[global.index] } else { false }
+}
+
+pub fn CallShapes.calls_of(cs: CallShapes, function: light_cljs.ir.ExprId) -> Vec<(light_cljs.ir.ExprId, u64)> {
+    let out: Vec<(light_cljs.ir.ExprId, u64)> = []
+    for i in 0..cs.direct_calls_list.len() {
+        let (call_id, d) = cs.direct_calls_list[i]
+        if d.function.index == function.index {
+            out.push((call_id, d.method))
+        }
+    }
+    out
+}
+
+pub fn CallShapes.entry_used(cs: CallShapes, global: light_cljs.ir.GlobalId, method: u64) -> bool {
+    if global.index < cs.entry_offsets.len() {
+        let offset = cs.entry_offsets[global.index]
+        if offset != NONE_U32 {
+            return cs.selected[offset.to_u64() + method]
+        }
+    }
+    true
+}
+
+pub fn CallShapes.local_function_index(cs: CallShapes, local: light_cljs.ir.LocalId) -> Option<u64> {
+    if local.index >= cs.locals_map.len() { return .None }
+    let idx = cs.locals_map[local.index]
+    if idx == NONE_U32 || idx.to_u64() >= cs.local_functions_list.len() {
+        .None
+    } else {
+        .Some(idx.to_u64())
+    }
+}
+
+pub fn CallShapes.local_functions(cs: CallShapes) -> [light_cljs.call_shapes_scan.LocalFunction] {
+    cs.local_functions_list
+}
+
+pub fn CallShapes.hoisted_methods(cs: CallShapes) -> u64 {
+    let count: u64 = 0
+    for i in 0..cs.local_functions_list.len() {
+        let ps = cs.local_functions_list[i].placements
+        for j in 0..ps.len() {
+            if ps[j] == .Hoisted { count += 1 }
+        }
+    }
+    count
+}
+
+priv fn insert_direct(
+    mut slots: Vec<u32>,
+    mut direct_calls_list: Vec<(light_cljs.ir.ExprId, light_cljs.call_shapes_scan.DirectCall)>,
+    call_id: light_cljs.ir.ExprId,
+    move direct: light_cljs.call_shapes_scan.DirectCall
+) {
+    slots[call_id.index] = direct_calls_list.len().to_u32()
+    direct_calls_list.push((call_id, move direct))
+}
+
+priv fn raw_javascript(prog: light_cljs.ir.Program, body: light_cljs.ir.ExprId) -> bool {
+    let pending: Vec<light_cljs.ir.ExprId> = [body]
+    let children_buf: Vec<light_cljs.ir.ExprId> = []
+    while pending.len() > 0 {
+        let id = pending.pop() catch { std.NotFound { .. } => break }
+        match prog.exprs[id.index].kind {
+            .JsTemplate(_) => return true
+            .Fn(_) => ()
+            _ => {
+                children_buf.clear()
+                light_cljs.program_fragment.push_children_fast(prog, prog.exprs[id.index].kind, mut children_buf)
+                for ci in 0..children_buf.len() {
+                    pending.push(children_buf[ci])
+                }
+            }
+        }
+    }
+    false
+}
+
+priv fn receiver_direct(
+    prog: light_cljs.ir.Program,
+    mut by_body: Vec<Option<bool>>,
+    function: light_cljs.ir.ExprId,
+    method: u64,
+    entry: Option<light_cljs.call_shapes_scan.Entry>
+) -> light_cljs.call_shapes_scan.DirectCall {
+    let (rest, body): (Option<u64>, light_cljs.ir.ExprId) = match prog.exprs[function.index].kind {
+        .Fn(fid) => {
+            let m = prog.fn_data(fid).methods[method]
+            let r: Option<u64> = if m.rest.is_some() { .Some(m.params.len()) } else { .None }
+            (r, m.body)
+        }
+        _ => (.None, function)
+    }
+    let receiver = match by_body[body.index] {
+        .Some(v) => v
+        .None => {
+            let v = raw_javascript(prog, body)
+            by_body[body.index] = .Some(v)
+            v
+        }
+    }
+    light_cljs.call_shapes_scan.DirectCall { function, method, entry, rest, receiver }
+}
+
+priv fn fn_methods_len(prog: light_cljs.ir.Program, function: light_cljs.ir.ExprId) -> u64 {
+    match prog.exprs[function.index].kind {
+        .Fn(fid) => prog.fn_data(fid).methods.len()
+        _ => 0
+    }
+}
+
+priv fn fn_is_single_fixed(prog: light_cljs.ir.Program, function: light_cljs.ir.ExprId) -> bool {
+    match prog.exprs[function.index].kind {
+        .Fn(fid) => light_cljs.call_shapes_scan.is_single_fixed(prog.fn_data(fid).methods)
+        _ => false
+    }
+}
+
+@derive(Copy, Eq, Show)
+struct LocalCallEntry {
+    call: light_cljs.ir.ExprId
+    fn_idx: u32
+    method: u64
+}
+
+@derive(Copy, Eq, Show)
+enum PlaceTask {
+    Visit(light_cljs.ir.ExprId)
+    Enter {
+        number: u64
+        fn_expr: light_cljs.ir.ExprId
+        method_idx: u64
+    }
+    Exit
+}
+
+struct PlaceWalk {
+    target: Map<u32, u32>
+    scoped: Vec<bool>
+    callers: Vec<Vec<u64>>
+    depth: Vec<u64>
+    frames: Vec<u64>
+}
+
+priv fn walk_bind_local(mut w: PlaceWalk, local: light_cljs.ir.LocalId) {
+    w.depth[local.index] = w.frames.len()
+}
+
+priv fn walk_bind_method_params(mut w: PlaceWalk, m: light_cljs.ir.FnMethod) {
+    let d = w.frames.len()
+    for i in 0..m.params.len() {
+        w.depth[m.params[i].index] = d
+    }
+    if m.rest is .Some(r) {
+        w.depth[r.index] = d
+    }
+}
+
+priv fn walk_read_local(mut w: PlaceWalk, local: light_cljs.ir.LocalId, call_opt: Option<light_cljs.ir.ExprId>) {
+    let d = w.depth[local.index]
+    let flen = w.frames.len()
+    let start = if d < flen { d } else { flen }
+    let method_opt: Option<u32> = match call_opt {
+        .Some(c) => w.target.get_cloned(c.index.to_u32())
+        .None => .None
+    }
+    match method_opt {
+        .Some(m) => {
+            let mi = m.to_u64()
+            for fi in start..flen {
+                w.callers[mi].push(w.frames[fi])
+            }
+        }
+        .None => {
+            for fi in start..flen {
+                w.scoped[w.frames[fi]] = true
+            }
+        }
+    }
+}
+
+priv fn walk_scope_frames(mut w: PlaceWalk) {
+    for fi in 0..w.frames.len() {
+        w.scoped[w.frames[fi]] = true
+    }
+}
+
+priv fn local_functions_place(
+    prog: light_cljs.ir.Program,
+    scan: light_cljs.call_shapes_scan.Scan,
+    mut functions: Vec<light_cljs.call_shapes_scan.LocalFunction>,
+    calls: [LocalCallEntry]
+) {
+    let first: Vec<u64> = Vec.with_capacity(functions.len())
+    let total_methods: u64 = 0
+    for i in 0..functions.len() {
+        first.push(total_methods)
+        total_methods += functions[i].placements.len()
+    }
+    let count = prog.exprs.len()
+    let function_of: Map<u32, u32> = Map.with_capacity(functions.len() + 16)
+    for i in 0..functions.len() {
+        function_of.insert(functions[i].function.index.to_u32(), i.to_u32())
+    }
+
+    let target: Map<u32, u32> = Map.with_capacity(calls.len() + 16)
+    let scoped = std.Vec.filled(total_methods, false)
+    let callers: Vec<Vec<u64>> = std.Vec.filled(total_methods, [])
+    let depth = std.Vec.filled(prog.locals.len(), 0u64)
+    let walk = PlaceWalk { target, scoped, callers, depth, frames: [] }
+
+    for ci in 0..calls.len() {
+        let ce = calls[ci]
+        walk.target.insert(ce.call.index.to_u32(), (first[ce.fn_idx.to_u64()] + ce.method).to_u32())
+    }
+
+    let visited = light_cljs.bitset.PagedBitSet.new(count)
+    let children_buf: Vec<light_cljs.ir.ExprId> = []
+
+    for ri in 0..functions.len() {
+        let root = functions[ri].function
+        if visited.set(root.index) { continue }
+        let tasks: Vec<PlaceTask> = [.Visit(root)]
+        while tasks.len() > 0 {
+            let task = tasks.pop() catch { std.NotFound { .. } => break }
+            let id: light_cljs.ir.ExprId = match task {
+                .Visit(eid) => eid
+                .Enter { number, fn_expr, method_idx } => {
+                    walk.frames.push(number)
+                    if prog.exprs[fn_expr.index].kind is .Fn(fid) {
+                        walk_bind_method_params(mut walk, prog.fn_data(fid).methods[method_idx])
+                    }
+                    continue
+                }
+                .Exit => {
+                    let _ = walk.frames.pop() catch { std.NotFound { .. } => 0 }
+                    continue
+                }
+            }
+            let skip_children = false
+            match prog.exprs[id.index].kind {
+                .Local(local) => {
+                    let call_opt: Option<light_cljs.ir.ExprId> = match scan.parent_of(id) {
+                        .Some(par) => match prog.exprs[par.index].kind {
+                            .Call { callee, .. } => if callee.index == id.index { .Some(par) } else { .None }
+                            _ => .None
+                        }
+                        .None => .None
+                    }
+                    walk_read_local(mut walk, local, call_opt)
+                }
+                .JsTemplate(_) => walk_scope_frames(mut walk)
+                .Let { bindings: bindings_sp, .. } | .LetFn { bindings: bindings_sp, .. } | .Loop { bindings: bindings_sp, .. } => {
+                    let bindings = prog.local_init_slice(bindings_sp)
+                    for bi in 0..bindings.len() {
+                        walk_bind_local(mut walk, bindings[bi].local)
+                    }
+                }
+                .ThisAs { binding, .. } => walk_bind_local(mut walk, binding)
+                .Try(tid) => {
+                    let catches = prog.try_data(tid).catches
+                    for ci in 0..catches.len() {
+                        walk_bind_local(mut walk, catches[ci].binding)
+                    }
+                }
+                .Fn(fid) => {
+                    let d = prog.fn_data(fid)
+                    let name = d.name
+                    let methods = d.methods
+                    if name is .Some(n) {
+                        walk_bind_local(mut walk, n)
+                    }
+                    let fidx_opt = function_of.get_cloned(id.index.to_u32())
+                    if fidx_opt is .Some(fidx) {
+                        let base = first[fidx.to_u64()]
+                        let offset = methods.len()
+                        while offset > 0 {
+                            offset -= 1
+                            let number = base + offset
+                            let mbody = methods[offset].body
+                            let already = visited.set(mbody.index)
+                            if already || scan.has_multiple_parents(mbody) {
+                                walk.scoped[number] = true
+                            }
+                            tasks.push(.Exit)
+                            tasks.push(.Visit(mbody))
+                            tasks.push(.Enter { number, fn_expr: id, method_idx: offset })
+                        }
+                        skip_children = true
+                    } else {
+                        for mi in 0..methods.len() {
+                            walk_bind_method_params(mut walk, methods[mi])
+                        }
+                    }
+                }
+                .Reify(rid) => {
+                    let d = prog.reify_data(rid)
+                    for ci in 0..d.captures.len() {
+                        walk_read_local(mut walk, d.captures[ci], .None)
+                    }
+                    for mi in 0..d.methods.len() {
+                        walk_bind_method_params(mut walk, d.methods[mi].method)
+                    }
+                }
+                .DefType(dtid) => {
+                    let methods = prog.def_type_data(dtid).methods
+                    for mi in 0..methods.len() {
+                        walk_bind_method_params(mut walk, methods[mi].method)
+                    }
+                }
+                .ExtendType(etid) => {
+                    let methods = prog.extend_type_data(etid).methods
+                    for mi in 0..methods.len() {
+                        walk_bind_method_params(mut walk, methods[mi].method)
+                    }
+                }
+                _ => ()
+            }
+            if !skip_children {
+                children_buf.clear()
+                light_cljs.program_fragment.push_children_fast(prog, prog.exprs[id.index].kind, mut children_buf)
+                for ci in 0..children_buf.len() {
+                    let child = children_buf[ci]
+                    if scan.has_multiple_parents(child) {
+                        walk_scope_frames(mut walk)
+                    }
+                    if !visited.set(child.index) {
+                        tasks.push(.Visit(child))
+                    }
+                }
+            }
+        }
+    }
+
+    let pending: Vec<u64> = []
+    for m in 0..total_methods {
+        if walk.scoped[m] { pending.push(m) }
+    }
+    while pending.len() > 0 {
+        let m = pending.pop() catch { std.NotFound { .. } => break }
+        let cs = walk.callers[m]
+        for ci in 0..cs.len() {
+            let caller = cs[ci]
+            if !walk.scoped[caller] {
+                walk.scoped[caller] = true
+                pending.push(caller)
+            }
+        }
+    }
+
+    for fi in 0..functions.len() {
+        let base = first[fi]
+        let plen = functions[fi].placements.len()
+        for off in 0..plen {
+            if functions[fi].placements[off] == .Hoisted && walk.scoped[base + off] {
+                functions[fi].placements[off] = .Scoped
+            }
+        }
+    }
+}
+
+priv fn local_functions_new(
+    prog: light_cljs.ir.Program,
+    scan: light_cljs.call_shapes_scan.Scan
+) -> (Vec<u32>, Vec<light_cljs.call_shapes_scan.LocalFunction>, Vec<LocalCallEntry>) {
+    let functions: Vec<light_cljs.call_shapes_scan.LocalFunction> = []
+    let calls: Vec<LocalCallEntry> = []
+    for oi in 0..scan.order.len() {
+        let id = light_cljs.ir.ExprId { index: scan.order[oi].to_u64() }
+        let bindings: [light_cljs.ir.LocalInit] = match prog.exprs[id.index].kind {
+            .Let { bindings, .. } | .LetFn { bindings, .. } => prog.local_init_slice(bindings)
+            _ => continue
+        }
+        for bi in 0..bindings.len() {
+            let binding = bindings[bi].local
+            let init = bindings[bi].init
+            let function = light_cljs.ir.unwrap_do(prog, init)
+            let (name_opt, methods): (Option<light_cljs.ir.LocalId>, [light_cljs.ir.FnMethod]) = match prog.exprs[function.index].kind {
+                .Fn(fid) => {
+                    let fd = prog.fn_data(fid)
+                    (fd.name, fd.methods.view_of())
+                }
+                _ => continue
+            }
+            if light_cljs.call_shapes_scan.is_single_fixed(methods)
+                || prog.macro_functions.contains(function)
+            {
+                continue
+            }
+            let sole_matches = match scan.sole_use(prog, function) {
+                .Some((u, v)) => u.index == id.index && v.index == init.index
+                .None => false
+            }
+            if !sole_matches { continue }
+
+            let index = functions.len().to_u32()
+            let start = calls.len()
+            let placements: Vec<light_cljs.call_shapes_scan.Placement> = Vec.with_capacity(methods.len())
+            for _ in 0..methods.len() { placements.push(.Unused) }
+            let readers: Vec<light_cljs.ir.LocalId> = [binding]
+            if name_opt is .Some(n) { readers.push(n) }
+            let ok = true
+            for ri in 0..readers.len() {
+                let reader = readers[ri]
+                if scan.local_escapes[reader.index] || scan.object_captures[reader.index] {
+                    ok = false
+                    break
+                }
+                if scan.local_calls.get_view(reader.index.to_u32()) is .Some(lcs) {
+                    for ci in 0..lcs.len() {
+                        let call_id = lcs[ci]
+                        let .Call { args, .. } = prog.exprs[call_id.index].kind else {
+                            ok = false
+                            break
+                        }
+                        let .Some(m) = light_cljs.call_shapes_scan.method_for_arity(methods, args.count()) else {
+                            ok = false
+                            break
+                        }
+                        placements[m] = .Hoisted
+                        calls.push(LocalCallEntry { call: call_id, fn_idx: index, method: m })
+                    }
+                }
+                if !ok { break }
+            }
+            if !ok {
+                while calls.len() > start {
+                    let _ = calls.pop() catch { std.NotFound { .. } => LocalCallEntry { call: id, fn_idx: 0, method: 0 } }
+                }
+                continue
+            }
+            functions.push(light_cljs.call_shapes_scan.LocalFunction { local: binding, function, placements })
+        }
+    }
+    if functions.len() == 0 {
+        return ([], [], [])
+    }
+    let locals_map: Vec<u32> = Vec.with_capacity(prog.locals.len())
+    for _ in 0..prog.locals.len() { locals_map.push(NONE_U32) }
+    for i in 0..functions.len() {
+        locals_map[functions[i].local.index] = i.to_u32()
+    }
+    local_functions_place(prog, scan, mut functions, calls)
+    (locals_map, functions, calls)
+}
+
+priv fn build_entry_tables(
+    prog: light_cljs.ir.Program,
+    functions: [light_cljs.call_shapes_scan.FunctionShape]
+) -> (Vec<u32>, Vec<bool>) {
+    let entry_offsets: Vec<u32> = Vec.with_capacity(functions.len())
+    let selected: Vec<bool> = []
+    for g in 0..functions.len() {
+        match functions[g] {
+            .Entries { function, dispatcher, .. } => {
+                if !dispatcher {
+                    entry_offsets.push(selected.len().to_u32())
+                    let mlen = fn_methods_len(prog, function)
+                    if mlen > 0 {
+                        selected.reserve(mlen)
+                        for _ in 0..mlen { selected.push(false) }
+                    }
+                } else {
+                    entry_offsets.push(NONE_U32)
+                }
+            }
+            _ => entry_offsets.push(NONE_U32)
+        }
+    }
+    (entry_offsets, selected)
+}
+
+priv fn populate_resolved(
+    prog: light_cljs.ir.Program,
+    functions: [light_cljs.call_shapes_scan.FunctionShape],
+    entry_offsets: [u32],
+    mut selected: Vec<bool>,
+    mut slots: Vec<u32>,
+    mut direct_calls_list: Vec<(light_cljs.ir.ExprId, light_cljs.call_shapes_scan.DirectCall)>,
+    mut by_body: Vec<Option<bool>>,
+    items: [light_cljs.call_shapes_scan.ResolvedCall]
+) {
+    for i in 0..items.len() {
+        let rc = items[i]
+        let (function, entry): (light_cljs.ir.ExprId, Option<light_cljs.call_shapes_scan.Entry>) = match functions[rc.global.index] {
+            .Generic => continue
+            .Single { function, .. } => (function, .None)
+            .Entries { function, .. } => {
+                let offset = entry_offsets[rc.global.index]
+                if offset != NONE_U32 {
+                    selected[offset.to_u64() + rc.method] = true
+                }
+                (function, .Some(.Global { global: rc.global, method: rc.method }))
+            }
+        }
+        let d = receiver_direct(prog, mut by_body, function, rc.method, entry)
+        insert_direct(mut slots, mut direct_calls_list, rc.call, move d)
+    }
+}
+
+const PARALLEL_SCAN_THRESHOLD: u64 = 4096
+const PARALLEL_CLOSED_THRESHOLD: u64 = 4096
+const PARALLEL_ATOM_SLOTS_THRESHOLD: u64 = 4096
+const SCAN_MAX_WORKER_SCRATCH_BYTES: u64 = 32 * 1024 * 1024
+
+priv fn scan_worker_slots(slots: light_cljs.scheduler.Slots, expr_count: u64) -> light_cljs.scheduler.Slots {
+    let words = (expr_count + 63) / 64
+    let per_worker = 2 * words * 8
+    if per_worker == 0 {
+        return slots
+    }
+    let max_workers = SCAN_MAX_WORKER_SCRATCH_BYTES / per_worker
+    let capped = if max_workers < 1 { 1 } else if max_workers < slots.count { max_workers } else { slots.count }
+    light_cljs.scheduler.Slots { count: capped }
+}
+
+priv fn cs_callback_index(
+    prog: light_cljs.ir.Program,
+    ops: [light_cljs.core_operations.Operation],
+    call: light_cljs.ir.ExprId,
+    argument: light_cljs.ir.ExprId
+) -> Option<u64> {
+    let .Call { callee, args: args_sp } = prog.exprs[call.index].kind else { return .None }
+    let args = prog.expr_slice(args_sp)
+    let .CoreFn(core) = prog.exprs[callee.index].kind else { return .None }
+    let idx: Option<u64> = for i in 0..args.len() {
+        if args[i].index == argument.index { break .Some(i) }
+    } else { .None }
+    let .Some(arg_idx) = idx else { return .None }
+    let op = ops[core.table_row()]
+    let .Some(arity_idx) = op.arity_idx(args.len()) else { return .None }
+    let .Some(arities) = op.arities else { return .None }
+    if arities[arity_idx].callback(arg_idx).is_some() { .Some(arg_idx) } else { .None }
+}
+
+priv fn cs_push_child(
+    child: light_cljs.ir.ExprId,
+    par: light_cljs.ir.ExprId,
+    spine_seen: light_cljs.bitset.BitSet,
+    mut visited: light_cljs.bitset.BitSet,
+    mut multi_par: light_cljs.bitset.BitSet,
+    mut pending: Vec<(light_cljs.ir.ExprId, light_cljs.ir.ExprId)>
+) -> bool {
+    if spine_seen.contains(child.index) {
+        return true
+    }
+    if visited.set(child.index) {
+        let _ = multi_par.set(child.index)
+    } else {
+        pending.push((child, par))
+    }
+    false
+}
+
+priv fn cs_visit_children(
+    prog: light_cljs.ir.Program,
+    kind: light_cljs.ir.ExprKind,
+    id: light_cljs.ir.ExprId,
+    spine_seen: light_cljs.bitset.BitSet,
+    mut visited: light_cljs.bitset.BitSet,
+    mut multi_par: light_cljs.bitset.BitSet,
+    mut pending: Vec<(light_cljs.ir.ExprId, light_cljs.ir.ExprId)>
+) -> bool {
+    match kind {
+        .Nil | .Bool(_) | .Number(_) | .String(_) | .Keyword(_) | .Symbol(_)
+        | .Local(_) | .Global(_) | .CoreFn(_) | .JsGlobal(_) | .JsArguments
+        | .LoadableType | .DefProtocol(_) => false
+        .Do(items_sp) | .Vector(items_sp) | .List(items_sp) | .Map(items_sp) | .Set(items_sp)
+        | .LiteralMap(items_sp) | .LiteralSet(items_sp) => {
+            let items = prog.expr_slice(items_sp)
+            for i in 0..items.len() {
+                if cs_push_child(items[i], id, spine_seen, mut visited, mut multi_par, mut pending) { return true }
+            }
+            false
+        }
+        .ReaderLiteral { items: items_sp, .. } | .Recur { args: items_sp, .. } => {
+            let items = prog.expr_slice(items_sp)
+            for i in 0..items.len() {
+                if cs_push_child(items[i], id, spine_seen, mut visited, mut multi_par, mut pending) { return true }
+            }
+            false
+        }
+        .WithMeta { value, metadata } => {
+            cs_push_child(value, id, spine_seen, mut visited, mut multi_par, mut pending)
+                || cs_push_child(metadata, id, spine_seen, mut visited, mut multi_par, mut pending)
+        }
+        .Var { value, metadata, .. } => {
+            if cs_push_child(value, id, spine_seen, mut visited, mut multi_par, mut pending) { return true }
+            if metadata.to_opt() is .Some(m) {
+                return cs_push_child(m, id, spine_seen, mut visited, mut multi_par, mut pending)
+            }
+            false
+        }
+        .Call { callee, args: args_sp } | .Construct { callee, args: args_sp } => {
+            let args = prog.expr_slice(args_sp)
+            if cs_push_child(callee, id, spine_seen, mut visited, mut multi_par, mut pending) { return true }
+            for i in 0..args.len() {
+                if cs_push_child(args[i], id, spine_seen, mut visited, mut multi_par, mut pending) { return true }
+            }
+            false
+        }
+        .If { test_expr, yes, no } => {
+            cs_push_child(test_expr, id, spine_seen, mut visited, mut multi_par, mut pending)
+                || cs_push_child(yes, id, spine_seen, mut visited, mut multi_par, mut pending)
+                || cs_push_child(no, id, spine_seen, mut visited, mut multi_par, mut pending)
+        }
+        .Let { bindings: bindings_sp, body } | .LetFn { bindings: bindings_sp, body } | .Loop { bindings: bindings_sp, body, .. } => {
+            let bindings = prog.local_init_slice(bindings_sp)
+            for i in 0..bindings.len() {
+                if cs_push_child(bindings[i].init, id, spine_seen, mut visited, mut multi_par, mut pending) { return true }
+            }
+            cs_push_child(body, id, spine_seen, mut visited, mut multi_par, mut pending)
+        }
+        .Fn(fid) => {
+            let methods = prog.fn_data(fid).methods
+            for i in 0..methods.len() {
+                if cs_push_child(methods[i].body, id, spine_seen, mut visited, mut multi_par, mut pending) { return true }
+            }
+            false
+        }
+        .Def { init, test_expr, .. } => {
+            if init.to_opt() is .Some(c) {
+                if cs_push_child(c, id, spine_seen, mut visited, mut multi_par, mut pending) { return true }
+            }
+            if test_expr.to_opt() is .Some(c) {
+                return cs_push_child(c, id, spine_seen, mut visited, mut multi_par, mut pending)
+            }
+            false
+        }
+        .SetGlobal { target, value } => {
+            cs_push_child(target, id, spine_seen, mut visited, mut multi_par, mut pending)
+                || cs_push_child(value, id, spine_seen, mut visited, mut multi_par, mut pending)
+        }
+        .Binding { bindings: bindings_sp, body } => {
+            let bindings = prog.expr_pair_slice(bindings_sp)
+            for i in 0..bindings.len() {
+                if cs_push_child(bindings[i].first, id, spine_seen, mut visited, mut multi_par, mut pending) { return true }
+                if cs_push_child(bindings[i].second, id, spine_seen, mut visited, mut multi_par, mut pending) { return true }
+            }
+            cs_push_child(body, id, spine_seen, mut visited, mut multi_par, mut pending)
+        }
+        .Throw(v) | .Await(v) | .WithOutStr(v) | .Exists(v) | .BindingExists(v)
+        | .BooleanHint(v) | .CopyArguments(v) | .ThisAs { body: v, .. }
+        | .DefinitionTest { value: v, .. } | .NamespaceView { value: v, .. }
+        | .Loadable { class: v, .. } | .Property { receiver: v, .. }
+        | .QualifiedMethod { class: v, .. } => {
+            cs_push_child(v, id, spine_seen, mut visited, mut multi_par, mut pending)
+        }
+        .MethodCall { receiver, args: args_sp, .. } => {
+            let args = prog.expr_slice(args_sp)
+            if cs_push_child(receiver, id, spine_seen, mut visited, mut multi_par, mut pending) { return true }
+            for i in 0..args.len() {
+                if cs_push_child(args[i], id, spine_seen, mut visited, mut multi_par, mut pending) { return true }
+            }
+            false
+        }
+        .JsIndex { receiver, indices: indices_sp } => {
+            let indices = prog.expr_slice(indices_sp)
+            if cs_push_child(receiver, id, spine_seen, mut visited, mut multi_par, mut pending) { return true }
+            for i in 0..indices.len() {
+                if cs_push_child(indices[i], id, spine_seen, mut visited, mut multi_par, mut pending) { return true }
+            }
+            false
+        }
+        .JsDelete { receiver, key } => {
+            cs_push_child(receiver, id, spine_seen, mut visited, mut multi_par, mut pending)
+                || cs_push_child(key, id, spine_seen, mut visited, mut multi_par, mut pending)
+        }
+        .JsTemplate(tid) => {
+            let args = prog.expr_slice(prog.js_template_data(tid).args)
+            for i in 0..args.len() {
+                if cs_push_child(args[i], id, spine_seen, mut visited, mut multi_par, mut pending) { return true }
+            }
+            false
+        }
+        .InstanceOf { class, value } | .ProtocolPredicate { protocol: class, value, .. } => {
+            cs_push_child(class, id, spine_seen, mut visited, mut multi_par, mut pending)
+                || cs_push_child(value, id, spine_seen, mut visited, mut multi_par, mut pending)
+        }
+        .Assert { test_expr, message, .. } => {
+            if cs_push_child(test_expr, id, spine_seen, mut visited, mut multi_par, mut pending) { return true }
+            if message.to_opt() is .Some(m) {
+                return cs_push_child(m, id, spine_seen, mut visited, mut multi_par, mut pending)
+            }
+            false
+        }
+        .Try(tid) => {
+            let d = prog.try_data(tid)
+            if cs_push_child(d.body, id, spine_seen, mut visited, mut multi_par, mut pending) { return true }
+            for i in 0..d.catches.len() {
+                if d.catches[i].class is .Some(c) {
+                    if cs_push_child(c, id, spine_seen, mut visited, mut multi_par, mut pending) { return true }
+                }
+                if cs_push_child(d.catches[i].body, id, spine_seen, mut visited, mut multi_par, mut pending) { return true }
+            }
+            if d.finally_expr is .Some(f) {
+                return cs_push_child(f, id, spine_seen, mut visited, mut multi_par, mut pending)
+            }
+            false
+        }
+        .Case { test_expr, branches: branches_sp, default_branch, .. } => {
+            let branches = prog.expr_pair_slice(branches_sp)
+            if cs_push_child(test_expr, id, spine_seen, mut visited, mut multi_par, mut pending) { return true }
+            for i in 0..branches.len() {
+                if cs_push_child(branches[i].first, id, spine_seen, mut visited, mut multi_par, mut pending) { return true }
+                if cs_push_child(branches[i].second, id, spine_seen, mut visited, mut multi_par, mut pending) { return true }
+            }
+            if default_branch.to_opt() is .Some(d) {
+                return cs_push_child(d, id, spine_seen, mut visited, mut multi_par, mut pending)
+            }
+            false
+        }
+        .Reify(rid) => {
+            let d = prog.reify_data(rid)
+            if d.metadata is .Some(m) {
+                if cs_push_child(m, id, spine_seen, mut visited, mut multi_par, mut pending) { return true }
+            }
+            for i in 0..d.methods.len() {
+                if cs_push_child(d.methods[i].method.body, id, spine_seen, mut visited, mut multi_par, mut pending) { return true }
+            }
+            false
+        }
+        .ExtendType(etid) => {
+            let d = prog.extend_type_data(etid)
+            if cs_push_child(d.target, id, spine_seen, mut visited, mut multi_par, mut pending) { return true }
+            for i in 0..d.methods.len() {
+                if cs_push_child(d.methods[i].method.body, id, spine_seen, mut visited, mut multi_par, mut pending) { return true }
+            }
+            false
+        }
+        .DefType(dtid) => {
+            let d = prog.def_type_data(dtid)
+            for i in 0..d.methods.len() {
+                if cs_push_child(d.methods[i].method.body, id, spine_seen, mut visited, mut multi_par, mut pending) { return true }
+            }
+            let lv = d.layout.view()
+            if lv.body is .Some(b) {
+                if cs_push_child(b, id, spine_seen, mut visited, mut multi_par, mut pending) { return true }
+            }
+            if lv.masks is .Some(m) {
+                return cs_push_child(m, id, spine_seen, mut visited, mut multi_par, mut pending)
+            }
+            false
+        }
+    }
+}
+
+priv struct ScanSlice {
+    touched_spine: bool
+    visited: light_cljs.bitset.PagedBitSet
+    multi_seeds: Vec<u32>
+    nodes: Vec<(u32, u32)>
+    defs: Vec<(u32, u32, bool)>
+    unfixed: light_cljs.bitset.BitSet
+    global_escaped: light_cljs.bitset.BitSet
+    global_callbacks: Vec<(u32, u32, u64)>
+    global_values_escape: light_cljs.bitset.BitSet
+    local_calls: Vec<(u32, u32)>
+    local_escapes: light_cljs.bitset.PagedBitSet
+    object_captures: light_cljs.bitset.PagedBitSet
+    local_callbacks: Vec<(u32, u32, u64)>
+    local_values_escape: light_cljs.bitset.PagedBitSet
+    sites: Vec<light_cljs.call_shapes_scan.CallSite>
+    inferred_sites: Vec<light_cljs.ir.ExprId>
+    order_nodes: Vec<u32>
+    c_def_protocols: Vec<light_cljs.ir.ExprId>
+    c_has_atom_proto: bool
+    c_has_proto_inh: bool
+    c_proto_arity_cands: Vec<light_cljs.ir.ExprId>
+    c_proto_owners: Vec<light_cljs.ir.ExprId>
+    c_extend_cands: Vec<light_cljs.ir.ExprId>
+    c_atom_local_esc: light_cljs.bitset.PagedBitSet
+    c_atom_global_esc: light_cljs.bitset.BitSet
+    c_atom_calls: Vec<light_cljs.ir.ExprId>
+}
+
+priv fn ScanSlice.empty() -> ScanSlice {
+    ScanSlice {
+        touched_spine: false, visited: light_cljs.bitset.PagedBitSet.empty(),
+        multi_seeds: [], nodes: [], defs: [],
+        unfixed: light_cljs.bitset.BitSet.new(0),
+        global_escaped: light_cljs.bitset.BitSet.new(0),
+        global_callbacks: [],
+        global_values_escape: light_cljs.bitset.BitSet.new(0),
+        local_calls: [],
+        local_escapes: light_cljs.bitset.PagedBitSet.empty(),
+        object_captures: light_cljs.bitset.PagedBitSet.empty(),
+        local_callbacks: [],
+        local_values_escape: light_cljs.bitset.PagedBitSet.empty(),
+        sites: [], inferred_sites: [], order_nodes: [],
+        c_def_protocols: [], c_has_atom_proto: false, c_has_proto_inh: false,
+        c_proto_arity_cands: [], c_proto_owners: [], c_extend_cands: [],
+        c_atom_local_esc: light_cljs.bitset.PagedBitSet.empty(),
+        c_atom_global_esc: light_cljs.bitset.BitSet.new(0),
+        c_atom_calls: []
+    }
+}
+
+pub fn cs_has_dot(s: str) -> bool {
+    let bs: [u8] = s
+    std.bytes.find_byte(bs, 0, bs.len(), '.') < bs.len()
+}
+
+priv fn cs_is_single_do(kind: light_cljs.ir.ExprKind) -> bool {
+    match kind {
+        .Do(items) => items.len == 1
+        _ => false
+    }
+}
+
+priv fn cs_drain_paged_into_bitset(mut pbs: light_cljs.bitset.PagedBitSet, mut dst: light_cljs.bitset.BitSet) {
+    pbs.drain_into(mut dst)
+}
+
+priv fn cs_drain_bitset_into_bool(bs: light_cljs.bitset.BitSet, mut dst: Vec<bool>, val: bool) {
+    let n = dst.len()
+    for wi in 0..bs.words.len() {
+        let w = bs.words[wi]
+        if w == 0 { continue }
+        let base = wi << 6
+        while w != 0 {
+            let bit = light_cljs.bitset.ctz_u64(w)
+            let idx = base + bit
+            if idx < n { dst[idx] = val }
+            w = w & (w - 1)
+        }
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn cs_push_edge_disc(
+    child: light_cljs.ir.ExprId,
+    par_u: u32,
+    c_disc: bool,
+    spine_seen: light_cljs.bitset.BitSet,
+    mut visited: light_cljs.bitset.PagedBitSet,
+    mut multi_seeds: Vec<u32>,
+    mut pending: Vec<(light_cljs.ir.ExprId, u32, bool)>
+) -> bool {
+    if spine_seen.contains(child.index) {
+        return true
+    }
+    if visited.set(child.index) {
+        multi_seeds.push(child.index.to_u32())
+    } else {
+        pending.push((child, par_u, c_disc))
+    }
+    false
+}
+
+@overflow(wrap)
+priv fn cs_push_children_disc(
+    prog: light_cljs.ir.Program,
+    ek: light_cljs.ir.ExprKind,
+    id_u: u32,
+    disc: bool,
+    spine_seen: light_cljs.bitset.BitSet,
+    mut visited: light_cljs.bitset.PagedBitSet,
+    mut multi_seeds: Vec<u32>,
+    mut pending: Vec<(light_cljs.ir.ExprId, u32, bool)>,
+    mut children_buf: Vec<light_cljs.ir.ExprId>
+) -> bool {
+    match ek {
+        .Do(items_sp) => {
+            let items = prog.expr_slice(items_sp)
+            let n = items.len()
+            for ci in 0..n {
+                let c_disc = if ci + 1 == n { disc } else { true }
+                if cs_push_edge_disc(items[ci], id_u, c_disc, spine_seen, mut visited, mut multi_seeds, mut pending) {
+                    return true
+                }
+            }
+            false
+        }
+        .WithOutStr(v) => {
+            cs_push_edge_disc(v, id_u, true, spine_seen, mut visited, mut multi_seeds, mut pending)
+        }
+        .Try(tid) => {
+            let d = prog.try_data(tid)
+            if cs_push_edge_disc(d.body, id_u, disc, spine_seen, mut visited, mut multi_seeds, mut pending) {
+                return true
+            }
+            for ci in 0..d.catches.len() {
+                if d.catches[ci].class is .Some(c) {
+                    if cs_push_edge_disc(c, id_u, false, spine_seen, mut visited, mut multi_seeds, mut pending) {
+                        return true
+                    }
+                }
+                if cs_push_edge_disc(d.catches[ci].body, id_u, disc, spine_seen, mut visited, mut multi_seeds, mut pending) {
+                    return true
+                }
+            }
+            if d.finally_expr is .Some(f) {
+                return cs_push_edge_disc(f, id_u, true, spine_seen, mut visited, mut multi_seeds, mut pending)
+            }
+            false
+        }
+        .Let { bindings: bindings_sp, body } | .LetFn { bindings: bindings_sp, body } | .Loop { bindings: bindings_sp, body, .. } => {
+            let bindings = prog.local_init_slice(bindings_sp)
+            for bi in 0..bindings.len() {
+                if cs_push_edge_disc(bindings[bi].init, id_u, false, spine_seen, mut visited, mut multi_seeds, mut pending) {
+                    return true
+                }
+            }
+            cs_push_edge_disc(body, id_u, disc, spine_seen, mut visited, mut multi_seeds, mut pending)
+        }
+        .Binding { bindings: bindings_sp, body } => {
+            let bindings = prog.expr_pair_slice(bindings_sp)
+            for bi in 0..bindings.len() {
+                if cs_push_edge_disc(bindings[bi].first, id_u, false, spine_seen, mut visited, mut multi_seeds, mut pending) {
+                    return true
+                }
+                if cs_push_edge_disc(bindings[bi].second, id_u, false, spine_seen, mut visited, mut multi_seeds, mut pending) {
+                    return true
+                }
+            }
+            cs_push_edge_disc(body, id_u, disc, spine_seen, mut visited, mut multi_seeds, mut pending)
+        }
+        .ThisAs { body, .. } => {
+            cs_push_edge_disc(body, id_u, disc, spine_seen, mut visited, mut multi_seeds, mut pending)
+        }
+        .If { test_expr, yes, no } => {
+            cs_push_edge_disc(test_expr, id_u, false, spine_seen, mut visited, mut multi_seeds, mut pending)
+                || cs_push_edge_disc(yes, id_u, disc, spine_seen, mut visited, mut multi_seeds, mut pending)
+                || cs_push_edge_disc(no, id_u, disc, spine_seen, mut visited, mut multi_seeds, mut pending)
+        }
+        .Case { test_expr, branches: branches_sp, default_branch, .. } => {
+            let branches = prog.expr_pair_slice(branches_sp)
+            if cs_push_edge_disc(test_expr, id_u, false, spine_seen, mut visited, mut multi_seeds, mut pending) {
+                return true
+            }
+            for bi in 0..branches.len() {
+                if cs_push_edge_disc(branches[bi].first, id_u, false, spine_seen, mut visited, mut multi_seeds, mut pending) {
+                    return true
+                }
+                if cs_push_edge_disc(branches[bi].second, id_u, disc, spine_seen, mut visited, mut multi_seeds, mut pending) {
+                    return true
+                }
+            }
+            if default_branch.to_opt() is .Some(d) {
+                return cs_push_edge_disc(d, id_u, disc, spine_seen, mut visited, mut multi_seeds, mut pending)
+            }
+            false
+        }
+        _ => {
+            children_buf.clear()
+            light_cljs.program_fragment.push_children_fast(prog, ek, mut children_buf)
+            for ci in 0..children_buf.len() {
+                if cs_push_edge_disc(children_buf[ci], id_u, false, spine_seen, mut visited, mut multi_seeds, mut pending) {
+                    return true
+                }
+            }
+            false
+        }
+    }
+}
+
+priv fn cs_scan_slice_worker(
+    prog: light_cljs.ir.Program,
+    ops: [light_cljs.core_operations.Operation],
+    top_forms: [light_cljs.ir.ExprId],
+    top_discarded: [bool],
+    spine_parent: [u32],
+    spine_seen: light_cljs.bitset.BitSet,
+    count: u64,
+    st: u64,
+    en: u64,
+    track_callbacks: bool,
+    track_inferred: bool,
+    keep_nodes: bool,
+    est_nodes: u64
+) -> ScanSlice {
+    let g_len = prog.globals.len()
+    let l_len = prog.locals.len()
+    let multi_parent_val = light_cljs.call_shapes_scan.MULTI_PARENT
+    let visited = light_cljs.bitset.PagedBitSet.new(count)
+    let multi_seeds: Vec<u32> = []
+    let nodes: Vec<(u32, u32)> = if keep_nodes { Vec.with_capacity(est_nodes / 8 + 16) } else { Vec.with_capacity(est_nodes / 16 + 16) }
+    let order_nodes: Vec<u32> = if keep_nodes { Vec.with_capacity(est_nodes / 6 + 16) } else { [] }
+    let defs: Vec<(u32, u32, bool)> = []
+    let unfixed = light_cljs.bitset.BitSet.new(g_len)
+    let global_escaped = light_cljs.bitset.BitSet.new(g_len)
+    let global_callbacks: Vec<(u32, u32, u64)> = []
+    let global_values_escape = if track_callbacks { light_cljs.bitset.BitSet.new(g_len) } else { light_cljs.bitset.BitSet.new(0) }
+    let local_calls: Vec<(u32, u32)> = []
+    let local_escapes = light_cljs.bitset.PagedBitSet.new(l_len)
+    let object_captures = light_cljs.bitset.PagedBitSet.new(l_len)
+    let local_callbacks: Vec<(u32, u32, u64)> = []
+    let local_values_escape = if track_callbacks { light_cljs.bitset.PagedBitSet.new(l_len) } else { light_cljs.bitset.PagedBitSet.empty() }
+    let sites: Vec<light_cljs.call_shapes_scan.CallSite> = []
+    let inferred_sites: Vec<light_cljs.ir.ExprId> = []
+    let c_def_protocols: Vec<light_cljs.ir.ExprId> = []
+    let c_has_atom_proto = false
+    let c_has_proto_inh = false
+    let c_proto_arity_cands: Vec<light_cljs.ir.ExprId> = []
+    let c_proto_owners: Vec<light_cljs.ir.ExprId> = []
+    let c_extend_cands: Vec<light_cljs.ir.ExprId> = []
+    let c_atom_local_esc = if track_callbacks { light_cljs.bitset.PagedBitSet.new(l_len) } else { light_cljs.bitset.PagedBitSet.empty() }
+    let c_atom_global_esc = if track_callbacks { light_cljs.bitset.BitSet.new(g_len) } else { light_cljs.bitset.BitSet.new(0) }
+    let c_atom_calls: Vec<light_cljs.ir.ExprId> = []
+    let pending: Vec<(light_cljs.ir.ExprId, u32, bool)> = Vec.with_capacity(64)
+    let children_buf: Vec<light_cljs.ir.ExprId> = Vec.with_capacity(16)
+    let touched_spine = false
+    for fi in st..en {
+        let form = top_forms[fi]
+        if visited.set(form.index) {
+            multi_seeds.push(form.index.to_u32())
+            continue
+        }
+        pending.push((form, spine_parent[form.index], top_discarded[fi]))
+        while pending.len() > 0 {
+            let (id, par_raw, disc) = pending.pop() catch { std.NotFound { .. } => break }
+            let id_u = id.index.to_u32()
+            let ek = prog.exprs[id.index].kind
+            if keep_nodes {
+                let is_ord = if track_callbacks {
+                    ek is .Fn(_)
+                } else {
+                    ek is .Let { .. } | .LetFn { .. }
+                }
+                if is_ord { order_nodes.push(id_u) }
+                let need_par = if track_callbacks {
+                    (ek is .Fn(_))
+                        || cs_is_single_do(ek)
+                        || match ek {
+                            .Call { callee, args } => args.len == 1 && (prog.exprs[callee.index].kind is .CoreFn(.Atom))
+                            _ => false
+                        }
+                } else {
+                    (ek is .Fn(_)) || cs_is_single_do(ek) || (ek is .Local(_))
+                }
+                if need_par { nodes.push((id_u, par_raw)) }
+    if track_callbacks {
+                    match ek {
+                        .Property { .. } | .MethodCall { .. } | .QualifiedMethod { .. }
+                        | .JsGlobal(_) | .JsTemplate(_) | .String(_) => {
+                            let (ap, pi, ha) = cs_scan_closed_texts(prog, ek)
+                            if ap { c_has_atom_proto = true }
+                            if pi { c_has_proto_inh = true }
+                            if ha { c_proto_arity_cands.push(id) }
+                        }
+                        .DefProtocol(_) => c_def_protocols.push(id)
+                        .DefType(_) => c_proto_owners.push(id)
+                        .Reify(rid) => {
+                            let captures = prog.reify_data(rid).captures
+                            c_proto_owners.push(id)
+                            for ci in 0..captures.len() { let _ = c_atom_local_esc.set(captures[ci].index) }
+                        }
+                        .ExtendType(etid) => {
+                            let d = prog.extend_type_data(etid)
+                            if d.instance && d.return_target {
+                                c_proto_owners.push(id)
+                            } else if disc {
+                                c_extend_cands.push(id)
+                            }
+                        }
+                        .Call { callee, args } => {
+                            if args.len == 1 && (prog.exprs[callee.index].kind is .CoreFn(.Atom)) {
+                                c_atom_calls.push(id)
+                            }
+                        }
+                        .Global(global) => {
+                            let is_atom = if par_raw < multi_parent_val {
+                                cs_atom_use(prog, light_cljs.ir.ExprId { index: par_raw.to_u64() }, id)
+                            } else { false }
+                            if !is_atom { let _ = c_atom_global_esc.set(global.index) }
+                        }
+                        .Local(local) => {
+                            let is_atom = if par_raw < multi_parent_val {
+                                cs_atom_use(prog, light_cljs.ir.ExprId { index: par_raw.to_u64() }, id)
+                            } else { false }
+                            if !is_atom { let _ = c_atom_local_esc.set(local.index) }
+                        }
+                        _ => ()
+                    }
+                }
+                let callee_call: Option<light_cljs.ir.ExprId> = if par_raw < multi_parent_val {
+                    let par = light_cljs.ir.ExprId { index: par_raw.to_u64() }
+                    match prog.exprs[par.index].kind {
+                        .Call { callee, .. } => if callee.index == id.index { .Some(par) } else { .None }
+                        _ => .None
+                    }
+                } else { .None }
+                match ek {
+                    .Nil | .Bool(_) | .Number(_) | .String(_) | .Keyword(_) | .Symbol(_)
+                    | .CoreFn(_) | .JsGlobal(_) | .JsArguments | .LoadableType => continue
+                    .Reify(rid) => {
+                        let d = prog.reify_data(rid)
+                        for ci in 0..d.captures.len() {
+                            let loc = d.captures[ci].index
+                            let _ = local_escapes.set(loc)
+    if track_callbacks { let _ = local_values_escape.set(loc) }
+                        }
+                        for mi in 0..d.methods.len() {
+                            let caps = d.methods[mi].method.captures
+                            for ci in 0..caps.len() { let _ = object_captures.set(caps[ci].index) }
+                        }
+                    }
+                    .DefType(dtid) => {
+                        let d = prog.def_type_data(dtid)
+                        let _ = unfixed.set(d.global.index)
+                        let lv = d.layout.view()
+                        if lv.constructor is .Some(c) { let _ = unfixed.set(c.index) }
+                        if lv.map_constructor is .Some(mc) { let _ = unfixed.set(mc.index) }
+                        for mi in 0..d.methods.len() {
+                            let caps = d.methods[mi].method.captures
+                            for ci in 0..caps.len() { let _ = object_captures.set(caps[ci].index) }
+                        }
+                    }
+                    .ExtendType(etid) => {
+                        let methods = prog.extend_type_data(etid).methods
+                        for mi in 0..methods.len() {
+                            let caps = methods[mi].method.captures
+                            for ci in 0..caps.len() { let _ = object_captures.set(caps[ci].index) }
+                        }
+                    }
+                    .Def { global, init, test_expr, once } => {
+                        if init.is_some() || once { defs.push((global.index.to_u32(), id_u, disc)) }
+                        if once || test_expr.is_some() { let _ = unfixed.set(global.index) }
+                    }
+                    .SetGlobal { target, .. } => {
+                        if prog.exprs[target.index].kind is .Global(g) { let _ = unfixed.set(g.index) }
+                    }
+                    .Binding { bindings: bindings_sp, .. } => {
+                        let bindings = prog.expr_pair_slice(bindings_sp)
+                        for bi in 0..bindings.len() {
+                            if prog.exprs[bindings[bi].first.index].kind is .Global(g) { let _ = unfixed.set(g.index) }
+                        }
+                    }
+                    .JsTemplate(tid) => {
+                        let args = prog.expr_slice(prog.js_template_data(tid).args)
+                        for ai in 0..args.len() {
+                            if prog.exprs[args[ai].index].kind is .Global(g) { let _ = unfixed.set(g.index) }
+                        }
+                    }
+                    .Global(global) => {
+                        if callee_call.is_none() {
+                            let gi = global.index
+                            let _ = global_escaped.set(gi)
+    if track_callbacks {
+                                let cb: Option<(u32, u64)> = if par_raw < multi_parent_val {
+                                    let par = light_cljs.ir.ExprId { index: par_raw.to_u64() }
+                                    match cs_callback_index(prog, ops, par, id) {
+                                        .Some(arg_index) => .Some((par_raw, arg_index))
+                                        .None => .None
+                                    }
+                                } else { .None }
+                                match cb {
+                                    .Some((cp, ai)) => global_callbacks.push((gi.to_u32(), cp, ai))
+                                    .None => { let _ = global_values_escape.set(gi) }
+                                }
+                            }
+                        }
+                        continue
+                    }
+                    .Local(local) => {
+                        let li = local.index
+                        let lu = li.to_u32()
+                        match callee_call {
+                            .Some(call) => local_calls.push((lu, call.index.to_u32()))
+                            .None => {
+                                let _ = local_escapes.set(li)
+    if track_callbacks {
+                                    let cb: Option<(u32, u64)> = if par_raw < multi_parent_val {
+                                        let par = light_cljs.ir.ExprId { index: par_raw.to_u64() }
+                                        match cs_callback_index(prog, ops, par, id) {
+                                            .Some(arg_index) => .Some((par_raw, arg_index))
+                                            .None => .None
+                                        }
+                                    } else { .None }
+                                    match cb {
+                                        .Some((cp, ai)) => local_callbacks.push((lu, cp, ai))
+                                        .None => { let _ = local_values_escape.set(li) }
+                                    }
+                                }
+                            }
+                        }
+                        continue
+                    }
+                    .Call { callee, args } => {
+                        match prog.exprs[callee.index].kind {
+                            .Global(global) => sites.push(light_cljs.call_shapes_scan.CallSite { call: id, global, arity: args.count() })
+                            .Local(_) | .Fn(_) => if track_inferred { inferred_sites.push(id) }
+                            _ => ()
+                        }
+                    }
+                    .DefProtocol(dpid) => {
+                        let dp = prog.def_protocol_data(dpid)
+                        let _ = unfixed.set(dp.global.index)
+                        for mi in 0..dp.methods.len() { let _ = unfixed.set(dp.methods[mi].global.index) }
+                        continue
+                    }
+                    _ => ()
+                }
+            } else {
+                if (ek is .Fn(_)) || cs_is_single_do(ek) {
+                    nodes.push((id_u, par_raw))
+                }
+                match ek {
+                    .Nil | .Bool(_) | .Number(_) | .String(_) | .Keyword(_) | .Symbol(_)
+                    | .CoreFn(_) | .JsGlobal(_) | .JsArguments | .LoadableType => continue
+                    .Reify(rid) => {
+                        let d = prog.reify_data(rid)
+                        for ci in 0..d.captures.len() { let _ = local_escapes.set(d.captures[ci].index) }
+                        for mi in 0..d.methods.len() {
+                            let caps = d.methods[mi].method.captures
+                            for ci in 0..caps.len() { let _ = object_captures.set(caps[ci].index) }
+                        }
+                    }
+                    .DefType(dtid) => {
+                        let d = prog.def_type_data(dtid)
+                        let _ = unfixed.set(d.global.index)
+                        let lv = d.layout.view()
+                        if lv.constructor is .Some(c) { let _ = unfixed.set(c.index) }
+                        if lv.map_constructor is .Some(mc) { let _ = unfixed.set(mc.index) }
+                        for mi in 0..d.methods.len() {
+                            let caps = d.methods[mi].method.captures
+                            for ci in 0..caps.len() { let _ = object_captures.set(caps[ci].index) }
+                        }
+                    }
+                    .ExtendType(etid) => {
+                        let methods = prog.extend_type_data(etid).methods
+                        for mi in 0..methods.len() {
+                            let caps = methods[mi].method.captures
+                            for ci in 0..caps.len() { let _ = object_captures.set(caps[ci].index) }
+                        }
+                    }
+                    .Def { global, init, test_expr, once } => {
+                        if init.is_some() || once { defs.push((global.index.to_u32(), id_u, disc)) }
+                        if once || test_expr.is_some() { let _ = unfixed.set(global.index) }
+                    }
+                    .SetGlobal { target, .. } => {
+                        if prog.exprs[target.index].kind is .Global(g) { let _ = unfixed.set(g.index) }
+                    }
+                    .Binding { bindings: bindings_sp, .. } => {
+                        let bindings = prog.expr_pair_slice(bindings_sp)
+                        for bi in 0..bindings.len() {
+                            if prog.exprs[bindings[bi].first.index].kind is .Global(g) { let _ = unfixed.set(g.index) }
+                        }
+                    }
+                    .JsTemplate(tid) => {
+                        let args = prog.expr_slice(prog.js_template_data(tid).args)
+                        for ai in 0..args.len() {
+                            if prog.exprs[args[ai].index].kind is .Global(g) { let _ = unfixed.set(g.index) }
+                        }
+                    }
+                    .Global(global) => {
+                        let is_callee = if par_raw < multi_parent_val {
+                            match prog.exprs[par_raw.to_u64()].kind {
+                                .Call { callee, .. } => callee.index == id.index
+                                _ => false
+                            }
+                        } else { false }
+                        if !is_callee { let _ = global_escaped.set(global.index) }
+                        continue
+                    }
+                    .Local(local) => {
+                        let li = local.index
+                        let lu = li.to_u32()
+                        let call_opt: Option<u32> = if par_raw < multi_parent_val {
+                            match prog.exprs[par_raw.to_u64()].kind {
+                                .Call { callee, .. } => if callee.index == id.index { .Some(par_raw) } else { .None }
+                                _ => .None
+                            }
+                        } else { .None }
+                        match call_opt {
+                            .Some(cp) => local_calls.push((lu, cp))
+                            .None => { let _ = local_escapes.set(li) }
+                        }
+                        continue
+                    }
+                    .Call { callee, args } => {
+                        if prog.exprs[callee.index].kind is .Global(global) {
+                            sites.push(light_cljs.call_shapes_scan.CallSite { call: id, global, arity: args.count() })
+                        }
+                    }
+                    .DefProtocol(dpid) => {
+                        let dp = prog.def_protocol_data(dpid)
+                        let _ = unfixed.set(dp.global.index)
+                        for mi in 0..dp.methods.len() { let _ = unfixed.set(dp.methods[mi].global.index) }
+                        continue
+                    }
+                    _ => ()
+                }
+            }
+            if cs_push_children_disc(prog, ek, id_u, disc, spine_seen, mut visited, mut multi_seeds, mut pending, mut children_buf) {
+                touched_spine = true
+                break
+            }
+        }
+        if touched_spine { break }
+    }
+    if !touched_spine && !multi_seeds.is_empty() {
+        for mi in 0..multi_seeds.len() {
+            let mu = multi_seeds[mi]
+            nodes.push((mu, multi_parent_val))
+            match prog.exprs[mu.to_u64()].kind {
+                .Global(g) => {
+                    let gi = g.index
+                    let _ = global_escaped.set(gi)
+    if track_callbacks {
+                        let _ = global_values_escape.set(gi)
+                        let _ = c_atom_global_esc.set(gi)
+                    }
+                }
+                .Local(l) => {
+                    let li = l.index
+                    let _ = local_escapes.set(li)
+    if track_callbacks {
+                        let _ = local_values_escape.set(li)
+                        let _ = c_atom_local_esc.set(li)
+                    }
+                }
+                _ => ()
+            }
+        }
+    }
+    ScanSlice {
+        touched_spine, visited: move visited, multi_seeds, nodes, defs, unfixed, global_escaped, global_callbacks,
+        global_values_escape, local_calls, local_escapes, object_captures,
+        local_callbacks, local_values_escape, sites, inferred_sites, order_nodes,
+        c_def_protocols, c_has_atom_proto, c_has_proto_inh,
+        c_proto_arity_cands, c_proto_owners, c_extend_cands,
+        c_atom_local_esc, c_atom_global_esc, c_atom_calls
+    }
+}
+
+priv fn cs_is_discarded(prog: light_cljs.ir.Program, s_parent: [u32], id_in: light_cljs.ir.ExprId) -> bool {
+    let id = id_in
+    while s_parent[id.index] < light_cljs.call_shapes_scan.MULTI_PARENT {
+        let parent = light_cljs.ir.ExprId { index: s_parent[id.index].to_u64() }
+        let passes = match prog.exprs[parent.index].kind {
+            .Do(items_sp) => {
+                let items = prog.expr_slice(items_sp)
+                if items.len() == 0 || items[items.len() - 1].index != id.index { return true }
+                true
+            }
+            .WithOutStr(_) => return true
+            .Try(tid) => {
+                let td = prog.try_data(tid)
+                if td.finally_expr is .Some(f) {
+                    if f.index == id.index { return true }
+                }
+                if td.body.index == id.index {
+                    true
+                } else {
+                    for ci in 0..td.catches.len() {
+                        if td.catches[ci].body.index == id.index { break true }
+                    } else { false }
+                }
+            }
+            .Let { body, .. } | .LetFn { body, .. } | .Loop { body, .. }
+            | .Binding { body, .. } | .ThisAs { body, .. } => body.index == id.index
+            .If { yes, no, .. } => yes.index == id.index || no.index == id.index
+            .Case { branches: branches_sp, default_branch, .. } => {
+                let d_hit = match default_branch.to_opt() {
+                    .Some(d) => d.index == id.index
+                    .None => false
+                }
+                if d_hit {
+                    true
+                } else {
+                    let branches = prog.expr_pair_slice(branches_sp)
+                    for bi in 0..branches.len() {
+                        if branches[bi].second.index == id.index { break true }
+                    } else { false }
+                }
+            }
+            _ => false
+        }
+        if !passes { return false }
+        id = parent
+    }
+    false
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn cs_classify_globals_dense(
+    prog: light_cljs.ir.Program,
+    exports: [light_cljs.ir.GlobalId],
+    mode: light_cljs.call_shapes_scan.ScanMode,
+    parent: [u32],
+    top: light_cljs.bitset.BitSet,
+    def_disc: light_cljs.bitset.BitSet,
+    definitions: [u32],
+    definition: [Option<light_cljs.ir.ExprId>],
+    fixed: [bool],
+    mut escaped: Vec<bool>,
+    mut values_escape: Vec<bool>,
+    local_calls: [Vec<light_cljs.ir.ExprId>],
+    local_escapes: [bool],
+    object_captures: [bool],
+    sites: [light_cljs.call_shapes_scan.CallSite]
+) -> (
+    Vec<light_cljs.call_shapes_scan.FunctionShape>,
+    Vec<bool>,
+    Vec<bool>,
+    Vec<Option<light_cljs.ir.ExprId>>,
+    Vec<bool>,
+    Vec<light_cljs.call_shapes_scan.ResolvedCall>,
+    Vec<light_cljs.call_shapes_scan.ResolvedCall>
+) {
+    let g_len = prog.globals.len()
+    let track_callbacks = mode == .Closed
+    let multi_parent_val = light_cljs.call_shapes_scan.MULTI_PARENT
+
+    let functions: Vec<light_cljs.call_shapes_scan.FunctionShape> = std.Vec.filled(g_len, .Generic)
+    let closed_vec = std.Vec.filled(g_len, false)
+    let typed_vec: Vec<bool> = if track_callbacks { std.Vec.filled(g_len, false) } else { [] }
+    let sole_definitions: Vec<Option<light_cljs.ir.ExprId>> = Vec.with_capacity(g_len)
+    let top_definitions: Vec<bool> = if mode == .Full { Vec.with_capacity(g_len) } else { [] }
+    for g in 0..g_len {
+        let is_sole = definitions[g] == 1
+            && fixed[g]
+            && !cs_has_dot(prog.globals[g].name)
+            && !light_cljs.ir.dynamic_global(prog, light_cljs.ir.GlobalId { index: g })
+        let sdef: Option<light_cljs.ir.ExprId> = if is_sole { definition[g] } else { .None }
+        sole_definitions.push(sdef)
+        if mode == .Full {
+            let is_top = match sdef { .Some(d) => top.contains(d.index), .None => false }
+            top_definitions.push(is_top)
+        }
+    }
+
+    let known: Vec<Option<light_cljs.ir.ExprId>> = std.Vec.filled(g_len, .None)
+    let name_resolved: Vec<light_cljs.call_shapes_scan.ResolvedCall> = []
+
+    for g in 0..g_len {
+        let .Some(def) = sole_definitions[g] else { continue }
+        let .Def { init: init_opt, .. } = prog.exprs[def.index].kind else { continue }
+        let .Some(init) = init_opt.to_opt() else { continue }
+        let function = light_cljs.ir.unwrap_do(prog, init)
+        let .Fn(fid) = prog.exprs[function.index].kind else { continue }
+        let fdata = prog.fn_data(fid)
+        let name = fdata.name
+        let methods = fdata.methods
+        if prog.macro_functions.contains(function) { continue }
+        if !light_cljs.call_shapes_scan.is_single_fixed(methods) {
+            if name is .Some(n) {
+                let resolved_name: Vec<light_cljs.call_shapes_scan.ResolvedCall> = []
+                let nc = local_calls[n.index]
+                let all_ok = for ci in 0..nc.len() {
+                    let call = nc[ci]
+                    match prog.exprs[call.index].kind {
+                        .Call { args, .. } => match light_cljs.call_shapes_scan.method_for_arity(methods, args.count()) {
+                            .Some(m) => resolved_name.push(light_cljs.call_shapes_scan.ResolvedCall { call, global: light_cljs.ir.GlobalId { index: g }, method: m })
+                            .None => break false
+                        }
+                        _ => break false
+                    }
+                } else { true }
+                let sole_parent_is_def = {
+                    let child = function
+                    loop {
+                        let p_raw = parent[child.index]
+                        if p_raw >= multi_parent_val { break false }
+                        let par = light_cljs.ir.ExprId { index: p_raw.to_u64() }
+                        match prog.exprs[par.index].kind {
+                            .Do(items) => if items.len == 1 { child = par } else { break par.index == def.index }
+                            _ => break par.index == def.index
+                        }
+                    }
+                }
+                if all_ok
+                    && top.contains(def.index)
+                    && !local_escapes[n.index]
+                    && !object_captures[n.index]
+                    && sole_parent_is_def
+                {
+                    for ri in 0..resolved_name.len() { name_resolved.push(resolved_name[ri]) }
+                } else {
+                    continue
+                }
+            }
+        }
+        known[g] = .Some(function)
+        if !def_disc.contains(g) {
+            escaped[g] = true
+    if track_callbacks { values_escape[g] = true }
+        }
+    }
+
+    for ei in 0..exports.len() {
+        let g = exports[ei].index
+        if g < g_len {
+            escaped[g] = true
+    if track_callbacks { values_escape[g] = true }
+        }
+    }
+
+    let resolved: Vec<light_cljs.call_shapes_scan.ResolvedCall> = Vec.with_capacity(sites.len())
+    for si in 0..sites.len() {
+        let site = sites[si]
+        let .Some(function) = known[site.global.index] else { continue }
+        let .Fn(fid) = prog.exprs[function.index].kind else { continue }
+        let methods = prog.fn_data(fid).methods
+        match light_cljs.call_shapes_scan.method_for_arity(methods, site.arity) {
+            .Some(method) => resolved.push(light_cljs.call_shapes_scan.ResolvedCall { call: site.call, global: site.global, method })
+            .None => {
+                escaped[site.global.index] = true
+    if track_callbacks { values_escape[site.global.index] = true }
+            }
+        }
+    }
+
+    for g in 0..g_len {
+        let .Some(function) = known[g] else { continue }
+        let .Fn(fid) = prog.exprs[function.index].kind else { continue }
+        let fdata = prog.fn_data(fid)
+        let name = fdata.name
+        let methods = fdata.methods
+        let n_closed = match name { .Some(n) => !local_escapes[n.index], .None => true }
+        let sole_matches = {
+            let child = function
+            let target_def = definition[g]
+            loop {
+                let p_raw = parent[child.index]
+                if p_raw >= multi_parent_val { break false }
+                let par = light_cljs.ir.ExprId { index: p_raw.to_u64() }
+                match prog.exprs[par.index].kind {
+                    .Do(items) => if items.len == 1 {
+                        child = par
+                    } else {
+                        break match target_def { .Some(d) => par.index == d.index, .None => false }
+                    }
+                    _ => break match target_def { .Some(d) => par.index == d.index, .None => false }
+                }
+            }
+        }
+        let defined = n_closed && sole_matches
+        let is_closed = !escaped[g] && defined
+        closed_vec[g] = is_closed
+    if track_callbacks { typed_vec[g] = !values_escape[g] && defined }
+        functions[g] = if light_cljs.call_shapes_scan.is_single_fixed(methods) {
+            .Single { function, closed: is_closed }
+        } else {
+            let def_is_top = match definition[g] { .Some(d) => top.contains(d.index), .None => false }
+            .Entries { function, dispatcher: escaped[g], rerun: escaped[g] && !def_is_top }
+        }
+    }
+
+    (functions, closed_vec, typed_vec, sole_definitions, top_definitions, resolved, name_resolved)
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn cs_classify_globals(
+    prog: light_cljs.ir.Program,
+    exports: [light_cljs.ir.GlobalId],
+    mode: light_cljs.call_shapes_scan.ScanMode,
+    parent: [u32],
+    top: light_cljs.bitset.BitSet,
+    def_disc: light_cljs.bitset.BitSet,
+    definitions: [u32],
+    definition: [Option<light_cljs.ir.ExprId>],
+    fixed: [bool],
+    mut escaped: Vec<bool>,
+    mut values_escape: Vec<bool>,
+    local_calls_map: Map<u32, Vec<light_cljs.ir.ExprId>>,
+    local_escapes: [bool],
+    object_captures: [bool],
+    sites: [light_cljs.call_shapes_scan.CallSite]
+) -> (
+    Vec<light_cljs.call_shapes_scan.FunctionShape>,
+    Vec<bool>,
+    Vec<bool>,
+    Vec<Option<light_cljs.ir.ExprId>>,
+    Vec<bool>,
+    Vec<light_cljs.call_shapes_scan.ResolvedCall>,
+    Vec<light_cljs.call_shapes_scan.ResolvedCall>
+) {
+    let g_len = prog.globals.len()
+    let track_callbacks = mode == .Closed
+    let multi_parent_val = light_cljs.call_shapes_scan.MULTI_PARENT
+
+    let functions: Vec<light_cljs.call_shapes_scan.FunctionShape> = std.Vec.filled(g_len, .Generic)
+    let closed_vec = std.Vec.filled(g_len, false)
+    let typed_vec: Vec<bool> = if track_callbacks { std.Vec.filled(g_len, false) } else { [] }
+    let sole_definitions: Vec<Option<light_cljs.ir.ExprId>> = Vec.with_capacity(g_len)
+    let top_definitions: Vec<bool> = if mode == .Full { Vec.with_capacity(g_len) } else { [] }
+    for g in 0..g_len {
+        let is_sole = definitions[g] == 1
+            && fixed[g]
+            && !cs_has_dot(prog.globals[g].name)
+            && !light_cljs.ir.dynamic_global(prog, light_cljs.ir.GlobalId { index: g })
+        let sdef: Option<light_cljs.ir.ExprId> = if is_sole { definition[g] } else { .None }
+        sole_definitions.push(sdef)
+        if mode == .Full {
+            let is_top = match sdef { .Some(d) => top.contains(d.index), .None => false }
+            top_definitions.push(is_top)
+        }
+    }
+
+    let known: Vec<Option<light_cljs.ir.ExprId>> = std.Vec.filled(g_len, .None)
+    let name_resolved: Vec<light_cljs.call_shapes_scan.ResolvedCall> = []
+
+    for g in 0..g_len {
+        let .Some(def) = sole_definitions[g] else { continue }
+        let .Def { init: init_opt, .. } = prog.exprs[def.index].kind else { continue }
+        let .Some(init) = init_opt.to_opt() else { continue }
+        let function = light_cljs.ir.unwrap_do(prog, init)
+        let .Fn(fid) = prog.exprs[function.index].kind else { continue }
+        let fdata = prog.fn_data(fid)
+        let name = fdata.name
+        let methods = fdata.methods
+        if prog.macro_functions.contains(function) { continue }
+        if !light_cljs.call_shapes_scan.is_single_fixed(methods) {
+            if name is .Some(n) {
+                let resolved_name: Vec<light_cljs.call_shapes_scan.ResolvedCall> = []
+                let all_ok = match local_calls_map.get_view(n.index.to_u32()) {
+                    .Some(nc) => {
+                        for ci in 0..nc.len() {
+                            let call = nc[ci]
+                            match prog.exprs[call.index].kind {
+                                .Call { args, .. } => match light_cljs.call_shapes_scan.method_for_arity(methods, args.count()) {
+                                    .Some(m) => resolved_name.push(light_cljs.call_shapes_scan.ResolvedCall { call, global: light_cljs.ir.GlobalId { index: g }, method: m })
+                                    .None => break false
+                                }
+                                _ => break false
+                            }
+                        } else { true }
+                    }
+                    .None => true
+                }
+                let sole_parent_is_def = {
+                    let child = function
+                    loop {
+                        let p_raw = parent[child.index]
+                        if p_raw >= multi_parent_val { break false }
+                        let par = light_cljs.ir.ExprId { index: p_raw.to_u64() }
+                        match prog.exprs[par.index].kind {
+                            .Do(items) => if items.len == 1 { child = par } else { break par.index == def.index }
+                            _ => break par.index == def.index
+                        }
+                    }
+                }
+                if all_ok
+                    && top.contains(def.index)
+                    && !local_escapes[n.index]
+                    && !object_captures[n.index]
+                    && sole_parent_is_def
+                {
+                    for ri in 0..resolved_name.len() { name_resolved.push(resolved_name[ri]) }
+                } else {
+                    continue
+                }
+            }
+        }
+        known[g] = .Some(function)
+        if !def_disc.contains(g) {
+            escaped[g] = true
+    if track_callbacks { values_escape[g] = true }
+        }
+    }
+
+    for ei in 0..exports.len() {
+        let g = exports[ei].index
+        if g < g_len {
+            escaped[g] = true
+    if track_callbacks { values_escape[g] = true }
+        }
+    }
+
+    let resolved: Vec<light_cljs.call_shapes_scan.ResolvedCall> = Vec.with_capacity(sites.len())
+    for si in 0..sites.len() {
+        let site = sites[si]
+        let .Some(function) = known[site.global.index] else { continue }
+        let .Fn(fid) = prog.exprs[function.index].kind else { continue }
+        let methods = prog.fn_data(fid).methods
+        match light_cljs.call_shapes_scan.method_for_arity(methods, site.arity) {
+            .Some(method) => resolved.push(light_cljs.call_shapes_scan.ResolvedCall { call: site.call, global: site.global, method })
+            .None => {
+                escaped[site.global.index] = true
+    if track_callbacks { values_escape[site.global.index] = true }
+            }
+        }
+    }
+
+    for g in 0..g_len {
+        let .Some(function) = known[g] else { continue }
+        let .Fn(fid) = prog.exprs[function.index].kind else { continue }
+        let fdata = prog.fn_data(fid)
+        let name = fdata.name
+        let methods = fdata.methods
+        let n_closed = match name { .Some(n) => !local_escapes[n.index], .None => true }
+        let sole_matches = {
+            let child = function
+            let target_def = definition[g]
+            loop {
+                let p_raw = parent[child.index]
+                if p_raw >= multi_parent_val { break false }
+                let par = light_cljs.ir.ExprId { index: p_raw.to_u64() }
+                match prog.exprs[par.index].kind {
+                    .Do(items) => if items.len == 1 {
+                        child = par
+                    } else {
+                        break match target_def { .Some(d) => par.index == d.index, .None => false }
+                    }
+                    _ => break match target_def { .Some(d) => par.index == d.index, .None => false }
+                }
+            }
+        }
+        let defined = n_closed && sole_matches
+        let is_closed = !escaped[g] && defined
+        closed_vec[g] = is_closed
+    if track_callbacks { typed_vec[g] = !values_escape[g] && defined }
+        functions[g] = if light_cljs.call_shapes_scan.is_single_fixed(methods) {
+            .Single { function, closed: is_closed }
+        } else {
+            let def_is_top = match definition[g] { .Some(d) => top.contains(d.index), .None => false }
+            .Entries { function, dispatcher: escaped[g], rerun: escaped[g] && !def_is_top }
+        }
+    }
+
+    (functions, closed_vec, typed_vec, sole_definitions, top_definitions, resolved, name_resolved)
+}
+
+priv struct ClosedScanExtra {
+    used_serial: bool
+    visited: light_cljs.bitset.BitSet
+    def_disc: light_cljs.bitset.BitSet
+    def_protocols: Vec<light_cljs.ir.ExprId>
+    has_atom_proto: bool
+    has_proto_inh: bool
+    proto_arity_cands: Vec<light_cljs.ir.ExprId>
+    proto_owners: Vec<light_cljs.ir.ExprId>
+    atom_local_esc: light_cljs.bitset.BitSet
+    atom_global_esc: light_cljs.bitset.BitSet
+    atom_calls: Vec<light_cljs.ir.ExprId>
+}
+
+priv fn ClosedScanExtra.serial() -> ClosedScanExtra {
+    ClosedScanExtra {
+        used_serial: true,
+        visited: light_cljs.bitset.BitSet.new(0),
+        def_disc: light_cljs.bitset.BitSet.new(0),
+        def_protocols: [],
+        has_atom_proto: false,
+        has_proto_inh: false,
+        proto_arity_cands: [],
+        proto_owners: [],
+        atom_local_esc: light_cljs.bitset.BitSet.new(0),
+        atom_global_esc: light_cljs.bitset.BitSet.new(0),
+        atom_calls: []
+    }
+}
+
+pub fn classify_inlining_from_scan(
+    prog: light_cljs.ir.Program,
+    exports: [light_cljs.ir.GlobalId],
+    parent: [u32],
+    top: light_cljs.bitset.BitSet,
+    def_disc: light_cljs.bitset.BitSet,
+    definitions: [u32],
+    definition: [Option<light_cljs.ir.ExprId>],
+    fixed: [bool],
+    mut escaped: Vec<bool>,
+    local_calls_map: Map<u32, Vec<light_cljs.ir.ExprId>>,
+    local_escapes: [bool],
+    object_captures: [bool],
+    sites: [light_cljs.call_shapes_scan.CallSite]
+) -> (Vec<light_cljs.call_shapes_scan.FunctionShape>, Vec<bool>, Vec<light_cljs.call_shapes_scan.ResolvedCall>, Vec<light_cljs.call_shapes_scan.ResolvedCall>) {
+    let empty_ve: Vec<bool> = []
+    let (functions, closed_vec, _, _, _, resolved, name_resolved) = cs_classify_globals(
+        prog, exports, .Inlining, parent, top, def_disc,
+        definitions, definition, fixed,
+        mut escaped, mut empty_ve, local_calls_map,
+        local_escapes, object_captures, sites
+    )
+    (move functions, move closed_vec, move resolved, move name_resolved)
+}
+
+@overflow(wrap)
+priv fn parallel_scan_with_scratch(
+    prog: light_cljs.ir.Program,
+    ops: [light_cljs.core_operations.Operation],
+    exports: [light_cljs.ir.GlobalId],
+    mode: light_cljs.call_shapes_scan.ScanMode,
+    move parent_buf: Vec<u32>,
+    slots: light_cljs.scheduler.Slots
+) -> (light_cljs.call_shapes_scan.Scan, ClosedScanExtra) needs { std.tasks.Tasks } {
+    let count = prog.exprs.len()
+    let worker_slots = scan_worker_slots(slots, count)
+    if worker_slots.count <= 1 || count < PARALLEL_SCAN_THRESHOLD {
+        return (light_cljs.call_shapes_scan.Scan.new_serial(prog, ops, exports, mode), ClosedScanExtra.serial())
+    }
+    let no_parent_val = light_cljs.call_shapes_scan.NO_PARENT
+
+    let spine_dos: Vec<(u64, u32)> = []
+    let top_forms: Vec<light_cljs.ir.ExprId> = Vec.with_capacity(count / 32 + 64)
+    let top_discarded: Vec<bool> = Vec.with_capacity(count / 32 + 64)
+    let spine_parent = move parent_buf
+    if spine_parent.len() < count {
+        if slots.count > 1 && count >= 65536 {
+            let cap = count + count / 4 + 4096
+            spine_parent = std.Vec.filled(cap, 0u32)
+            spine_parent.truncate(count)
+        } else {
+            spine_parent.reserve(count - spine_parent.len())
+            while spine_parent.len() < count { spine_parent.push(no_parent_val) }
+        }
+    } else if spine_parent.len() > count {
+        spine_parent.truncate(count)
+    }
+    if slots.count > 1 && count >= 65536 {
+        let pchunk = light_cljs.scheduler.uniform_chunk_size(slots, count, 16384)
+        std.tasks.par_for_chunks_mut(mut spine_parent.items.slice_mut(0, count), pchunk) { _, mut ch =>
+            for elem in mut ch { elem = no_parent_val }
+        }
+    } else {
+        for pi in 0..count { spine_parent[pi] = no_parent_val }
+    }
+    let top = light_cljs.bitset.BitSet.new(count)
+    let spine_seen = light_cljs.bitset.BitSet.new(count)
+    let _ = spine_seen.set(prog.root.index)
+    let stack: Vec<(light_cljs.ir.ExprId, bool)> = [(prog.root, false)]
+    while stack.len() > 0 {
+        let (id, disc) = stack.pop() catch { std.NotFound { .. } => break }
+        if prog.exprs[id.index].kind is .Do(items_sp) {
+            let items = prog.expr_slice(items_sp)
+            spine_dos.push((top_forms.len(), id.index.to_u32()))
+            let n = items.len()
+            for ci in 0..n {
+                let child = items[ci]
+                spine_parent[child.index] = id.index.to_u32()
+                if spine_seen.set(child.index) {
+                    return (light_cljs.call_shapes_scan.Scan.new_serial(prog, ops, exports, mode), ClosedScanExtra.serial())
+                }
+                let c_disc = if ci + 1 == n { disc } else { true }
+                stack.push((child, c_disc))
+            }
+        } else {
+            let _ = top.set(id.index)
+            top_forms.push(id)
+            top_discarded.push(disc)
+        }
+    }
+    if top_forms.len() < 2 {
+        return (light_cljs.call_shapes_scan.Scan.new_serial(prog, ops, exports, mode), ClosedScanExtra.serial())
+    }
+
+    let track_callbacks = mode == .Closed
+    let track_inferred = mode == .Full
+    let keep_order = mode != .Inlining
+
+    let num_slices = light_cljs.scheduler.slice_count(worker_slots, top_forms.len(), 32, worker_slots.count)
+    let slice_len = (top_forms.len() + num_slices - 1) / num_slices
+    let actual = (top_forms.len() + slice_len - 1) / slice_len
+
+    let est_nodes: u64 = if keep_order { count / actual + 64 } else { 0 }
+    let slices = std.tasks.for_n_bounded(actual, worker_slots.count) { sidx =>
+        let st = sidx * slice_len
+        let en = st + slice_len
+        if en > top_forms.len() { en = top_forms.len() }
+        cs_scan_slice_worker(
+            prog, ops, top_forms.view_of(), top_discarded.view_of(), spine_parent.view_of(), spine_seen, count, st, en,
+            track_callbacks, track_inferred, keep_order, est_nodes
+        )
+    }
+
+    let any_spine = for sidx in 0..slices.len() {
+        if slices[sidx].touched_spine { break true }
+    } else { false }
+    let vis_parts: Vec<light_cljs.bitset.PagedBitSet> = Vec.with_capacity(slices.len())
+    for sl_elem in mut slices {
+        vis_parts.push(std.mem.replace(mut sl_elem.visited, light_cljs.bitset.PagedBitSet.empty()))
+    }
+    let global_visited = light_cljs.bitset.BitSet.new(count)
+    for si in 0..spine_dos.len() {
+        let _ = global_visited.set(spine_dos[si].1.to_u64())
+    }
+    let overlaps = any_spine || light_cljs.bitset.check_disjoint_and_union_paged(mut global_visited, vis_parts.view_of())
+    if !overlaps && vis_parts.len() >= 4 {
+        for sidx in 0..vis_parts.len() {
+            slices[sidx].visited = std.mem.replace(mut vis_parts[sidx], light_cljs.bitset.PagedBitSet.empty())
+        }
+    }
+    if overlaps {
+        return (light_cljs.call_shapes_scan.Scan.new_serial(prog, ops, exports, mode), ClosedScanExtra.serial())
+    }
+
+    let parent = move spine_parent
+    let g_len = prog.globals.len()
+    let l_len = prog.locals.len()
+    let any_multi = for sidx in 0..slices.len() {
+        if !slices[sidx].multi_seeds.is_empty() { break true }
+    } else { false }
+    let multi_set: Set<u32> = if any_multi {
+        let ms: Set<u32> = Set.new()
+        for sidx in 0..slices.len() {
+            let m = slices[sidx].multi_seeds
+            for mi in 0..m.len() { let _ = ms.insert(m[mi]) }
+        }
+        ms
+    } else { Set.new() }
+
+    let total_ord: u64 = 0
+    let c_has_atom_proto = false
+    let c_has_proto_inh = false
+    let any_atom_calls = false
+    for sidx in 0..slices.len() {
+        total_ord += slices[sidx].order_nodes.len()
+    if track_callbacks {
+            if slices[sidx].c_has_atom_proto { c_has_atom_proto = true }
+            if slices[sidx].c_has_proto_inh { c_has_proto_inh = true }
+            if !slices[sidx].c_atom_calls.is_empty() { any_atom_calls = true }
+        }
+    }
+    let keep_atoms = track_callbacks && !c_has_atom_proto && any_atom_calls
+    let order: Vec<u32> = if keep_order { Vec.with_capacity(total_ord) } else { [] }
+    let definitions = std.Vec.filled(g_len, 0u32)
+    let definition: Vec<Option<light_cljs.ir.ExprId>> = std.Vec.filled(g_len, .None)
+    let fixed = std.Vec.filled(g_len, true)
+    let escaped = std.Vec.filled(g_len, false)
+    let def_disc = light_cljs.bitset.BitSet.new(g_len)
+    let values_escape: Vec<bool> = if track_callbacks { std.Vec.filled(g_len, false) } else { [] }
+    let global_callbacks: Vec<Vec<light_cljs.call_shapes_scan.CallbackSite>> = if track_callbacks { std.Vec.filled(g_len, []) } else { [] }
+    let local_escapes = std.Vec.filled(l_len, false)
+    let object_captures = std.Vec.filled(l_len, false)
+    let local_values_escape: Vec<bool> = if track_callbacks { std.Vec.filled(l_len, false) } else { [] }
+    let local_callbacks: Map<u32, Vec<light_cljs.call_shapes_scan.CallbackSite>> = Map.new()
+    let local_calls_map: Map<u32, Vec<light_cljs.ir.ExprId>> = Map.new()
+    let sites: Vec<light_cljs.call_shapes_scan.CallSite> = []
+    let inferred_sites: Vec<light_cljs.ir.ExprId> = []
+    let c_def_protocols: Vec<light_cljs.ir.ExprId> = []
+    let c_proto_arity_cands: Vec<light_cljs.ir.ExprId> = []
+    let c_proto_owners: Vec<light_cljs.ir.ExprId> = []
+    let c_extend_cands: Vec<light_cljs.ir.ExprId> = []
+    let atom_local_esc = if keep_atoms { light_cljs.bitset.BitSet.new(l_len) } else { light_cljs.bitset.BitSet.new(0) }
+    let atom_global_esc = if keep_atoms { light_cljs.bitset.BitSet.new(g_len) } else { light_cljs.bitset.BitSet.new(0) }
+    let c_atom_calls: Vec<light_cljs.ir.ExprId> = []
+
+    for sl in mut slices {
+        for ni in 0..sl.nodes.len() {
+            let (id_raw, par_raw) = sl.nodes[ni]
+            parent[id_raw.to_u64()] = par_raw
+        }
+        if keep_order {
+            for oi in 0..sl.order_nodes.len() {
+                order.push(sl.order_nodes[oi])
+            }
+        }
+        for i in 0..sl.defs.len() {
+            let (gu, eu, is_disc) = sl.defs[i]
+            let gi = gu.to_u64()
+            if definitions[gi] == 0 && is_disc && (!any_multi || !multi_set.contains(eu)) {
+                let _ = def_disc.set(gi)
+            }
+            definitions[gi] += 1
+            definition[gi] = .Some(light_cljs.ir.ExprId { index: eu.to_u64() })
+        }
+        cs_drain_bitset_into_bool(sl.unfixed, mut fixed, false)
+        cs_drain_bitset_into_bool(sl.global_escaped, mut escaped, true)
+    if track_callbacks {
+            for i in 0..sl.global_callbacks.len() {
+                let (gu, cp, ai) = sl.global_callbacks[i]
+                global_callbacks[gu.to_u64()].push(light_cljs.call_shapes_scan.CallbackSite { call: light_cljs.ir.ExprId { index: cp.to_u64() }, arg_index: ai })
+            }
+            cs_drain_bitset_into_bool(sl.global_values_escape, mut values_escape, true)
+            for i in 0..sl.local_callbacks.len() {
+                let (lu, cp, ai) = sl.local_callbacks[i]
+                local_callbacks.push_entry(lu, light_cljs.call_shapes_scan.CallbackSite { call: light_cljs.ir.ExprId { index: cp.to_u64() }, arg_index: ai })
+            }
+            sl.local_values_escape.drain_into_bool(mut local_values_escape)
+            for i in 0..sl.c_def_protocols.len() { c_def_protocols.push(sl.c_def_protocols[i]) }
+            for i in 0..sl.c_proto_arity_cands.len() { c_proto_arity_cands.push(sl.c_proto_arity_cands[i]) }
+            for i in 0..sl.c_proto_owners.len() { c_proto_owners.push(sl.c_proto_owners[i]) }
+            for i in 0..sl.c_extend_cands.len() { c_extend_cands.push(sl.c_extend_cands[i]) }
+            if keep_atoms {
+                cs_drain_paged_into_bitset(mut sl.c_atom_local_esc, mut atom_local_esc)
+                let _ = atom_global_esc.union_with(sl.c_atom_global_esc)
+                for i in 0..sl.c_atom_calls.len() { c_atom_calls.push(sl.c_atom_calls[i]) }
+            }
+        }
+        for i in 0..sl.local_calls.len() {
+            let (lu, cu) = sl.local_calls[i]
+            local_calls_map.push_entry(lu, light_cljs.ir.ExprId { index: cu.to_u64() })
+        }
+        sl.local_escapes.drain_into_bool(mut local_escapes)
+        sl.object_captures.drain_into_bool(mut object_captures)
+        for i in 0..sl.sites.len() { sites.push(sl.sites[i]) }
+        if track_inferred {
+            for i in 0..sl.inferred_sites.len() { inferred_sites.push(sl.inferred_sites[i]) }
+        }
+    }
+    if slots.count > 1 && slices.len() >= 4 {
+        let sd_chunk = light_cljs.scheduler.uniform_chunk_size(slots, slices.len(), 1)
+        std.tasks.par_for_chunks_mut(mut slices.items.slice_mut(0, slices.len()), sd_chunk) { _, mut ch =>
+            for elem in mut ch {
+                elem = ScanSlice {
+                    touched_spine: false, visited: light_cljs.bitset.PagedBitSet.empty(),
+                    multi_seeds: [], nodes: [], defs: [],
+                    unfixed: light_cljs.bitset.BitSet.new(0), global_escaped: light_cljs.bitset.BitSet.new(0),
+                    global_callbacks: [], global_values_escape: light_cljs.bitset.BitSet.new(0),
+                    local_calls: [], local_escapes: light_cljs.bitset.PagedBitSet.empty(),
+                    object_captures: light_cljs.bitset.PagedBitSet.empty(), local_callbacks: [],
+                    local_values_escape: light_cljs.bitset.PagedBitSet.empty(),
+                    sites: [], inferred_sites: [], order_nodes: [],
+                    c_def_protocols: [], c_has_atom_proto: false, c_has_proto_inh: false,
+                    c_proto_arity_cands: [], c_proto_owners: [], c_extend_cands: [],
+                    c_atom_local_esc: light_cljs.bitset.PagedBitSet.empty(),
+                    c_atom_global_esc: light_cljs.bitset.BitSet.new(0), c_atom_calls: []
+                }
+            }
+        }
+    }
+    if track_callbacks {
+        for ei in 0..c_extend_cands.len() {
+            let id = c_extend_cands[ei]
+            if !any_multi || !multi_set.contains(id.index.to_u32()) {
+                c_proto_owners.push(id)
+            }
+        }
+    }
+
+    let global_reads: Vec<bool> = if mode == .Closed {
+        let out: Vec<bool> = Vec.with_capacity(g_len)
+        for i in 0..g_len { out.push(escaped[i]) }
+        out
+    } else { [] }
+
+    let (functions, closed_vec, typed_vec, sole_definitions, top_definitions, resolved, name_resolved) = cs_classify_globals(
+        prog, exports, mode, parent.view_of(), top, def_disc,
+        definitions.view_of(), definition.view_of(), fixed.view_of(),
+        mut escaped, mut values_escape, local_calls_map,
+        local_escapes.view_of(), object_captures.view_of(), sites.view_of()
+    )
+
+    if mode == .Inlining {
+        local_calls_map = Map.new()
+    }
+
+    let call_sites: Vec<light_cljs.call_shapes_scan.CallSite> = if mode == .Closed { sites } else { [] }
+    let scan = light_cljs.call_shapes_scan.Scan {
+        parent, order, functions, closed: closed_vec, typed: typed_vec,
+        global_callbacks, resolved, name_resolved, call_sites, inferred_sites,
+        local_escapes, object_captures, local_calls: local_calls_map, local_values_escape,
+        local_callbacks, global_reads, sole_definitions, top_definitions
+    }
+    let extra = if track_callbacks {
+        ClosedScanExtra {
+            used_serial: false,
+            visited: move global_visited,
+            def_disc: move def_disc,
+            def_protocols: c_def_protocols,
+            has_atom_proto: c_has_atom_proto,
+            has_proto_inh: c_has_proto_inh,
+            proto_arity_cands: c_proto_arity_cands,
+            proto_owners: c_proto_owners,
+            atom_local_esc: move atom_local_esc,
+            atom_global_esc: move atom_global_esc,
+            atom_calls: c_atom_calls
+        }
+    } else {
+        ClosedScanExtra.serial()
+    }
+    (move scan, move extra)
+}
+
+priv fn parallel_scan_with_slots(
+    prog: light_cljs.ir.Program,
+    ops: [light_cljs.core_operations.Operation],
+    exports: [light_cljs.ir.GlobalId],
+    mode: light_cljs.call_shapes_scan.ScanMode,
+    slots: light_cljs.scheduler.Slots
+) -> light_cljs.call_shapes_scan.Scan needs { std.tasks.Tasks } {
+    let empty_p: Vec<u32> = []
+    let (scan, _) = parallel_scan_with_scratch(prog, ops, exports, mode, move empty_p, slots)
+    move scan
+}
+
+priv fn cs_check_proto_str(s: str) -> (bool, bool, bool) {
+    let atom_proto = false
+    let proto_inherits = false
+    let has_arity = false
+    if s.contains("roto") {
+        let inh = s.contains("prototype") || s.contains("__proto__") || s.contains("setPrototypeOf")
+        proto_inherits = inh
+        atom_proto = inh || s.contains("getPrototypeOf")
+    }
+    if s.contains("$$arity$$") { has_arity = true }
+    (atom_proto, proto_inherits, has_arity)
+}
+
+priv fn cs_scan_closed_texts(prog: light_cljs.ir.Program, kind: light_cljs.ir.ExprKind) -> (bool, bool, bool) {
+    let atom_proto = false
+    let proto_inherits = false
+    let has_arity = false
+    match kind {
+        .Property { property: prop_id, .. } => return cs_check_proto_str(prog.extra_str(prop_id))
+        .MethodCall { method: meth_id, .. } => return cs_check_proto_str(prog.extra_str(meth_id))
+        .QualifiedMethod { method: meth_id, .. } => {
+            if prog.opt_extra_str(meth_id) is .Some(name) { return cs_check_proto_str(name) }
+        }
+        .JsGlobal(global) => {
+            let path = prog.js_globals[global.index].path
+            for i in 0..path.len() {
+                let (a, b, c) = cs_check_proto_str(path[i])
+                if a { atom_proto = true }
+                if b { proto_inherits = true }
+                if c { has_arity = true }
+            }
+        }
+        .JsTemplate(tid) => {
+            let segments = prog.js_template_data(tid).segments
+            for i in 0..segments.len() {
+                let (a, b, c) = cs_check_proto_str(segments[i])
+                if a { atom_proto = true }
+                if b { proto_inherits = true }
+                if c { has_arity = true }
+            }
+        }
+        .String(sid) => {
+            let units = prog.strings[sid.index]
+            let b_roto: [u8] = "roto"
+            if light_cljs.ir.contains_utf16_ascii(units, b_roto) {
+                let b_proto: [u8] = "prototype"
+                let b_dunder: [u8] = "__proto__"
+                let b_set: [u8] = "setPrototypeOf"
+                let b_get: [u8] = "getPrototypeOf"
+                let inh = light_cljs.ir.contains_utf16_ascii(units, b_proto)
+                    || light_cljs.ir.contains_utf16_ascii(units, b_dunder)
+                    || light_cljs.ir.contains_utf16_ascii(units, b_set)
+                proto_inherits = inh
+                atom_proto = inh || light_cljs.ir.contains_utf16_ascii(units, b_get)
+            }
+            let b_arity: [u8] = "$$arity$$"
+            if light_cljs.ir.contains_utf16_ascii(units, b_arity) { has_arity = true }
+        }
+        _ => ()
+    }
+    (atom_proto, proto_inherits, has_arity)
+}
+
+priv fn cs_atom_use(prog: light_cljs.ir.Program, call: light_cljs.ir.ExprId, read: light_cljs.ir.ExprId) -> bool {
+    let .Call { callee, args: args_sp } = prog.exprs[call.index].kind else { return false }
+    let .CoreFn(core) = prog.exprs[callee.index].kind else { return false }
+    let args_len = args_sp.count()
+    if args_len == 0 || prog.expr_at(args_sp, 0).index != read.index { return false }
+    match core {
+        .Deref => args_len == 1
+        .Reset | .ResetVals => args_len == 2
+        .CompareAndSet => args_len == 3
+        .Swap | .SwapVals => args_len >= 2
+        _ => false
+    }
+}
+
+priv fn cs_dispatched_arity(arities: [u64], arguments: u64) -> Option<u64> {
+    if arities.len() == 1 { return .Some(arities[0]) }
+    if arities.len() == 0 { return .Some(arguments) }
+    for i in 0..arities.len() {
+        if arities[i] == arguments { return .Some(arguments) }
+    }
+    .None
+}
+
+priv fn cs_open_slots_in_text(
+    text: str,
+    lengths: [u64],
+    prefixes: Map<str, u64>,
+    prefix_lists: [Vec<light_cljs.ir.GlobalId>],
+    mut open: Vec<bool>
+) {
+    let arity = "$$arity$$"
+    let tb: [u8] = text
+    let ab: [u8] = arity
+    if tb.len() < ab.len() { return }
+    let limit = tb.len() - ab.len()
+    let pos: u64 = 0
+    while pos <= limit {
+        let hit = for j in 0..ab.len() {
+            if tb[pos + j] != ab[j] { break false }
+        } else { true }
+        if hit {
+            let end = pos + ab.len()
+            for li in 0..lengths.len() {
+                let len = lengths[li]
+                if len <= end {
+                    let start = end - len
+                    if prefixes.contains_bytes(tb[start..end]) && text.is_char_boundary(start) && text.is_char_boundary(end) {
+                        let slot: view str = text[start..end]
+                        if prefixes.get_view(slot.to_owned()) is .Some(pidx) {
+                            let gs = prefix_lists[pidx]
+                            for gi in 0..gs.len() { open[gs[gi].index] = true }
+                        }
+                    }
+                }
+            }
+        }
+        pos += 1
+    }
+}
+
+priv fn cs_cmp_u64(a: u64, b: u64) -> Ordering {
+    if a < b { .Less } else if a > b { .Greater } else { .Equal }
+}
+
+priv fn cs_impl_sort_cmp(prog: light_cljs.ir.Program, a: light_cljs.call_shapes_scan.Implementation, b: light_cljs.call_shapes_scan.Implementation) -> Ordering {
+    let c1 = cs_cmp_u64(a.global.index, b.global.index)
+    if c1 != .Equal { return c1 }
+    let c2 = cs_cmp_u64(a.params_len(prog), b.params_len(prog))
+    if c2 != .Equal { return c2 }
+    let c3 = cs_cmp_u64(a.owner.index, b.owner.index)
+    if c3 != .Equal { return c3 }
+    cs_cmp_u64(a.method, b.method)
+}
+
+priv fn cs_callback_sort_cmp(a: light_cljs.call_shapes_scan.ClosedCallback, b: light_cljs.call_shapes_scan.ClosedCallback) -> Ordering {
+    let c1 = cs_cmp_u64(a.call.index, b.call.index)
+    if c1 != .Equal { return c1 }
+    cs_cmp_u64(a.arg_index, b.arg_index)
+}
+
+priv fn cs_impl_lower_bound(prog: light_cljs.ir.Program, imps: [light_cljs.call_shapes_scan.Implementation], g: u64, arity: u64) -> u64 {
+    let lo: u64 = 0
+    let hi = imps.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let ig = imps[mid].global.index
+        let ip = imps[mid].params_len(prog)
+        if ig < g || (ig == g && ip < arity) { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+priv fn cs_impl_upper_bound(prog: light_cljs.ir.Program, imps: [light_cljs.call_shapes_scan.Implementation], g: u64, arity: u64) -> u64 {
+    let lo: u64 = 0
+    let hi = imps.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let ig = imps[mid].global.index
+        let ip = imps[mid].params_len(prog)
+        if ig < g || (ig == g && ip <= arity) { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+priv fn cs_contains_global(gs: [light_cljs.ir.GlobalId], target: u64) -> bool {
+    for i in 0..gs.len() {
+        if gs[i].index == target { return true }
+    }
+    false
+}
+
+priv fn cs_clone_expr_ids(src: [light_cljs.ir.ExprId]) -> Vec<light_cljs.ir.ExprId> {
+    let out: Vec<light_cljs.ir.ExprId> = Vec.with_capacity(src.len())
+    for i in 0..src.len() { out.push(src[i]) }
+    out
+}
+
+priv fn cs_clone_global_ids(src: [light_cljs.ir.GlobalId]) -> Vec<light_cljs.ir.GlobalId> {
+    let out: Vec<light_cljs.ir.GlobalId> = Vec.with_capacity(src.len())
+    for i in 0..src.len() { out.push(src[i]) }
+    out
+}
+
+priv fn cs_clone_cbs(src: [light_cljs.call_shapes_scan.CallbackSite]) -> Vec<light_cljs.call_shapes_scan.CallbackSite> {
+    let out: Vec<light_cljs.call_shapes_scan.CallbackSite> = Vec.with_capacity(src.len())
+    for i in 0..src.len() { out.push(src[i]) }
+    out
+}
+
+priv fn cs_finish_protocol_methods(
+    prog: light_cljs.ir.Program,
+    scan: light_cljs.call_shapes_scan.Scan,
+    exports: [light_cljs.ir.GlobalId],
+    def_protocols: [light_cljs.ir.ExprId],
+    has_proto_inherits: bool,
+    proto_arity_candidates: [light_cljs.ir.ExprId],
+    proto_owners: [light_cljs.ir.ExprId],
+    mut closed: light_cljs.call_shapes_scan.ClosedFunctions
+) {
+    if def_protocols.len() == 0 { return }
+    let g_len = prog.globals.len()
+    let declared_owner: Vec<Option<(u64, u64)>> = std.Vec.filled(g_len, .None)
+    let declarations = std.Vec.filled(g_len, 0u32)
+    let keys: Map<str, Option<light_cljs.ir.GlobalId>> = Map.new()
+    let any_declared = false
+    for di in 0..def_protocols.len() {
+        let id = def_protocols[di]
+        let .DefProtocol(dpid) = prog.exprs[id.index].kind else { continue }
+        let methods = prog.def_protocol_data(dpid).methods
+        for mi in 0..methods.len() {
+            any_declared = true
+            let mg = methods[mi].global
+            declared_owner[mg.index] = .Some((id.index, mi))
+            declarations[mg.index] += 1
+            let mk = methods[mi].key
+            match keys.get_view(mk) {
+                .Some(_) => keys.insert(mk.clone(), .None)
+                .None => keys.insert(mk.clone(), .Some(mg))
+            }
+        }
+    }
+    if !any_declared { return }
+    closed.inherits_flag = has_proto_inherits
+
+    let open: Vec<bool> = Vec.with_capacity(g_len)
+    for g in 0..g_len {
+        let is_open = match declared_owner[g] {
+            .Some((def_idx, mi)) => match prog.exprs[def_idx].kind {
+                .DefProtocol(dpid) => {
+                    let m = prog.def_protocol_data(dpid).methods[mi]
+                    declarations[g] != 1 || m.variadic.is_some() || scan.global_reads[g] || cs_contains_global(exports, g)
+                }
+                _ => true
+            }
+            .None => true
+        }
+        open.push(is_open)
+    }
+
+    let prefixes: Map<str, u64> = Map.new()
+    let prefix_lists: Vec<Vec<light_cljs.ir.GlobalId>> = []
+    for g in 0..g_len {
+        if declared_owner[g] is .Some((def_idx, mi)) {
+            if prog.exprs[def_idx].kind is .DefProtocol(dpid) {
+                let m = prog.def_protocol_data(dpid).methods[mi]
+                let stem = light_cljs.analyzer.protocol_slot_stem(m.key, 1)
+                let prefix_v: view str = stem[..(stem.len() - 1)]
+                let prefix = prefix_v.to_owned()
+                match prefixes.get_cloned(prefix) {
+                    .Some(slot) => prefix_lists[slot].push(m.global)
+                    .None => {
+                        let slot = prefix_lists.len()
+                        prefix_lists.push([m.global])
+                        prefixes.insert(prefix, slot)
+                    }
+                }
+            }
+        }
+    }
+    for pi in 0..prefix_lists.len() {
+        let gs = prefix_lists[pi]
+        if gs.len() > 1 {
+            for gi in 0..gs.len() { open[gs[gi].index] = true }
+        }
+    }
+    let pkeys = prefixes.keys_view()
+    if proto_arity_candidates.len() > 0 {
+        let lengths: Vec<u64> = Vec.with_capacity(pkeys.len())
+        for pi in 0..pkeys.len() { lengths.push(pkeys[pi].len()) }
+        lengths.sort()
+        let dedup_lens: Vec<u64> = Vec.with_capacity(lengths.len())
+        for li in 0..lengths.len() {
+            if dedup_lens.len() == 0 || dedup_lens[dedup_lens.len() - 1] != lengths[li] { dedup_lens.push(lengths[li]) }
+        }
+        for ci in 0..proto_arity_candidates.len() {
+            let cid = proto_arity_candidates[ci]
+            match prog.exprs[cid.index].kind {
+                .Property { property: name_id, .. } => {
+                    let name = prog.extra_str(name_id)
+                    if name.contains("$$arity$$") { cs_open_slots_in_text(name, dedup_lens, prefixes, prefix_lists.view_of(), mut open) }
+                }
+                .MethodCall { method: name_id, .. } => {
+                    let name = prog.extra_str(name_id)
+                    if name.contains("$$arity$$") { cs_open_slots_in_text(name, dedup_lens, prefixes, prefix_lists.view_of(), mut open) }
+                }
+                .QualifiedMethod { method: name_id, .. } => {
+                    if prog.opt_extra_str(name_id) is .Some(name) {
+                        if name.contains("$$arity$$") { cs_open_slots_in_text(name, dedup_lens, prefixes, prefix_lists.view_of(), mut open) }
+                    }
+                }
+                .JsGlobal(jg) => {
+                    let path = prog.js_globals[jg.index].path
+                    for pi in 0..path.len() {
+                        if path[pi].contains("$$arity$$") { cs_open_slots_in_text(path[pi], dedup_lens, prefixes, prefix_lists.view_of(), mut open) }
+                    }
+                }
+                .JsTemplate(tid) => {
+                    let segments = prog.js_template_data(tid).segments
+                    for si in 0..segments.len() {
+                        if segments[si].contains("$$arity$$") { cs_open_slots_in_text(segments[si], dedup_lens, prefixes, prefix_lists.view_of(), mut open) }
+                    }
+                }
+                .String(sid) => {
+                    let units = prog.strings[sid.index]
+                    let b_arity: [u8] = "$$arity$$"
+                    if light_cljs.ir.contains_utf16_ascii(units, b_arity) {
+                        cs_open_slots_in_text(light_cljs.ir.utf16_to_lossy_str(units), dedup_lens, prefixes, prefix_lists.view_of(), mut open)
+                    }
+                }
+                _ => ()
+            }
+        }
+    }
+
+    let implementations: Vec<light_cljs.call_shapes_scan.Implementation> = []
+    for oi in 0..proto_owners.len() {
+        let oid = proto_owners[oi]
+        let meths: [light_cljs.ir.DispatchMethod] = match prog.exprs[oid.index].kind {
+            .DefType(dtid) => prog.def_type_data(dtid).methods
+            .Reify(rid) => prog.reify_data(rid).methods
+            .ExtendType(etid) => prog.extend_type_data(etid).methods
+            _ => continue
+        }
+        for mi in 0..meths.len() {
+            if meths[mi].dispatch is .Protocol(key) {
+                if keys.get_cloned(key) is .Some(.Some(global)) {
+                    if !open[global.index] && meths[mi].method.rest.is_none() {
+                        implementations.push(light_cljs.call_shapes_scan.Implementation { global, owner: oid, method: mi })
+                    }
+                }
+            }
+        }
+    }
+    if implementations.len() == 0 { return }
+    implementations.sort_by { a, b => cs_impl_sort_cmp(prog, a, b) }
+
+    let dispatches = std.Vec.filled(prog.exprs.len(), light_cljs.call_shapes_scan.DispatchRange { start: 0, end: 0 })
+    for si in 0..scan.call_sites.len() {
+        let cs = scan.call_sites[si]
+        if open[cs.global.index] { continue }
+        let .Some((def_idx, mi)) = declared_owner[cs.global.index] else { continue }
+        let .DefProtocol(dpid) = prog.exprs[def_idx].kind else { continue }
+        let .Some(arity) = cs_dispatched_arity(prog.def_protocol_data(dpid).methods[mi].arities, cs.arity) else { continue }
+        let start = cs_impl_lower_bound(prog, implementations, cs.global.index, arity)
+        let end = cs_impl_upper_bound(prog, implementations, cs.global.index, arity)
+        dispatches[cs.call.index] = light_cljs.call_shapes_scan.DispatchRange { start: start.to_u32(), end: end.to_u32() }
+    }
+    closed.implementations_list = move implementations
+    closed.dispatches = move dispatches
+}
+
+priv fn cs_finish_closed_atoms(
+    prog: light_cljs.ir.Program,
+    scan: light_cljs.call_shapes_scan.Scan,
+    exports: [light_cljs.ir.GlobalId],
+    prototypes: bool,
+    local_escapes: light_cljs.bitset.BitSet,
+    mut global_escapes: light_cljs.bitset.BitSet,
+    atom_calls: [light_cljs.ir.ExprId],
+    has_visited: bool,
+    visited: light_cljs.bitset.BitSet,
+    def_disc: light_cljs.bitset.BitSet,
+    slots: light_cljs.scheduler.Slots,
+    mut closed: light_cljs.call_shapes_scan.ClosedFunctions
+) needs { std.tasks.Tasks } {
+    if prototypes || atom_calls.len() == 0 { return }
+    for ei in 0..exports.len() {
+        if exports[ei].index < prog.globals.len() { let _ = global_escapes.set(exports[ei].index) }
+    }
+    let local_atoms = std.Vec.filled(prog.locals.len(), NONE_U32)
+    let global_atoms = std.Vec.filled(prog.globals.len(), NONE_U32)
+
+    for ai in 0..atom_calls.len() {
+        let id = atom_calls[ai]
+        let .Some((user, value)) = scan.sole_use(prog, id) else { continue }
+        match prog.exprs[user.index].kind {
+            .Let { bindings: bindings_sp, .. } => {
+                let bindings = prog.local_init_slice(bindings_sp)
+                let bound_loc: Option<light_cljs.ir.LocalId> = for bi in 0..bindings.len() {
+                    if bindings[bi].init.index == value.index { break .Some(bindings[bi].local) }
+                } else { .None }
+                let .Some(loc) = bound_loc else { continue }
+                if local_escapes.contains(loc.index) { continue }
+                let atom = closed.atoms_count.to_u32()
+                local_atoms[loc.index] = atom
+                if closed.atoms_count == 0 {
+                    closed.atom_slots = std.Vec.filled(prog.exprs.len(), NONE_U32)
+                }
+                closed.atom_slots[id.index] = atom
+                closed.atoms_count += 1
+            }
+            .Def { global, init: init_opt, .. } => {
+                let .Some(init) = init_opt.to_opt() else { continue }
+                if init.index != value.index { continue }
+                let sd = scan.sole_definitions[global.index]
+                let sd_matches = match sd { .Some(d) => d.index == user.index, .None => false }
+                let not_disc = if has_visited { !def_disc.contains(global.index) } else { !cs_is_discarded(prog, scan.parent, user) }
+                if !sd_matches || global_escapes.contains(global.index) || not_disc { continue }
+                let atom = closed.atoms_count.to_u32()
+                global_atoms[global.index] = atom
+                if closed.atoms_count == 0 {
+                    closed.atom_slots = std.Vec.filled(prog.exprs.len(), NONE_U32)
+                }
+                closed.atom_slots[id.index] = atom
+                closed.atoms_count += 1
+            }
+            _ => ()
+        }
+    }
+    if closed.atoms_count == 0 { return }
+    if has_visited {
+        let e_len = prog.exprs.len()
+        if slots.count <= 1 || e_len < PARALLEL_ATOM_SLOTS_THRESHOLD {
+            for idx in 0..e_len {
+                if !visited.contains(idx) { continue }
+                let atom = match prog.exprs[idx].kind {
+                    .Local(loc) => local_atoms[loc.index]
+                    .Global(g) => global_atoms[g.index]
+                    _ => NONE_U32
+                }
+                if atom != NONE_U32 { closed.atom_slots[idx] = atom }
+            }
+        } else {
+            let chunk = light_cljs.scheduler.uniform_chunk_size(slots, e_len, 2048)
+            let actual = (e_len + chunk - 1) / chunk
+            let updates = std.tasks.for_n_bounded(actual, slots.count) { sidx =>
+                let st = sidx * chunk
+                let en = st + chunk
+                if en > e_len { en = e_len }
+                let found: Vec<(u32, u32)> = []
+                for idx in st..en {
+                    if !visited.contains(idx) { continue }
+                    let atom = match prog.exprs[idx].kind {
+                        .Local(loc) => local_atoms[loc.index]
+                        .Global(g) => global_atoms[g.index]
+                        _ => NONE_U32
+                    }
+                    if atom != NONE_U32 { found.push((idx.to_u32(), atom)) }
+                }
+                move found
+            }
+            for sidx in 0..updates.len() {
+                let ch = updates[sidx]
+                for i in 0..ch.len() {
+                    let (id_u, atom) = ch[i]
+                    closed.atom_slots[id_u.to_u64()] = atom
+                }
+            }
+        }
+        return
+    }
+    if slots.count <= 1 || scan.order.len() < PARALLEL_ATOM_SLOTS_THRESHOLD {
+        for oi in 0..scan.order.len() {
+            let id = light_cljs.ir.ExprId { index: scan.order[oi].to_u64() }
+            let atom = match prog.exprs[id.index].kind {
+                .Local(loc) => local_atoms[loc.index]
+                .Global(g) => global_atoms[g.index]
+                _ => NONE_U32
+            }
+            if atom != NONE_U32 { closed.atom_slots[id.index] = atom }
+        }
+    } else {
+        let ord_len = scan.order.len()
+        let num_c = slots.count
+        if num_c > ord_len { num_c = ord_len }
+        let csz = (ord_len + num_c - 1) / num_c
+        let actual = (ord_len + csz - 1) / csz
+        let updates = std.tasks.for_n_bounded(actual, slots.count) { sidx =>
+            let st = sidx * csz
+            let en = st + csz
+            if en > ord_len { en = ord_len }
+            let found: Vec<(u32, u32)> = []
+            for oi in st..en {
+                let id_u = scan.order[oi]
+                let atom = match prog.exprs[id_u.to_u64()].kind {
+                    .Local(loc) => local_atoms[loc.index]
+                    .Global(g) => global_atoms[g.index]
+                    _ => NONE_U32
+                }
+                if atom != NONE_U32 { found.push((id_u, atom)) }
+            }
+            move found
+        }
+        for sidx in 0..updates.len() {
+            let ch = updates[sidx]
+            for i in 0..ch.len() {
+                let (id_u, atom) = ch[i]
+                closed.atom_slots[id_u.to_u64()] = atom
+            }
+        }
+    }
+}
+
+priv struct ClosedChunk {
+    def_protocols: Vec<light_cljs.ir.ExprId>
+    has_atom_prototypes: bool
+    has_proto_inherits: bool
+    proto_arity_candidates: Vec<light_cljs.ir.ExprId>
+    proto_owners: Vec<light_cljs.ir.ExprId>
+    atom_local_escape_hits: Vec<u32>
+    atom_global_escape_hits: Vec<u32>
+    atom_calls: Vec<light_cljs.ir.ExprId>
+    closed_fns: Vec<u32>
+    closed_calls: Vec<light_cljs.call_shapes_scan.ClosedCall>
+    closed_callbacks: Vec<light_cljs.call_shapes_scan.ClosedCallback>
+}
+
+priv fn scan_closed_chunk(
+    prog: light_cljs.ir.Program,
+    ops: [light_cljs.core_operations.Operation],
+    scan: light_cljs.call_shapes_scan.Scan,
+    global_calls: [Vec<light_cljs.ir.ExprId>],
+    start: u64,
+    end: u64
+) -> ClosedChunk {
+    let def_protocols: Vec<light_cljs.ir.ExprId> = []
+    let has_atom_prototypes = false
+    let has_proto_inherits = false
+    let proto_arity_candidates: Vec<light_cljs.ir.ExprId> = []
+    let proto_owners: Vec<light_cljs.ir.ExprId> = []
+    let atom_local_escape_hits: Vec<u32> = []
+    let atom_global_escape_hits: Vec<u32> = []
+    let atom_calls: Vec<light_cljs.ir.ExprId> = []
+    let closed_fns: Vec<u32> = []
+    let closed_calls: Vec<light_cljs.call_shapes_scan.ClosedCall> = []
+    let closed_callbacks: Vec<light_cljs.call_shapes_scan.ClosedCallback> = []
+
+    for oi in start..end {
+        let id = light_cljs.ir.ExprId { index: scan.order[oi].to_u64() }
+        let kind = prog.exprs[id.index].kind
+        let (atom_proto, proto_inherits, has_arity) = cs_scan_closed_texts(prog, kind)
+        if atom_proto { has_atom_prototypes = true }
+        if proto_inherits { has_proto_inherits = true }
+        if has_arity { proto_arity_candidates.push(id) }
+
+        match kind {
+            .DefProtocol(_) => def_protocols.push(id)
+            .DefType(_) => proto_owners.push(id)
+            .Reify(rid) => {
+                let captures = prog.reify_data(rid).captures
+                proto_owners.push(id)
+                for ci in 0..captures.len() { atom_local_escape_hits.push(captures[ci].index.to_u32()) }
+            }
+            .ExtendType(etid) => {
+                let d = prog.extend_type_data(etid)
+                if (d.instance && d.return_target) || cs_is_discarded(prog, scan.parent, id) { proto_owners.push(id) }
+            }
+            .Local(local) => {
+                let is_atom = match scan.parent_of(id) { .Some(par) => cs_atom_use(prog, par, id), .None => false }
+                if !is_atom { atom_local_escape_hits.push(local.index.to_u32()) }
+            }
+            .Global(global) => {
+                let is_atom = match scan.parent_of(id) { .Some(par) => cs_atom_use(prog, par, id), .None => false }
+                if !is_atom { atom_global_escape_hits.push(global.index.to_u32()) }
+            }
+            .Call { callee, args } => {
+                if args.len == 1 && prog.exprs[callee.index].kind is .CoreFn(.Atom) { atom_calls.push(id) }
+            }
+            .Fn(fid) => {
+                let d = prog.fn_data(fid)
+                let name = d.name
+                let methods = d.methods
+                if prog.macro_functions.contains(id) || !scan.name_closed(name) { continue }
+                let .Some((user, value)) = scan.sole_use(prog, id) else { continue }
+                let calls: Vec<light_cljs.ir.ExprId> = []
+                let callbacks: Vec<light_cljs.call_shapes_scan.CallbackSite> = []
+                let matched = match prog.exprs[user.index].kind {
+                    .Call { callee, .. } => {
+                        if callee.index == value.index {
+                            calls.push(user)
+                            true
+                        } else {
+                            match scan.callback_site(prog, ops, value) {
+                                .Some(site) => { callbacks.push(site); true }
+                                .None => false
+                            }
+                        }
+                    }
+                    .Let { bindings: bindings_sp, .. } | .LetFn { bindings: bindings_sp, .. } => {
+                        let bindings = prog.local_init_slice(bindings_sp)
+                        let bound_loc: Option<light_cljs.ir.LocalId> = for bi in 0..bindings.len() {
+                            if bindings[bi].init.index == value.index { break .Some(bindings[bi].local) }
+                        } else { .None }
+                        match bound_loc {
+                            .Some(loc) => if !scan.local_values_escape[loc.index] {
+                                calls = match scan.local_calls.get_view(loc.index.to_u32()) {
+                                    .Some(lc) => cs_clone_expr_ids(lc.view_of())
+                                    .None => []
+                                }
+                                callbacks = match scan.local_callbacks.get_view(loc.index.to_u32()) {
+                                    .Some(lcb) => cs_clone_cbs(lcb.view_of())
+                                    .None => []
+                                }
+                                true
+                            } else { false }
+                            .None => false
+                        }
+                    }
+                    .Def { global, init: init_opt, .. } => {
+                        if init_opt.to_opt() is .Some(init) {
+                            let fn_match = match scan.functions[global.index].function() {
+                                .Some(f) => f.index == id.index
+                                .None => false
+                            }
+                            if init.index == value.index && scan.typed[global.index] && fn_match {
+                                calls = cs_clone_expr_ids(global_calls[global.index])
+                                callbacks = cs_clone_cbs(scan.global_callbacks[global.index])
+                                true
+                            } else { false }
+                        } else { false }
+                    }
+                    _ => false
+                }
+                if !matched { continue }
+                for ci in 0..callbacks.len() {
+                    let cb = callbacks[ci]
+                    closed_callbacks.push(light_cljs.call_shapes_scan.ClosedCallback { call: cb.call, arg_index: cb.arg_index, function: id })
+                }
+                if name is .Some(n) {
+                    if scan.local_calls.get_view(n.index.to_u32()) is .Some(nc) {
+                        for ni in 0..nc.len() { calls.push(nc[ni]) }
+                    }
+                }
+                closed_fns.push(id.index.to_u32())
+                for ci in 0..calls.len() {
+                    let call = calls[ci]
+                    if prog.exprs[call.index].kind is .Call { args, .. } {
+                        if light_cljs.call_shapes_scan.dispatched_method(methods, args.count()) is .Some(method) {
+                            closed_calls.push(light_cljs.call_shapes_scan.ClosedCall { call, function: id, method })
+                        }
+                    }
+                }
+            }
+            _ => ()
+        }
+    }
+    ClosedChunk {
+        def_protocols, has_atom_prototypes, has_proto_inherits, proto_arity_candidates,
+        proto_owners, atom_local_escape_hits, atom_global_escape_hits, atom_calls,
+        closed_fns, closed_calls, closed_callbacks
+    }
+}
+
+priv fn scan_closed_fns_chunk(
+    prog: light_cljs.ir.Program,
+    ops: [light_cljs.core_operations.Operation],
+    scan: light_cljs.call_shapes_scan.Scan,
+    global_calls: [Vec<light_cljs.ir.ExprId>],
+    start: u64,
+    end: u64
+) -> ClosedChunk {
+    let closed_fns: Vec<u32> = []
+    let closed_calls: Vec<light_cljs.call_shapes_scan.ClosedCall> = []
+    let closed_callbacks: Vec<light_cljs.call_shapes_scan.ClosedCallback> = []
+
+    for oi in start..end {
+        let id = light_cljs.ir.ExprId { index: scan.order[oi].to_u64() }
+        let .Fn(fid) = prog.exprs[id.index].kind else { continue }
+        let d = prog.fn_data(fid)
+        let name = d.name
+        let methods = d.methods
+        if prog.macro_functions.contains(id) || !scan.name_closed(name) { continue }
+        let .Some((user, value)) = scan.sole_use(prog, id) else { continue }
+        let calls: Vec<light_cljs.ir.ExprId> = []
+        let callbacks: Vec<light_cljs.call_shapes_scan.CallbackSite> = []
+        let matched = match prog.exprs[user.index].kind {
+            .Call { callee, .. } => {
+                if callee.index == value.index {
+                    calls.push(user)
+                    true
+                } else {
+                    match scan.callback_site(prog, ops, value) {
+                        .Some(site) => { callbacks.push(site); true }
+                        .None => false
+                    }
+                }
+            }
+            .Let { bindings: bindings_sp, .. } | .LetFn { bindings: bindings_sp, .. } => {
+                let bindings = prog.local_init_slice(bindings_sp)
+                let bound_loc: Option<light_cljs.ir.LocalId> = for bi in 0..bindings.len() {
+                    if bindings[bi].init.index == value.index { break .Some(bindings[bi].local) }
+                } else { .None }
+                match bound_loc {
+                    .Some(loc) => if !scan.local_values_escape[loc.index] {
+                        calls = match scan.local_calls.get_view(loc.index.to_u32()) {
+                            .Some(lc) => cs_clone_expr_ids(lc.view_of())
+                            .None => []
+                        }
+                        callbacks = match scan.local_callbacks.get_view(loc.index.to_u32()) {
+                            .Some(lcb) => cs_clone_cbs(lcb.view_of())
+                            .None => []
+                        }
+                        true
+                    } else { false }
+                    .None => false
+                }
+            }
+            .Def { global, init: init_opt, .. } => {
+                if init_opt.to_opt() is .Some(init) {
+                    let fn_match = match scan.functions[global.index].function() {
+                        .Some(f) => f.index == id.index
+                        .None => false
+                    }
+                    if init.index == value.index && scan.typed[global.index] && fn_match {
+                        calls = cs_clone_expr_ids(global_calls[global.index])
+                        callbacks = cs_clone_cbs(scan.global_callbacks[global.index])
+                        true
+                    } else { false }
+                } else { false }
+            }
+            _ => false
+        }
+        if !matched { continue }
+        for ci in 0..callbacks.len() {
+            let cb = callbacks[ci]
+            closed_callbacks.push(light_cljs.call_shapes_scan.ClosedCallback { call: cb.call, arg_index: cb.arg_index, function: id })
+        }
+        if name is .Some(n) {
+            if scan.local_calls.get_view(n.index.to_u32()) is .Some(nc) {
+                for ni in 0..nc.len() { calls.push(nc[ni]) }
+            }
+        }
+        closed_fns.push(id.index.to_u32())
+        for ci in 0..calls.len() {
+            let call = calls[ci]
+            if prog.exprs[call.index].kind is .Call { args, .. } {
+                if light_cljs.call_shapes_scan.dispatched_method(methods, args.count()) is .Some(method) {
+                    closed_calls.push(light_cljs.call_shapes_scan.ClosedCall { call, function: id, method })
+                }
+            }
+        }
+    }
+    ClosedChunk {
+        def_protocols: [], has_atom_prototypes: false, has_proto_inherits: false,
+        proto_arity_candidates: [], proto_owners: [], atom_local_escape_hits: [],
+        atom_global_escape_hits: [], atom_calls: [],
+        closed_fns, closed_calls, closed_callbacks
+    }
+}
+
+pub fn closed_functions_with_slots_scratch(
+    prog: light_cljs.ir.Program,
+    ops: [light_cljs.core_operations.Operation],
+    exports: [light_cljs.ir.GlobalId],
+    move parent_buf: Vec<u32>,
+    slots: light_cljs.scheduler.Slots
+) -> (light_cljs.call_shapes_scan.ClosedFunctions, Vec<u32>) needs { std.tasks.Tasks } {
+    let (scan, extra) = parallel_scan_with_scratch(prog, ops, exports, .Closed, move parent_buf, slots)
+    let count = prog.exprs.len()
+    let functions = std.Vec.filled(count, false)
+    let call_slots: Vec<u32> = if slots.count > 1 && count >= 65536 {
+        let cs = std.Vec.filled(count, 0u32)
+        let pchunk = light_cljs.scheduler.uniform_chunk_size(slots, count, 16384)
+        std.tasks.par_for_chunks_mut(mut cs.items.slice_mut(0, count), pchunk) { _, mut ch =>
+            for elem in mut ch { elem = NONE_U32 }
+        }
+        cs
+    } else {
+        std.Vec.filled(count, NONE_U32)
+    }
+    let closed = light_cljs.call_shapes_scan.ClosedFunctions {
+        functions, slots: call_slots, calls: [], callback_slots: [], callbacks_list: [],
+        implementations_list: [], dispatches: [], inherits_flag: false, atom_slots: [], atoms_count: 0
+    }
+    let g_len = prog.globals.len()
+    let global_calls: Vec<Vec<light_cljs.ir.ExprId>> = std.Vec.filled(g_len, [])
+    for i in 0..scan.resolved.len() {
+        let rc = scan.resolved[i]
+        global_calls[rc.global.index].push(rc.call)
+    }
+    let ord_len = scan.order.len()
+    let chunks: Vec<ClosedChunk> = if slots.count <= 1 || ord_len < PARALLEL_CLOSED_THRESHOLD {
+        if !extra.used_serial {
+            [scan_closed_fns_chunk(prog, ops, scan, global_calls.view_of(), 0, ord_len)]
+        } else {
+            [scan_closed_chunk(prog, ops, scan, global_calls.view_of(), 0, ord_len)]
+        }
+    } else {
+        let num_c = slots.count
+        if num_c > ord_len { num_c = ord_len }
+        let csz = (ord_len + num_c - 1) / num_c
+        let actual = (ord_len + csz - 1) / csz
+        if !extra.used_serial {
+            std.tasks.for_n_bounded(actual, slots.count) { sidx =>
+                let st = sidx * csz
+                let en = st + csz
+                if en > ord_len { en = ord_len }
+                scan_closed_fns_chunk(prog, ops, scan, global_calls.view_of(), st, en)
+            }
+        } else {
+            std.tasks.for_n_bounded(actual, slots.count) { sidx =>
+                let st = sidx * csz
+                let en = st + csz
+                if en > ord_len { en = ord_len }
+                scan_closed_chunk(prog, ops, scan, global_calls.view_of(), st, en)
+            }
+        }
+    }
+
+    let def_protocols: Vec<light_cljs.ir.ExprId> = []
+    let has_atom_prototypes = false
+    let has_proto_inherits = false
+    let proto_arity_candidates: Vec<light_cljs.ir.ExprId> = []
+    let proto_owners: Vec<light_cljs.ir.ExprId> = []
+    let atom_local_escapes = light_cljs.bitset.BitSet.new(prog.locals.len())
+    let atom_global_escapes = light_cljs.bitset.BitSet.new(prog.globals.len())
+    let atom_calls: Vec<light_cljs.ir.ExprId> = []
+
+    if !extra.used_serial {
+        def_protocols = move extra.def_protocols
+        has_atom_prototypes = extra.has_atom_proto
+        has_proto_inherits = extra.has_proto_inh
+        proto_arity_candidates = move extra.proto_arity_cands
+        proto_owners = move extra.proto_owners
+        atom_local_escapes = move extra.atom_local_esc
+        atom_global_escapes = move extra.atom_global_esc
+        atom_calls = move extra.atom_calls
+    }
+    for ch in mut chunks {
+        if extra.used_serial {
+            for i in 0..ch.def_protocols.len() { def_protocols.push(ch.def_protocols[i]) }
+            if ch.has_atom_prototypes { has_atom_prototypes = true }
+            if ch.has_proto_inherits { has_proto_inherits = true }
+            for i in 0..ch.proto_arity_candidates.len() { proto_arity_candidates.push(ch.proto_arity_candidates[i]) }
+            for i in 0..ch.proto_owners.len() { proto_owners.push(ch.proto_owners[i]) }
+            for i in 0..ch.atom_local_escape_hits.len() { let _ = atom_local_escapes.set(ch.atom_local_escape_hits[i].to_u64()) }
+            for i in 0..ch.atom_global_escape_hits.len() { let _ = atom_global_escapes.set(ch.atom_global_escape_hits[i].to_u64()) }
+            for i in 0..ch.atom_calls.len() { atom_calls.push(ch.atom_calls[i]) }
+        }
+        for i in 0..ch.closed_fns.len() { closed.functions[ch.closed_fns[i].to_u64()] = true }
+        for i in 0..ch.closed_calls.len() {
+            let cc = ch.closed_calls[i]
+            let slot = closed.calls.len().to_u32()
+            closed.slots[cc.call.index] = slot
+            closed.calls.push(cc)
+        }
+        for i in 0..ch.closed_callbacks.len() { closed.callbacks_list.push(ch.closed_callbacks[i]) }
+    }
+
+    cs_finish_protocol_methods(
+        prog, scan, exports, def_protocols, has_proto_inherits,
+        proto_arity_candidates, proto_owners, mut closed
+    )
+    cs_finish_closed_atoms(
+        prog, scan, exports, has_atom_prototypes, atom_local_escapes,
+        mut atom_global_escapes, atom_calls, !extra.used_serial, extra.visited, extra.def_disc, slots, mut closed
+    )
+    closed.callbacks_list.sort_by { a, b => cs_callback_sort_cmp(a, b) }
+    if closed.callbacks_list.len() > 0 {
+        let last = closed.callbacks_list[closed.callbacks_list.len() - 1].call.index
+        let cb_slots: Vec<u32> = Vec.with_capacity(last + 1)
+        for _ in 0..(last + 1) { cb_slots.push(NONE_U32) }
+        let idx = closed.callbacks_list.len()
+        while idx > 0 {
+            idx -= 1
+            cb_slots[closed.callbacks_list[idx].call.index] = idx.to_u32()
+        }
+        closed.callback_slots = move cb_slots
+    }
+    let out_p = std.mem.replace(mut scan.parent, [])
+    (move closed, move out_p)
+}
+
+pub fn analyze_with_inference_with_slots_scratch(
+    prog: light_cljs.ir.Program,
+    ops: [light_cljs.core_operations.Operation],
+    inf: light_cljs.inference.Inference,
+    exports: [light_cljs.ir.GlobalId],
+    move parent_buf: Vec<u32>,
+    slots: light_cljs.scheduler.Slots
+) -> (CallShapes, Vec<u32>) needs { std.tasks.Tasks } {
+    let (scan, _) = parallel_scan_with_scratch(prog, ops, exports, .Full, move parent_buf, slots)
+    let (locals_map, local_functions_list, local_calls) = local_functions_new(prog, scan)
+    let count = prog.exprs.len()
+    let (entry_offsets, selected) = build_entry_tables(prog, scan.functions)
+    let call_slots = std.Vec.filled(count, NONE_U32)
+    let by_body: Vec<Option<bool>> = std.Vec.filled(count, .None)
+    let direct_calls_list: Vec<(light_cljs.ir.ExprId, light_cljs.call_shapes_scan.DirectCall)> = []
+    populate_resolved(prog, scan.functions, entry_offsets, mut selected, mut call_slots, mut direct_calls_list, mut by_body, scan.resolved)
+    populate_resolved(prog, scan.functions, entry_offsets, mut selected, mut call_slots, mut direct_calls_list, mut by_body, scan.name_resolved)
+    for ci in 0..local_calls.len() {
+        let lc = local_calls[ci]
+        let lf = local_functions_list[lc.fn_idx.to_u64()]
+        let entry: light_cljs.call_shapes_scan.Entry = match lf.placements[lc.method] {
+            .Hoisted => .Hoisted { function: lf.function, method: lc.method }
+            .Scoped | .Unused => .Scoped { local: lf.local, method: lc.method }
+        }
+        let d = receiver_direct(prog, mut by_body, lf.function, lc.method, .Some(entry))
+        insert_direct(mut call_slots, mut direct_calls_list, lc.call, move d)
+    }
+    for si in 0..scan.inferred_sites.len() {
+        let call_id = scan.inferred_sites[si]
+        if call_slots[call_id.index] != NONE_U32 { continue }
+        let .Some(function) = inf.callee(prog, call_id) else { continue }
+        let .Call { callee, .. } = prog.exprs[call_id.index].kind else { continue }
+        if inf.ty(callee) == light_cljs.core_operations.FN
+            && fn_is_single_fixed(prog, function)
+            && !prog.macro_functions.contains(function)
+        {
+            let d = receiver_direct(prog, mut by_body, function, 0, .None)
+            insert_direct(mut call_slots, mut direct_calls_list, call_id, move d)
+        }
+    }
+    let out_p = std.mem.replace(mut scan.parent, [])
+    (
+        CallShapes {
+            functions: move scan.functions,
+            closed_bits: move scan.closed,
+            slots: call_slots,
+            direct_calls_list,
+            locals_map,
+            local_functions_list,
+            entry_offsets,
+            selected,
+            once: move scan.top_definitions
+        },
+        move out_p
+    )
+}
+
+pub fn analyze_with_inference_with_slots(
+    prog: light_cljs.ir.Program,
+    ops: [light_cljs.core_operations.Operation],
+    inf: light_cljs.inference.Inference,
+    exports: [light_cljs.ir.GlobalId],
+    slots: light_cljs.scheduler.Slots
+) -> CallShapes needs { std.tasks.Tasks } {
+    let empty_p: Vec<u32> = []
+    let (cs, _) = analyze_with_inference_with_slots_scratch(prog, ops, inf, exports, move empty_p, slots)
+    move cs
+}
+
+pub fn analyze_with_inference(
+    prog: light_cljs.ir.Program,
+    ops: [light_cljs.core_operations.Operation],
+    inf: light_cljs.inference.Inference,
+    exports: [light_cljs.ir.GlobalId]
+) -> CallShapes {
+    provide { light_cljs.program_facts.SerialTasks } {
+        analyze_with_inference_with_slots(prog, ops, inf, exports, light_cljs.scheduler.SLOTS_ONE)
+    }
+}
+
+pub fn analyze_without_inference(
+    prog: light_cljs.ir.Program,
+    ops: [light_cljs.core_operations.Operation],
+    exports: [light_cljs.ir.GlobalId]
+) -> CallShapes {
+    let scan = light_cljs.call_shapes_scan.Scan.new_serial(prog, ops, exports, .Full)
+    let count = prog.exprs.len()
+    let (entry_offsets, selected) = build_entry_tables(prog, scan.functions)
+    let slots: Vec<u32> = Vec.with_capacity(count)
+    let by_body: Vec<Option<bool>> = Vec.with_capacity(count)
+    for _ in 0..count {
+        slots.push(NONE_U32)
+        by_body.push(.None)
+    }
+    let direct_calls_list: Vec<(light_cljs.ir.ExprId, light_cljs.call_shapes_scan.DirectCall)> = []
+    populate_resolved(prog, scan.functions, entry_offsets, mut selected, mut slots, mut direct_calls_list, mut by_body, scan.resolved)
+    populate_resolved(prog, scan.functions, entry_offsets, mut selected, mut slots, mut direct_calls_list, mut by_body, scan.name_resolved)
+    CallShapes {
+        functions: move scan.functions,
+        closed_bits: move scan.closed,
+        slots,
+        direct_calls_list,
+        locals_map: [],
+        local_functions_list: [],
+        entry_offsets,
+        selected,
+        once: move scan.top_definitions
+    }
+}
+
+pub fn analyze_for_inlining_with_slots(
+    prog: light_cljs.ir.Program,
+    ops: [light_cljs.core_operations.Operation],
+    exports: [light_cljs.ir.GlobalId],
+    slots: light_cljs.scheduler.Slots
+) -> CallShapes needs { std.tasks.Tasks } {
+    let scan = parallel_scan_with_slots(prog, ops, exports, .Inlining, slots)
+    let count = prog.exprs.len()
+    let call_slots = std.Vec.filled(count, NONE_U32)
+    let direct_calls_list: Vec<(light_cljs.ir.ExprId, light_cljs.call_shapes_scan.DirectCall)> = Vec.with_capacity(scan.resolved.len() + scan.name_resolved.len())
+    for i in 0..scan.resolved.len() {
+        let rc = scan.resolved[i]
+        let function: light_cljs.ir.ExprId = match scan.functions[rc.global.index].function() {
+            .Some(f) => f
+            .None => continue
+        }
+        let d = light_cljs.call_shapes_scan.DirectCall { function, method: rc.method, entry: .None, rest: .None, receiver: false }
+        insert_direct(mut call_slots, mut direct_calls_list, rc.call, move d)
+    }
+    for i in 0..scan.name_resolved.len() {
+        let rc = scan.name_resolved[i]
+        let function: light_cljs.ir.ExprId = match scan.functions[rc.global.index].function() {
+            .Some(f) => f
+            .None => continue
+        }
+        let d = light_cljs.call_shapes_scan.DirectCall { function, method: rc.method, entry: .None, rest: .None, receiver: false }
+        insert_direct(mut call_slots, mut direct_calls_list, rc.call, move d)
+    }
+    CallShapes {
+        functions: move scan.functions,
+        closed_bits: move scan.closed,
+        slots: call_slots,
+        direct_calls_list,
+        locals_map: [],
+        local_functions_list: [],
+        entry_offsets: [],
+        selected: [],
+        once: []
+    }
+}
+
+pub fn analyze_for_inlining(
+    prog: light_cljs.ir.Program,
+    ops: [light_cljs.core_operations.Operation],
+    exports: [light_cljs.ir.GlobalId]
+) -> CallShapes {
+    provide { light_cljs.program_facts.SerialTasks } {
+        analyze_for_inlining_with_slots(prog, ops, exports, light_cljs.scheduler.SLOTS_ONE)
+    }
+}
+
+test "call shapes detects hoisted local multi-arity and receiver flag" {
+    let src = "(let [f (fn ([x] (+ x 1)) ([x y] (js* \"this\"))) ] [(f 1) (f 2 3)])"
+    let tree = light_cljs.parser.parse(src)?
+    let prog = light_cljs.analyzer.analyze(src, tree)?
+    let ops = light_cljs.core_operations.load_operations()?
+    let top: Vec<light_cljs.ir.ExprId> = []
+    light_cljs.ir.flatten_top_level(prog, prog.root, mut top)
+    let facts = light_cljs.program_facts.ProgramFacts.new(prog, top)
+    let closed = light_cljs.call_shapes_scan.closed_functions(prog, ops, [])
+    let inf = light_cljs.inference.Inference.new(prog, ops, move facts, closed)
+    let cs = analyze_with_inference(prog, ops, inf, [])
+    assert cs.direct_calls() == 2
+    assert cs.local_functions().len() == 1
+    assert cs.hoisted_methods() == 1
+}

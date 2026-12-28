@@ -1,0 +1,156 @@
+namespace bbp.host.jit
+
+const SHARED_CODE_BUDGET: i64 = 8 * 1024 * 1024
+const STACK_HEADROOM: u64 = 262_144
+
+pub fn page_size() -> i64 needs { bbp.host.sys.BbpHostSys } {
+    bbp.host.sys.BbpHostSys.sysconf(bbp.host.sys.sc_pagesize())
+}
+
+pub fn native_jit_supported() -> bool {
+    !std.os.windows()
+}
+
+pub fn is_arm64() -> bool {
+    std.os.host_cpu() is .Aarch64
+}
+
+pub fn alloc_chunk(size: i64) -> u64 needs { bbp.host.sys.BbpHostSys } {
+    if size <= 0 {
+        0
+    } else {
+        bbp.host.sys.BbpHostSys.jit_alloc(size.to_u64())
+    }
+}
+
+pub fn write_chunk(chunk: u64, offset: i64, bytes: [u8]) -> bool needs { bbp.host.sys.BbpHostSys } {
+    chunk != 0 && offset >= 0 && !bytes.is_empty() && bbp.host.sys.BbpHostSys.jit_write(chunk, offset, bytes) != 0
+}
+
+/// Publish a W^X page: mmap RW, copy bytes, mprotect RX, icache invalidate.
+pub fn publish(bytes: [u8], cap: i64) -> u64 needs { bbp.host.sys.BbpHostSys, std.Unsafe } {
+    let sz = bytes.len().to_i64()
+    if sz <= 0 || cap <= 0 || sz > cap {
+        return 0
+    }
+    let prot_rw = bbp.host.sys.PROT_READ | bbp.host.sys.PROT_WRITE
+    let flags = bbp.host.sys.MAP_PRIVATE | bbp.host.sys.map_anon_flag()
+    let page = bbp.host.sys.BbpHostSys.mmap(0, cap.to_u64(), prot_rw, flags, -1, 0)
+    if page == 0 || page == bbp.host.sys.MAP_FAILED {
+        return 0
+    }
+    let dst: std.ffi.MutPtr<u8> = std.ffi.MutPtr.from_raw<u8>(page)
+    for i in 0..bytes.len() {
+        dst.write_at(i, bytes[i])
+    }
+    let prot_rx = bbp.host.sys.PROT_READ | bbp.host.sys.PROT_EXEC
+    if bbp.host.sys.BbpHostSys.mprotect(page, cap.to_u64(), prot_rx) != 0 {
+        let _ = bbp.host.sys.BbpHostSys.munmap(page, cap.to_u64())
+        return 0
+    }
+    bbp.host.sys.BbpHostSys.icache_invalidate(page, bytes.len())
+    page
+}
+
+pub fn drop_page(addr: u64, size: i64) needs { bbp.host.sys.BbpHostSys } {
+    if addr != 0 && size > 0 {
+        let _ = bbp.host.sys.BbpHostSys.munmap(addr, size.to_u64())
+    }
+}
+
+pub fn thread_stack_limit() -> u64 needs { bbp.host.sys.BbpHostSys } {
+    bbp.host.sys.BbpHostSys.thread_stack_limit(STACK_HEADROOM)
+}
+
+@derive(Copy, Eq, Show)
+pub struct SharedCodeChunk {
+    pub addr: u64
+    pub used: i64
+    pub size: i64
+    pub is_chunk: bool
+}
+
+pub struct SharedCodePool {
+    pub chunks: Vec<SharedCodeChunk>
+    pub total_bytes: i64
+    pub budget: i64
+}
+
+pub fn SharedCodePool.new() -> SharedCodePool {
+    SharedCodePool { chunks: [], total_bytes: 0, budget: SHARED_CODE_BUDGET }
+}
+
+pub fn SharedCodePool.publish_code(mut pool: SharedCodePool, bytes: [u8]) -> u64 needs { bbp.host.sys.BbpHostSys, std.Unsafe } {
+    let len = bytes.len().to_i64()
+    if len <= 0 {
+        return 0
+    }
+    let ps_raw = page_size()
+    let ps = if ps_raw > 4096 { ps_raw } else { 4096 }
+    if pool.chunks.len() > 0 {
+        let last_idx = pool.chunks.len() - 1
+        let ch = pool.chunks[last_idx]
+        if ch.is_chunk {
+            let aligned = ((ch.used.to_u64() + 15) & 0xffff_ffff_ffff_fff0).to_i64()
+            if aligned + len <= ch.size {
+                if write_chunk(ch.addr, aligned, bytes) {
+                    pool.chunks[last_idx] = SharedCodeChunk {
+                        addr: ch.addr
+                        used: aligned + len
+                        size: ch.size
+                        is_chunk: true
+                    }
+                    pool.total_bytes += len
+                    return ch.addr + aligned.to_u64()
+                }
+            }
+        }
+    }
+    let rounded = ((len + ps - 1) / ps) * ps
+    let want = if rounded > 65536 { rounded } else { 65536 }
+    if pool.total_bytes + want <= pool.budget {
+        let chunk = alloc_chunk(want)
+        if chunk != 0 {
+            if write_chunk(chunk, 0, bytes) {
+                pool.chunks.push(SharedCodeChunk { addr: chunk, used: len, size: want, is_chunk: true })
+                pool.total_bytes += len
+                return chunk
+            }
+            drop_page(chunk, want)
+        }
+    }
+    if pool.total_bytes + rounded <= pool.budget {
+        let pg = publish(bytes, rounded)
+        if pg != 0 {
+            pool.chunks.push(SharedCodeChunk { addr: pg, used: len, size: rounded, is_chunk: false })
+            pool.total_bytes += rounded
+            return pg
+        }
+    }
+    0
+}
+
+pub fn SharedCodePool.destroy(mut pool: SharedCodePool) needs { bbp.host.sys.BbpHostSys } {
+    for i in 0..pool.chunks.len() {
+        let ch = pool.chunks[i]
+        drop_page(ch.addr, ch.size)
+    }
+    pool.chunks.clear()
+    pool.total_bytes = 0
+}
+
+pub fn call_ii_i(addr: u64, a: i64, b: i64) -> i64 needs { bbp.host.sys.BbpHostSys } {
+    bbp.host.sys.BbpHostSys.call_ii_i(addr, a, b)
+}
+
+pub fn call_i_i(addr: u64, a: i64) -> i64 needs { bbp.host.sys.BbpHostSys } {
+    bbp.host.sys.BbpHostSys.call_i_i(addr, a)
+}
+
+pub fn enter_f64_loop(addr: u64, data: u64, limit: i64) -> i64 needs { bbp.host.sys.BbpHostSys } {
+    bbp.host.sys.BbpHostSys.call_enter(addr, data, limit)
+}
+
+pub fn call_jit(addr: u64, bank: u64, nodes: u64, values: u64, constants: u64, node_count: i64, value_count: i64) -> i64 needs { bbp.host.sys.BbpHostSys } {
+    bbp.host.sys.BbpHostSys.call_jit(addr, bank, nodes, values, constants, node_count, value_count)
+}

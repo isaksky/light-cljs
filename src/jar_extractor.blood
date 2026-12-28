@@ -1,0 +1,1927 @@
+namespace light_cljs.jar_extractor
+
+// Port of `src/jar_extractor.rs`: immutable content-addressed JAR source and
+// text resource extraction into compiler source roots with strict ZIP/ZIP64
+// validation, path traversal/symlink/special-file rejection, collision checks,
+// streaming bounds, CRC-32 verification, and atomic publication.
+
+pub const DEFAULT_MAX_ENTRY_COUNT: u64 = 100_000
+pub const DEFAULT_MAX_ENTRY_BYTES: u64 = 32 * 1024 * 1024
+pub const DEFAULT_MAX_TOTAL_BYTES: u64 = 128 * 1024 * 1024
+
+priv const CACHE_VERSION_DIR: str = "v1"
+priv const EXTRACTED_SUBDIR: str = "extracted"
+priv const LOCKS_SUBDIR: str = "locks"
+priv const ROOT_SUBDIR: str = "root"
+priv const MARKER_FILE: str = ".light-cljs-jar-extract"
+priv const MARKER_HEADER: str = "light-cljs-jar-extract-v1"
+
+priv const STREAM_BUFFER_SIZE: u64 = 32 * 1024
+priv const ENTRY_BATCH_SIZE: u64 = 512
+
+priv const MIN_EOCD_LEN: u64 = 22
+priv const MAX_EOCD_SEARCH: u64 = MIN_EOCD_LEN + 65_535
+priv const ZIP64_LOCATOR_LEN: u64 = 20
+priv const MIN_ZIP64_EOCD_LEN: u64 = 56
+priv const CENTRAL_HEADER_FIXED_LEN: u64 = 46
+priv const LOCAL_HEADER_FIXED_LEN: u64 = 30
+
+priv const FLAG_ENCRYPTED: u16 = 0x0001
+priv const FLAG_DATA_DESCRIPTOR: u16 = 0x0008
+priv const FLAG_STRONG_ENCRYPTED: u16 = 0x0040
+
+priv const METHOD_STORE: u16 = 0
+priv const METHOD_DEFLATE: u16 = 8
+
+priv const UNIX_MODE_TYPE_MASK: u16 = 0o170000
+priv const UNIX_MODE_SYMLINK: u16 = 0o120000
+priv const UNIX_MODE_REG: u16 = 0o100000
+priv const UNIX_MODE_DIR: u16 = 0o040000
+
+// ---------------------------------------------------------------------------
+// Shared formatting and integer helpers (reused by maven_resolver / maven_pom)
+
+pub struct TextErr {
+    pub msg: str
+}
+
+pub fn debug_quote(s: str) -> str {
+    let sb: [u8] = s
+    let out = std.bytes.Bytes.with_capacity(sb.len() + 2)
+    out.push_byte('"')
+    let i: u64 = 0
+    while i < sb.len() {
+        let (cp, step) = light_cljs.tokenizer.decode_utf8(sb, i)
+        i += step
+        if cp == 0 { out.push_str("\\0") }
+        else if cp == 0x09 { out.push_str("\\t") }
+        else if cp == 0x0d { out.push_str("\\r") }
+        else if cp == 0x0a { out.push_str("\\n") }
+        else if cp == 0x5c { out.push_str("\\\\") }
+        else if cp == 0x22 { out.push_str("\\\"") }
+        else if cp < 0x20 || cp == 0x7f || (cp >= 0x80 && cp <= 0x9f) {
+            out.push_str("\\u{")
+            push_hex_min(mut out, cp)
+            out.push_byte('}')
+        } else {
+            push_utf8_cp(mut out, cp)
+        }
+    }
+    out.push_byte('"')
+    out.to_str() ?? "\"\""
+}
+
+priv fn push_hex_min(mut out: std.bytes.Bytes, cp: u32) {
+    let digits: [u8] = "0123456789abcdef"
+    if cp == 0 {
+        out.push_byte('0')
+        return
+    }
+    let tmp: Vec<u8> = []
+    let v = cp
+    while v > 0 {
+        tmp.push(digits[(v & 0x0f).to_u64()])
+        v = v >> 4
+    }
+    let i = tmp.len()
+    while i > 0 {
+        i -= 1
+        out.push_byte(tmp[i])
+    }
+}
+
+priv fn push_utf8_cp(mut out: std.bytes.Bytes, cp: u32) {
+    if cp < 0x80 {
+        out.push_byte(cp.to_u8())
+    } else if cp < 0x800 {
+        out.push_byte((0xc0 | (cp >> 6)).to_u8())
+        out.push_byte((0x80 | (cp & 0x3f)).to_u8())
+    } else if cp < 0x10000 {
+        out.push_byte((0xe0 | (cp >> 12)).to_u8())
+        out.push_byte((0x80 | ((cp >> 6) & 0x3f)).to_u8())
+        out.push_byte((0x80 | (cp & 0x3f)).to_u8())
+    } else {
+        out.push_byte((0xf0 | (cp >> 18)).to_u8())
+        out.push_byte((0x80 | ((cp >> 12) & 0x3f)).to_u8())
+        out.push_byte((0x80 | ((cp >> 6) & 0x3f)).to_u8())
+        out.push_byte((0x80 | (cp & 0x3f)).to_u8())
+    }
+}
+
+pub fn format_hex_u32_pad(v: u32, width: u64) -> str {
+    let digits: [u8] = "0123456789abcdef"
+    let out = std.bytes.Bytes.with_capacity(width)
+    let shift: i64 = (width * 4).to_i64() - 4
+    while shift >= 0 {
+        let nib = (v >> shift.to_u32()) & 0x0f
+        out.push_byte(digits[nib.to_u64()])
+        shift -= 4
+    }
+    out.to_str() ?? "0"
+}
+
+pub fn format_octal_6(v: u16) -> str {
+    let out = std.bytes.Bytes.with_capacity(6)
+    let i: i64 = 5
+    while i >= 0 {
+        let shift = (i * 3).to_u16()
+        let d = ((v >> shift) & 7).to_u8()
+        out.push_byte('0' + d)
+        i -= 1
+    }
+    out.to_str() ?? "000000"
+}
+
+pub fn eq_ascii_icase(a: str, b: str) -> bool {
+    let ab: [u8] = a
+    let bb: [u8] = b
+    if ab.len() != bb.len() { return false }
+    for i in 0..ab.len() {
+        let ca = if ab[i] >= 'A' && ab[i] <= 'Z' { ab[i] + 32 } else { ab[i] }
+        let cb = if bb[i] >= 'A' && bb[i] <= 'Z' { bb[i] + 32 } else { bb[i] }
+        if ca != cb { return false }
+    }
+    true
+}
+
+pub fn to_ascii_lower(s: str) -> str {
+    let sb: [u8] = s
+    let out = std.bytes.Bytes.with_capacity(sb.len())
+    for i in 0..sb.len() {
+        let b = sb[i]
+        if b >= 'A' && b <= 'Z' {
+            out.push_byte(b + 32)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() ?? s.clone()
+}
+
+pub fn is_ascii_hexdigit(b: u8) -> bool {
+    (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+}
+
+pub fn is_all_hex(s: str, expected_len: u64) -> bool {
+    let sb: [u8] = s
+    if sb.len() != expected_len { return false }
+    for i in 0..sb.len() {
+        if !is_ascii_hexdigit(sb[i]) { return false }
+    }
+    true
+}
+
+pub fn join_path(a: str, b: str) -> str {
+    std.path.join_in(std.path.host_flavor(), a, b)
+}
+
+pub fn join_slash_relative(base: str, relative: str) -> str {
+    let out = base.clone()
+    let parts = relative.split("/")
+    for i in 0..parts.len() {
+        if !parts[i].is_empty() {
+            out = join_path(out, parts[i])
+        }
+    }
+    out
+}
+
+priv fn checked_add_u64(a: u64, b: u64) -> Option<u64> {
+    if b > std.u64.MAX - a { .None } else { .Some(a + b) }
+}
+
+priv fn checked_mul_u64(a: u64, b: u64) -> Option<u64> {
+    if a == 0 || b == 0 { return .Some(0) }
+    if a > std.u64.MAX / b { .None } else { .Some(a * b) }
+}
+
+priv fn saturating_add_u64(a: u64, b: u64) -> u64 {
+    if b > std.u64.MAX - a { std.u64.MAX } else { a + b }
+}
+
+priv fn read_u16_le(bs: [u8], at: u64) -> u16 {
+    bs[at].to_u16() | (bs[at + 1].to_u16() << 8)
+}
+
+priv fn read_u32_le(bs: [u8], at: u64) -> u32 {
+    bs[at].to_u32()
+        | (bs[at + 1].to_u32() << 8)
+        | (bs[at + 2].to_u32() << 16)
+        | (bs[at + 3].to_u32() << 24)
+}
+
+priv fn read_u64_le(bs: [u8], at: u64) -> u64 {
+    bs[at].to_u64()
+        | (bs[at + 1].to_u64() << 8)
+        | (bs[at + 2].to_u64() << 16)
+        | (bs[at + 3].to_u64() << 24)
+        | (bs[at + 4].to_u64() << 32)
+        | (bs[at + 5].to_u64() << 40)
+        | (bs[at + 6].to_u64() << 48)
+        | (bs[at + 7].to_u64() << 56)
+}
+
+priv fn is_local_sig(bs: [u8], at: u64) -> bool {
+    bs[at] == 0x50 && bs[at + 1] == 0x4b && bs[at + 2] == 0x03 && bs[at + 3] == 0x04
+}
+
+priv fn is_central_sig(bs: [u8], at: u64) -> bool {
+    bs[at] == 0x50 && bs[at + 1] == 0x4b && bs[at + 2] == 0x01 && bs[at + 3] == 0x02
+}
+
+priv fn is_eocd_sig(bs: [u8], at: u64) -> bool {
+    bs[at] == 0x50 && bs[at + 1] == 0x4b && bs[at + 2] == 0x05 && bs[at + 3] == 0x06
+}
+
+priv fn is_zip64_eocd_sig(bs: [u8], at: u64) -> bool {
+    bs[at] == 0x50 && bs[at + 1] == 0x4b && bs[at + 2] == 0x06 && bs[at + 3] == 0x06
+}
+
+priv fn is_zip64_locator_sig(bs: [u8], at: u64) -> bool {
+    bs[at] == 0x50 && bs[at + 1] == 0x4b && bs[at + 2] == 0x06 && bs[at + 3] == 0x07
+}
+
+// ---------------------------------------------------------------------------
+// Entry classification
+
+@derive(Copy, Eq, Show)
+pub enum EntryDisposition {
+    Source
+    Resource
+    Excluded
+}
+
+pub fn EntryDisposition.is_materialized(d: EntryDisposition) -> bool {
+    !(d is .Excluded)
+}
+
+pub fn EntryDisposition.name(d: EntryDisposition) -> str {
+    match d {
+        .Source => "Source"
+        .Resource => "Resource"
+        .Excluded => "Excluded"
+    }
+}
+
+priv fn is_source_extension(ext: str) -> bool {
+    ext == "lcljs" || ext == "cljs" || ext == "cljc"
+}
+
+priv fn is_resource_extension(ext: str) -> bool {
+    match ext {
+        "edn" | "json" | "txt" | "md" | "css" | "html" | "htm" | "svg"
+        | "csv" | "tsv" | "yaml" | "yml" | "toml" | "sql" | "graphql" | "gql" => true
+        _ => false
+    }
+}
+
+pub fn classify_jar_entry_path(normalized_path: str) -> EntryDisposition {
+    let pb: [u8] = normalized_path
+    let first_end = pb.len()
+    for i in 0..pb.len() {
+        if pb[i] == '/' {
+            first_end = i
+            break
+        }
+    }
+    let first_seg = try std.text.from_utf8_slice(pb[0..first_end])
+    if first_seg is .Ok(fs) {
+        if eq_ascii_icase(fs, "META-INF") || eq_ascii_icase(fs, "WEB-INF") {
+            return .Excluded
+        }
+    }
+    let file_start: u64 = 0
+    for i in 0..pb.len() {
+        if pb[i] == '/' {
+            file_start = i + 1
+        }
+    }
+    let dot_at: Option<u64> = .None
+    let j = pb.len()
+    while j > file_start {
+        j -= 1
+        if pb[j] == '.' {
+            dot_at = .Some(j)
+            break
+        }
+    }
+    let .Some(dot) = dot_at else { return .Excluded }
+    if dot == file_start || dot + 1 >= pb.len() {
+        return .Excluded
+    }
+    let ext_res = try std.text.from_utf8_slice(pb[dot + 1..pb.len()])
+    let .Ok(ext) = ext_res else { return .Excluded }
+    if is_source_extension(ext) {
+        .Source
+    } else if is_resource_extension(ext) {
+        .Resource
+    } else {
+        .Excluded
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Public configuration, results, and flat error enum
+
+@derive(Copy, Eq, Show)
+pub enum ExtractCacheStatus {
+    Hit
+    Extracted
+}
+
+pub fn ExtractCacheStatus.name(s: ExtractCacheStatus) -> str {
+    match s {
+        .Hit => "Hit"
+        .Extracted => "Extracted"
+    }
+}
+
+pub struct ExtractedJar {
+    pub root: Option<str>
+    pub jar_sha256: str
+    pub jar_size: u64
+    pub file_count: u64
+    pub extracted_bytes: u64
+    pub cache_status: ExtractCacheStatus
+}
+
+pub enum JarExtractError {
+    InvalidArtifactKind { path: str, kind: light_cljs.maven_resolver.MavenArtifactKind }
+    InvalidDigest { path: str, digest: str }
+    PathTraversal { jar_path: str, entry: str, reason: str }
+    SymlinkEntry { jar_path: str, entry: str }
+    SpecialFileEntry { jar_path: str, entry: str, mode: u16 }
+    DuplicatePath { jar_path: str, entry: str, existing: str, reason: str }
+    EntryTooLarge { jar_path: str, entry: str, limit_bytes: u64, actual_bytes: Option<u64> }
+    TotalExtractedTooLarge { jar_path: str, entry: str, limit_bytes: u64, accumulated_bytes: u64 }
+    TooManyEntries { jar_path: str, count: u64, limit: u64 }
+    EncryptedEntry { jar_path: str, entry: str }
+    UnsupportedCompression { jar_path: str, entry: str, method: u16 }
+    CorruptArchive { jar_path: str, reason: str }
+    UnsupportedPlatform { reason: str }
+    Io { path: str, message: str }
+}
+
+pub fn JarExtractError.format(e: JarExtractError) -> str {
+    match e {
+        .InvalidArtifactKind { path, kind } =>
+            "cannot extract sources from Maven ${kind.extension()} artifact $path: expected a JAR archive"
+        .InvalidDigest { path, digest } =>
+            "invalid SHA-256 digest ${debug_quote(digest)} supplied for JAR $path"
+        .PathTraversal { jar_path, entry, reason } =>
+            "unsafe path ${debug_quote(entry)} in JAR $jar_path: $reason"
+        .SymlinkEntry { jar_path, entry } =>
+            "symbolic link entry ${debug_quote(entry)} is not allowed in JAR $jar_path"
+        .SpecialFileEntry { jar_path, entry, mode } =>
+            "special file entry ${debug_quote(entry)} (mode 0o${format_octal_6(mode)}) is not allowed in JAR $jar_path"
+        .DuplicatePath { jar_path, entry, existing, reason } =>
+            "conflicting entry ${debug_quote(entry)} in JAR $jar_path (conflicts with ${debug_quote(existing)}): $reason"
+        .EntryTooLarge { jar_path, entry, limit_bytes, actual_bytes } => {
+            let base = "entry ${debug_quote(entry)} in JAR $jar_path exceeds maximum uncompressed size of $limit_bytes bytes"
+            match actual_bytes {
+                .Some(actual) => "$base (found $actual bytes)"
+                .None => base
+            }
+        }
+        .TotalExtractedTooLarge { jar_path, entry, limit_bytes, accumulated_bytes } =>
+            "extracting ${debug_quote(entry)} from JAR $jar_path exceeds maximum total extracted size of $limit_bytes bytes ($accumulated_bytes bytes)"
+        .TooManyEntries { jar_path, count, limit } =>
+            "JAR $jar_path declares $count entries, exceeding maximum of $limit"
+        .EncryptedEntry { jar_path, entry } =>
+            "encrypted entry ${debug_quote(entry)} is not supported in JAR $jar_path"
+        .UnsupportedCompression { jar_path, entry, method } =>
+            "unsupported ZIP compression method $method for entry ${debug_quote(entry)} in JAR $jar_path"
+        .CorruptArchive { jar_path, reason } =>
+            "corrupt JAR archive $jar_path: $reason"
+        .UnsupportedPlatform { reason } =>
+            "JAR extraction is not supported on this platform: $reason"
+        .Io { path, message } => "$path: $message"
+    }
+}
+
+// ---------------------------------------------------------------------------
+// JarExtractor
+
+pub struct JarExtractor {
+    pub cache_dir: str
+    pub limits: light_cljs.resolution_cache.ExtractLimits
+}
+
+pub fn JarExtractor.new(cache_dir: str) -> JarExtractor {
+    JarExtractor {
+        cache_dir: cache_dir.clone()
+        limits: light_cljs.resolution_cache.ExtractLimits.default()
+    }
+}
+
+pub fn JarExtractor.from_env() -> JarExtractor needs { std.sys.Env } {
+    JarExtractor.new(light_cljs.maven_resolver.default_cache_dir())
+}
+
+pub fn JarExtractor.with_limits(ex: JarExtractor, limits: light_cljs.resolution_cache.ExtractLimits) -> JarExtractor {
+    JarExtractor { cache_dir: ex.cache_dir.clone(), limits }
+}
+
+pub fn JarExtractor.store_dir(ex: JarExtractor) -> str {
+    join_path(ex.cache_dir, CACHE_VERSION_DIR)
+}
+
+priv fn JarExtractor.extracted_dir(ex: JarExtractor) -> str {
+    join_path(ex.store_dir(), EXTRACTED_SUBDIR)
+}
+
+priv fn JarExtractor.locks_dir(ex: JarExtractor) -> str {
+    join_path(ex.store_dir(), LOCKS_SUBDIR)
+}
+
+pub fn JarExtractor.extraction_dir_for(ex: JarExtractor, jar_sha256: str, jar_size: u64) -> str {
+    join_path(ex.extracted_dir(), extract_key(jar_sha256, jar_size))
+}
+
+pub fn JarExtractor.marker_path_for(ex: JarExtractor, jar_sha256: str, jar_size: u64) -> str {
+    join_path(ex.extraction_dir_for(jar_sha256, jar_size), MARKER_FILE)
+}
+
+pub fn JarExtractor.extract_cached_artifact(
+    ex: JarExtractor,
+    artifact: light_cljs.maven_resolver.CachedArtifact
+) -> ExtractedJar needs { std.sys.Fs, std.sys.Clock, std.os.Libc } fails { JarExtractError } {
+    if artifact.provenance.kind != .Jar {
+        fail .InvalidArtifactKind { path: artifact.path.clone(), kind: artifact.provenance.kind }
+    }
+    ex.extract_jar_with_digest(artifact.path, artifact.provenance.size, artifact.provenance.sha256)?
+}
+
+pub fn JarExtractor.extract_jar(
+    ex: JarExtractor,
+    jar_path: str
+) -> ExtractedJar needs { std.sys.Fs, std.sys.Clock, std.os.Libc } fails { JarExtractError } {
+    let (jar_size, jar_sha256) = hash_jar_file(jar_path)?
+    ex.extract_jar_with_digest(jar_path, jar_size, jar_sha256)?
+}
+
+pub fn JarExtractor.extract_jar_with_digest(
+    ex: JarExtractor,
+    jar_path: str,
+    jar_size: u64,
+    jar_sha256: str
+) -> ExtractedJar needs { std.sys.Fs, std.sys.Clock, std.os.Libc } fails { JarExtractError } {
+    let normalized_sha256 = normalize_sha256(jar_path, jar_sha256)?
+    let key = extract_key(normalized_sha256, jar_size)
+    let entry_dir = join_path(ex.extracted_dir(), key)
+
+    if ex.try_read_cached_extract(jar_path, entry_dir, normalized_sha256, jar_size)? is .Some(hit) {
+        return move hit
+    }
+
+    ex.prepare_store_dirs()?
+    let lock_path = join_path(ex.locks_dir(), "extract-$key.lock")
+    let ex_pub = PublishParams {
+        jar_path: jar_path.clone()
+        key: key.clone()
+        entry_dir: entry_dir.clone()
+        jar_sha256: normalized_sha256.clone()
+        jar_size
+    }
+    std.sys.Fs.with_lock(lock_path, .Exclusive) {
+        if ex.try_read_cached_extract(jar_path, entry_dir, normalized_sha256, jar_size)? is .Some(hit2) {
+            cleanup_stale_temps(ex.extracted_dir(), key, .None)
+            return move hit2
+        }
+        ex.extract_and_publish(ex_pub)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail .Io { path: lock_path, message: "cannot acquire JAR extraction cache lock: ${light_cljs.config_file.format_io_kind(kind)}" }
+        e => fail e
+    }
+}
+
+priv fn JarExtractor.prepare_store_dirs(ex: JarExtractor) needs { std.sys.Fs } fails { JarExtractError } {
+    let dirs = [ex.locks_dir(), ex.extracted_dir()]
+    for i in 0..dirs.len() {
+        std.sys.Fs.make_dir_all(dirs[i]) catch {
+            err => fail .Io {
+                path: dirs[i].clone()
+                message: "cannot create JAR extraction cache directory: ${light_cljs.config_file.format_io_kind(err.kind)}"
+            }
+        }
+    }
+}
+
+priv struct PublishParams {
+    jar_path: str
+    key: str
+    entry_dir: str
+    jar_sha256: str
+    jar_size: u64
+}
+
+priv fn JarExtractor.try_read_cached_extract(
+    ex: JarExtractor,
+    jar_path: str,
+    entry_dir: str,
+    expected_sha256: str,
+    expected_size: u64
+) -> Option<ExtractedJar> needs { std.sys.Fs } fails { JarExtractError } {
+    let .Some(marker) = read_valid_marker(entry_dir, expected_sha256, expected_size) else {
+        return .None
+    }
+    if marker.entry_count > ex.limits.max_entry_count {
+        fail .TooManyEntries { jar_path: jar_path.clone(), count: marker.entry_count, limit: ex.limits.max_entry_count }
+    }
+    if marker.max_entry_bytes > ex.limits.max_entry_bytes {
+        fail .EntryTooLarge {
+            jar_path: jar_path.clone()
+            entry: "<cached entry>"
+            limit_bytes: ex.limits.max_entry_bytes
+            actual_bytes: .Some(marker.max_entry_bytes)
+        }
+    }
+    if marker.extracted_bytes > ex.limits.max_total_bytes {
+        fail .TotalExtractedTooLarge {
+            jar_path: jar_path.clone()
+            entry: "<cached archive>"
+            limit_bytes: ex.limits.max_total_bytes
+            accumulated_bytes: marker.extracted_bytes
+        }
+    }
+    let root: Option<str> = if marker.has_sources {
+        let root_dir = join_path(entry_dir, ROOT_SUBDIR)
+        let canon = light_cljs.library_manifest.canonicalize_path(root_dir) catch {
+            err => fail .Io {
+                path: root_dir
+                message: "cannot canonicalize cached JAR source root: ${light_cljs.config_file.format_io_kind(err.kind)}"
+            }
+        }
+        .Some(move canon)
+    } else {
+        .None
+    }
+    .Some(ExtractedJar {
+        root
+        jar_sha256: marker.jar_sha256.clone()
+        jar_size: marker.jar_size
+        file_count: marker.file_count
+        extracted_bytes: marker.extracted_bytes
+        cache_status: .Hit
+    })
+}
+
+priv struct MaterializedEntry {
+    normalized_path: str
+    data_offset: u64
+    comp_size: u64
+    uncomp_size: u64
+    crc32: u32
+    method: u16
+}
+
+priv struct ExtractionPlan {
+    total_entries: u64
+    entries: Vec<MaterializedEntry>
+}
+
+priv fn JarExtractor.extract_and_publish(
+    ex: JarExtractor,
+    pp: PublishParams
+) -> ExtractedJar needs { std.sys.Fs, std.sys.Clock, std.os.Libc } fails { JarExtractError } {
+    let jar_path = pp.jar_path
+    let key = pp.key
+    let entry_dir = pp.entry_dir
+    let jar_sha256 = pp.jar_sha256
+    let jar_size = pp.jar_size
+    let jar_fd = std.sys.Fs.open(jar_path, .Read) catch {
+        err => fail .Io {
+            path: jar_path.clone()
+            message: "cannot open JAR archive: ${light_cljs.config_file.format_io_kind(err.kind)}"
+        }
+    }
+    defer std.sys.Fs.close_quiet(move jar_fd)
+
+    let plan = plan_jar_extraction(jar_path, jar_fd, ex.limits)?
+    let extracted_parent = ex.extracted_dir()
+    let staging = create_staging_dir(extracted_parent, key)?
+    let armed = true
+    defer {
+        if armed {
+            let _ = try remove_path_any(staging)
+        }
+    }
+
+    let total_written: u64 = 0
+    let max_entry_written: u64 = 0
+    if !plan.entries.is_empty() {
+        let stage_root = join_path(staging, ROOT_SUBDIR)
+        std.sys.Fs.create_dir(stage_root) catch {
+            err => fail .Io {
+                path: stage_root
+                message: "cannot create JAR extraction root directory: ${light_cljs.config_file.format_io_kind(err.kind)}"
+            }
+        }
+        for i in 0..plan.entries.len() {
+            let written = extract_entry_to_file(
+                jar_path, jar_fd, plan.entries[i], stage_root, ex.limits, total_written
+            )?
+            total_written = saturating_add_u64(total_written, written)
+            if written > max_entry_written { max_entry_written = written }
+        }
+    }
+
+    let has_sources = !plan.entries.is_empty()
+    let file_count = plan.entries.len()
+    let marker = ExtractMarker {
+        jar_sha256: jar_sha256.clone()
+        jar_size
+        has_sources
+        entry_count: plan.total_entries
+        file_count
+        max_entry_bytes: max_entry_written
+        extracted_bytes: total_written
+    }
+    let marker_path = join_path(staging, MARKER_FILE)
+    let marker_txt = format_marker(marker)
+    let marker_bytes: [u8] = marker_txt
+    write_all_new(marker_path, marker_bytes)?
+
+    if path_exists_lstat(entry_dir) {
+        if ex.try_read_cached_extract(jar_path, entry_dir, jar_sha256, jar_size)? is .Some(hit) {
+            cleanup_stale_temps(extracted_parent, key, .Some(staging.clone()))
+            return move hit
+        }
+        quarantine_and_remove(extracted_parent, entry_dir, key)?
+    }
+
+    let ren = try std.sys.Fs.rename(staging, entry_dir)
+    match ren {
+        .Ok(_) => {
+            armed = false
+            cleanup_stale_temps(extracted_parent, key, .None)
+            let root: Option<str> = if has_sources {
+                let root_dir = join_path(entry_dir, ROOT_SUBDIR)
+                let canon = light_cljs.library_manifest.canonicalize_path(root_dir) catch {
+                    err => fail .Io {
+                        path: root_dir
+                        message: "cannot canonicalize published JAR source root: ${light_cljs.config_file.format_io_kind(err.kind)}"
+                    }
+                }
+                .Some(move canon)
+            } else {
+                .None
+            }
+            ExtractedJar {
+                root
+                jar_sha256: jar_sha256.clone()
+                jar_size
+                file_count
+                extracted_bytes: total_written
+                cache_status: .Extracted
+            }
+        }
+        .Err(_) => {
+            if ex.try_read_cached_extract(jar_path, entry_dir, jar_sha256, jar_size)? is .Some(hit) {
+                return move hit
+            }
+            fail .Io {
+                path: entry_dir.clone()
+                message: "cannot atomically publish extracted JAR cache directory"
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Extraction planning (Pass 1: ZIP validation + security + deduplication)
+
+priv fn plan_jar_extraction(
+    jar_path: str,
+    fd: std.os.Fd,
+    limits: light_cljs.resolution_cache.ExtractLimits
+) -> ExtractionPlan needs { std.sys.Fs } fails { JarExtractError } {
+    let scan = scan_zip_entries_fd(fd, .Some(limits.max_entry_count), .Collect) catch {
+        err => fail map_zip_scan_error(jar_path, err)
+    }
+    let entries: Vec<MaterializedEntry> = []
+    let seen_files_ci: Map<str, str> = Map.new()
+    let seen_dirs_ci: Map<str, str> = Map.new()
+    let seen_explicit_dirs_ci: Map<str, str> = Map.new()
+    let declared_total_bytes: u64 = 0
+
+    for i in 0..scan.entries.len() {
+        let rec = scan.entries[i]
+        let raw_name = std.text.from_utf8_slice(rec.name.view_of()) catch {
+            std.Malformed { .. } => fail .CorruptArchive {
+                jar_path: jar_path.clone()
+                reason: "JAR entry filename is not valid UTF-8"
+            }
+        }
+        let is_unix_dir = check_entry_file_type(jar_path, raw_name, rec.version_made_by, rec.external_attrs)?
+        let normalized = normalize_entry_path(jar_path, raw_name, is_unix_dir)?
+        match normalized {
+            .RootDir => {
+                if rec.uncomp_size != 0 {
+                    fail .CorruptArchive {
+                        jar_path: jar_path.clone()
+                        reason: "directory entry ${debug_quote(raw_name)} has non-zero payload"
+                    }
+                }
+            }
+            .Dir(dir_path) => {
+                if rec.uncomp_size != 0 {
+                    fail .CorruptArchive {
+                        jar_path: jar_path.clone()
+                        reason: "directory entry ${debug_quote(raw_name)} has non-zero payload"
+                    }
+                }
+                let dir_ci = dir_path.lower()
+                if seen_files_ci.get_cloned(dir_ci) is .Some(existing) {
+                    fail .DuplicatePath {
+                        jar_path: jar_path.clone()
+                        entry: dir_path
+                        existing
+                        reason: "directory entry collides with materialized file path"
+                    }
+                }
+                if !seen_explicit_dirs_ci.contains(dir_ci) {
+                    seen_explicit_dirs_ci.insert(move dir_ci, move dir_path)
+                }
+            }
+            .File(file_path) => {
+                if !classify_jar_entry_path(file_path).is_materialized() {
+                    continue
+                }
+                if (rec.flags & (FLAG_ENCRYPTED | FLAG_STRONG_ENCRYPTED)) != 0 {
+                    fail .EncryptedEntry { jar_path: jar_path.clone(), entry: file_path }
+                }
+                if rec.method != METHOD_STORE && rec.method != METHOD_DEFLATE {
+                    fail .UnsupportedCompression {
+                        jar_path: jar_path.clone()
+                        entry: file_path
+                        method: rec.method
+                    }
+                }
+                if rec.uncomp_size > limits.max_entry_bytes {
+                    fail .EntryTooLarge {
+                        jar_path: jar_path.clone()
+                        entry: file_path
+                        limit_bytes: limits.max_entry_bytes
+                        actual_bytes: .Some(rec.uncomp_size)
+                    }
+                }
+                declared_total_bytes = saturating_add_u64(declared_total_bytes, rec.uncomp_size)
+                if declared_total_bytes > limits.max_total_bytes {
+                    fail .TotalExtractedTooLarge {
+                        jar_path: jar_path.clone()
+                        entry: file_path
+                        limit_bytes: limits.max_total_bytes
+                        accumulated_bytes: declared_total_bytes
+                    }
+                }
+                let path_ci = file_path.lower()
+                if seen_files_ci.get_cloned(path_ci) is .Some(existing) {
+                    let reason = if existing == file_path {
+                        "duplicate archive entry path"
+                    } else {
+                        "case-insensitive archive entry path collision"
+                    }
+                    fail .DuplicatePath {
+                        jar_path: jar_path.clone()
+                        entry: file_path
+                        existing
+                        reason
+                    }
+                }
+                if seen_dirs_ci.get_cloned(path_ci) is .Some(existing_dir) {
+                    fail .DuplicatePath {
+                        jar_path: jar_path.clone()
+                        entry: file_path
+                        existing: existing_dir
+                        reason: "file path collides with directory path"
+                    }
+                }
+                if seen_explicit_dirs_ci.get_cloned(path_ci) is .Some(existing_edir) {
+                    fail .DuplicatePath {
+                        jar_path: jar_path.clone()
+                        entry: file_path
+                        existing: existing_edir
+                        reason: "file path collides with directory path"
+                    }
+                }
+                let fpb: [u8] = file_path
+                for sidx in 0..fpb.len() {
+                    if fpb[sidx] == '/' {
+                        let anc = std.text.from_utf8_slice(fpb[0..sidx]) catch {
+                            std.Malformed { .. } => fail .CorruptArchive {
+                                jar_path: jar_path.clone()
+                                reason: "JAR entry filename is not valid UTF-8"
+                            }
+                        }
+                        let anc_ci = anc.lower()
+                        if seen_files_ci.get_cloned(anc_ci) is .Some(existing_anc) {
+                            fail .DuplicatePath {
+                                jar_path: jar_path.clone()
+                                entry: file_path
+                                existing: existing_anc
+                                reason: "ancestor directory ${debug_quote(anc)} collides with materialized file"
+                            }
+                        }
+                        if !seen_dirs_ci.contains(anc_ci) {
+                            seen_dirs_ci.insert(move anc_ci, file_path.clone())
+                        }
+                    }
+                }
+                seen_files_ci.insert(move path_ci, file_path.clone())
+                entries.push(MaterializedEntry {
+                    normalized_path: move file_path
+                    data_offset: rec.data_offset
+                    comp_size: rec.comp_size
+                    uncomp_size: rec.uncomp_size
+                    crc32: rec.crc32
+                    method: rec.method
+                })
+            }
+        }
+    }
+    ExtractionPlan { total_entries: scan.total_entries, entries }
+}
+
+// ---------------------------------------------------------------------------
+// Extraction execution (Pass 2: STORE / DEFLATE + CRC-32)
+
+priv fn make_dir_all_for_parent(path: str) needs { std.sys.Fs } fails { JarExtractError } {
+    let par = std.path.parent_in(std.path.host_flavor(), path) catch {
+        NotFound { .. } => return
+    }
+    if !par.is_empty() {
+        std.sys.Fs.make_dir_all(par) catch {
+            err => fail .Io {
+                path: par
+                message: "cannot create extracted parent directory: ${light_cljs.config_file.format_io_kind(err.kind)}"
+            }
+        }
+    }
+}
+
+priv fn extract_entry_to_file(
+    jar_path: str,
+    jar_fd: std.os.Fd,
+    entry: MaterializedEntry,
+    stage_root: str,
+    limits: light_cljs.resolution_cache.ExtractLimits,
+    accumulated_before: u64
+) -> u64 needs { std.sys.Fs } fails { JarExtractError } {
+    let dest_path = join_slash_relative(stage_root, entry.normalized_path)
+    make_dir_all_for_parent(dest_path)?
+    let out_fd = std.sys.Fs.open(dest_path, .CreateNew) catch {
+        err => fail .Io {
+            path: dest_path
+            message: "cannot create extracted file: ${light_cljs.config_file.format_io_kind(err.kind)}"
+        }
+    }
+    defer std.sys.Fs.close_quiet(move out_fd)
+
+    let (written, actual_crc) = match entry.method {
+        METHOD_STORE => stream_stored_entry(jar_path, jar_fd, entry, dest_path, out_fd, limits, accumulated_before)?
+        METHOD_DEFLATE => stream_deflated_entry(jar_path, jar_fd, entry, dest_path, out_fd, limits, accumulated_before)?
+        other => fail .UnsupportedCompression {
+            jar_path: jar_path.clone()
+            entry: entry.normalized_path.clone()
+            method: other
+        }
+    }
+    if written != entry.uncomp_size {
+        fail .CorruptArchive {
+            jar_path: jar_path.clone()
+            reason: "entry ${debug_quote(entry.normalized_path)} decompressed to $written bytes, expected ${entry.uncomp_size} bytes"
+        }
+    }
+    if actual_crc != entry.crc32 {
+        fail .CorruptArchive {
+            jar_path: jar_path.clone()
+            reason: "CRC-32 mismatch for entry ${debug_quote(entry.normalized_path)}: expected 0x${format_hex_u32_pad(entry.crc32, 8)}, got 0x${format_hex_u32_pad(actual_crc, 8)}"
+        }
+    }
+    written
+}
+
+priv fn stream_stored_entry(
+    jar_path: str,
+    jar_fd: std.os.Fd,
+    entry: MaterializedEntry,
+    dest_path: str,
+    out_fd: std.os.Fd,
+    limits: light_cljs.resolution_cache.ExtractLimits,
+    accumulated_before: u64
+) -> (u64, u32) needs { std.sys.Fs } fails { JarExtractError } {
+    let remaining = entry.comp_size
+    let written: u64 = 0
+    let crc: u32 = 0
+    while remaining > 0 {
+        let to_read = if remaining < STREAM_BUFFER_SIZE { remaining } else { STREAM_BUFFER_SIZE }
+        let chunk = std.sys.Fs.read_exact_at(jar_fd, entry.data_offset + written, to_read) catch {
+            err => {
+                if err.kind is .UnexpectedEof {
+                    fail .CorruptArchive {
+                        jar_path: jar_path.clone()
+                        reason: "unexpected EOF reading stored entry ${debug_quote(entry.normalized_path)}"
+                    }
+                }
+                fail .Io {
+                    path: jar_path.clone()
+                    message: "cannot read JAR stored entry: ${light_cljs.config_file.format_io_kind(err.kind)}"
+                }
+            }
+        }
+        let n = chunk.len()
+        remaining -= n
+        let next_written = saturating_add_u64(written, n)
+        check_write_bounds(jar_path, entry, limits, accumulated_before, next_written)?
+        crc = std.hash.crc32_from(crc, chunk.view_of())
+        let _ = std.sys.Fs.write_at(out_fd, written, chunk.view_of()) catch {
+            err => fail .Io {
+                path: dest_path.clone()
+                message: "cannot write extracted file: ${light_cljs.config_file.format_io_kind(err.kind)}"
+            }
+        }
+        written = next_written
+    }
+    (written, crc)
+}
+
+priv fn stream_deflated_entry(
+    jar_path: str,
+    jar_fd: std.os.Fd,
+    entry: MaterializedEntry,
+    dest_path: str,
+    out_fd: std.os.Fd,
+    limits: light_cljs.resolution_cache.ExtractLimits,
+    accumulated_before: u64
+) -> (u64, u32) needs { std.sys.Fs } fails { JarExtractError } {
+    let comp = std.sys.Fs.read_exact_at(jar_fd, entry.data_offset, entry.comp_size) catch {
+        err => {
+            if err.kind is .UnexpectedEof {
+                fail .CorruptArchive {
+                    jar_path: jar_path.clone()
+                    reason: "unexpected EOF reading compressed entry ${debug_quote(entry.normalized_path)}"
+                }
+            }
+            fail .Io {
+                path: jar_path.clone()
+                message: "cannot read JAR compressed entry: ${light_cljs.config_file.format_io_kind(err.kind)}"
+            }
+        }
+    }
+    let out_buf: Vec<u8> = Vec.with_capacity(entry.uncomp_size)
+    let opts = std.compress.deflate.Options {
+        max_out: entry.uncomp_size
+        max_blocks: std.compress.deflate.DEFAULT_MAX_BLOCKS
+        size_hint: entry.uncomp_size
+    }
+    let inf_res = try std.compress.deflate.inflate_into(comp.view_of(), opts, mut out_buf)
+    match inf_res {
+        .Ok(written) => {
+            check_write_bounds(jar_path, entry, limits, accumulated_before, written)?
+            let crc = std.hash.crc32(out_buf.view_of())
+            if written > 0 {
+                let _ = std.sys.Fs.write_at(out_fd, 0, out_buf.view_of()) catch {
+                    err => fail .Io {
+                        path: dest_path.clone()
+                        message: "cannot write extracted file: ${light_cljs.config_file.format_io_kind(err.kind)}"
+                    }
+                }
+            }
+            (written, crc)
+        }
+        .Err(derr) => {
+            match derr {
+                .OutputTooLarge => fail .CorruptArchive {
+                    jar_path: jar_path.clone()
+                    reason: "entry ${debug_quote(entry.normalized_path)} decompressed past its declared uncompressed size of ${entry.uncomp_size} bytes"
+                }
+                .Truncated => fail .CorruptArchive {
+                    jar_path: jar_path.clone()
+                    reason: "truncated DEFLATE stream for entry ${debug_quote(entry.normalized_path)}"
+                }
+                .UnsupportedDictionary => fail .CorruptArchive {
+                    jar_path: jar_path.clone()
+                    reason: "DEFLATE stream for entry ${debug_quote(entry.normalized_path)} requires unsupported preset dictionary"
+                }
+                .Malformed | .ChecksumMismatch | .BlockLimit => fail .CorruptArchive {
+                    jar_path: jar_path.clone()
+                    reason: "invalid DEFLATE stream for entry ${debug_quote(entry.normalized_path)}"
+                }
+            }
+        }
+    }
+}
+
+priv fn check_write_bounds(
+    jar_path: str,
+    entry: MaterializedEntry,
+    limits: light_cljs.resolution_cache.ExtractLimits,
+    accumulated_before: u64,
+    written: u64
+) fails { JarExtractError } {
+    if written > limits.max_entry_bytes {
+        fail .EntryTooLarge {
+            jar_path: jar_path.clone()
+            entry: entry.normalized_path.clone()
+            limit_bytes: limits.max_entry_bytes
+            actual_bytes: .Some(written)
+        }
+    }
+    let total_so_far = saturating_add_u64(accumulated_before, written)
+    if total_so_far > limits.max_total_bytes {
+        fail .TotalExtractedTooLarge {
+            jar_path: jar_path.clone()
+            entry: entry.normalized_path.clone()
+            limit_bytes: limits.max_total_bytes
+            accumulated_bytes: total_so_far
+        }
+    }
+    if written > entry.uncomp_size {
+        fail .CorruptArchive {
+            jar_path: jar_path.clone()
+            reason: "entry ${debug_quote(entry.normalized_path)} decompressed past its declared uncompressed size of ${entry.uncomp_size} bytes"
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Entry path & file-type validation
+
+pub enum NormalizedEntryPath {
+    RootDir
+    Dir(str)
+    File(str)
+}
+
+priv fn check_entry_file_type(
+    jar_path: str,
+    entry_name: str,
+    version_made_by: u16,
+    external_attrs: u32
+) -> bool fails { JarExtractError } {
+    let host_os = (version_made_by >> 8).to_u8()
+    let unix_mode = (external_attrs >> 16).to_u16()
+    let file_type = unix_mode & UNIX_MODE_TYPE_MASK
+
+    if file_type == UNIX_MODE_SYMLINK {
+        fail .SymlinkEntry { jar_path: jar_path.clone(), entry: entry_name.clone() }
+    }
+    if host_os == 3 || host_os == 19 {
+        if file_type == 0 || file_type == UNIX_MODE_REG {
+            false
+        } else if file_type == UNIX_MODE_DIR {
+            true
+        } else {
+            fail .SpecialFileEntry { jar_path: jar_path.clone(), entry: entry_name.clone(), mode: unix_mode }
+        }
+    } else {
+        false
+    }
+}
+
+pub fn normalize_entry_path(
+    jar_path: str,
+    raw_name: str,
+    is_unix_dir: bool
+) -> NormalizedEntryPath fails { JarExtractError } {
+    if raw_name.is_empty() {
+        fail .CorruptArchive {
+            jar_path: jar_path.clone()
+            reason: "JAR contains an entry with an empty filename"
+        }
+    }
+    let rb: [u8] = raw_name
+    for i in 0..rb.len() {
+        if rb[i] == 0 {
+            fail .PathTraversal { jar_path: jar_path.clone(), entry: raw_name.clone(), reason: "entry path contains a NUL byte" }
+        }
+        if rb[i] == '\\' {
+            fail .PathTraversal { jar_path: jar_path.clone(), entry: raw_name.clone(), reason: "entry path contains a backslash separator" }
+        }
+    }
+    if rb[0] == '/' {
+        fail .PathTraversal { jar_path: jar_path.clone(), entry: raw_name.clone(), reason: "entry path must be relative, not absolute" }
+    }
+    let trailing_slash = rb[rb.len() - 1] == '/'
+    let is_dir = trailing_slash || is_unix_dir
+    let trim_end = if trailing_slash { rb.len() - 1 } else { rb.len() }
+    let trimmed = std.text.from_utf8_slice(rb[0..trim_end]) catch {
+        std.Malformed { .. } => fail .CorruptArchive {
+            jar_path: jar_path.clone()
+            reason: "JAR entry filename is not valid UTF-8"
+        }
+    }
+    let parts = trimmed.split("/")
+    let segments: Vec<str> = []
+    for i in 0..parts.len() {
+        let seg = parts[i]
+        if seg == ".." {
+            fail .PathTraversal { jar_path: jar_path.clone(), entry: raw_name.clone(), reason: "entry path contains '..' parent traversal" }
+        }
+        if seg.is_empty() {
+            fail .PathTraversal { jar_path: jar_path.clone(), entry: raw_name.clone(), reason: "entry path contains an empty path segment" }
+        }
+        if seg.contains(":") {
+            fail .PathTraversal { jar_path: jar_path.clone(), entry: raw_name.clone(), reason: "entry path contains a drive prefix or colon" }
+        }
+        if seg == "." {
+            continue
+        }
+        segments.push(seg.clone())
+    }
+    if segments.is_empty() {
+        if is_dir {
+            return .RootDir
+        }
+        fail .PathTraversal { jar_path: jar_path.clone(), entry: raw_name.clone(), reason: "file entry path resolves to the archive root" }
+    }
+    let normalized = std.text.join(segments, "/")
+    if is_dir { .Dir(move normalized) } else { .File(move normalized) }
+}
+
+// ---------------------------------------------------------------------------
+// Shared ZIP / ZIP64 structural scanner (also used by maven_resolver)
+
+pub struct ZipEntryRecord {
+    pub version_made_by: u16
+    pub flags: u16
+    pub method: u16
+    pub crc32: u32
+    pub comp_size: u64
+    pub uncomp_size: u64
+    pub external_attrs: u32
+    pub data_offset: u64
+    pub name: Vec<u8>
+}
+
+pub enum ZipScanError {
+    Corrupt(str)
+    TooManyEntries { count: u64, limit: u64 }
+    Io { context: str, kind: std.sys.IoKind }
+}
+
+@derive(Copy)
+priv enum ScanMode {
+    ValidateOnly
+    Collect
+}
+
+priv struct ZipScanResult {
+    total_entries: u64
+    entries: Vec<ZipEntryRecord>
+}
+
+priv fn map_zip_scan_error(jar_path: str, err: ZipScanError) -> JarExtractError {
+    match err {
+        .Corrupt(reason) => .CorruptArchive { jar_path: jar_path.clone(), reason: reason.clone() }
+        .TooManyEntries { count, limit } => .TooManyEntries { jar_path: jar_path.clone(), count, limit }
+        .Io { context, kind } => .Io {
+            path: jar_path.clone()
+            message: "$context: ${light_cljs.config_file.format_io_kind(kind)}"
+        }
+    }
+}
+
+pub fn validate_jar_file_structure(path: str) -> Result<(), str> needs { std.sys.Fs } {
+    let open_res = try std.sys.Fs.open(path, .Read)
+    let fd = match open_res {
+        .Ok(f) => move f
+        .Err(err) => return .Err("cannot open JAR file: ${light_cljs.config_file.format_io_kind(err.kind)}")
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let scan_res = try scan_zip_entries_fd(fd, .None, .ValidateOnly)
+    match scan_res {
+        .Ok(_) => .Ok(())
+        .Err(.Corrupt(reason)) => .Err(reason)
+        .Err(.TooManyEntries { count, limit }) => .Err("JAR declares $count entries, exceeding limit of $limit")
+        .Err(.Io { context, kind }) => .Err("$context: ${light_cljs.config_file.format_io_kind(kind)}")
+    }
+}
+
+priv struct CentralDirEntry {
+    version_made_by: u16
+    central_flags: u16
+    local_header_offset: u64
+    comp_size: u64
+    uncomp_size: u64
+    crc32: u32
+    method: u16
+    external_attrs: u32
+    name: Vec<u8>
+}
+
+priv fn scan_zip_entries_fd(
+    fd: std.os.Fd,
+    max_entries: Option<u64>,
+    mode: ScanMode
+) -> ZipScanResult needs { std.sys.Fs } fails { ZipScanError } {
+    let st = std.sys.Fs.stat_fd(fd) catch {
+        err => fail .Io { context: "cannot stat JAR file", kind: err.kind }
+    }
+    let file_len = st.len
+    if file_len < MIN_EOCD_LEN {
+        fail .Corrupt("JAR archive is too small ($file_len bytes; minimum ZIP size is $MIN_EOCD_LEN bytes)")
+    }
+    let lead = std.sys.Fs.read_exact_at(fd, 0, 4) catch {
+        err => fail .Io { context: "cannot read JAR header", kind: err.kind }
+    }
+    let lb = lead.view_of()
+    if !is_local_sig(lb, 0) && !is_eocd_sig(lb, 0) && !is_zip64_eocd_sig(lb, 0) {
+        fail .Corrupt("JAR file does not start with a valid ZIP signature")
+    }
+    let tail_len = if file_len < MAX_EOCD_SEARCH { file_len } else { MAX_EOCD_SEARCH }
+    let tail_start = file_len - tail_len
+    let tail_vec = std.sys.Fs.read_exact_at(fd, tail_start, tail_len) catch {
+        err => fail .Io { context: "cannot read JAR trailer", kind: err.kind }
+    }
+    let tail = tail_vec.view_of()
+
+    let found_eocd: Option<u64> = .None
+    let pos = tail_len - MIN_EOCD_LEN
+    loop {
+        if is_eocd_sig(tail, pos) {
+            let comment_len = read_u16_le(tail, pos + 20).to_u64()
+            if pos + MIN_EOCD_LEN + comment_len == tail_len {
+                found_eocd = .Some(pos)
+                break
+            }
+        }
+        if pos == 0 { break }
+        pos -= 1
+    }
+    let .Some(eocd_rel) = found_eocd else {
+        fail .Corrupt("JAR archive is missing a valid ZIP End of Central Directory record")
+    }
+    let eocd_offset = tail_start + eocd_rel
+    let disk_num = read_u16_le(tail, eocd_rel + 4)
+    let cd_disk = read_u16_le(tail, eocd_rel + 6)
+    let entries_on_disk = read_u16_le(tail, eocd_rel + 8)
+    let total_entries_16 = read_u16_le(tail, eocd_rel + 10)
+    let cd_size_32 = read_u32_le(tail, eocd_rel + 12)
+    let cd_offset_32 = read_u32_le(tail, eocd_rel + 16)
+
+    let needs_zip64 = disk_num == std.u16.MAX
+        || cd_disk == std.u16.MAX
+        || entries_on_disk == std.u16.MAX
+        || total_entries_16 == std.u16.MAX
+        || cd_size_32 == std.u32.MAX
+        || cd_offset_32 == std.u32.MAX
+
+    let has_zip64_locator = false
+    let locator_buf: Vec<u8> = []
+    if needs_zip64 {
+        if eocd_offset < ZIP64_LOCATOR_LEN {
+            fail .Corrupt("ZIP64 JAR archive is missing its ZIP64 EOCD locator")
+        }
+        locator_buf = std.sys.Fs.read_exact_at(fd, eocd_offset - ZIP64_LOCATOR_LEN, ZIP64_LOCATOR_LEN) catch {
+            err => fail .Io { context: "cannot read ZIP64 locator", kind: err.kind }
+        }
+        if !is_zip64_locator_sig(locator_buf.view_of(), 0) {
+            fail .Corrupt("ZIP64 JAR archive has an invalid ZIP64 EOCD locator")
+        }
+        has_zip64_locator = true
+    } else if eocd_offset >= ZIP64_LOCATOR_LEN {
+        if checked_add_u64(cd_offset_32.to_u64(), cd_size_32.to_u64()) is .Some(std_end) {
+            if std_end < eocd_offset {
+                let probe = std.sys.Fs.read_exact_at(fd, eocd_offset - ZIP64_LOCATOR_LEN, ZIP64_LOCATOR_LEN) catch {
+                    err => fail .Io { context: "cannot read ZIP64 locator", kind: err.kind }
+                }
+                if is_zip64_locator_sig(probe.view_of(), 0) {
+                    locator_buf = move probe
+                    has_zip64_locator = true
+                }
+            }
+        }
+    }
+
+    let (total_entries, cd_size, cd_offset, cd_limit): (u64, u64, u64, u64) = if has_zip64_locator {
+        let loc = locator_buf.view_of()
+        let locator_offset = eocd_offset - ZIP64_LOCATOR_LEN
+        let locator_disk = read_u32_le(loc, 4)
+        let zip64_eocd_offset = read_u64_le(loc, 8)
+        let total_disks = read_u32_le(loc, 16)
+        if locator_disk != 0 || total_disks != 1 {
+            fail .Corrupt("multi-disk ZIP64 archives are not valid Maven JARs")
+        }
+        let .Some(min_z64_end) = checked_add_u64(zip64_eocd_offset, MIN_ZIP64_EOCD_LEN) else {
+            fail .Corrupt("ZIP64 EOCD offset overflows")
+        }
+        if min_z64_end > locator_offset {
+            fail .Corrupt("ZIP64 EOCD record extends past its ZIP64 EOCD locator")
+        }
+        let z64_vec = std.sys.Fs.read_exact_at(fd, zip64_eocd_offset, MIN_ZIP64_EOCD_LEN) catch {
+            err => fail .Io { context: "cannot read ZIP64 EOCD record", kind: err.kind }
+        }
+        let z64 = z64_vec.view_of()
+        if !is_zip64_eocd_sig(z64, 0) {
+            fail .Corrupt("ZIP64 JAR archive has an invalid ZIP64 EOCD signature")
+        }
+        let record_size = read_u64_le(z64, 4)
+        if record_size < MIN_ZIP64_EOCD_LEN - 12 {
+            fail .Corrupt("ZIP64 EOCD record size is smaller than the fixed header")
+        }
+        let z64_end_opt: Option<u64> = match checked_add_u64(zip64_eocd_offset, 12) {
+            .Some(v) => checked_add_u64(v, record_size)
+            .None => .None
+        }
+        let .Some(z64_end) = z64_end_opt else {
+            fail .Corrupt("ZIP64 EOCD record size overflows")
+        }
+        if z64_end > locator_offset {
+            fail .Corrupt("ZIP64 EOCD record extends past its ZIP64 EOCD locator")
+        }
+        let z64_disk = read_u32_le(z64, 16)
+        let z64_cd_disk = read_u32_le(z64, 20)
+        let z64_entries_on_disk = read_u64_le(z64, 24)
+        let z64_total_entries = read_u64_le(z64, 32)
+        let z64_cd_size = read_u64_le(z64, 40)
+        let z64_cd_offset = read_u64_le(z64, 48)
+        if z64_disk != 0 || z64_cd_disk != 0 {
+            fail .Corrupt("multi-disk ZIP64 archives are not valid Maven JARs")
+        }
+        if z64_entries_on_disk != z64_total_entries {
+            fail .Corrupt("ZIP64 EOCD entry counts do not match")
+        }
+        if (disk_num != std.u16.MAX && disk_num != 0) || (cd_disk != std.u16.MAX && cd_disk != 0) {
+            fail .Corrupt("multi-disk ZIP64 archives are not valid Maven JARs")
+        }
+        if (entries_on_disk != std.u16.MAX && z64_entries_on_disk != entries_on_disk.to_u64())
+            || (total_entries_16 != std.u16.MAX && z64_total_entries != total_entries_16.to_u64())
+            || (cd_size_32 != std.u32.MAX && z64_cd_size != cd_size_32.to_u64())
+            || (cd_offset_32 != std.u32.MAX && z64_cd_offset != cd_offset_32.to_u64())
+        {
+            fail .Corrupt("ZIP64 EOCD disagrees with standard ZIP EOCD fields")
+        }
+        (z64_total_entries, z64_cd_size, z64_cd_offset, zip64_eocd_offset)
+    } else {
+        if disk_num != 0 || cd_disk != 0 {
+            fail .Corrupt("multi-disk ZIP archives are not valid Maven JARs")
+        }
+        if entries_on_disk != total_entries_16 {
+            fail .Corrupt("ZIP EOCD entry counts do not match")
+        }
+        (total_entries_16.to_u64(), cd_size_32.to_u64(), cd_offset_32.to_u64(), eocd_offset)
+    }
+
+    let .Some(cd_end) = checked_add_u64(cd_offset, cd_size) else {
+        fail .Corrupt("JAR central directory range overflows")
+    }
+    if cd_end > cd_limit {
+        fail .Corrupt("JAR central directory extends past End of Central Directory")
+    }
+    if total_entries == 0 {
+        if cd_size != 0 || cd_offset != 0 || cd_limit != 0 {
+            fail .Corrupt("JAR declares zero entries with unexpected directory or prefix data")
+        }
+        return ZipScanResult { total_entries: 0, entries: [] }
+    }
+    if max_entries is .Some(limit) {
+        if total_entries > limit {
+            fail .TooManyEntries { count: total_entries, limit }
+        }
+    }
+    let .Some(min_cd_bytes) = checked_mul_u64(total_entries, CENTRAL_HEADER_FIXED_LEN) else {
+        fail .Corrupt("JAR central directory entry count overflows")
+    }
+    if cd_size < min_cd_bytes {
+        fail .Corrupt("JAR central directory is smaller than its declared entry count")
+    }
+
+    let collected: Vec<ZipEntryRecord> = []
+    let cd_cursor = cd_offset
+    let entries_read: u64 = 0
+    let batch: Vec<CentralDirEntry> = []
+    let cd_buf_cap = if total_entries < ENTRY_BATCH_SIZE { total_entries } else { ENTRY_BATCH_SIZE }
+    let _ = cd_buf_cap
+
+    while entries_read < total_entries {
+        batch.clear()
+        let rem = total_entries - entries_read
+        let to_read = if rem < ENTRY_BATCH_SIZE { rem } else { ENTRY_BATCH_SIZE }
+        for _ in 0..to_read {
+            let .Some(header_end) = checked_add_u64(cd_cursor, CENTRAL_HEADER_FIXED_LEN) else {
+                fail .Corrupt("JAR central directory offset overflows")
+            }
+            if header_end > cd_end {
+                fail .Corrupt("JAR central directory is truncated before all declared entries")
+            }
+            let hdr_vec = std.sys.Fs.read_exact_at(fd, cd_cursor, CENTRAL_HEADER_FIXED_LEN) catch {
+                err => fail .Io { context: "cannot read JAR central directory header", kind: err.kind }
+            }
+            let hdr = hdr_vec.view_of()
+            if !is_central_sig(hdr, 0) {
+                fail .Corrupt("JAR central directory entry does not start with a valid ZIP header")
+            }
+            let version_made_by = read_u16_le(hdr, 4)
+            let central_flags = read_u16_le(hdr, 8)
+            let method = read_u16_le(hdr, 10)
+            let crc32 = read_u32_le(hdr, 16)
+            let comp_size_32 = read_u32_le(hdr, 20)
+            let uncomp_size_32 = read_u32_le(hdr, 24)
+            let name_len = read_u16_le(hdr, 28).to_u64()
+            let extra_len = read_u16_le(hdr, 30).to_u64()
+            let comment_len = read_u16_le(hdr, 32).to_u64()
+            let disk_start_16 = read_u16_le(hdr, 34)
+            let external_attrs = read_u32_le(hdr, 38)
+            let local_offset_32 = read_u32_le(hdr, 42)
+            let record_len = CENTRAL_HEADER_FIXED_LEN + name_len + extra_len + comment_len
+            let .Some(record_end) = checked_add_u64(cd_cursor, record_len) else {
+                fail .Corrupt("JAR central directory entry size overflows")
+            }
+            if record_end > cd_end {
+                fail .Corrupt("JAR central directory entry extends past central directory bounds")
+            }
+            let name_vec = if name_len > 0 {
+                std.sys.Fs.read_exact_at(fd, header_end, name_len) catch {
+                    err => fail .Io { context: "cannot read JAR entry filename", kind: err.kind }
+                }
+            } else { [] }
+            let extra_vec = if extra_len > 0 {
+                std.sys.Fs.read_exact_at(fd, header_end + name_len, extra_len) catch {
+                    err => fail .Io { context: "cannot read JAR entry extra field", kind: err.kind }
+                }
+            } else { [] }
+            let (uncomp_size, comp_size, local_header_offset, disk_start) =
+                resolve_central_zip64_fields(extra_vec.view_of(), uncomp_size_32, comp_size_32, local_offset_32, disk_start_16) catch {
+                    err => fail .Corrupt(err.msg)
+                }
+            if disk_start != 0 {
+                fail .Corrupt("multi-disk ZIP entry is not valid in a Maven JAR")
+            }
+            if method == METHOD_STORE && comp_size != uncomp_size {
+                fail .Corrupt("JAR stored entry has mismatched compressed and uncompressed sizes")
+            }
+            cd_cursor = record_end
+            entries_read += 1
+            batch.push(CentralDirEntry {
+                version_made_by
+                central_flags
+                local_header_offset
+                comp_size
+                uncomp_size
+                crc32
+                method
+                external_attrs
+                name: move name_vec
+            })
+        }
+
+        for bi in 0..batch.len() {
+            let e = batch[bi]
+            let .Some(local_fixed_end) = checked_add_u64(e.local_header_offset, LOCAL_HEADER_FIXED_LEN) else {
+                fail .Corrupt("JAR entry local header offset overflows")
+            }
+            if local_fixed_end > cd_offset {
+                fail .Corrupt("JAR central directory entry points past local file data range")
+            }
+            let lhdr_vec = std.sys.Fs.read_exact_at(fd, e.local_header_offset, LOCAL_HEADER_FIXED_LEN) catch {
+                err => fail .Io { context: "cannot read JAR local file header", kind: err.kind }
+            }
+            let lhdr = lhdr_vec.view_of()
+            if !is_local_sig(lhdr, 0) {
+                fail .Corrupt("JAR entry does not point to a valid ZIP local file header")
+            }
+            let local_flags = read_u16_le(lhdr, 6)
+            let local_method = read_u16_le(lhdr, 8)
+            let local_crc32 = read_u32_le(lhdr, 14)
+            let local_comp_32 = read_u32_le(lhdr, 18)
+            let local_uncomp_32 = read_u32_le(lhdr, 22)
+            let local_name_len = read_u16_le(lhdr, 26).to_u64()
+            let local_extra_len = read_u16_le(lhdr, 28).to_u64()
+
+            if local_method != e.method {
+                fail .Corrupt("JAR local file header compression method disagrees with central directory")
+            }
+            if local_name_len != e.name.len() {
+                fail .Corrupt("JAR local file header filename length disagrees with central directory")
+            }
+        let local_hdr_end_opt: Option<u64> = match checked_add_u64(local_fixed_end, local_name_len) {
+                .Some(v) => checked_add_u64(v, local_extra_len)
+                .None => .None
+            }
+            let .Some(local_header_end) = local_hdr_end_opt else {
+                fail .Corrupt("JAR local file header range overflows")
+            }
+            if local_header_end > cd_offset {
+                fail .Corrupt("JAR local file header extends past local file data range")
+            }
+            let .Some(data_end) = checked_add_u64(local_header_end, e.comp_size) else {
+                fail .Corrupt("JAR entry compressed data range overflows")
+            }
+            if data_end > cd_offset {
+                fail .Corrupt("JAR entry compressed data extends past local file data range")
+            }
+            if local_name_len > 0 {
+                let lname = std.sys.Fs.read_exact_at(fd, local_fixed_end, local_name_len) catch {
+                    err => fail .Io { context: "cannot read JAR local header filename", kind: err.kind }
+                }
+                if !bytes_eq(lname.view_of(), e.name.view_of()) {
+                    fail .Corrupt("JAR local file header filename disagrees with central directory")
+                }
+            }
+            let lextra_vec: Vec<u8> = if local_extra_len > 0 {
+                std.sys.Fs.read_exact_at(fd, local_fixed_end + local_name_len, local_extra_len) catch {
+                    err => fail .Io { context: "cannot read JAR local header extra field", kind: err.kind }
+                }
+            } else { [] }
+            if (local_flags & FLAG_DATA_DESCRIPTOR) != 0 {
+                let _ = find_zip64_extra(lextra_vec.view_of()) catch { err => fail .Corrupt(err.msg) }
+                let min_dd_len: u64 = if e.comp_size >= std.u32.MAX.to_u64() || e.uncomp_size >= std.u32.MAX.to_u64() { 20 } else { 12 }
+                let .Some(dd_end) = checked_add_u64(data_end, min_dd_len) else {
+                    fail .Corrupt("JAR entry data descriptor range overflows")
+                }
+                if dd_end > cd_offset {
+                    fail .Corrupt("JAR entry data descriptor extends past local file data range")
+                }
+            } else {
+                if local_crc32 != e.crc32 {
+                    fail .Corrupt("JAR local file header CRC-32 disagrees with central directory")
+                }
+                let (local_uncomp, local_comp) = resolve_local_zip64_sizes(lextra_vec.view_of(), local_uncomp_32, local_comp_32) catch {
+                    err => fail .Corrupt(err.msg)
+                }
+                if local_comp != e.comp_size || local_uncomp != e.uncomp_size {
+                    fail .Corrupt("JAR local file header size disagrees with central directory")
+                }
+            }
+            if mode is .Collect {
+                collected.push(ZipEntryRecord {
+                    version_made_by: e.version_made_by
+                    flags: e.central_flags | local_flags
+                    method: e.method
+                    crc32: e.crc32
+                    comp_size: e.comp_size
+                    uncomp_size: e.uncomp_size
+                    external_attrs: e.external_attrs
+                    data_offset: local_header_end
+                    name: e.name.clone()
+                })
+            }
+        }
+    }
+    if cd_cursor != cd_end {
+        fail .Corrupt("JAR central directory has trailing unparsed bytes after declared entries")
+    }
+    ZipScanResult { total_entries, entries: move collected }
+}
+
+priv fn bytes_eq(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+priv fn find_zip64_extra(extra: [u8]) -> Option<(u64, u64)> fails { light_cljs.jar_extractor.TextErr } {
+    let pos: u64 = 0
+    let found: Option<(u64, u64)> = .None
+    while pos < extra.len() {
+        if pos + 4 > extra.len() {
+            fail light_cljs.jar_extractor.TextErr { msg: "JAR ZIP extra field header is truncated" }
+        }
+        let header_id = read_u16_le(extra, pos)
+        let field_len = read_u16_le(extra, pos + 2).to_u64()
+        let data_start = pos + 4
+        let .Some(data_end) = checked_add_u64(data_start, field_len) else {
+            fail light_cljs.jar_extractor.TextErr { msg: "JAR ZIP extra field length overflows" }
+        }
+        if data_end > extra.len() {
+            fail light_cljs.jar_extractor.TextErr { msg: "JAR ZIP extra field data is truncated" }
+        }
+        if header_id == 0x0001 && found.is_none() {
+            found = .Some((data_start, data_end))
+        }
+        pos = data_end
+    }
+    found
+}
+
+pub fn resolve_central_zip64_fields(
+    extra: [u8],
+    uncomp_size_32: u32,
+    comp_size_32: u32,
+    local_offset_32: u32,
+    disk_start_16: u16
+) -> (u64, u64, u64, u32) fails { light_cljs.jar_extractor.TextErr } {
+    let z64_range = find_zip64_extra(extra)?
+    let need_uncomp = uncomp_size_32 == std.u32.MAX
+    let need_comp = comp_size_32 == std.u32.MAX
+    let need_offset = local_offset_32 == std.u32.MAX
+    let need_disk = disk_start_16 == std.u16.MAX
+    if !(need_uncomp || need_comp || need_offset || need_disk) {
+        return (uncomp_size_32.to_u64(), comp_size_32.to_u64(), local_offset_32.to_u64(), disk_start_16.to_u32())
+    }
+    let .Some((zs, ze)) = z64_range else {
+        fail light_cljs.jar_extractor.TextErr { msg: "JAR central directory entry uses ZIP64 sentinel without a ZIP64 extra field" }
+    }
+    let cursor = zs
+    let uncomp_size = if need_uncomp {
+        if cursor + 8 > ze { fail light_cljs.jar_extractor.TextErr { msg: "JAR ZIP64 extra field is missing uncompressed size" } }
+        let v = read_u64_le(extra, cursor)
+        cursor += 8
+        v
+    } else { uncomp_size_32.to_u64() }
+    let comp_size = if need_comp {
+        if cursor + 8 > ze { fail light_cljs.jar_extractor.TextErr { msg: "JAR ZIP64 extra field is missing compressed size" } }
+        let v = read_u64_le(extra, cursor)
+        cursor += 8
+        v
+    } else { comp_size_32.to_u64() }
+    let local_offset = if need_offset {
+        if cursor + 8 > ze { fail light_cljs.jar_extractor.TextErr { msg: "JAR ZIP64 extra field is missing local header offset" } }
+        let v = read_u64_le(extra, cursor)
+        cursor += 8
+        v
+    } else { local_offset_32.to_u64() }
+    let disk_start = if need_disk {
+        if cursor + 4 > ze { fail light_cljs.jar_extractor.TextErr { msg: "JAR ZIP64 extra field is missing disk start number" } }
+        read_u32_le(extra, cursor)
+    } else { disk_start_16.to_u32() }
+    (uncomp_size, comp_size, local_offset, disk_start)
+}
+
+pub fn resolve_local_zip64_sizes(
+    extra: [u8],
+    uncomp_size_32: u32,
+    comp_size_32: u32
+) -> (u64, u64) fails { light_cljs.jar_extractor.TextErr } {
+    let z64_range = find_zip64_extra(extra)?
+    let need_uncomp = uncomp_size_32 == std.u32.MAX
+    let need_comp = comp_size_32 == std.u32.MAX
+    if !(need_uncomp || need_comp) {
+        return (uncomp_size_32.to_u64(), comp_size_32.to_u64())
+    }
+    let .Some((zs, ze)) = z64_range else {
+        fail light_cljs.jar_extractor.TextErr { msg: "JAR local file header uses ZIP64 sentinel without a ZIP64 extra field" }
+    }
+    let zlen = ze - zs
+    if need_uncomp && need_comp {
+        if zlen < 16 { fail light_cljs.jar_extractor.TextErr { msg: "JAR local ZIP64 extra field is truncated" } }
+        (read_u64_le(extra, zs), read_u64_le(extra, zs + 8))
+    } else if zlen >= 16 {
+        let u = read_u64_le(extra, zs)
+        let c = read_u64_le(extra, zs + 8)
+        (if need_uncomp { u } else { uncomp_size_32.to_u64() }, if need_comp { c } else { comp_size_32.to_u64() })
+    } else if zlen >= 8 {
+        let v = read_u64_le(extra, zs)
+        (if need_uncomp { v } else { uncomp_size_32.to_u64() }, if need_comp { v } else { comp_size_32.to_u64() })
+    } else {
+        fail light_cljs.jar_extractor.TextErr { msg: "JAR local ZIP64 extra field is truncated" }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Marker, keys, hashing, staging, cleanup
+
+pub struct ExtractMarker {
+    pub jar_sha256: str
+    pub jar_size: u64
+    pub has_sources: bool
+    pub entry_count: u64
+    pub file_count: u64
+    pub max_entry_bytes: u64
+    pub extracted_bytes: u64
+}
+
+pub fn format_marker(m: ExtractMarker) -> str {
+    let hs = if m.has_sources { "true" } else { "false" }
+    "$MARKER_HEADER\njar_sha256=${m.jar_sha256}\njar_size=${m.jar_size}\nhas_sources=$hs\nentry_count=${m.entry_count}\nfile_count=${m.file_count}\nmax_entry_bytes=${m.max_entry_bytes}\nextracted_bytes=${m.extracted_bytes}\n"
+}
+
+priv fn strip_prefix_opt(s: str, prefix: str) -> Option<str> {
+    if !s.starts_with(prefix) { return .None }
+    let sb: [u8] = s
+    let pb: [u8] = prefix
+    let r = try std.text.from_utf8_slice(sb[pb.len()..sb.len()])
+    match r {
+        .Ok(v) => .Some(move v)
+        .Err(_) => .None
+    }
+}
+
+pub fn parse_marker(text: str) -> Option<ExtractMarker> {
+    let lines = text.lines()
+    if lines.len() != 8 { return .None }
+    if lines[0] != MARKER_HEADER { return .None }
+    let .Some(sha_raw) = strip_prefix_opt(lines[1], "jar_sha256=") else { return .None }
+    if !is_all_hex(sha_raw, 64) { return .None }
+    let .Some(sz_s) = strip_prefix_opt(lines[2], "jar_size=") else { return .None }
+    let jar_size = std.num.parse_u64(sz_s) catch {
+        std.Malformed { .. } => return .None
+        std.Overflow { .. } => return .None
+    }
+    let .Some(hs_s) = strip_prefix_opt(lines[3], "has_sources=") else { return .None }
+    let has_sources = if hs_s == "true" { true } else if hs_s == "false" { false } else { return .None }
+    let .Some(ec_s) = strip_prefix_opt(lines[4], "entry_count=") else { return .None }
+    let entry_count = std.num.parse_u64(ec_s) catch {
+        std.Malformed { .. } => return .None
+        std.Overflow { .. } => return .None
+    }
+    let .Some(fc_s) = strip_prefix_opt(lines[5], "file_count=") else { return .None }
+    let file_count = std.num.parse_u64(fc_s) catch {
+        std.Malformed { .. } => return .None
+        std.Overflow { .. } => return .None
+    }
+    let .Some(me_s) = strip_prefix_opt(lines[6], "max_entry_bytes=") else { return .None }
+    let max_entry_bytes = std.num.parse_u64(me_s) catch {
+        std.Malformed { .. } => return .None
+        std.Overflow { .. } => return .None
+    }
+    let .Some(eb_s) = strip_prefix_opt(lines[7], "extracted_bytes=") else { return .None }
+    let extracted_bytes = std.num.parse_u64(eb_s) catch {
+        std.Malformed { .. } => return .None
+        std.Overflow { .. } => return .None
+    }
+    .Some(ExtractMarker {
+        jar_sha256: to_ascii_lower(sha_raw)
+        jar_size
+        has_sources
+        entry_count
+        file_count
+        max_entry_bytes
+        extracted_bytes
+    })
+}
+
+priv fn read_valid_marker(
+    entry_dir: str,
+    expected_sha256: str,
+    expected_size: u64
+) -> Option<ExtractMarker> needs { std.sys.Fs } {
+    let .Ok(dir_st) = light_cljs.library_manifest.stat_lstat(entry_dir) else { return .None }
+    if dir_st.kind != .Dir { return .None }
+    let marker_path = join_path(entry_dir, MARKER_FILE)
+    let .Ok(m_st) = light_cljs.library_manifest.stat_lstat(marker_path) else { return .None }
+    if m_st.kind != .File { return .None }
+    let txt = std.sys.Fs.read_text(marker_path) catch {
+        std.sys.IoError { .. } => return .None
+        std.Malformed { .. } => return .None
+    }
+    let .Some(marker) = parse_marker(txt) else { return .None }
+    if marker.jar_sha256 != expected_sha256 || marker.jar_size != expected_size {
+        return .None
+    }
+    let root_dir = join_path(entry_dir, ROOT_SUBDIR)
+    if marker.has_sources {
+        if marker.file_count == 0 { return .None }
+        let .Ok(rst) = light_cljs.library_manifest.stat_lstat(root_dir) else { return .None }
+        if rst.kind != .Dir { return .None }
+    } else {
+        if marker.file_count != 0 || marker.extracted_bytes != 0 || marker.max_entry_bytes != 0 {
+            return .None
+        }
+        match light_cljs.library_manifest.stat_lstat(root_dir) {
+            .Err(std.sys.IoError { kind: .NotFound, .. }) => ()
+            _ => return .None
+        }
+    }
+    .Some(move marker)
+}
+
+priv fn normalize_sha256(jar_path: str, digest: str) -> str fails { JarExtractError } {
+    if !is_all_hex(digest, 64) {
+        fail .InvalidDigest { path: jar_path.clone(), digest: digest.clone() }
+    }
+    to_ascii_lower(digest)
+}
+
+pub fn extract_key(jar_sha256: str, jar_size: u64) -> str {
+    let fp = light_cljs.sha256.Fingerprint.new("light-cljs.jar-extract.v1")
+    fp.text(to_ascii_lower(jar_sha256))
+    fp.number(jar_size)
+    light_cljs.sha256.hex(fp.finish())
+}
+
+priv fn hash_jar_file(path: str) -> (u64, str) needs { std.sys.Fs } fails { JarExtractError } {
+    let fd = std.sys.Fs.open(path, .Read) catch {
+        err => fail .Io {
+            path: path.clone()
+            message: "cannot open JAR archive: ${light_cljs.config_file.format_io_kind(err.kind)}"
+        }
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let hasher = light_cljs.sha256.Sha256.new()
+    let total: u64 = 0
+    let buf = std.bytes.Bytes.with_capacity(STREAM_BUFFER_SIZE)
+    loop {
+        buf.clear()
+        let n = std.sys.Fs.read_at(fd, total, STREAM_BUFFER_SIZE, mut buf) catch {
+            err => fail .Io {
+                path: path.clone()
+                message: "cannot read JAR archive: ${light_cljs.config_file.format_io_kind(err.kind)}"
+            }
+        }
+        if n == 0 { break }
+        total = saturating_add_u64(total, n)
+        hasher.update(buf.view_of())
+    }
+    (total, light_cljs.sha256.hex(hasher.finish()))
+}
+
+priv fn path_exists_lstat(path: str) -> bool needs { std.sys.Fs } {
+    match light_cljs.library_manifest.stat_lstat(path) {
+        .Ok(_) => true
+        .Err(_) => false
+    }
+}
+
+priv fn create_staging_dir(parent: str, key: str) -> str needs { std.sys.Fs, std.sys.Clock } fails { JarExtractError } {
+    let pid = std.os.current_pid()
+    let seq = std.sys.Clock.now()
+    loop {
+        let path = join_path(parent, ".tmp-$key-$pid-$seq")
+        let cr = try std.sys.Fs.create_dir(path)
+        match cr {
+            .Ok(_) => return move path
+            .Err(std.sys.IoError { kind: .Exists, .. }) => { seq += 1 }
+            .Err(err) => fail .Io {
+                path
+                message: "cannot create JAR extraction staging directory: ${light_cljs.config_file.format_io_kind(err.kind)}"
+            }
+        }
+    }
+}
+
+priv fn write_all_new(path: str, bytes: [u8]) needs { std.sys.Fs } fails { JarExtractError } {
+    let fd = std.sys.Fs.open(path, .CreateNew) catch {
+        err => fail .Io {
+            path: path.clone()
+            message: "cannot create extraction marker file: ${light_cljs.config_file.format_io_kind(err.kind)}"
+        }
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let _ = std.sys.Fs.write_at(fd, 0, bytes) catch {
+        err => fail .Io {
+            path: path.clone()
+            message: "cannot write extraction marker file: ${light_cljs.config_file.format_io_kind(err.kind)}"
+        }
+    }
+}
+
+priv fn quarantine_and_remove(parent: str, target: str, key: str) needs { std.sys.Fs, std.sys.Clock, std.os.Libc } fails { JarExtractError } {
+    let pid = std.os.current_pid()
+    let seq = std.sys.Clock.now()
+    let trash = join_path(parent, ".tmp-$key-corrupt-$pid-$seq")
+    let ren = try std.sys.Fs.rename(target, trash)
+    if ren.is_ok() {
+        let rm = try remove_path_any(trash)
+        match rm { .Ok(_) => (), .Err(_) => () }
+        return
+    }
+    remove_path_any(target)?
+}
+
+priv fn remove_path_any(path: str) needs { std.sys.Fs, std.os.Libc } fails { JarExtractError } {
+    let st = match light_cljs.library_manifest.stat_lstat(path) {
+        .Ok(s) => s
+        .Err(std.sys.IoError { kind: .NotFound, .. }) => return
+        .Err(err) => fail .Io {
+            path: path.clone()
+            message: "cannot inspect stale JAR extraction cache path: ${light_cljs.config_file.format_io_kind(err.kind)}"
+        }
+    }
+    if st.kind == .Dir {
+        let entries = std.sys.Fs.list(path) catch {
+            err => fail .Io {
+                path: path.clone()
+                message: "cannot remove stale JAR extraction cache path: ${light_cljs.config_file.format_io_kind(err.kind)}"
+            }
+        }
+        for i in 0..entries.len() {
+            remove_path_any(join_path(path, entries[i].name))?
+        }
+        let rd = try std.os.rmdir(path)
+        match rd {
+            .Ok(_) => ()
+            .Err(err) => fail .Io {
+                path: path.clone()
+                message: "cannot remove stale JAR extraction cache path: errno ${err.code}"
+            }
+        }
+    } else {
+        std.sys.Fs.remove(path) catch {
+            err => fail .Io {
+                path: path.clone()
+                message: "cannot remove stale JAR extraction cache path: ${light_cljs.config_file.format_io_kind(err.kind)}"
+            }
+        }
+    }
+}
+
+priv fn cleanup_stale_temps(parent: str, key: str, keep: Option<str>) needs { std.sys.Fs, std.os.Libc } {
+    let prefix = ".tmp-$key-"
+    let entries_res = try std.sys.Fs.list(parent)
+    let .Ok(entries) = entries_res else { return }
+    for i in 0..entries.len() {
+        let name = entries[i].name
+        if !name.starts_with(prefix) { continue }
+        let full = join_path(parent, name)
+        if keep is .Some(k) {
+            if k == full { continue }
+        }
+        let rm = try remove_path_any(full)
+        match rm { .Ok(_) => (), .Err(_) => () }
+    }
+}

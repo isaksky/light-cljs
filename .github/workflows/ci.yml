@@ -26,9 +26,7 @@ jobs:
     timeout-minutes: 10
     outputs:
       full: ${{ steps.plan.outputs.full }}
-      rust: ${{ steps.plan.outputs.rust }}
-      bbp: ${{ steps.plan.outputs.bbp }}
-      v8: ${{ steps.plan.outputs.v8 }}
+      blood: ${{ steps.plan.outputs.blood }}
       wasm: ${{ steps.plan.outputs.wasm }}
       node_runtime: ${{ steps.plan.outputs.node_runtime }}
       site: ${{ steps.plan.outputs.site }}
@@ -58,74 +56,78 @@ jobs:
             --github-output "$GITHUB_OUTPUT"
 
   lint:
-    name: Rust fmt and clippy (BBP)
+    name: Blood check and lint
     needs: plan
-    if: needs.plan.outputs.rust == 'true'
+    if: needs.plan.outputs.blood == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: rustfmt, clippy
-      - uses: Swatinem/rust-cache@v2
-        with:
-          key: lint-bbp
-      - run: cargo fmt -p light-cljs -- --check
-      - run: cargo clippy --locked -p light-cljs --all-targets -- -D warnings
+      - uses: ./.github/actions/setup-blood
+      - run: blood pkg fetch
+      - run: blood check
+      - run: blood lint
 
-  test-bbp:
-    name: Test BBP (${{ matrix.name }})
+  test-blood:
+    name: Test Blood (${{ matrix.name }})
     needs: plan
-    if: needs.plan.outputs.bbp == 'true'
+    if: needs.plan.outputs.blood == 'true'
     strategy:
       fail-fast: false
       matrix:
         include:
           - name: Linux x64
             os: ubuntu-latest
+            bin: target/light-cljs
             run_node_tests: true
+            test_jsc: false
           - name: Linux ARM64
             os: ubuntu-24.04-arm
+            bin: target/light-cljs
             run_node_tests: false
+            test_jsc: false
           - name: macOS ARM64
             os: macos-15
+            bin: target/light-cljs
             run_node_tests: false
+            test_jsc: true
           - name: Windows x64
             os: windows-latest
+            bin: target/light-cljs.exe
             run_node_tests: false
+            test_jsc: false
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 90
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-        with:
-          key: bbp-${{ matrix.os }}
+      - uses: ./.github/actions/setup-blood
       - uses: DeLaGuardo/setup-clojure@13.4
         with:
           bb: latest
-      - uses: taiki-e/install-action@v2
-        with:
-          tool: cargo-nextest
       - uses: actions/setup-node@v4
         with:
           node-version: '26.12.0'
-      # Some tests read upstream sources from the pinned checkout at run time.
-      - name: Fetch exact ClojureScript reference source
+      - name: Fetch Blood dependencies
+        run: blood pkg fetch
+      - name: Check Blood workspace
+        run: blood check
+      - name: Run full Blood test suite
+        run: blood test --all-reaching
+      - name: Build native binary
+        run: blood build -o ${{ matrix.bin }}
+      - name: Smoke-test embedded BBP binary
         shell: bash
         run: |
-          git init research/clojurescript
-          git -C research/clojurescript config core.autocrlf false
-          git -C research/clojurescript remote add origin https://github.com/clojure/clojurescript.git
-          git -C research/clojurescript fetch --depth 1 origin a5e94c988fd0b50ffcff1ce6add12ffbb7839a3e
-          git -C research/clojurescript checkout --detach FETCH_HEAD
-      - name: Verify bbp-host and #![no_std] / zero-alloc core crate guards
-        run: cargo nextest run --locked -p bbp-host --profile ci
-      - name: Run full Rust test suite (BBP)
-        env:
-          LIGHT_CLJS_REQUIRE_RESEARCH: '1'
-        run: cargo nextest run --locked -p light-cljs --profile ci
+          out=$(./${{ matrix.bin }} -e '(reduce + (map inc (range 80)))' | tr -d '\r\n')
+          echo "bbp eval output: $out"
+          test "$out" = "3240"
+      - name: Smoke-test macOS JSC oracle
+        if: matrix.test_jsc
+        shell: bash
+        run: |
+          out=$(./${{ matrix.bin }} --engine jsc -e '(reduce + (map inc (range 80)))' | tr -d '\r\n')
+          echo "jsc eval output: $out"
+          test "$out" = "3240"
       - name: Run JS runtime tests in Node
         if: matrix.run_node_tests
         run: |
@@ -133,40 +135,21 @@ jobs:
           node tests/support/js_core_helpers.test.js
           node tests/support/execution.test.js
 
-  test-v8:
-    name: Test V8 differential oracle (Linux x64)
+  node-runtime:
+    name: Node JS runtime tests
     needs: plan
-    if: needs.plan.outputs.v8 == 'true'
+    if: needs.plan.outputs.node_runtime == 'true' && needs.plan.outputs.blood != 'true'
     runs-on: ubuntu-latest
-    timeout-minutes: 90
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: clippy
-      - uses: Swatinem/rust-cache@v2
-        with:
-          key: v8-linux-x64
-      - uses: DeLaGuardo/setup-clojure@13.4
-        with:
-          bb: latest
-      - uses: taiki-e/install-action@v2
-        with:
-          tool: cargo-nextest
       - uses: actions/setup-node@v4
         with:
           node-version: '26.12.0'
-      - name: Fetch exact ClojureScript reference source
-        run: |
-          git init research/clojurescript
-          git -C research/clojurescript config core.autocrlf false
-          git -C research/clojurescript remote add origin https://github.com/clojure/clojurescript.git
-          git -C research/clojurescript fetch --depth 1 origin a5e94c988fd0b50ffcff1ce6add12ffbb7839a3e
-          git -C research/clojurescript checkout --detach FETCH_HEAD
-      - run: cargo clippy --locked -p light-cljs --no-default-features --features v8-macros --all-targets -- -D warnings
-      - env:
-          LIGHT_CLJS_REQUIRE_RESEARCH: '1'
-        run: cargo nextest run --locked -p light-cljs --no-default-features --features v8-macros --profile ci
+      - run: |
+          node tests/support/js_runtime.test.js
+          node tests/support/js_core_helpers.test.js
+          node tests/support/execution.test.js
 
   wasm:
     name: Browser playground and scripter (wasm32)
@@ -176,27 +159,20 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: ./.github/actions/setup-blood
         with:
-          targets: wasm32-unknown-unknown
-      - uses: Swatinem/rust-cache@v2
-        with:
-          key: wasm32
-          workspaces: |
-            playground/crate -> target
-            scripter/crate -> target
-      - uses: taiki-e/install-action@v2
-        with:
-          # Must match the pin in playground/crate/Cargo.toml and scripter/crate/Cargo.toml.
-          tool: wasm-bindgen@0.2.129
+          wasm: 'true'
       - uses: DeLaGuardo/setup-clojure@13.4
         with:
           bb: latest
       - uses: actions/setup-node@v4
         with:
           node-version: '26.12.0'
+      - run: blood pkg fetch
+      - run: bb playground/build.bb lint
       - run: bb playground/build.bb build
       - run: bb playground/build.bb check
+      - run: bb scripter/build.bb lint
       - run: bb scripter/build.bb build
       - run: bb scripter/build.bb check
 

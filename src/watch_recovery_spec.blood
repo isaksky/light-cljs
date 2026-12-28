@@ -1,0 +1,229 @@
+namespace light_cljs.watch_recovery_spec
+
+// A is required by B. Both are ordinary runtime namespaces, with automatic
+// dependent reloading off. A can finish before B fails, so an on-disk unit
+// and the last unit sent to the browser can legitimately differ.
+@derive(Copy, Eq, Hash, Show)
+priv enum Revision { Original, Edited, Broken }
+
+@derive(Copy, Eq, Hash, Show)
+priv struct Files {
+    a: Revision
+    b: Revision
+}
+
+@derive(Copy, Eq, Hash, Show)
+priv struct Watch {
+    source: Files
+    compiled: Files
+    published: Files
+    // Remember work even if a file reverts to its previous contents.
+    staged_a: bool
+    retry_b: bool
+}
+
+priv fn initial() -> Watch {
+    let files = Files { a: .Original, b: .Original }
+    Watch { source: files, compiled: files, published: files, staged_a: false, retry_b: false }
+}
+
+@derive(Copy, Eq, Show)
+priv struct Edit {
+    a: Option<Revision>
+    b: Option<Revision>
+}
+
+@derive(Copy, Eq, Show)
+priv struct Units {
+    a: bool
+    b: bool
+}
+
+@derive(Copy)
+priv struct Expected {
+    next: Watch
+    compiled: Units
+    sent: Units
+    failed: bool
+}
+
+priv fn expect_batch(w: Watch, e: Edit) -> Expected {
+    let none = Units { a: false, b: false }
+    if e.a.is_none() && e.b.is_none() {
+        return Expected { next: w, compiled: none, sent: none, failed: false }
+    }
+    let src = Files { a: e.a ?? w.source.a, b: e.b ?? w.source.b }
+    let failed = src.a == .Broken || src.b == .Broken
+    // A failure stops compilation at the first bad file. A notification
+    // retries earlier errors even when it restores the last good tokens.
+    let need_a = w.source.a == .Broken || src.a != w.compiled.a
+    let need_b = w.retry_b || src.b != w.compiled.b
+    let compiled = Units { a: need_a && src.a != .Broken, b: need_b && !failed }
+    let disk = Files {
+        a: if compiled.a { src.a } else { w.compiled.a }
+        b: if compiled.b { src.b } else { w.compiled.b }
+    }
+    let send_a = w.staged_a || compiled.a
+    let next = Watch {
+        source: src, compiled: disk, published: if failed { w.published } else { src }
+        staged_a: failed && send_a, retry_b: failed && need_b
+    }
+    Expected {
+        next, compiled, sent: if failed { none } else { Units { a: send_a, b: compiled.b } }, failed
+    }
+}
+
+@derive(Copy)
+priv struct Recovery {}
+
+impl verify.Model<Watch, Edit> for Recovery {
+    fn init(_m: Self, mut out: Vec<Watch>) { out.push(initial()) }
+    fn actions(_m: Self, _w: Watch, mut out: Vec<Edit>) {
+        let choices: [Option<Revision>; 4] = [.None, .Some(.Original), .Some(.Edited), .Some(.Broken)]
+        for a in choices {
+            for b in choices { out.push(Edit { a, b }) }
+        }
+    }
+    fn step(_m: Self, w: Watch, e: Edit) -> Option<Watch> {
+        .Some(expect_batch(w, e).next)
+    }
+    fn check(_m: Self, w: Watch, mut broken: Vec<verify.FailureId>) {
+        if w.compiled.a == .Broken || w.compiled.b == .Broken || w.published.b != w.compiled.b
+            || (!w.staged_a && w.published.a != w.compiled.a) {
+            broken.push(verify.FailureId.invariant("watch", .Custom("lost_or_invalid_unit")))
+        }
+        // Fix only broken sources. This must drain even a queued B that
+        // had no second notification and an A which was staged twice.
+        let fix = Edit {
+            a: if w.source.a == .Broken { .Some(.Original) } else { .None }
+            b: if w.source.b == .Broken { .Some(.Original) } else { .None }
+        }
+        let repair = expect_batch(w, fix)
+        let recovered = repair.next
+        if recovered.source != recovered.compiled || recovered.compiled != recovered.published
+            || recovered.retry_b || recovered.staged_a || repair.failed
+            || repair.sent.a != (w.staged_a || w.source.a == .Broken) || repair.sent.b != w.retry_b {
+            broken.push(verify.FailureId.invariant("watch", .Custom("repair_did_not_drain")))
+        }
+    }
+}
+
+test "watch recovery covers every revision and notification pair" {
+    let spec = verify.spec<Recovery, Watch, Edit>(Recovery {})
+    let space = spec.explore(.{ name: "watch_recovery", deadlock: true })
+    assert space.states_len() == 56
+    assert space.generated_edges() == 896
+}
+
+priv fn marker(ns: str, rev: Revision) -> str {
+    if rev == .Original { "$ns-original" } else { "$ns-edited" }
+}
+
+priv fn write_source(ns: str, rev: Revision, same: bool) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = "src/watch/$ns.cljs"
+    let header = if ns == "a" { "(ns watch.a)" } else { "(ns watch.b (:require [watch.a]))" }
+    let comment = if same { ";; no semantic change\n" } else { "" }
+    // The second form fails analysis after the first form defines a var.
+    let body = if rev == .Broken { "(def leaked 9)\n(def 123 456)" } else { "(def tag \"${marker(ns, rev)}\")" }
+    std.sys.write_text(path, "$header\n$comment$body\n")?
+    path
+}
+
+priv fn names(units: Units) -> Vec<str> {
+    let out: Vec<str> = []
+    if units.a { out.push("watch.a") }
+    if units.b { out.push("watch.b") }
+    out
+}
+
+priv fn replay(
+    mut ws: light_cljs.dev_watch.WatchBuildState,
+    w: Watch,
+    e: Edit
+) -> Watch needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, bbp.host.sys.BbpHostSys, std.test.Asserts } fails { std.sys.IoError, std.Malformed } {
+    let expected = expect_batch(w, e)
+    let changed: Vec<str> = []
+    // Notify in reverse dependency order, with a duplicate event for A.
+    if e.b is .Some(rev) {
+        changed.push(write_source("b", rev, rev == w.compiled.b)?)
+    }
+    if e.a is .Some(rev) {
+        let path = write_source("a", rev, rev == w.compiled.a)?
+        changed.push(path.clone())
+        changed.push(move path)
+    }
+    let previous_a = std.sys.Fs.read_text("out/watch.a.js")?
+    let previous_b = std.sys.Fs.read_text("out/watch.b.js")?
+    let result = ws.step(changed.view_of(), [], .Server)
+    let wanted = names(expected.sent)
+    if result.did_work != !changed.is_empty() || result.error.is_some() != expected.failed
+        || result.recompiled != names(expected.compiled) || result.reload_page
+        || result.delta.len() != wanted.len() || result.updated_units.len() != wanted.len() {
+        std.test.fail_msg("watch batch $w + $e expected ${names(expected.compiled)} -> $wanted, got ${result.recompiled} -> ${result.delta.len()} delta, ${result.updated_units.len()} updates, error ${result.error}")
+    }
+    for i in 0..wanted.len() {
+        let unit = result.delta[i]
+        let update = result.updated_units[i]
+        assert unit.ns_name == wanted[i] && update.ns_name == wanted[i]
+        assert unit.js == update.js && unit.js == std.sys.Fs.read_text("out/${wanted[i]}.js")?
+    }
+    for ns in ["a", "b"] {
+        let rev = if ns == "a" { expected.next.compiled.a } else { expected.next.compiled.b }
+        let js = std.sys.Fs.read_text("out/watch.$ns.js")?
+        assert js.contains(marker(ns, rev))
+        if ns == "a" && !expected.compiled.a { assert js == previous_a }
+        if ns == "b" && !expected.compiled.b { assert js == previous_b }
+        assert ws.session.compiler.defines("watch.$ns", "tag")
+        assert !ws.session.compiler.defines("watch.$ns", "leaked")
+    }
+    expected.next
+}
+
+// WatchBuildState requires filesystem effects, so replay the pure model's
+// shortest traces against a real watch session outside verify.Sut.
+test "watch step publishes the latest units once after recovery" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Unsafe } {
+        provide { std.sys.MemFs, bbp.host.sys.BbpHostSys } {
+            std.sys.Fs.make_dir_all("src/watch")?
+            let _ = write_source("a", .Original, false)?
+            let _ = write_source("b", .Original, false)?
+            let opts = match light_cljs.dev_watch_cli.parse_watch_args([
+                "--entry", "watch.b", "--source-paths", "src", "--out-dir", "out", "--no-cache"
+            ]) {
+                .Ok(o) => move o
+                .Err(msg) => { std.test.fail_msg(msg); return }
+            }
+            let (ws, _) = match light_cljs.dev_watch.WatchBuildState.init(opts, ["src"], light_cljs.scheduler.SLOTS_ONE) {
+                .Ok(pair) => move pair
+                .Err(msg) => { std.test.fail_msg(msg); return }
+            }
+            let model = Recovery {}
+            let space = verify.spec<Recovery, Watch, Edit>(model).explore(.{ name: "watch_recovery" })
+            let reset = Edit { a: .Some(.Original), b: .Some(.Original) }
+            let edits: Vec<Edit> = []
+            verify.Model.actions(model, initial(), mut edits)
+            let w = initial()
+            // A succeeds twice while B is broken. Even reverting A must
+            // replace its staged contents. Only B reports the repair.
+            for edit in [
+                Edit { a: .Some(.Edited), b: .Some(.Broken) },
+                Edit { a: .Some(.Original), b: .None },
+                Edit { a: .None, b: .Some(.Edited) },
+                Edit { a: .Some(.Original), b: .Some(.Edited) },
+                reset
+            ] { w = replay(mut ws, w, edit)? }
+            assert w == initial()
+            for i in 0..space.states_len() {
+                let id: verify.StateId = std.arena.Ordinal.of(i)
+                let path = space.trace(id)
+                for edit in edits {
+                    for step in path { w = replay(mut ws, w, step)? }
+                    assert space.get_cloned(i) == .Some(w)
+                    w = replay(mut ws, w, edit)?
+                    w = replay(mut ws, w, reset)?
+                    assert w == initial()
+                }
+            }
+        }
+    }
+}

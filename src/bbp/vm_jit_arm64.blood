@@ -1,0 +1,374 @@
+namespace bbp.vm.jit_arm64
+
+// Port of `crates/bbp-vm/src/jit_arm64.rs`: AArch64 native loop code emitter.
+
+@derive(Copy, Eq, Show)
+pub struct Fixup {
+    pub at: i64
+    pub condition: i64
+    pub retry: bool
+}
+
+pub const AVAILABLE: i64 = 21
+pub const ZERO: i64 = 30
+pub const ONE: i64 = 31
+pub const BTI_C: i64 = 3573752927
+pub const CLEAR_COUNT: i64 = 2854159330
+pub const INC_COUNT: i64 = 2432697410
+pub const CMP_LIMIT: i64 = 3942711391
+pub const RETURN_COUNT: i64 = 2852258784
+pub const RET: i64 = 3596551104
+pub const LOAD: i64 = 4248829952
+pub const STORE: i64 = 4244635648
+pub const LOAD_ZERO: i64 = 2657551358
+pub const LOAD_ONE: i64 = 510529567
+pub const FADD: i64 = 509618176
+pub const FSUB: i64 = 509622272
+pub const FMUL: i64 = 509609984
+pub const FDIV: i64 = 509614080
+pub const FNEG: i64 = 509689856
+pub const FMOV: i64 = 509624320
+pub const FCMP: i64 = 509616128
+pub const FCSEL: i64 = 509611008
+pub const BRANCH: i64 = 1409286144
+pub const COND_EQ: i64 = 0
+pub const COND_NE: i64 = 1
+pub const COND_HS: i64 = 2
+pub const COND_LO: i64 = 3
+pub const COND_MI: i64 = 4
+pub const COND_LS: i64 = 9
+pub const COND_GE: i64 = 10
+pub const COND_GT: i64 = 12
+pub const SKIP_RETRY: i64 = 335544322
+pub const RETRY_COUNT: i64 = 2854355938
+pub const FMOV_TO_X: i64 = 2657484800
+pub const EXPONENT_X5: i64 = 3547658405
+pub const CMP_EXP63: i64 = 4044421311
+pub const FCVTZS_X: i64 = 2658664448
+pub const FCVTZS_W: i64 = 511180800
+pub const SCVTF_W: i64 = 509739008
+pub const UCVTF_W: i64 = 509804544
+pub const CMP_ZERO_W: i64 = 1895825439
+pub const SDIV_W: i64 = 448793600
+pub const MSUB_W: i64 = 453017600
+pub const CONSTANT_W4: i64 = 1384120324
+pub const CMP_W3_W4: i64 = 1795424383
+pub const ADD_W3_W4: i64 = 184811619
+pub const INDEXED_LOAD: i64 = 4234369024
+pub const MASK_W3: i64 = 301989891
+pub const INC_W6: i64 = 285213894
+pub const DEC_W6: i64 = 1358955718
+pub const COPY_W6: i64 = 705037283
+pub const WORD_REGISTERS: i64 = 12
+
+@overflow(wrap)
+priv fn wadd(a: i64, b: i64) -> i64 { a + b }
+
+@overflow(wrap)
+priv fn wsub(a: i64, b: i64) -> i64 { a - b }
+
+@overflow(wrap)
+priv fn wshl(a: i64, s: i64) -> i64 { a << (s & 63) }
+
+@overflow(wrap)
+priv fn wshr(a: i64, s: i64) -> i64 { a >> (s & 63) }
+
+@overflow(wrap)
+priv fn wmul(a: i64, b: i64) -> i64 { a * b }
+
+priv fn emit(mut out: Vec<u8>, word: i64) {
+    bbp.vm.gs_std_binary.write_u32le(mut out, word.to_u32())
+}
+
+priv fn gp(r: i64) -> i64 {
+    assert r >= 0 && (r < WORD_REGISTERS || r == AVAILABLE)
+    if r == AVAILABLE { 15 } else { wadd(3, r) }
+}
+
+priv fn fp(r: i64) -> i64 {
+    assert r >= 0 && r <= AVAILABLE
+    if r < 8 { r } else { wadd(r, 8) }
+}
+
+priv fn operation(mut out: Vec<u8>, word: i64, dst: i64, a: i64, b: i64) {
+    emit(mut out, word | dst | wshl(a, 5) | wshl(b, 16))
+}
+
+priv fn input_load(mut out: Vec<u8>, r: i64, slot: i64, words: bool) {
+    if words {
+        if slot >= 128 {
+            return
+        }
+        emit(mut out, LOAD | wshl(slot, 10))
+        operation(mut out, FCVTZS_X, gp(r), 0, 0)
+    } else {
+        emit(mut out, LOAD | wshl(slot, 10) | fp(r))
+    }
+}
+
+priv fn retry_if(mut out: Vec<u8>, mut exits: Vec<Fixup>, condition: i64) {
+    exits.push(Fixup { at: out.len().to_i64(), condition, retry: true })
+    emit(mut out, BRANCH)
+}
+
+priv fn exact_word(mut out: Vec<u8>, mut exits: Vec<Fixup>, dst: i64, src: i64) {
+    operation(mut out, FCVTZS_W, dst, src, 0)
+    operation(mut out, SCVTF_W, fp(AVAILABLE), dst, 0)
+    operation(mut out, FCMP, 0, fp(AVAILABLE), src)
+    retry_if(mut out, mut exits, COND_NE)
+}
+
+priv fn truncate_word(mut out: Vec<u8>, mut exits: Vec<Fixup>, dst: i64, src: i64) {
+    operation(mut out, FMOV_TO_X, 5, src, 0)
+    emit(mut out, EXPONENT_X5)
+    emit(mut out, CMP_EXP63)
+    retry_if(mut out, mut exits, COND_HS)
+    operation(mut out, FCVTZS_X, dst, src, 0)
+}
+
+priv fn logical_bits(op: i64) -> i64 {
+    match op {
+        63 => 167772160
+        64 => 704643072
+        65 => 1241513984
+        66 => 448798720
+        67 => 448800768
+        68 => 448799744
+        _ => 0
+    }
+}
+
+priv fn logical(mut out: Vec<u8>, mut exits: Vec<Fixup>, op: i64, dst: i64, a: i64, b: i64) -> bool {
+    let word = logical_bits(op)
+    if word == 0 {
+        return false
+    }
+    truncate_word(mut out, mut exits, 3, a)
+    truncate_word(mut out, mut exits, 4, b)
+    operation(mut out, word, 3, 3, 4)
+    let cvt = if op == 68 { UCVTF_W } else { SCVTF_W }
+    operation(mut out, cvt, dst, 3, 0)
+    true
+}
+
+priv fn remainder(mut out: Vec<u8>, mut exits: Vec<Fixup>, dst: i64, a: i64, b: i64) {
+    exact_word(mut out, mut exits, 3, a)
+    exact_word(mut out, mut exits, 4, b)
+    operation(mut out, CMP_ZERO_W, 0, 4, 0)
+    retry_if(mut out, mut exits, COND_EQ)
+    operation(mut out, SDIV_W, 5, 3, 4)
+    operation(mut out, 453020672, 3, 5, 4)
+    operation(mut out, CMP_ZERO_W, 0, 3, 0)
+    operation(mut out, FMUL, fp(AVAILABLE), a, ZERO)
+    operation(mut out, SCVTF_W, dst, 3, 0)
+    operation(mut out, FCSEL, dst, fp(AVAILABLE), dst)
+}
+
+priv fn word_op(mut out: Vec<u8>, mut exits: Vec<Fixup>, op: bbp.vm.jit_plan.Operation) -> bool {
+    let a = gp(op.a)
+    let b = gp(op.b)
+    let dst = gp(op.result)
+    match op.op {
+        .Add => operation(mut out, 2332033024, dst, a, b)
+        .Sub => operation(mut out, 3405774848, dst, a, b)
+        .Inc => operation(mut out, 2432697344, dst, a, 0)
+        .Dec => operation(mut out, 3506439168, dst, a, 0)
+        .Element | .Index => {
+            if op.masked {
+                let width = bbp.vm.numeric_loop_types.ctz(op.selector.to_u64())
+                let word = 301989888 | wshl(wsub(width, 1), 10)
+                operation(mut out, word, 16, a, 0)
+            } else {
+                emit(mut out, 1384120337 | wshl(op.selector, 5))
+                operation(mut out, 3942645760, 31, a, 17)
+                exits.push(Fixup { at: out.len().to_i64(), condition: COND_HS, retry: false })
+                emit(mut out, BRANCH)
+                operation(mut out, 2852127712, 16, 0, a)
+            }
+            emit(mut out, 1384120337 | wshl(op.offset, 5))
+            emit(mut out, 185664016)
+            emit(mut out, 4235220992)
+            operation(mut out, FCVTZS_X, dst, 0, 0)
+        }
+        .Bitwise => {
+            let bits = logical_bits(op.selector)
+            if bits == 0 {
+                return false
+            }
+            operation(mut out, bits, dst, a, b)
+            if op.selector != 68 {
+                operation(mut out, 2470476800, dst, dst, 0)
+            }
+        }
+        .Eq | .Lt | .Le | .Gt | .Ge => {
+            let cond: i64 = match op.op {
+                .Eq => COND_EQ
+                .Lt => 11
+                .Le => 13
+                .Gt => COND_GT
+                _ => COND_GE
+            }
+            operation(mut out, 3942645760, 31, a, b)
+            let branch_cond = if op.use_ is .Require { cond ^ 1 } else { cond }
+            exits.push(Fixup { at: out.len().to_i64(), condition: branch_cond, retry: false })
+            emit(mut out, BRANCH)
+        }
+        _ => return false
+    }
+    true
+}
+
+priv fn body_op(mut out: Vec<u8>, mut exits: Vec<Fixup>, inst: bbp.vm.jit_plan.Operation, counter: i64) -> bool {
+    let a = fp(inst.a)
+    let b = fp(inst.b)
+    let dst = fp(inst.result)
+    match inst.op {
+        .Add => operation(mut out, FADD, dst, a, b)
+        .Sub => operation(mut out, FSUB, dst, a, b)
+        .Mul => operation(mut out, FMUL, dst, a, b)
+        .Div => operation(mut out, FDIV, dst, a, b)
+        .Bitwise => return logical(mut out, mut exits, inst.selector, dst, a, b)
+        .Rem => remainder(mut out, mut exits, dst, a, b)
+        .Element | .Index => {
+            if inst.selector <= 0 || inst.offset < 274 || wadd(inst.offset, inst.selector) > 65535 {
+                return false
+            }
+            if inst.masked {
+                if inst.a != counter {
+                    truncate_word(mut out, mut exits, 3, a)
+                }
+                let index = if inst.a == counter { 6 } else { 3 }
+                let width = bbp.vm.numeric_loop_types.ctz(inst.selector.to_u64())
+                emit(mut out, MASK_W3 | wshl(index, 5) | wshl(wsub(width, 1), 10))
+            } else {
+                if inst.a == counter {
+                    emit(mut out, COPY_W6)
+                } else {
+                    exact_word(mut out, mut exits, 3, a)
+                }
+                emit(mut out, CONSTANT_W4 | wshl(inst.selector, 5))
+                emit(mut out, CMP_W3_W4)
+                exits.push(Fixup { at: out.len().to_i64(), condition: COND_HS, retry: false })
+                emit(mut out, BRANCH)
+            }
+            emit(mut out, CONSTANT_W4 | wshl(inst.offset, 5))
+            emit(mut out, ADD_W3_W4)
+            emit(mut out, INDEXED_LOAD | dst)
+        }
+        .Inc => operation(mut out, FADD, dst, a, ONE)
+        .Dec => operation(mut out, FSUB, dst, a, ONE)
+        .Neg => operation(mut out, FNEG, dst, a, 0)
+        .Not => operation(mut out, FSUB, dst, ONE, a)
+        .Select => {
+            operation(mut out, FCMP, 0, fp(inst.selector), ZERO)
+            operation(mut out, 509615104, dst, a, b)
+        }
+        .GuardTrue | .GuardFalse => {
+            operation(mut out, FCMP, 0, a, ZERO)
+            let cond = if inst.op is .GuardTrue { COND_EQ } else { COND_NE }
+            exits.push(Fixup { at: out.len().to_i64(), condition: cond, retry: false })
+            emit(mut out, BRANCH)
+        }
+        .Eq | .Lt | .Le | .Gt | .Ge => {
+            let cond: i64 = match inst.op {
+                .Eq => COND_EQ
+                .Lt => COND_MI
+                .Le => COND_LS
+                .Gt => COND_GT
+                _ => COND_GE
+            }
+            operation(mut out, FCMP, 0, a, b)
+            if inst.use_ is .Value {
+                operation(mut out, FCSEL | wshl(cond, 12), dst, ONE, ZERO)
+            } else {
+                let branch_cond = if inst.use_ is .Require { cond ^ 1 } else { cond }
+                exits.push(Fixup { at: out.len().to_i64(), condition: branch_cond, retry: false })
+                emit(mut out, BRANCH)
+            }
+        }
+        _ => return false
+    }
+    true
+}
+
+pub fn jump(delta: i64, condition: i64) -> i64 {
+    assert bbp.rt.ops.euclid_mod_i64(delta, 4) == 0 && delta >= -1048576 && delta < 1048576
+    BRANCH | wshl(wshr(delta, 2) & 524287, 5) | condition
+}
+
+pub fn encode(body: bbp.vm.jit_plan.Body, mut out: Vec<u8>, words: bool) -> bool {
+    let exits: Vec<Fixup> = []
+    emit(mut out, BTI_C)
+    emit(mut out, CLEAR_COUNT)
+    if !words {
+        emit(mut out, LOAD_ZERO)
+        emit(mut out, LOAD_ONE)
+    }
+    for i in 0..body.loads.len() {
+        let input = body.loads[i]
+        input_load(mut out, input.reg, input.slot, words)
+    }
+    if body.counter >= 0 {
+        exact_word(mut out, mut exits, 6, fp(body.counter))
+    }
+    let header = out.len().to_i64()
+    let next: u64 = 0
+    for idx in 0..body.ops.len() {
+        let i = idx.to_i64()
+        while next < body.reloads.len() && body.reloads[next].at == i {
+            let input = body.reloads[next]
+            input_load(mut out, input.reg, input.slot, words)
+            next += 1
+        }
+        let op = body.ops[idx]
+        if words {
+            if !word_op(mut out, mut exits, op) {
+                return false
+            }
+        } else if !body_op(mut out, mut exits, op, body.counter) {
+            return false
+        }
+    }
+    for i in 0..body.moves.len() {
+        let mv = body.moves[i]
+        if words {
+            operation(mut out, 2852127712, gp(mv.dst), 0, gp(mv.src))
+        } else {
+            operation(mut out, FMOV, fp(mv.dst), fp(mv.src), 0)
+        }
+    }
+    if body.counter >= 0 {
+        emit(mut out, if body.descending { DEC_W6 } else { INC_W6 })
+    }
+    emit(mut out, INC_COUNT)
+    emit(mut out, CMP_LIMIT)
+    emit(mut out, jump(wsub(header, out.len().to_i64()), COND_LO))
+    for i in 0..exits.len() {
+        if exits[i].retry {
+            emit(mut out, SKIP_RETRY)
+            emit(mut out, RETRY_COUNT)
+            break
+        }
+    }
+    for i in 0..exits.len() {
+        let fix = exits[i]
+        let cur = out.len().to_i64()
+        let target = if fix.retry { wsub(cur, 4) } else { cur }
+        let inst = jump(wsub(target, fix.at), fix.condition)
+        for bi in 0..4u64 {
+            out[wadd(fix.at, bi.to_i64()).to_u64()] = wshr(inst, wmul(bi.to_i64(), 8)).to_u8()
+        }
+    }
+    for i in 0..body.saves.len() {
+        let save = body.saves[i]
+        if words {
+            operation(mut out, 2657222656, 0, gp(save.reg), 0)
+            emit(mut out, STORE | wshl(save.slot, 10))
+        } else {
+            emit(mut out, STORE | wshl(save.slot, 10) | fp(save.reg))
+        }
+    }
+    emit(mut out, RETURN_COUNT)
+    emit(mut out, RET)
+    out.len().to_i64() <= bbp.vm.jit_plan.MAX_CODE_BYTES
+}

@@ -27,7 +27,7 @@
 (def port (if-let [p (System/getenv "PENPOT_PORT")] (fs/absolutize p) (fs/path repo "research/penpot-light")))
 (def frontend (if-let [f (System/getenv "PENPOT_FRONTEND")] (fs/absolutize f) (fs/path repo "research/penpot/frontend")))
 (def binary (or (System/getenv "LIGHT_CLJS_BINARY")
-                (str (fs/path repo "target/release/light-cljs"))))
+                (str (fs/path repo "target/light-cljs"))))
 (def common [binary "compile" "--esm"
              "--macro-memory-limit" "4000000000"])
 (def roots (mapcat #(vector "--source-paths" (str (fs/path port %)))

@@ -1,0 +1,387 @@
+namespace light_cljs.stage8_emit_perf_tests
+
+priv fn parse_and_analyze(src: str) -> light_cljs.ir.Program {
+    let tree = light_cljs.parser.parse(src) catch {
+        _ => {
+            assert false
+            return light_cljs.ir.Program.new()
+        }
+    }
+    light_cljs.analyzer.analyze(src, tree) catch {
+        _ => {
+            assert false
+            light_cljs.ir.Program.new()
+        }
+    }
+}
+
+priv fn synthetic_large_source(include_raw: bool) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("(defprotocol PScore (score [this n]))\n")
+    b.push_str("(defrecord Box [a b] PScore (score [this n] (+ a b n)))\n")
+    b.push_str("(def shared-const [:alpha :beta {:k1 1 :k2 2 :k3 [3 4 5]}])\n")
+    for i in 0..72 {
+        b.push_str("(defn f")
+        b.push_u64(i)
+        b.push_str(" [x] (let [a (+ x ")
+        b.push_u64(i)
+        b.push_str(") c (+ a 1) d (+ c 2) e (+ d 3) g (+ e 4) h (+ g 5) m (if (> h 10) {:a a :b c :c d :d e} {:a g :b h :c x :d ")
+        b.push_u64(i)
+        b.push_str("})] (+ (get m :a) (get m :b) (score (->Box a c) d) (count shared-const))))\n")
+    }
+    if include_raw {
+        b.push_str("(defn raw-add [x y] (js* \"(~{} + ~{})\" x y))\n")
+    }
+    b.push_str("(defn run-all [x] (+ ")
+    for i in 0..72 {
+        if i > 0 { b.push_byte(' ') }
+        b.push_str("(f")
+        b.push_u64(i)
+        b.push_str(" (+ x ")
+        b.push_u64(i)
+        b.push_str("))")
+    }
+    if include_raw {
+        b.push_str(" (raw-add x 3)")
+    }
+    b.push_str("))\n(run-all 5)\n")
+    std.bytes.Bytes.into_str(move b) ?? ""
+}
+
+priv fn assert_short_names_eq(
+    a: [light_cljs.runtime_key.ShortNamePair]
+    b: [light_cljs.runtime_key.ShortNamePair]
+) {
+    assert a.len() == b.len()
+    for i in 0..a.len() {
+        assert a[i] == b[i]
+    }
+}
+
+priv fn assert_map_u64_eq(a: Map<light_cljs.ir.ExprId, u64>, b: Map<light_cljs.ir.ExprId, u64>) {
+    assert a.len() == b.len()
+    let ks = a.keys_view()
+    for i in 0..ks.len() {
+        assert b.lookup(ks[i]) == a.lookup(ks[i])
+    }
+}
+
+test "bytes_insert_at and bytes_replace_range and u0024 placeholder escaping" {
+    let b = std.bytes.Bytes.new()
+    light_cljs.emitter.bytes_insert_at(mut b, 0, "world")
+    assert (b.to_str() ?? "") == "world"
+    light_cljs.emitter.bytes_insert_at(mut b, 0, "hello ")
+    assert (b.to_str() ?? "") == "hello world"
+    light_cljs.emitter.bytes_insert_at(mut b, 5, ",")
+    assert (b.to_str() ?? "") == "hello, world"
+    light_cljs.emitter.bytes_insert_at(mut b, b.len(), "!")
+    assert (b.to_str() ?? "") == "hello, world!"
+
+    // Grow, shrink, same-len, empty replacements
+    light_cljs.emitter.bytes_replace_range(mut b, 0, 5, "greetings")
+    assert (b.to_str() ?? "") == "greetings, world!"
+    light_cljs.emitter.bytes_replace_range(mut b, 0, 9, "hi")
+    assert (b.to_str() ?? "") == "hi, world!"
+    light_cljs.emitter.bytes_replace_range(mut b, 4, 9, "earth")
+    assert (b.to_str() ?? "") == "hi, earth!"
+    let empty_bytes: [u8; 0] = []
+    light_cljs.emitter.bytes_replace_range(mut b, 2, 3, empty_bytes)
+    assert (b.to_str() ?? "") == "hi earth!"
+    light_cljs.emitter.bytes_replace_range(mut b, 0, 0, "ok ")
+    assert (b.to_str() ?? "") == "ok hi earth!"
+    light_cljs.emitter.bytes_replace_range(mut b, b.len(), b.len(), "?")
+    assert (b.to_str() ?? "") == "ok hi earth!?"
+
+    // Placeholder escaping via write_string_units (exercises replace_byte_with_u0024)
+    let raw = "${light_cljs.runtime_key.KEY_PLACEHOLDER} ${light_cljs.runtime_key.HASH_PLACEHOLDER} ${light_cljs.runtime_key.NAMES_PLACEHOLDER}"
+    let units = light_cljs.compiler_data.utf8_to_utf16(raw)
+    let out = std.bytes.Bytes.new()
+    light_cljs.emitter.write_string_units(mut out, units.view_of(), true)
+    let escaped = out.to_str() ?? ""
+    assert !escaped.contains(light_cljs.runtime_key.KEY_PLACEHOLDER)
+    assert !escaped.contains(light_cljs.runtime_key.HASH_PLACEHOLDER)
+    assert !escaped.contains(light_cljs.runtime_key.NAMES_PLACEHOLDER)
+    assert escaped.contains("\\u0024")
+}
+
+test "parallel prepare and emit deterministic across slots 1 2 4 8" {
+    provide { std.tasks.PoolTasks } {
+        let ctx = light_cljs.application.PrepareContext.embedded()
+        let src_terse = synthetic_large_source(false)
+        let src_raw = synthetic_large_source(true)
+        let sfile: [light_cljs.source_map.SourceFile; 1] = [
+            light_cljs.source_map.SourceFile { url: "synthetic/perf.cljs", text: src_terse.clone() }
+        ]
+        let slot_counts: [u64; 4] = [1, 2, 4, 8]
+
+        // 1. Terse advanced: js, esm, mapped js + JSON, mapped esm, short_names, retention, stats
+        let ref_stats = light_cljs.application.ApplicationStats.empty()
+        let ref_js = ""
+        let ref_esm = ""
+        let ref_mjs = ""
+        let ref_mjs_map = ""
+        let ref_mesm = ""
+        let ref_sn: Vec<light_cljs.runtime_key.ShortNamePair> = []
+        let ref_ret = ""
+        for sc in slot_counts {
+            let sl = light_cljs.scheduler.Slots { count: sc }
+            let prog = parse_and_analyze(src_terse)
+            let p = light_cljs.application.prepare_owned_application_with_slots(
+                move prog,
+                light_cljs.application.ApplicationOptions.new(.Advanced),
+                ctx,
+                sl
+            )
+            let js = p.emit_js_with_slots(ctx, sl)
+            let esm = p.emit_esm_with_slots(ctx, sl)
+            let (mjs, mp_js) = p.emit_js_mapped_with_slots(ctx, sl)
+            let mjs_map = mp_js.to_json(.Some("app.js"), sfile, false)
+            let (mesm, _) = p.emit_esm_mapped_with_slots(ctx, sl)
+            let sn = p.short_names_with_slots(ctx, sl)
+            let ret = p.retention_with_slots(ctx, sl).format()
+            if sc == 1 {
+                assert js.len() > 0 && esm.len() > 0 && mjs.len() > 0 && mjs_map.len() > 0 && mesm.len() > 0
+                ref_stats = p.stats
+                ref_js = js.clone()
+                ref_esm = esm.clone()
+                ref_mjs = mjs.clone()
+                ref_mjs_map = mjs_map.clone()
+                ref_mesm = mesm.clone()
+                ref_sn = move sn
+                ref_ret = ret.clone()
+            } else {
+                assert p.stats == ref_stats
+                assert js == ref_js
+                assert esm == ref_esm
+                assert mjs == ref_mjs
+                assert mjs_map == ref_mjs_map
+                assert mesm == ref_mesm
+                assert_short_names_eq(sn.view_of(), ref_sn.view_of())
+                assert ret == ref_ret
+            }
+        }
+
+        // 2. Pseudo-names + raw js* (non-terse parallel path + hygiene rename)
+        let ref_pjs = ""
+        let ref_pesm = ""
+        let ref_pmap = ""
+        let sfile_raw: [light_cljs.source_map.SourceFile; 1] = [
+            light_cljs.source_map.SourceFile { url: "synthetic/perf.cljs", text: src_raw.clone() }
+        ]
+        for sc in slot_counts {
+            let sl = light_cljs.scheduler.Slots { count: sc }
+            let prog = parse_and_analyze(src_raw)
+            let opts = light_cljs.application.ApplicationOptions.new(.Advanced)
+            opts.pseudo_names = true
+            let p = light_cljs.application.prepare_owned_application_with_slots(move prog, opts, ctx, sl)
+            let js = p.emit_js_with_slots(ctx, sl)
+            let esm = p.emit_esm_with_slots(ctx, sl)
+            let (_, mp) = p.emit_js_mapped_with_slots(ctx, sl)
+            let mp_json = mp.to_json(.Some("app.js"), sfile_raw, false)
+            if sc == 1 {
+                assert js.len() > 0 && esm.len() > 0 && mp_json.len() > 0
+                ref_pjs = js.clone()
+                ref_pesm = esm.clone()
+                ref_pmap = mp_json.clone()
+            } else {
+                assert js == ref_pjs
+                assert esm == ref_pesm
+                assert mp_json == ref_pmap
+            }
+        }
+    }
+}
+
+test "stage4 *_with_slots passes deterministic across slots 1 2 4 8" {
+    provide { std.tasks.PoolTasks } {
+        let ctx = light_cljs.application.PrepareContext.embedded()
+        let src = synthetic_large_source(false)
+        let slot_counts: [u64; 4] = [1, 2, 4, 8]
+        let ref_folded: u64 = 0
+        let ref_inlined: u64 = 0
+        let ref_typed: u64 = 0
+        let ref_devirt: u64 = 0
+        let ref_direct: u64 = 0
+        let ref_hoisted: u64 = 0
+        let ref_entry: Map<light_cljs.ir.ExprId, u64> = Map.new()
+        let ref_closed_count: u64 = 0
+        let ref_expr_len: u64 = 0
+        for sc in slot_counts {
+            let sl = light_cljs.scheduler.Slots { count: sc }
+            let prog = parse_and_analyze(src)
+            let exports: Vec<light_cljs.ir.GlobalId> = []
+            let top: Vec<light_cljs.ir.ExprId> = []
+            light_cljs.ir.flatten_top_level(prog, prog.root, mut top)
+            let facts_l = light_cljs.program_facts.ProgramFacts.new_light(prog, top.view_of())
+            facts_l.discard_tables()
+            let built = light_cljs.folding.built_literals(prog)
+            let folded = light_cljs.folding.fold_with_facts_with_slots(mut prog, mut built, facts_l, ctx.ops.view_of(), sl)
+            let sh_inl = light_cljs.call_shapes.analyze_for_inlining_with_slots(prog, ctx.ops.view_of(), exports.view_of(), sl)
+            let growth = light_cljs.inlining.growth_budget(prog.exprs.len())
+            let inl = light_cljs.inlining.inline_with_facts_checked_with_slots(mut prog, sh_inl, mut growth, mut built, facts_l, ctx.ops.view_of(), sl)
+            let top2: Vec<light_cljs.ir.ExprId> = []
+            light_cljs.ir.flatten_top_level(prog, prog.root, mut top2)
+            let facts_f = light_cljs.program_facts.ProgramFacts.new(prog, top2.view_of())
+            let closed = light_cljs.call_shapes_scan.closed_functions_with_slots(prog, ctx.ops.view_of(), exports.view_of(), sl)
+            let closed_count: u64 = 0
+            for ei in 0..prog.exprs.len() {
+                if closed.closed(light_cljs.ir.ExprId { index: ei }) { closed_count += 1 }
+            }
+            let inf = light_cljs.inference.Inference.new_with_slots(prog, ctx.ops.view_of(), move facts_f, closed, sl)
+            let cands: Vec<bool> = Vec.with_capacity(prog.exprs.len())
+            for _ in 0..prog.exprs.len() { cands.push(false) }
+            let ret_g: Vec<bool> = Vec.with_capacity(prog.globals.len())
+            for _ in 0..prog.globals.len() { ret_g.push(true) }
+            let ta = light_cljs.rta.analyze_with_slots(prog, inf, cands.view_of(), exports.view_of(), sl)
+            let rw = ta.apply(mut prog, mut ret_g, cands.view_of())
+            let shapes = light_cljs.call_shapes.analyze_with_inference_with_slots(prog, ctx.ops.view_of(), inf, exports.view_of(), sl)
+            let entry = light_cljs.folding.entry_lookups_with_slots(prog, inf.facts(), sl)
+            if sc == 1 {
+                ref_folded = folded
+                ref_inlined = inl.inlined
+                ref_typed = inf.typed_parameters()
+                ref_devirt = rw.devirtualized_calls
+                ref_direct = shapes.direct_calls()
+                ref_hoisted = shapes.hoisted_methods()
+                ref_entry = move entry
+                ref_closed_count = closed_count
+                ref_expr_len = prog.exprs.len()
+            } else {
+                assert folded == ref_folded
+                assert inl.inlined == ref_inlined
+                assert inf.typed_parameters() == ref_typed
+                assert rw.devirtualized_calls == ref_devirt
+                assert shapes.direct_calls() == ref_direct
+                assert shapes.hoisted_methods() == ref_hoisted
+                assert_map_u64_eq(entry, ref_entry)
+                assert closed_count == ref_closed_count
+                assert prog.exprs.len() == ref_expr_len
+            }
+        }
+    }
+}
+
+test "emit_chunks_reported_with_slots deterministic across slots 1 2 4 8" {
+    provide { std.sys.Host } {
+        provide { std.tasks.PoolTasks } {
+            let td = std.r#test.TempDir.with_prefix("trackc_chunk") catch { _ => { assert false; return } }
+            let root = td.path()
+            let flavor = std.path.host_flavor()
+            let lazy_dir = std.path.join_in(flavor, root, "light")
+            let app_dir = std.path.join_in(flavor, root, "app")
+            std.sys.Fs.make_dir_all(lazy_dir) catch { _ => { assert false; return } }
+            std.sys.Fs.make_dir_all(app_dir) catch { _ => { assert false; return } }
+            let lazy_src = "(ns light.lazy)\n(def Loadable (light.lazy/loadable-type))\n(defn loaded? [l] (nil? (.-importer l)))\n(defn load [l] (.load l))\n"
+            let common_src = "(ns app.common)\n(def shared [:k1 :k2 {:inner [1 2 3]}])\n(defn helper [x] (+ x (count shared)))\n"
+            let main_src = "(ns app.main (:require [light.lazy :as lazy] [app.common :as cm]))\n(def lf (lazy/loadable app.feat/run))\n(defn start [] [(cm/helper 1) (lazy/load lf)])\n(start)\n"
+            let feat_src = "(ns app.feat (:require [app.common :as cm]))\n(defn run [] (+ (cm/helper 2) (cm/helper 3)))\n"
+            std.sys.write_text(std.path.join_in(flavor, lazy_dir, "lazy.cljs"), lazy_src) catch { _ => { assert false; return } }
+            std.sys.write_text(std.path.join_in(flavor, app_dir, "common.cljs"), common_src) catch { _ => { assert false; return } }
+            std.sys.write_text(std.path.join_in(flavor, app_dir, "main.cljs"), main_src) catch { _ => { assert false; return } }
+            std.sys.write_text(std.path.join_in(flavor, app_dir, "feat.cljs"), feat_src) catch { _ => { assert false; return } }
+
+            let ctx = light_cljs.application.PrepareContext.embedded()
+            let cfg = light_cljs.compiler.CompileConfig {
+                options: light_cljs.analyzer.default_options()
+                slots: light_cljs.scheduler.SLOTS_ONE
+                assertions_enabled: false
+                scope_override: .None
+            }
+            let roots: [str; 1] = [root.clone()]
+            let m = light_cljs.module.Module.empty()
+            m.entries = ["app.main"]
+            let bcfg = light_cljs.build_config.BuildConfiguration.new()
+            let slot_counts: [u64; 4] = [1, 2, 4, 8]
+            let pseudo_modes: [bool; 2] = [false, true]
+            for pseudo in pseudo_modes {
+                let ref_names: Vec<str> = []
+                let ref_sources: Vec<str> = []
+                for sc in slot_counts {
+                    let sl = light_cljs.scheduler.Slots { count: sc }
+                    let compiled = light_cljs.compiler.analyze_module_from_roots_with_config(m, roots, cfg, bcfg) catch {
+                        _ => { assert false; return }
+                    }
+                    let opts = light_cljs.application.ApplicationOptions.new(.Advanced)
+                    opts.pseudo_names = pseudo
+                    let p = light_cljs.application.prepare_owned_application_with_slots(move compiled.program, opts, ctx, sl)
+                    let (out, _) = p.emit_chunks_reported_with_slots(ctx, sl)
+                    assert out.files.len() >= 2
+                    if sc == 1 {
+                        for fi in 0..out.files.len() {
+                            ref_names.push(out.files[fi].name.clone())
+                            ref_sources.push(out.files[fi].source.clone())
+                        }
+                    } else {
+                        assert out.files.len() == ref_names.len()
+                        for fi in 0..out.files.len() {
+                            assert out.files[fi].name == ref_names[fi]
+                            assert out.files[fi].source == ref_sources[fi]
+                        }
+                    }
+                }
+            }
+            td.close() catch { _ => { assert false } }
+        }
+    }
+}
+
+test "terse returns use a conditional for value branches and preserve recur" {
+    let ctx = light_cljs.application.PrepareContext.embedded()
+    let opts = light_cljs.application.ApplicationOptions.new(.Advanced)
+    let p = light_cljs.application.prepare_owned_application_ctx(
+        parse_and_analyze("(fn [x] (if (< x 10) 135 246))"), opts, ctx
+    )
+    let js = p.emit_js_ctx(ctx)
+    assert js.contains("?135:246")
+    let (_, r) = bbp.vm.eval_core.eval_js("const f = $js; f(9) + f(10)", 100000)
+    assert r.status == .Returned && bbp.vm.value.num(r.value) == 381.0f64
+
+    let q = light_cljs.application.prepare_owned_application_ctx(
+        parse_and_analyze("(loop [x 0] (if (< x 3) (recur (inc x)) x))"), opts, ctx
+    )
+    let (_, loop_result) = bbp.vm.eval_core.eval_js(q.emit_js_ctx(ctx), 100000)
+    assert loop_result.status == .Returned && bbp.vm.value.num(loop_result.value) == 3.0f64
+}
+
+test "terse pooled literals hash like dynamically built collections" {
+    let ctx = light_cljs.application.PrepareContext.embedded()
+    let src = "(fn [x] (let [v [1 2] m {:a 1 :b 2} s #{1 2}]
+                   (if (and (= (hash v) (hash [x 2]))
+                            (= (hash m) (hash {:a x :b 2}))
+                            (= (hash s) (hash (conj #{2} x))))
+                     (get {v 17} [x 2]) -1)))"
+    let p = light_cljs.application.prepare_owned_application_ctx(
+        parse_and_analyze(src), light_cljs.application.ApplicationOptions.new(.Advanced), ctx
+    )
+    let js = p.emit_js_ctx(ctx)
+    assert !js.contains("([1,2],")
+    let (_, r) = bbp.vm.eval_core.eval_js("const f = $js; f(1) + f(2) + f(1)", 10000000)
+    assert r.status == .Returned && bbp.vm.value.num(r.value) == 33.0f64
+}
+
+test "terse lazy literals inline single reads, preserve sharing, strings and source positions" {
+    let ctx = light_cljs.application.PrepareContext.embedded()
+    let src = "(def x [[-1] [-1] [17] \"k1()\" "
+    for _ in 0..1024 { src.push("0 ") }
+    src.push("]) (if (and (identical? (nth x 0) (nth x 1)) (= \"k1()\" (nth x 3))) (first (nth x 2)) -1)")
+    let p = light_cljs.application.prepare_owned_application_ctx(
+        parse_and_analyze(src), light_cljs.application.ApplicationOptions.new(.Advanced), ctx
+    )
+    let (js, mapping) = p.emit_js_mapped_ctx(ctx)
+    assert js == p.emit_js_ctx(ctx)
+    assert js.contains("([17]),\"k1()\"")
+    assert js.contains(",0,0,0],") // The large outer vector still has a hash seed.
+    let (_, result) = bbp.vm.eval_core.eval_js(js, 10000000)
+    assert result.status == .Returned && bbp.vm.value.num(result.value) == 17.0f64
+    let lines = js.lines()
+    let origin = src.find("[17]") ?? std.u64.MAX
+    let mapped = for seg in mapping.segments {
+        if seg.source == 0 && seg.byte == origin {
+            let text = lines[seg.line.to_u64()]
+            let col = seg.column.to_u64()
+            // The mark belongs to the start of the inlined constructor call.
+            if col + 1 < text.len() && text[col + 1..text.len()].starts_with("([17])") { break true }
+        }
+    } else { false }
+    assert mapped
+}

@@ -8,7 +8,7 @@
 ;; With NAMESPACES, the sources are a generated program of that many
 ;; namespaces, a tenth of them macro namespaces, written under OUTPUT-DIR/src;
 ;; without it, they are examples/dev. LIGHT_CLJS_BINARY selects the binary
-;; (default target/release/light-cljs). Prints one EDN map per run.
+;; (default target/light-cljs). Prints one EDN map per run.
 (require '[babashka.fs :as fs]
          '[babashka.process :as process]
          '[clojure.java.io :as io]
@@ -31,7 +31,7 @@
 (def cache (str (fs/path output "cache")))
 (fs/delete-tree cache)
 (def binary (or (System/getenv "LIGHT_CLJS_BINARY")
-                (str (fs/path repo "target/release/light-cljs"))))
+                (str (fs/path repo "target/light-cljs"))))
 ;; Without --cache, a binary whose cache is on by default (light-cljs-328)
 ;; starts uncached with --no-cache.
 (def no-cache (when (str/includes? (:out (process/sh binary "--help")) "--no-cache") ["--no-cache"]))

@@ -1,0 +1,189 @@
+namespace light_cljs.deps_tree
+
+// Port of `src/deps_tree.rs`.
+
+pub struct ConfigContext {
+    pub path: str
+    pub build: Option<(str, light_cljs.config_file.BuildMode)>
+}
+
+pub struct DepsInspectionReport {
+    pub config: Option<ConfigContext>
+    pub resolved: Option<light_cljs.source_deps.ResolvedDependencies>
+    pub source_roots: Vec<light_cljs.source_deps.SourceRootEntry>
+    pub inactive_hint: Option<str>
+}
+
+priv fn render_tree_children(
+    nodes: [light_cljs.dependency_graph.DependencyTreeNode],
+    prefix: str,
+    depth: u64,
+    mut out: std.bytes.Bytes
+) {
+    let last_index = if nodes.is_empty() { 0 } else { nodes.len() - 1 }
+    for i in 0..nodes.len() {
+        let is_last = i == last_index
+        let connector = if is_last { "└── " } else { "├── " }
+        let child_prefix = if is_last { "$prefix    " } else { "$prefix│   " }
+        match nodes[i] {
+            .Selected { library, declared_coordinate, selected_coordinate, selection, repeated, overridden, children } => {
+                let tags: Vec<str> = []
+                if depth == 0 {
+                    match selection {
+                        .RootPin => tags.push("root")
+                        .OverridePin => {
+                            tags.push("root")
+                            if overridden {
+                                tags.push("override; replaced ${declared_coordinate.format()}")
+                            } else {
+                                tags.push("override")
+                            }
+                        }
+                        .Transitive => ()
+                    }
+                } else {
+                    match selection {
+                        .OverridePin => {
+                            if overridden {
+                                tags.push("override; replaced ${declared_coordinate.format()}")
+                            } else {
+                                tags.push("override")
+                            }
+                        }
+                        .RootPin => {
+                            if overridden {
+                                tags.push("root override; replaced ${declared_coordinate.format()}")
+                            }
+                        }
+                        .Transitive => ()
+                    }
+                }
+                if repeated { tags.push("repeated") }
+                out.push_str("$prefix$connector${library.format()} ${selected_coordinate.format()}")
+                if !tags.is_empty() {
+                    out.push_str(" [${std.text.join(tags, "; ")}]")
+                }
+                out.push_byte('\n')
+                if !children.is_empty() {
+                    render_tree_children(children.view_of(), child_prefix, depth + 1, mut out)
+                }
+            }
+            .Excluded { library, coordinate, pattern, excluded_by } => {
+                if pattern == library {
+                    out.push_str("$prefix$connector${library.format()} ${coordinate.format()} [excluded by ${excluded_by.format()}]\n")
+                } else {
+                    out.push_str("$prefix$connector${library.format()} ${coordinate.format()} [excluded (${pattern.format()}) by ${excluded_by.format()}]\n")
+                }
+            }
+            .SkippedPlatform { library, version, scope } => {
+                out.push_str("$prefix$connector${library.format()}")
+                if version is .Some(v) {
+                    let coord = light_cljs.library_manifest.MavenCoordinate { version: v.clone() }
+                    out.push_str(" ${coord.format()}")
+                }
+                match scope {
+                    .Some(s) => out.push_str(" [skipped platform ($s)]\n")
+                    .None => out.push_str(" [skipped platform]\n")
+                }
+            }
+        }
+    }
+}
+
+priv fn render_selected_summary(
+    sel: light_cljs.dependency_graph.SelectedLibrary,
+    note: Option<light_cljs.source_deps.LibrarySourceNote>,
+    mut out: std.bytes.Bytes
+) {
+    let tags: Vec<str> = []
+    match sel.selection {
+        .RootPin => tags.push("root")
+        .OverridePin => tags.push("override")
+        .Transitive => tags.push("transitive")
+    }
+    if !sel.displaced.is_empty() {
+        let displaced: Vec<str> = []
+        let seen: Set<str> = Set.new()
+        for i in 0..sel.displaced.len() {
+            let cs = sel.displaced[i].coordinate.format()
+            if seen.insert(cs.clone()) { displaced.push(move cs) }
+        }
+        displaced.sort_by({ a, b => light_cljs.build_config.cmp_str_bytes(a, b) })
+        tags.push("replaced ${std.text.join(displaced, ", ")}")
+    }
+    if note is .Some(n) {
+        tags.push(n.format())
+    }
+    out.push_str("  ${sel.library.format()} ${sel.coordinate.format()} [${std.text.join(tags, "; ")}]\n")
+}
+
+pub fn DepsInspectionReport.render(r: DepsInspectionReport) -> str {
+    let out = std.bytes.Bytes.new()
+    if r.config is .Some(cfg) {
+        match cfg.build {
+            .Some((id, mode)) => out.push_str("Config: ${cfg.path} (build :$id, ${mode.name()} mode)\n")
+            .None => out.push_str("Config: ${cfg.path}\n")
+        }
+    }
+    match r.resolved {
+        .Some(res) => {
+            out.push_str("Manifest: ${res.root_manifest}\n")
+            if !res.active_aliases.is_empty() {
+                let aliases: Vec<str> = Vec.with_capacity(res.active_aliases.len())
+                for i in 0..res.active_aliases.len() { aliases.push(":${res.active_aliases[i]}") }
+                out.push_str("Aliases: ${std.text.join(aliases, ", ")}\n")
+            }
+            out.push_str("\nDependency tree:\n")
+            if res.graph.tree.is_empty() {
+                out.push_str("project (no dependencies)\n")
+            } else {
+                out.push_str("project\n")
+                render_tree_children(res.graph.tree.view_of(), "", 0, mut out)
+            }
+            if !res.graph.unused_overrides.is_empty() {
+                out.push_str("\nUnused overrides (${res.graph.unused_overrides.len()}):\n")
+                for i in 0..res.graph.unused_overrides.len() {
+                    let lib = res.graph.unused_overrides[i].0
+                    let coord = res.graph.unused_overrides[i].1
+                    out.push_str("  ${lib.format()} ${coord.format()}\n")
+                }
+            }
+            out.push_byte('\n')
+            if res.graph.libraries.is_empty() {
+                out.push_str("Selected coordinates: none\n")
+            } else {
+                let idx: Vec<u64> = Vec.with_capacity(res.graph.libraries.len())
+                for i in 0..res.graph.libraries.len() { idx.push(i) }
+                idx.sort_by({ a, b => light_cljs.library_manifest.cmp_library_name(res.graph.libraries[a].library, res.graph.libraries[b].library) })
+                out.push_str("Selected coordinates (${idx.len()}):\n")
+                for si in 0..idx.len() {
+                    let sel = res.graph.libraries[idx[si]]
+                    let note = res.library_notes.lookup(sel.library)
+                    render_selected_summary(sel, note, mut out)
+                }
+            }
+        }
+        .None => {
+            out.push_str("Deps: inactive")
+            if r.inactive_hint is .Some(h) { out.push_str(" ($h)") }
+            out.push_byte('\n')
+        }
+    }
+    out.push_byte('\n')
+    if r.source_roots.is_empty() {
+        out.push_str("Source roots: none\n")
+    } else {
+        out.push_str("Source roots (${r.source_roots.len()}):\n")
+        for i in 0..r.source_roots.len() {
+            let entry = r.source_roots[i]
+            out.push_str("  ${i + 1}. ${entry.path} <- ${entry.origin.format()}")
+            if !entry.also_from.is_empty() {
+                let extras: Vec<str> = Vec.with_capacity(entry.also_from.len())
+                for j in 0..entry.also_from.len() { extras.push(entry.also_from[j].format()) }
+                out.push_str(" (also: ${std.text.join(extras, ", ")})")
+            }
+            out.push_byte('\n')
+        }
+    }
+    out.to_str() ?? ""
+}

@@ -1,0 +1,33 @@
+Package {
+    name: "light_cljs_scripter"
+    version: "0.1.0"
+    deps: [
+        Dep { name: "light_cljs", source: .Path { path: "../.." } }
+    ]
+    ffi: Ffi {
+        symbols: [
+            "blood_alloc"
+            "blood_free"
+            "scripter_version"
+            "serve_macro_host"
+            "scripter_session_new"
+            "scripter_runtime_js"
+            "scripter_runtime_global"
+            "scripter_roots_global"
+            "scripter_namespace"
+            "scripter_set_namespace"
+            "scripter_loaded"
+            "scripter_is_terminal"
+            "scripter_warning_mode"
+            "scripter_set_warning_mode"
+            "scripter_register_file"
+            "scripter_compile_source"
+            "scripter_session_free"
+            "light_cljs_wasm_*"
+        ]
+        common: Link {
+            c_sources: ["src/wasm_host.c"]
+            ld_flags: ["--allow-undefined", "--export-memory"]
+        }
+    }
+}

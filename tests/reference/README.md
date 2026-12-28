@@ -49,7 +49,7 @@ test programs used by `tests/compiler/array_settings.rs`.
 | `reader_classes.clj` / `reader_classes.txt` | JVM reader whitespace, terminator and digit classes used by the tokenizer | `clojure -Sdeps '{:paths ["research/clojurescript/src/main/clojure"]}' -M tests/reference/reader_classes.clj` |
 | `parser_literals.clj` / `parser_literals.tsv` | Literal spellings and decoded UTF-16 values from the vendored JVM reader | `clojure -Sdeps '{:paths ["research/clojurescript/src/main/clojure"]}' -M tests/reference/parser_literals.clj` |
 | `reader-sources.tsv` | Pinned upstream reader test sources and body byte spans | `generate_reader_coverage.py` (see below) |
-| `generate_core_var_metadata.clj` | Writes `src/core_var_metadata.tsv` from the pinned `cljs.core` analyzer data (`--check` compares instead of writing) | Run with the Clojure CLI from the repository root, with the checkout's `src/main/clojure` and `src/main/cljs` on the classpath |
+| `generate_core_var_metadata.clj` | Writes `runtime/tables/core_var_metadata.tsv` from the pinned `cljs.core` analyzer data (`--check` compares instead of writing) | Run with the Clojure CLI from the repository root, with the checkout's `src/main/clojure` and `src/main/cljs` on the classpath |
 | `core-var-metadata-boundaries.tsv` | Mapped core names with no pinned `cljs.core` declaration | Hand-maintained |
 
 `generate_reader_coverage.py` uses the small byte-span reader in `clj_reader.py`.

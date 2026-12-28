@@ -1,0 +1,2101 @@
+namespace light_cljs.folding_eval
+
+/// A compile-time value known by the folder.
+@derive(Eq, Show)
+pub enum Constant {
+    Nil
+    Bool(bool)
+    Number(f64)
+    String(Vec<u16>)
+    Keyword(light_cljs.ir.NamedLiteralId)
+    Symbol(light_cljs.ir.NamedLiteralId)
+    Collection(light_cljs.ir.ExprId)
+}
+
+/// How the runtime builds a constant collection literal.
+@derive(Copy, Eq, Show)
+pub enum Shape {
+    Vector
+    List
+    Map
+    LiteralMap
+    Set
+    LiteralSet
+}
+
+/// Flattened result of `select` (no nested `Constant` enum payload).
+@derive(Eq, Show)
+pub enum Folded {
+    ValNil
+    ValBool(bool)
+    ValNumber(f64)
+    ValString(Vec<u16>)
+    ValKeyword(light_cljs.ir.NamedLiteralId)
+    ValSymbol(light_cljs.ir.NamedLiteralId)
+    Item(light_cljs.ir.ExprId)
+    List(Vec<light_cljs.ir.ExprId>)
+    Argument(u64)
+    Expression(light_cljs.ir.ExprId)
+}
+
+pub fn Folded.from_constant(move c: Constant) -> Folded {
+    match c {
+        .Nil => .ValNil
+        .Bool(b) => .ValBool(b)
+        .Number(n) => .ValNumber(n)
+        .String(units) => .ValString(move units)
+        .Keyword(lit) => .ValKeyword(lit)
+        .Symbol(lit) => .ValSymbol(lit)
+        .Collection(_) => .ValNil
+    }
+}
+
+/// How membership tests compare a value against a small set literal.
+@derive(Copy, Eq, Show)
+pub enum Members {
+    Keywords
+    Primitives
+}
+
+/// Result of looking up a key in a constant collection literal.
+@derive(Copy, Eq, Show)
+pub enum Lookup {
+    Found(light_cljs.ir.ExprId)
+    Missing
+}
+
+/// Constant-pool eligibility classification matching `emitter::constant_nodes`.
+@derive(Copy, Eq, Show)
+pub enum ConstantClass {
+    Unknown
+    Variable
+    Constant(u32)
+}
+
+/// Read-only overlay combining immutable `Program` with a batch's sparse
+/// replacements, newly created expressions, and newly interned strings.
+pub struct FoldOverlay {
+    pub has_edits: bool
+    pub base_exprs: u64
+    pub base_extra_exprs: u64
+    pub base_extra_local_inits: u64
+    pub base_extra_expr_pairs: u64
+    pub base_strings: u64
+    pub modified_bits: light_cljs.bitset.BitSet
+    pub delta_map: Map<u64, u64>
+    pub replacements: Vec<(light_cljs.ir.ExprId, light_cljs.ir.ExprKind)>
+    pub new_exprs: Vec<light_cljs.ir.Expr>
+    pub new_extra_exprs: Vec<light_cljs.ir.ExprId>
+    pub new_extra_local_inits: Vec<light_cljs.ir.LocalInit>
+    pub new_extra_expr_pairs: Vec<light_cljs.ir.ExprPair>
+    pub new_strings: Vec<Vec<u16>>
+}
+
+pub fn FoldOverlay.empty(prog: light_cljs.ir.Program) -> FoldOverlay {
+    FoldOverlay {
+        has_edits: false,
+        base_exprs: prog.exprs.len(),
+        base_extra_exprs: prog.extra_exprs.len(),
+        base_extra_local_inits: prog.extra_local_inits.len(),
+        base_extra_expr_pairs: prog.extra_expr_pairs.len(),
+        base_strings: prog.strings.len(),
+        modified_bits: light_cljs.bitset.BitSet.new(0),
+        delta_map: Map.new(),
+        replacements: [],
+        new_exprs: [],
+        new_extra_exprs: [],
+        new_extra_local_inits: [],
+        new_extra_expr_pairs: [],
+        new_strings: []
+    }
+}
+
+pub fn FoldOverlay.for_batch(prog: light_cljs.ir.Program) -> FoldOverlay {
+    FoldOverlay {
+        has_edits: true,
+        base_exprs: prog.exprs.len(),
+        base_extra_exprs: prog.extra_exprs.len(),
+        base_extra_local_inits: prog.extra_local_inits.len(),
+        base_extra_expr_pairs: prog.extra_expr_pairs.len(),
+        base_strings: prog.strings.len(),
+        modified_bits: light_cljs.bitset.BitSet.new(prog.exprs.len()),
+        delta_map: Map.new(),
+        replacements: [],
+        new_exprs: [],
+        new_extra_exprs: [],
+        new_extra_local_inits: [],
+        new_extra_expr_pairs: [],
+        new_strings: []
+    }
+}
+
+@inline
+@overflow(wrap)
+pub fn overlay_expr_slice(
+    prog: light_cljs.ir.Program,
+    ov: FoldOverlay,
+    sp: light_cljs.ir.ExprSpan
+) -> [light_cljs.ir.ExprId] from { prog, ov } {
+    if sp.len == 0 {
+        return prog.extra_exprs.view_of()[0..0]
+    }
+    let st = sp.start.to_u64()
+    if !ov.has_edits || st < ov.base_extra_exprs {
+        prog.extra_exprs.view_of()[st..(st + sp.len.to_u64())]
+    } else {
+        let local = st - ov.base_extra_exprs
+        ov.new_extra_exprs.view_of()[local..(local + sp.len.to_u64())]
+    }
+}
+
+@inline
+@overflow(wrap)
+pub fn overlay_local_init_slice(
+    prog: light_cljs.ir.Program,
+    ov: FoldOverlay,
+    sp: light_cljs.ir.LocalInitSpan
+) -> [light_cljs.ir.LocalInit] from { prog, ov } {
+    if sp.len == 0 {
+        return prog.extra_local_inits.view_of()[0..0]
+    }
+    let st = sp.start.to_u64()
+    if !ov.has_edits || st < ov.base_extra_local_inits {
+        prog.extra_local_inits.view_of()[st..(st + sp.len.to_u64())]
+    } else {
+        let local = st - ov.base_extra_local_inits
+        ov.new_extra_local_inits.view_of()[local..(local + sp.len.to_u64())]
+    }
+}
+
+@inline
+@overflow(wrap)
+pub fn overlay_expr_pair_slice(
+    prog: light_cljs.ir.Program,
+    ov: FoldOverlay,
+    sp: light_cljs.ir.ExprPairSpan
+) -> [light_cljs.ir.ExprPair] from { prog, ov } {
+    if sp.len == 0 {
+        return prog.extra_expr_pairs.view_of()[0..0]
+    }
+    let st = sp.start.to_u64()
+    if !ov.has_edits || st < ov.base_extra_expr_pairs {
+        prog.extra_expr_pairs.view_of()[st..(st + sp.len.to_u64())]
+    } else {
+        let local = st - ov.base_extra_expr_pairs
+        ov.new_extra_expr_pairs.view_of()[local..(local + sp.len.to_u64())]
+    }
+}
+
+@inline
+@overflow(wrap)
+pub fn overlay_push_exprs(mut ov: FoldOverlay, xs: [light_cljs.ir.ExprId]) -> light_cljs.ir.ExprSpan {
+    if xs.is_empty() { return light_cljs.ir.ExprSpan.empty() }
+    let start = (ov.base_extra_exprs + ov.new_extra_exprs.len()).to_u32()
+    ov.new_extra_exprs.reserve(xs.len())
+    for i in 0..xs.len() { ov.new_extra_exprs.push(xs[i]) }
+    light_cljs.ir.ExprSpan { start, len: xs.len().to_u32() }
+}
+
+@inline
+@overflow(wrap)
+pub fn overlay_push_expr1(mut ov: FoldOverlay, a: light_cljs.ir.ExprId) -> light_cljs.ir.ExprSpan {
+    let start = (ov.base_extra_exprs + ov.new_extra_exprs.len()).to_u32()
+    ov.new_extra_exprs.push(a)
+    light_cljs.ir.ExprSpan { start, len: 1 }
+}
+
+@inline
+@overflow(wrap)
+pub fn overlay_push_local_inits(mut ov: FoldOverlay, xs: [light_cljs.ir.LocalInit]) -> light_cljs.ir.LocalInitSpan {
+    if xs.is_empty() { return light_cljs.ir.LocalInitSpan.empty() }
+    let start = (ov.base_extra_local_inits + ov.new_extra_local_inits.len()).to_u32()
+    ov.new_extra_local_inits.reserve(xs.len())
+    for i in 0..xs.len() { ov.new_extra_local_inits.push(xs[i]) }
+    light_cljs.ir.LocalInitSpan { start, len: xs.len().to_u32() }
+}
+
+@inline
+@overflow(wrap)
+pub fn overlay_push_expr_pairs(mut ov: FoldOverlay, xs: [light_cljs.ir.ExprPair]) -> light_cljs.ir.ExprPairSpan {
+    if xs.is_empty() { return light_cljs.ir.ExprPairSpan.empty() }
+    let start = (ov.base_extra_expr_pairs + ov.new_extra_expr_pairs.len()).to_u32()
+    ov.new_extra_expr_pairs.reserve(xs.len())
+    for i in 0..xs.len() { ov.new_extra_expr_pairs.push(xs[i]) }
+    light_cljs.ir.ExprPairSpan { start, len: xs.len().to_u32() }
+}
+
+@inline
+@overflow(wrap)
+priv fn ov_clone_expr_span(prog: light_cljs.ir.Program, mut ov: FoldOverlay, sp: light_cljs.ir.ExprSpan) -> light_cljs.ir.ExprSpan {
+    if sp.len == 0 { return light_cljs.ir.ExprSpan.empty() }
+    let st = sp.start.to_u64()
+    let n = sp.len.to_u64()
+    let new_st = (ov.base_extra_exprs + ov.new_extra_exprs.len()).to_u32()
+    ov.new_extra_exprs.reserve(n)
+    if !ov.has_edits || st < ov.base_extra_exprs {
+        for i in 0..n { ov.new_extra_exprs.push(prog.extra_exprs[st + i]) }
+    } else {
+        let loc = st - ov.base_extra_exprs
+        for i in 0..n { ov.new_extra_exprs.push(ov.new_extra_exprs[loc + i]) }
+    }
+    light_cljs.ir.ExprSpan { start: new_st, len: sp.len }
+}
+
+@inline
+@overflow(wrap)
+priv fn ov_clone_local_init_span(prog: light_cljs.ir.Program, mut ov: FoldOverlay, sp: light_cljs.ir.LocalInitSpan) -> light_cljs.ir.LocalInitSpan {
+    if sp.len == 0 { return light_cljs.ir.LocalInitSpan.empty() }
+    let st = sp.start.to_u64()
+    let n = sp.len.to_u64()
+    let new_st = (ov.base_extra_local_inits + ov.new_extra_local_inits.len()).to_u32()
+    ov.new_extra_local_inits.reserve(n)
+    if !ov.has_edits || st < ov.base_extra_local_inits {
+        for i in 0..n { ov.new_extra_local_inits.push(prog.extra_local_inits[st + i]) }
+    } else {
+        let loc = st - ov.base_extra_local_inits
+        for i in 0..n { ov.new_extra_local_inits.push(ov.new_extra_local_inits[loc + i]) }
+    }
+    light_cljs.ir.LocalInitSpan { start: new_st, len: sp.len }
+}
+
+@inline
+@overflow(wrap)
+priv fn ov_clone_expr_pair_span(prog: light_cljs.ir.Program, mut ov: FoldOverlay, sp: light_cljs.ir.ExprPairSpan) -> light_cljs.ir.ExprPairSpan {
+    if sp.len == 0 { return light_cljs.ir.ExprPairSpan.empty() }
+    let st = sp.start.to_u64()
+    let n = sp.len.to_u64()
+    let new_st = (ov.base_extra_expr_pairs + ov.new_extra_expr_pairs.len()).to_u32()
+    ov.new_extra_expr_pairs.reserve(n)
+    if !ov.has_edits || st < ov.base_extra_expr_pairs {
+        for i in 0..n { ov.new_extra_expr_pairs.push(prog.extra_expr_pairs[st + i]) }
+    } else {
+        let loc = st - ov.base_extra_expr_pairs
+        for i in 0..n { ov.new_extra_expr_pairs.push(ov.new_extra_expr_pairs[loc + i]) }
+    }
+    light_cljs.ir.ExprPairSpan { start: new_st, len: sp.len }
+}
+
+/// Deep-clones `kind` into `ov.new_extra_*` so no two live `Expr`s share a span.
+@overflow(wrap)
+pub fn overlay_clone_kind_value(
+    prog: light_cljs.ir.Program,
+    mut ov: FoldOverlay,
+    kind: light_cljs.ir.ExprKind
+) -> light_cljs.ir.ExprKind {
+    match kind {
+        .List(sp) => .List(ov_clone_expr_span(prog, mut ov, sp))
+        .Vector(sp) => .Vector(ov_clone_expr_span(prog, mut ov, sp))
+        .Map(sp) => .Map(ov_clone_expr_span(prog, mut ov, sp))
+        .Set(sp) => .Set(ov_clone_expr_span(prog, mut ov, sp))
+        .LiteralMap(sp) => .LiteralMap(ov_clone_expr_span(prog, mut ov, sp))
+        .LiteralSet(sp) => .LiteralSet(ov_clone_expr_span(prog, mut ov, sp))
+        .Do(sp) => .Do(ov_clone_expr_span(prog, mut ov, sp))
+        .ReaderLiteral { kind: rk, items, quoted } => .ReaderLiteral { kind: rk, items: ov_clone_expr_span(prog, mut ov, items), quoted }
+        .Recur { target, args } => .Recur { target, args: ov_clone_expr_span(prog, mut ov, args) }
+        .JsIndex { receiver, indices } => .JsIndex { receiver, indices: ov_clone_expr_span(prog, mut ov, indices) }
+        .Construct { callee, args } => .Construct { callee, args: ov_clone_expr_span(prog, mut ov, args) }
+        .Call { callee, args } => .Call { callee, args: ov_clone_expr_span(prog, mut ov, args) }
+        .MethodCall { receiver, method, args } => .MethodCall { receiver, method, args: ov_clone_expr_span(prog, mut ov, args) }
+        .Let { bindings, body } => .Let { bindings: ov_clone_local_init_span(prog, mut ov, bindings), body }
+        .LetFn { bindings, body } => .LetFn { bindings: ov_clone_local_init_span(prog, mut ov, bindings), body }
+        .Loop { target, bindings, body } => .Loop { target, bindings: ov_clone_local_init_span(prog, mut ov, bindings), body }
+        .Binding { bindings, body } => .Binding { bindings: ov_clone_expr_pair_span(prog, mut ov, bindings), body }
+        .Case { strict, keyword_tests, test_expr, branches, default_branch } => .Case {
+            strict, keyword_tests, test_expr, branches: ov_clone_expr_pair_span(prog, mut ov, branches), default_branch
+        }
+        other => other
+    }
+}
+
+priv fn clone_ov_kind_raw(
+    prog: light_cljs.ir.Program,
+    ov: FoldOverlay,
+    id: light_cljs.ir.ExprId
+) -> light_cljs.ir.ExprKind {
+    overlay_kind(prog, ov, id)
+}
+
+/// Deep-clones `overlay_kind(prog, ov, id)` into `ov.new_extra_*`.
+pub fn overlay_clone_kind(
+    prog: light_cljs.ir.Program,
+    mut ov: FoldOverlay,
+    id: light_cljs.ir.ExprId
+) -> light_cljs.ir.ExprKind {
+    let raw = clone_ov_kind_raw(prog, ov, id)
+    overlay_clone_kind_value(prog, mut ov, raw)
+}
+
+@overflow(wrap)
+pub fn push_children_ov(
+    prog: light_cljs.ir.Program,
+    ov: FoldOverlay,
+    kind: light_cljs.ir.ExprKind,
+    mut out: Vec<light_cljs.ir.ExprId>
+) {
+    match kind {
+        .Nil | .Bool(_) | .Number(_) | .String(_) | .Keyword(_) | .Symbol(_)
+        | .CoreFn(_) | .Local(_) | .Global(_) | .JsGlobal(_) | .JsArguments
+        | .LoadableType | .DefProtocol(_) => ()
+        .Loadable { class: v, .. }
+        | .DefinitionTest { value: v, .. }
+        | .NamespaceView { value: v, .. }
+        | .ThisAs { body: v, .. }
+        | .QualifiedMethod { class: v, .. }
+        | .Property { receiver: v, .. }
+        | .CopyArguments(v)
+        | .WithOutStr(v)
+        | .Exists(v)
+        | .BindingExists(v)
+        | .BooleanHint(v)
+        | .Throw(v)
+        | .Await(v) => out.push(v)
+        .ReaderLiteral { items, .. }
+        | .List(items)
+        | .Vector(items)
+        | .Map(items)
+        | .Set(items)
+        | .LiteralMap(items)
+        | .LiteralSet(items)
+        | .Do(items)
+        | .Recur { args: items, .. } => {
+            let sl = overlay_expr_slice(prog, ov, items)
+            for i in 0..sl.len() { out.push(sl[i]) }
+        }
+        .JsTemplate(tid) => {
+            let sl = overlay_expr_slice(prog, ov, prog.js_template_data(tid).args)
+            for i in 0..sl.len() { out.push(sl[i]) }
+        }
+        .WithMeta { value, metadata } => { out.push(value); out.push(metadata) }
+        .Var { value, metadata, .. } => {
+            out.push(value)
+            if metadata.to_opt() is .Some(m) { out.push(m) }
+        }
+        .JsIndex { receiver, indices } => {
+            out.push(receiver)
+            let sl = overlay_expr_slice(prog, ov, indices)
+            for i in 0..sl.len() { out.push(sl[i]) }
+        }
+        .JsDelete { receiver, key } => { out.push(receiver); out.push(key) }
+        .ProtocolPredicate { value, .. } => out.push(value)
+        .ExtendType(etid) => {
+            let d = prog.extend_type_data(etid)
+            out.push(d.target)
+            for i in 0..d.methods.len() { out.push(d.methods[i].method.body) }
+        }
+        .Reify(rid) => {
+            let d = prog.reify_data(rid)
+            if d.metadata is .Some(m) { out.push(m) }
+            for i in 0..d.methods.len() { out.push(d.methods[i].method.body) }
+        }
+        .DefType(dtid) => {
+            let d = prog.def_type_data(dtid)
+            let lv = d.layout.view()
+            if lv.body is .Some(b) { out.push(b) }
+            if lv.masks is .Some(m) { out.push(m) }
+            for i in 0..d.methods.len() { out.push(d.methods[i].method.body) }
+        }
+        .Construct { callee, args } | .Call { callee, args } => {
+            out.push(callee)
+            let sl = overlay_expr_slice(prog, ov, args)
+            for i in 0..sl.len() { out.push(sl[i]) }
+        }
+        .Assert { test_expr, message, .. } => {
+            out.push(test_expr)
+            if message.to_opt() is .Some(m) { out.push(m) }
+        }
+        .Def { init, test_expr, .. } => {
+            if init.to_opt() is .Some(i) { out.push(i) }
+            if test_expr.to_opt() is .Some(t) { out.push(t) }
+        }
+        .SetGlobal { target, value } => { out.push(target); out.push(value) }
+        .Binding { bindings, body } => {
+            let sl = overlay_expr_pair_slice(prog, ov, bindings)
+            for i in 0..sl.len() { out.push(sl[i].first); out.push(sl[i].second) }
+            out.push(body)
+        }
+        .MethodCall { receiver, args, .. } => {
+            out.push(receiver)
+            let sl = overlay_expr_slice(prog, ov, args)
+            for i in 0..sl.len() { out.push(sl[i]) }
+        }
+        .If { test_expr, yes, no } => { out.push(test_expr); out.push(yes); out.push(no) }
+        .Let { bindings, body } | .LetFn { bindings, body } | .Loop { bindings, body, .. } => {
+            let sl = overlay_local_init_slice(prog, ov, bindings)
+            for i in 0..sl.len() { out.push(sl[i].init) }
+            out.push(body)
+        }
+        .Try(tid) => {
+            let d = prog.try_data(tid)
+            out.push(d.body)
+            for i in 0..d.catches.len() { out.push(d.catches[i].body) }
+            if d.finally_expr is .Some(f) { out.push(f) }
+        }
+        .Case { test_expr, branches, default_branch, .. } => {
+            out.push(test_expr)
+            let sl = overlay_expr_pair_slice(prog, ov, branches)
+            for i in 0..sl.len() { out.push(sl[i].first); out.push(sl[i].second) }
+            if default_branch.to_opt() is .Some(d) { out.push(d) }
+        }
+        .Fn(fid) => {
+            let d = prog.fn_data(fid)
+            for i in 0..d.methods.len() { out.push(d.methods[i].body) }
+        }
+        .InstanceOf { class, value } => { out.push(class); out.push(value) }
+    }
+}
+
+@inline
+@overflow(wrap)
+pub fn overlay_kind(
+    prog: light_cljs.ir.Program,
+    ov: FoldOverlay,
+    id: light_cljs.ir.ExprId
+) -> view light_cljs.ir.ExprKind from { prog, ov } {
+    if !ov.has_edits {
+        return prog.exprs[id.index].kind
+    }
+    if id.index >= ov.base_exprs {
+        ov.new_exprs[id.index - ov.base_exprs].kind
+    } else if ov.modified_bits.contains(id.index) {
+        let slot = ov.delta_map.get_cloned(id.index) ?? 0
+        ov.replacements[slot].1
+    } else {
+        prog.exprs[id.index].kind
+    }
+}
+
+@inline
+@overflow(wrap)
+pub fn overlay_string(
+    prog: light_cljs.ir.Program,
+    ov: FoldOverlay,
+    id: light_cljs.ir.StringId
+) -> [u16] from { prog, ov } {
+    if !ov.has_edits || id.index < ov.base_strings {
+        prog.strings[id.index].view_of()
+    } else {
+        ov.new_strings[id.index - ov.base_strings].view_of()
+    }
+}
+
+priv fn clone_u16_slice(xs: [u16]) -> Vec<u16> {
+    let out: Vec<u16> = Vec.with_capacity(xs.len())
+    for i in 0..xs.len() {
+        out.push(xs[i])
+    }
+    out
+}
+
+priv fn u16_slices_eq(a: [u16], b: [u16]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0..a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn u16_vecs_eq(a: Vec<u16>, b: Vec<u16>) -> bool {
+    u16_slices_eq(a.view_of(), b.view_of())
+}
+
+priv fn opt_u16_vecs_eq(a: Option<Vec<u16>>, b: Option<Vec<u16>>) -> bool {
+    match a {
+        .None => b.is_none()
+        .Some(av) => match b {
+            .None => false
+            .Some(bv) => u16_vecs_eq(av, bv)
+        }
+    }
+}
+
+/// The spelling `ns/name` (or `name`) of a keyword or symbol literal.
+pub fn spelling(prog: light_cljs.ir.Program, literal: light_cljs.ir.NamedLiteralId) -> Vec<u16> {
+    let nl = prog.named_literals[literal.index]
+    let units: Vec<u16> = []
+    if nl.ns is .Some(ns_u) {
+        units.reserve(ns_u.len() + 1 + nl.name.len())
+        for i in 0..ns_u.len() {
+            units.push(ns_u[i])
+        }
+        let slash: u16 = '/'
+        units.push(slash)
+    } else {
+        units.reserve(nl.name.len())
+    }
+    for i in 0..nl.name.len() {
+        units.push(nl.name[i])
+    }
+    units
+}
+
+pub fn shape_unwrapped_ov(
+    prog: light_cljs.ir.Program,
+    ov: FoldOverlay,
+    id_in: light_cljs.ir.ExprId
+) -> Option<(Shape, light_cljs.ir.ExprId)> {
+    let id = id_in
+    loop {
+        match overlay_kind(prog, ov, id) {
+            .WithMeta { value, .. } => {
+                id = value
+                continue
+            }
+            .Vector(_) => return .Some((.Vector, id))
+            .List(_) => return .Some((.List, id))
+            .Map(_) => return .Some((.Map, id))
+            .LiteralMap(_) => return .Some((.LiteralMap, id))
+            .Set(_) => return .Some((.Set, id))
+            .LiteralSet(_) => return .Some((.LiteralSet, id))
+            _ => return .None
+        }
+    }
+}
+
+pub fn shape_unwrapped(
+    prog: light_cljs.ir.Program,
+    id: light_cljs.ir.ExprId
+) -> Option<(Shape, light_cljs.ir.ExprId)> {
+    let ov = FoldOverlay.empty(prog)
+    shape_unwrapped_ov(prog, ov, id)
+}
+
+@inline
+@overflow(wrap)
+pub fn constant_of_kind_ov(
+    prog: light_cljs.ir.Program,
+    ov: FoldOverlay,
+    kind: light_cljs.ir.ExprKind
+) -> Option<Constant> {
+    match kind {
+        .Nil => .Some(.Nil)
+        .Bool(value) => .Some(.Bool(value))
+        .Number(value) => .Some(.Number(value))
+        .String(sid) => .Some(.String(clone_u16_slice(overlay_string(prog, ov, sid))))
+        .Keyword(literal) => .Some(.Keyword(literal))
+        .Symbol(literal) => .Some(.Symbol(literal))
+        _ => .None
+    }
+}
+
+@inline
+@overflow(wrap)
+pub fn constant_of_ov(
+    prog: light_cljs.ir.Program,
+    ov: FoldOverlay,
+    id: light_cljs.ir.ExprId
+) -> Option<Constant> {
+    constant_of_kind_ov(prog, ov, overlay_kind(prog, ov, id))
+}
+
+pub fn constant_item_ov(
+    prog: light_cljs.ir.Program,
+    ov: FoldOverlay,
+    id: light_cljs.ir.ExprId
+) -> Option<Constant> {
+    match constant_of_ov(prog, ov, id) {
+        .Some(c) => .Some(move c)
+        .None => {
+            if shape_unwrapped_ov(prog, ov, id).is_some() {
+                .Some(.Collection(id))
+            } else {
+                .None
+            }
+        }
+    }
+}
+
+pub fn constant_ty_ov(
+    prog: light_cljs.ir.Program,
+    ov: FoldOverlay,
+    c: Constant
+) -> light_cljs.core_operations.Type {
+    match c {
+        .Nil => light_cljs.core_operations.NIL
+        .Bool(_) => light_cljs.core_operations.BOOLEAN
+        .Number(_) => light_cljs.core_operations.NUMBER
+        .String(_) => light_cljs.core_operations.STRING
+        .Keyword(_) => light_cljs.core_operations.KEYWORD
+        .Symbol(_) => light_cljs.core_operations.SYMBOL
+        .Collection(id) => match shape_unwrapped_ov(prog, ov, id) {
+            .Some((.Vector, _)) => light_cljs.core_operations.VECTOR
+            .Some((.List, _)) => light_cljs.core_operations.LIST
+            .Some((.Map, _)) | .Some((.LiteralMap, _)) => light_cljs.core_operations.MAP
+            .Some((.Set, _)) | .Some((.LiteralSet, _)) => light_cljs.core_operations.SET
+            .None => light_cljs.core_operations.ANY
+        }
+    }
+}
+
+pub fn Constant.truthy(c: Constant) -> bool {
+    match c {
+        .Nil | .Bool(false) => false
+        _ => true
+    }
+}
+
+pub fn Constant.truth_is_js(c: Constant) -> bool {
+    match c {
+        .Number(value) => value != 0.0 && !value.is_nan()
+        .String(units) => units.len() > 0
+        _ => true
+    }
+}
+
+priv fn is_negative_zero_pair(a: f64, b: f64) -> bool {
+    (a.to_bits() >> 63) != (b.to_bits() >> 63)
+}
+
+pub fn scalar_equal_ov(
+    prog: light_cljs.ir.Program,
+    a: Constant,
+    b: Constant
+) -> Option<bool> {
+    match a {
+        .Collection(_) => .None
+        .Nil => match b {
+            .Collection(_) => .None
+            .Nil => .Some(true)
+            _ => .Some(false)
+        }
+        .Bool(av) => match b {
+            .Collection(_) => .None
+            .Bool(bv) => .Some(av == bv)
+            _ => .Some(false)
+        }
+        .Number(av) => match b {
+            .Collection(_) => .None
+            .Number(bv) => {
+                if av.is_nan() || bv.is_nan() {
+                    .None
+                } else if av == 0.0 && bv == 0.0 {
+                    if is_negative_zero_pair(av, bv) { .None } else { .Some(true) }
+                } else {
+                    .Some(av == bv)
+                }
+            }
+            _ => .Some(false)
+        }
+        .String(au) => match b {
+            .Collection(_) => .None
+            .String(bu) => .Some(u16_vecs_eq(au, bu))
+            _ => .Some(false)
+        }
+        .Keyword(al) => match b {
+            .Collection(_) => .None
+            .Keyword(bl) => {
+                let an = prog.named_literals[al.index]
+                let bn = prog.named_literals[bl.index]
+                if opt_u16_vecs_eq(an.ns, bn.ns) && u16_vecs_eq(an.name, bn.name) {
+                    .Some(true)
+                } else if u16_vecs_eq(spelling(prog, al), spelling(prog, bl)) {
+                    .None
+                } else {
+                    .Some(false)
+                }
+            }
+            _ => .Some(false)
+        }
+        .Symbol(al) => match b {
+            .Collection(_) => .None
+            .Symbol(bl) => {
+                let an = prog.named_literals[al.index]
+                let bn = prog.named_literals[bl.index]
+                if opt_u16_vecs_eq(an.ns, bn.ns) && u16_vecs_eq(an.name, bn.name) {
+                    .Some(true)
+                } else if u16_vecs_eq(spelling(prog, al), spelling(prog, bl)) {
+                    .None
+                } else {
+                    .Some(false)
+                }
+            }
+            _ => .Some(false)
+        }
+    }
+}
+
+pub fn same_key_ov(
+    prog: light_cljs.ir.Program,
+    ov: FoldOverlay,
+    key: Constant,
+    item: light_cljs.ir.ExprId
+) -> Option<bool> {
+    match constant_of_ov(prog, ov, item) {
+        .Some(item_c) => scalar_equal_ov(prog, key, item_c)
+        .None => match key {
+            .Collection(_) => .None
+            _ => .Some(false)
+        }
+    }
+}
+
+pub fn members_ov(
+    prog: light_cljs.ir.Program,
+    ov: FoldOverlay,
+    member_ids: [light_cljs.ir.ExprId]
+) -> Option<Members> {
+    if member_ids.len() > 8 {
+        return .None
+    }
+    let all_kw = true
+    let all_prim = true
+    for i in 0..member_ids.len() {
+        match overlay_kind(prog, ov, member_ids[i]) {
+            .Keyword(_) => { all_prim = false }
+            .Number(_) | .String(_) => { all_kw = false }
+            _ => {
+                all_kw = false
+                all_prim = false
+            }
+        }
+    }
+    if all_kw {
+        .Some(.Keywords)
+    } else if all_prim {
+        .Some(.Primitives)
+    } else {
+        .None
+    }
+}
+
+pub fn members(
+    prog: light_cljs.ir.Program,
+    member_ids: [light_cljs.ir.ExprId]
+) -> Option<Members> {
+    let ov = FoldOverlay.empty(prog)
+    members_ov(prog, ov, member_ids)
+}
+
+priv fn collection_items_of(
+    prog: light_cljs.ir.Program,
+    ov: FoldOverlay,
+    unwrapped_id: light_cljs.ir.ExprId
+) -> Option<[light_cljs.ir.ExprId]> from { prog, ov } {
+    match overlay_kind(prog, ov, unwrapped_id) {
+        .Vector(items) | .List(items) | .Map(items) | .LiteralMap(items)
+        | .Set(items) | .LiteralSet(items) => .Some(overlay_expr_slice(prog, ov, items))
+        _ => .None
+    }
+}
+
+pub fn lookup_ov(
+    prog: light_cljs.ir.Program,
+    ov: FoldOverlay,
+    id: light_cljs.ir.ExprId,
+    key: Constant
+) -> Option<Lookup> {
+    let .Some((sh, uid)) = shape_unwrapped_ov(prog, ov, id) else {
+        return .None
+    }
+    let .Some(items) = collection_items_of(prog, ov, uid) else {
+        return .None
+    }
+    let (stride, positional): (u64, bool) = match sh {
+        .Vector => {
+            return match key {
+                .Number(index) => {
+                    if index >= 0.0 && index < items.len().to_f64() {
+                        .Some(.Found(items[index.trunc().to_u64()]))
+                    } else {
+                        .Some(.Missing)
+                    }
+                }
+                _ => .Some(.Missing)
+            }
+        }
+        .List => return .Some(.Missing)
+        .Map => (2, false)
+        .LiteralMap => (2, true)
+        .Set => (1, false)
+        .LiteralSet => (1, true)
+    }
+    let found: Option<light_cljs.ir.ExprId> = .None
+    let i: u64 = 0
+    while i < items.len() {
+        let item = items[i]
+        let .Some(eq) = same_key_ov(prog, ov, key, item) else {
+            return .None
+        }
+        if eq {
+            let result = items[i + stride - 1]
+            if positional {
+                return .Some(.Found(result))
+            }
+            if found.is_some() {
+                return .None
+            }
+            found = .Some(result)
+        }
+        i += stride
+    }
+    match found {
+        .Some(r) => .Some(.Found(r))
+        .None => .Some(.Missing)
+    }
+}
+
+@derive(Eq, Hash)
+priv enum CanonicalKey {
+    Nil
+    Bool(bool)
+    Number(u64)
+    String(Vec<u16>)
+    Keyword(Vec<u16>)
+    Symbol(Vec<u16>)
+}
+
+pub fn distinct_keys_ov(
+    prog: light_cljs.ir.Program,
+    ov: FoldOverlay,
+    items: [light_cljs.ir.ExprId],
+    stride: u64
+) -> bool {
+    let seen: Set<CanonicalKey> = Set.new()
+    let collections: u64 = 0
+    let i: u64 = 0
+    while i < items.len() {
+        let key = items[i]
+        i += stride
+        let ck: CanonicalKey = match constant_of_ov(prog, ov, key) {
+            .Some(.Nil) => .Nil
+            .Some(.Bool(b)) => .Bool(b)
+            .Some(.Number(v)) => {
+                if v.is_nan() {
+                    return false
+                }
+                if v == 0.0 {
+                    .Number(0)
+                } else {
+                    .Number(v.to_bits())
+                }
+            }
+            .Some(.String(units)) => .String(move units)
+            .Some(.Keyword(lit)) => .Keyword(spelling(prog, lit))
+            .Some(.Symbol(lit)) => .Symbol(spelling(prog, lit))
+            .Some(.Collection(_)) | .None => {
+                collections += 1
+                if collections > 1 {
+                    return false
+                }
+                continue
+            }
+        }
+        if !seen.insert(move ck) {
+            return false
+        }
+    }
+    true
+}
+
+pub fn count_ov(
+    prog: light_cljs.ir.Program,
+    ov: FoldOverlay,
+    id: light_cljs.ir.ExprId
+) -> Option<u64> {
+    let .Some((sh, uid)) = shape_unwrapped_ov(prog, ov, id) else {
+        return .None
+    }
+    let .Some(items) = collection_items_of(prog, ov, uid) else {
+        return .None
+    }
+    match sh {
+        .Vector | .List | .LiteralSet => .Some(items.len())
+        .LiteralMap => .Some(items.len() / 2)
+        .Map => {
+            if distinct_keys_ov(prog, ov, items, 2) {
+                .Some(items.len() / 2)
+            } else {
+                .None
+            }
+        }
+        .Set => {
+            if distinct_keys_ov(prog, ov, items, 1) {
+                .Some(items.len())
+            } else {
+                .None
+            }
+        }
+    }
+}
+
+priv fn collection_of(c: Constant) -> Option<light_cljs.ir.ExprId> {
+    match c {
+        .Collection(id) => .Some(id)
+        _ => .None
+    }
+}
+
+pub fn get_ov(
+    prog: light_cljs.ir.Program,
+    ov: FoldOverlay,
+    value: Constant,
+    key: Constant
+) -> Option<Lookup> {
+    match value {
+        .Collection(id) => lookup_ov(prog, ov, id, key)
+        .String(_) => match key {
+            .Nil | .Keyword(_) => .Some(.Missing)
+            _ => .None
+        }
+        _ => .Some(.Missing)
+    }
+}
+
+pub fn path_keys_unwrapped_ov(
+    prog: light_cljs.ir.Program,
+    ov: FoldOverlay,
+    path: Constant
+) -> Option<light_cljs.ir.ExprId> {
+    let .Some(pid) = collection_of(path) else { return .None }
+    let .Some((sh, uid)) = shape_unwrapped_ov(prog, ov, pid) else { return .None }
+    match sh {
+        .Vector | .List => .Some(uid)
+        _ => .None
+    }
+}
+
+pub fn walk_ov(
+    prog: light_cljs.ir.Program,
+    ov: FoldOverlay,
+    move current_in: Constant,
+    item_in: Option<light_cljs.ir.ExprId>,
+    keys: [light_cljs.ir.ExprId],
+    defaulted: bool
+) -> Option<Folded> {
+    let current = move current_in
+    let item = item_in
+    for i in 0..keys.len() {
+        let .Some(key) = constant_of_ov(prog, ov, keys[i]) else {
+            return .None
+        }
+        let .Some(res) = get_ov(prog, ov, current, key) else {
+            return .None
+        }
+        match res {
+            .Found(found) => {
+                let .Some(next_c) = constant_item_ov(prog, ov, found) else {
+                    return .None
+                }
+                current = move next_c
+                item = .Some(found)
+            }
+            .Missing => {
+                if defaulted {
+                    return .Some(.Argument(2))
+                }
+                current = .Nil
+                item = .None
+            }
+        }
+    }
+    match item {
+        .Some(it) => .Some(.Item(it))
+        .None => .Some(Folded.from_constant(move current))
+    }
+}
+
+priv fn get_in_ov(
+    prog: light_cljs.ir.Program,
+    ov: FoldOverlay,
+    value: Constant,
+    path: Constant,
+    defaulted: bool
+) -> Option<Folded> {
+    let .Some(uid) = path_keys_unwrapped_ov(prog, ov, path) else {
+        return .None
+    }
+    let .Some(keys) = collection_items_of(prog, ov, uid) else {
+        return .None
+    }
+    if keys.len() == 0 {
+        return .Some(.Argument(0))
+    }
+    walk_ov(prog, ov, value.clone(), .None, keys, defaulted)
+}
+
+pub fn select_ov(
+    prog: light_cljs.ir.Program,
+    ov: FoldOverlay,
+    core: light_cljs.core_fn_id.CoreFnId,
+    args: [Option<Constant>]
+) -> Option<Folded> {
+    match core {
+        .Get => {
+            if args.len() < 2 || args.len() > 3 { return .None }
+            let .Some(coll) = args[0] else { return .None }
+            let .Some(key) = args[1] else { return .None }
+            let .Some(res) = get_ov(prog, ov, coll, key) else { return .None }
+            match res {
+                .Found(item) => .Some(.Item(item))
+                .Missing => {
+                    if args.len() == 3 { .Some(.Argument(2)) } else { .Some(.ValNil) }
+                }
+            }
+        }
+        .GetIn => {
+            if args.len() < 2 || args.len() > 3 { return .None }
+            let .Some(coll) = args[0] else { return .None }
+            let .Some(path) = args[1] else { return .None }
+            get_in_ov(prog, ov, coll, path, args.len() == 3)
+        }
+        .Nth => {
+            if args.len() < 2 || args.len() > 3 { return .None }
+            let .Some(coll) = args[0] else { return .None }
+            let .Some(.Number(index)) = args[1] else { return .None }
+            let .Some(id) = collection_of(coll) else { return .None }
+            let .Some((sh, uid)) = shape_unwrapped_ov(prog, ov, id) else { return .None }
+            let .Some(items) = collection_items_of(prog, ov, uid) else { return .None }
+            let item: Option<light_cljs.ir.ExprId> = match sh {
+                .Vector => {
+                    if index >= 0.0 && index < items.len().to_f64() {
+                        .Some(items[index.trunc().to_u64()])
+                    } else {
+                        .None
+                    }
+                }
+                .List => {
+                    if index.fract() == 0.0 && index >= 0.0 && index < items.len().to_f64() {
+                        .Some(items[index.to_u64()])
+                    } else {
+                        .None
+                    }
+                }
+                .Map | .LiteralMap | .Set | .LiteralSet => return .None
+            }
+            match item {
+                .Some(it) => .Some(.Item(it))
+                .None => {
+                    if args.len() == 2 { .None } else { .Some(.Argument(2)) }
+                }
+            }
+        }
+        .First | .Second | .Last | .Peek => {
+            if args.len() != 1 { return .None }
+            let .Some(coll) = args[0] else { return .None }
+            let .Some(id) = collection_of(coll) else { return .None }
+            let .Some((sh, uid)) = shape_unwrapped_ov(prog, ov, id) else { return .None }
+            let .Some(items) = collection_items_of(prog, ov, uid) else { return .None }
+            let item: Option<light_cljs.ir.ExprId> = match core {
+                .First => match sh {
+                    .Vector | .List => if items.len() > 0 { .Some(items[0]) } else { .None }
+                    _ => return .None
+                }
+                .Second => match sh {
+                    .Vector | .List => if items.len() > 1 { .Some(items[1]) } else { .None }
+                    _ => return .None
+                }
+                .Last => match sh {
+                    .Vector | .List => if items.len() > 0 { .Some(items[items.len() - 1]) } else { .None }
+                    _ => return .None
+                }
+                .Peek => match sh {
+                    .Vector => if items.len() > 0 { .Some(items[items.len() - 1]) } else { .None }
+                    .List => if items.len() > 0 { .Some(items[0]) } else { .None }
+                    _ => return .None
+                }
+                _ => return .None
+            }
+            match item {
+                .Some(it) => .Some(.Item(it))
+                .None => .Some(.ValNil)
+            }
+        }
+        .Rest | .Next => {
+            if args.len() != 1 { return .None }
+            let .Some(coll) = args[0] else { return .None }
+            let .Some(id) = collection_of(coll) else { return .None }
+            let .Some((sh, uid)) = shape_unwrapped_ov(prog, ov, id) else { return .None }
+            let .Some(items) = collection_items_of(prog, ov, uid) else { return .None }
+            match sh {
+                .List => {
+                    if items.len() > 1 {
+                        let tail: Vec<light_cljs.ir.ExprId> = Vec.with_capacity(items.len() - 1)
+                        for i in 1..items.len() {
+                            tail.push(items[i])
+                        }
+                        .Some(.List(move tail))
+                    } else if core == .Rest {
+                        .Some(.List([]))
+                    } else {
+                        .Some(.ValNil)
+                    }
+                }
+                .Vector => {
+                    if items.len() <= 1 {
+                        if core == .Rest { .Some(.List([])) } else { .Some(.ValNil) }
+                    } else {
+                        .None
+                    }
+                }
+                _ => .None
+            }
+        }
+        .Seq | .NotEmpty => {
+            if args.len() != 1 { return .None }
+            let .Some(coll) = args[0] else { return .None }
+            let .Some(id) = collection_of(coll) else { return .None }
+            let .Some((sh, uid)) = shape_unwrapped_ov(prog, ov, id) else { return .None }
+            let .Some(items) = collection_items_of(prog, ov, uid) else { return .None }
+            if items.len() == 0 {
+                .Some(.ValNil)
+            } else if core == .NotEmpty || sh == .List {
+                .Some(.Argument(0))
+            } else {
+                .None
+            }
+        }
+        _ => .None
+    }
+}
+
+pub fn select(
+    prog: light_cljs.ir.Program,
+    core: light_cljs.core_fn_id.CoreFnId,
+    args: [Option<Constant>]
+) -> Option<Folded> {
+    let ov = FoldOverlay.empty(prog)
+    select_ov(prog, ov, core, args)
+}
+
+priv fn extract_numbers(args: [Constant]) -> Option<Vec<f64>> {
+    let out: Vec<f64> = Vec.with_capacity(args.len())
+    for i in 0..args.len() {
+        match args[i] {
+            .Number(v) => out.push(v)
+            _ => return .None
+        }
+    }
+    .Some(move out)
+}
+
+priv fn one_number(args: [Constant]) -> Option<f64> {
+    if args.len() != 1 { return .None }
+    match args[0] {
+        .Number(v) => .Some(v)
+        _ => .None
+    }
+}
+
+priv fn two_numbers(args: [Constant]) -> Option<(f64, f64)> {
+    if args.len() != 2 { return .None }
+    match args[0] {
+        .Number(a) => match args[1] {
+            .Number(b) => .Some((a, b))
+            _ => .None
+        }
+        _ => .None
+    }
+}
+
+priv fn fix_f64(x: f64) -> f64 {
+    if x >= 0.0 { x.floor() } else { x.ceil() }
+}
+
+priv fn quot_f64(n: f64, d: f64) -> f64 {
+    fix_f64((n - (n % d)) / d)
+}
+
+priv fn equal_ov(prog: light_cljs.ir.Program, a: Constant, b: Constant) -> Option<bool> {
+    match a {
+        .Collection(_) => .None
+        .Nil => match b {
+            .Collection(_) => .None
+            .Nil => .Some(true)
+            _ => .Some(false)
+        }
+        .Bool(av) => match b {
+            .Collection(_) => .None
+            .Bool(bv) => .Some(av == bv)
+            _ => .Some(false)
+        }
+        .Number(av) => match b {
+            .Collection(_) => .None
+            .Number(bv) => .Some(av == bv)
+            _ => .Some(false)
+        }
+        .String(au) => match b {
+            .Collection(_) => .None
+            .String(bu) => .Some(u16_vecs_eq(au, bu))
+            _ => .Some(false)
+        }
+        .Keyword(al) => match b {
+            .Collection(_) => .None
+            .Keyword(bl) => {
+                let an = prog.named_literals[al.index]
+                let bn = prog.named_literals[bl.index]
+                .Some(opt_u16_vecs_eq(an.ns, bn.ns) && u16_vecs_eq(an.name, bn.name))
+            }
+            _ => .Some(false)
+        }
+        .Symbol(al) => match b {
+            .Collection(_) => .None
+            .Symbol(bl) => {
+                let an = prog.named_literals[al.index]
+                let bn = prog.named_literals[bl.index]
+                .Some(opt_u16_vecs_eq(an.ns, bn.ns) && u16_vecs_eq(an.name, bn.name))
+            }
+            _ => .Some(false)
+        }
+    }
+}
+
+priv fn equal_all_ov(prog: light_cljs.ir.Program, args: [Constant]) -> Option<bool> {
+    if args.len() == 0 {
+        return .None
+    }
+    let i: u64 = 0
+    while i + 1 < args.len() {
+        let .Some(eq) = equal_ov(prog, args[i], args[i + 1]) else {
+            return .None
+        }
+        if !eq {
+            return .Some(false)
+        }
+        i += 1
+    }
+    .Some(true)
+}
+
+priv fn push_utf16_ascii(mut out: Vec<u16>, s: str) {
+    let bytes: [u8] = s
+    out.reserve(bytes.len())
+    for i in 0..bytes.len() {
+        out.push(bytes[i].to_u16())
+    }
+}
+
+/// ECMAScript `Number::toString`, which `str` applies to numbers.
+pub fn js_number(value: f64) -> str {
+    if value.is_nan() {
+        return "NaN"
+    }
+    if value == 0.0 {
+        return "0"
+    }
+    if value.is_infinite() {
+        return if value > 0.0 { "Infinity" } else { "-Infinity" }
+    }
+    if value < 0.0 {
+        let out = std.bytes.Bytes.new()
+        out.push_byte('-')
+        out.push_str(js_number(-value))
+        return out.to_str() ?? ""
+    }
+    let raw: str = ""
+    std.text.push_f64_shortest_compact(mut raw, value)
+    let bytes: [u8] = raw
+    let len = bytes.len()
+    let exp_pos = len
+    for i in 0..len {
+        let b = bytes[i]
+        if b == 'e' || b == 'E' {
+            exp_pos = i
+            break
+        }
+    }
+    let raw_digits = std.bytes.Bytes.with_capacity(exp_pos)
+    let point_pos: i64 = -1
+    let saw_point = false
+    for i in 0..exp_pos {
+        let b = bytes[i]
+        if b == '.' {
+            point_pos = raw_digits.len().to_i64()
+            saw_point = true
+        } else {
+            raw_digits.push_byte(b)
+        }
+    }
+    if !saw_point {
+        point_pos = raw_digits.len().to_i64()
+    }
+    let dbytes = raw_digits.view_of()
+    let first: u64 = 0
+    while first < dbytes.len() && dbytes[first] == '0' {
+        first += 1
+        point_pos -= 1
+    }
+    let last: u64 = dbytes.len()
+    while last > first && dbytes[last - 1] == '0' {
+        last -= 1
+    }
+    if first >= last {
+        return "0"
+    }
+    let digits = dbytes[first..last]
+    let exp: i64 = 0
+    if exp_pos < len {
+        let ei = exp_pos + 1
+        let neg = false
+        if ei < len {
+            if bytes[ei] == '-' {
+                neg = true
+                ei += 1
+            } else if bytes[ei] == '+' {
+                ei += 1
+            }
+        }
+        while ei < len {
+            let d = (bytes[ei] - '0').to_i64()
+            exp = exp * 10 + d
+            ei += 1
+        }
+        if neg {
+            exp = -exp
+        }
+    }
+    let k: i64 = digits.len().to_i64()
+    let n: i64 = point_pos + exp
+    let out = std.bytes.Bytes.with_capacity(digits.len() + 24)
+    if k <= n && n <= 21 {
+        out.push_bytes(digits)
+        let zeros = (n - k).to_u64()
+        for _ in 0..zeros {
+            out.push_byte('0')
+        }
+    } else if 0 < n && n <= 21 {
+        let nu = n.to_u64()
+        out.push_bytes(digits[..nu])
+        out.push_byte('.')
+        out.push_bytes(digits[nu..])
+    } else if -6 < n && n <= 0 {
+        out.push_str("0.")
+        let zeros = (-n).to_u64()
+        for _ in 0..zeros {
+            out.push_byte('0')
+        }
+        out.push_bytes(digits)
+    } else {
+        out.push_byte(digits[0])
+        if k > 1 {
+            out.push_byte('.')
+            out.push_bytes(digits[1..])
+        }
+        out.push_byte('e')
+        if n > 0 {
+            out.push_byte('+')
+            out.push_u64((n - 1).to_u64())
+        } else {
+            out.push_byte('-')
+            out.push_u64((1 - n).to_u64())
+        }
+    }
+    out.to_str() ?? ""
+}
+
+pub fn evaluate_ov(
+    prog: light_cljs.ir.Program,
+    ov: FoldOverlay,
+    core: light_cljs.core_fn_id.CoreFnId,
+    args: [Constant]
+) -> Option<Constant> {
+    match core {
+        .Add => {
+            if args.len() == 0 { return .Some(.Number(0.0)) }
+            let .Some(vs) = extract_numbers(args) else { return .None }
+            let acc = vs[0]
+            for i in 1..vs.len() { acc = acc + vs[i] }
+            .Some(.Number(acc))
+        }
+        .Multiply => {
+            if args.len() == 0 { return .Some(.Number(1.0)) }
+            let .Some(vs) = extract_numbers(args) else { return .None }
+            let acc = vs[0]
+            for i in 1..vs.len() { acc = acc * vs[i] }
+            .Some(.Number(acc))
+        }
+        .Subtract => {
+            if args.len() == 1 {
+                let .Some(v) = one_number(args) else { return .None }
+                return .Some(.Number(-v))
+            }
+            let .Some(vs) = extract_numbers(args) else { return .None }
+            if vs.len() == 0 { return .None }
+            let acc = vs[0]
+            for i in 1..vs.len() { acc = acc - vs[i] }
+            .Some(.Number(acc))
+        }
+        .Divide => {
+            if args.len() == 1 {
+                let .Some(v) = one_number(args) else { return .None }
+                return .Some(.Number(1.0 / v))
+            }
+            let .Some(vs) = extract_numbers(args) else { return .None }
+            if vs.len() == 0 { return .None }
+            let acc = vs[0]
+            for i in 1..vs.len() { acc = acc / vs[i] }
+            .Some(.Number(acc))
+        }
+        .Inc => {
+            let .Some(v) = one_number(args) else { return .None }
+            .Some(.Number(v + 1.0))
+        }
+        .Dec => {
+            let .Some(v) = one_number(args) else { return .None }
+            .Some(.Number(v - 1.0))
+        }
+        .Abs => {
+            let .Some(v) = one_number(args) else { return .None }
+            .Some(.Number(v.abs()))
+        }
+        .Max => {
+            let .Some(vs) = extract_numbers(args) else { return .None }
+            if vs.len() == 0 { return .None }
+            let a = vs[0]
+            for i in 1..vs.len() {
+                let b = vs[i]
+                if !a.is_nan() {
+                    if b.is_nan() || !(a > b) {
+                        a = b
+                    }
+                }
+            }
+            .Some(.Number(a))
+        }
+        .Min => {
+            let .Some(vs) = extract_numbers(args) else { return .None }
+            if vs.len() == 0 { return .None }
+            let a = vs[0]
+            for i in 1..vs.len() {
+                let b = vs[i]
+                if !a.is_nan() {
+                    if b.is_nan() || !(a < b) {
+                        a = b
+                    }
+                }
+            }
+            .Some(.Number(a))
+        }
+        .Mod => {
+            let .Some((n, d)) = two_numbers(args) else { return .None }
+            .Some(.Number(((n % d) + d) % d))
+        }
+        .Quot => {
+            let .Some((n, d)) = two_numbers(args) else { return .None }
+            .Some(.Number(quot_f64(n, d)))
+        }
+        .Rem => {
+            let .Some((n, d)) = two_numbers(args) else { return .None }
+            .Some(.Number(n - d * quot_f64(n, d)))
+        }
+        .Less => {
+            let .Some(vs) = extract_numbers(args) else { return .None }
+            let i: u64 = 0
+            while i + 1 < vs.len() {
+                if !(vs[i] < vs[i + 1]) { return .Some(.Bool(false)) }
+                i += 1
+            }
+            .Some(.Bool(true))
+        }
+        .LessEqual => {
+            let .Some(vs) = extract_numbers(args) else { return .None }
+            let i: u64 = 0
+            while i + 1 < vs.len() {
+                if !(vs[i] <= vs[i + 1]) { return .Some(.Bool(false)) }
+                i += 1
+            }
+            .Some(.Bool(true))
+        }
+        .Greater => {
+            let .Some(vs) = extract_numbers(args) else { return .None }
+            let i: u64 = 0
+            while i + 1 < vs.len() {
+                if !(vs[i] > vs[i + 1]) { return .Some(.Bool(false)) }
+                i += 1
+            }
+            .Some(.Bool(true))
+        }
+        .GreaterEqual => {
+            let .Some(vs) = extract_numbers(args) else { return .None }
+            let i: u64 = 0
+            while i + 1 < vs.len() {
+                if !(vs[i] >= vs[i + 1]) { return .Some(.Bool(false)) }
+                i += 1
+            }
+            .Some(.Bool(true))
+        }
+        .NumericEqual => {
+            let .Some(vs) = extract_numbers(args) else { return .None }
+            let i: u64 = 0
+            while i + 1 < vs.len() {
+                if !(vs[i] == vs[i + 1]) { return .Some(.Bool(false)) }
+                i += 1
+            }
+            .Some(.Bool(true))
+        }
+        .Equal => {
+            let .Some(r) = equal_all_ov(prog, args) else { return .None }
+            .Some(.Bool(r))
+        }
+        .NotEqual => {
+            let .Some(r) = equal_all_ov(prog, args) else { return .None }
+            .Some(.Bool(!r))
+        }
+        .Identical => {
+            if args.len() != 2 { return .None }
+            match args[0] {
+                .Keyword(_) | .Symbol(_) | .Collection(_) => return .None
+                _ => ()
+            }
+            match args[1] {
+                .Keyword(_) | .Symbol(_) | .Collection(_) => return .None
+                _ => ()
+            }
+            let .Some(r) = equal_ov(prog, args[0], args[1]) else { return .None }
+            .Some(.Bool(r))
+        }
+        .Count => {
+            if args.len() != 1 { return .None }
+            match args[0] {
+                .Nil => .Some(.Number(0.0))
+                .String(units) => .Some(.Number(units.len().to_f64()))
+                .Collection(id) => {
+                    let .Some(c) = count_ov(prog, ov, id) else { return .None }
+                    .Some(.Number(c.to_f64()))
+                }
+                _ => .None
+            }
+        }
+        .IsEmpty => {
+            if args.len() != 1 { return .None }
+            match args[0] {
+                .Nil => .Some(.Bool(true))
+                .String(units) => .Some(.Bool(units.len() == 0))
+                .Collection(id) => {
+                    let .Some((_, uid)) = shape_unwrapped_ov(prog, ov, id) else { return .None }
+                    let .Some(items) = collection_items_of(prog, ov, uid) else { return .None }
+                    .Some(.Bool(items.len() == 0))
+                }
+                _ => .None
+            }
+        }
+        .Contains => {
+            if args.len() != 2 { return .None }
+            let .Collection(id) = args[0] else { return .None }
+            let key = args[1]
+            let .Some((sh, uid)) = shape_unwrapped_ov(prog, ov, id) else { return .None }
+            match sh {
+                .Vector => {
+                    let .Some(items) = collection_items_of(prog, ov, uid) else { return .None }
+                    match key {
+                        .Number(index) => {
+                            .Some(.Bool(index.fract() == 0.0 && index >= 0.0 && index < items.len().to_f64()))
+                        }
+                        _ => .Some(.Bool(false))
+                    }
+                }
+                .List => .None
+                _ => {
+                    let .Some(res) = lookup_ov(prog, ov, id, key) else { return .None }
+                    .Some(.Bool(res != .Missing))
+                }
+            }
+        }
+        .IsSymbol => {
+            if args.len() == 0 { return .None }
+            match args[0] { .Symbol(_) => .Some(.Bool(true)), _ => .Some(.Bool(false)) }
+        }
+        .IsColl | .IsList | .IsSeq | .IsSeqable | .IsSequential
+        | .IsVector | .IsMap | .IsSet | .IsAssociative | .IsCounted => {
+            if args.len() != 1 { return .None }
+            let .Collection(id) = args[0] else { return .None }
+            let .Some((sh, _)) = shape_unwrapped_ov(prog, ov, id) else { return .None }
+            let is_vec = sh == .Vector
+            let is_list = sh == .List
+            let is_map = sh == .Map || sh == .LiteralMap
+            let is_set = sh == .Set || sh == .LiteralSet
+            let r = match core {
+                .IsColl | .IsSeqable | .IsCounted => true
+                .IsList | .IsSeq => is_list
+                .IsSequential => is_vec || is_list
+                .IsVector => is_vec
+                .IsMap => is_map
+                .IsSet => is_set
+                _ => is_vec || is_map
+            }
+            .Some(.Bool(r))
+        }
+        .Not => {
+            if args.len() == 0 { return .None }
+            .Some(.Bool(!args[0].truthy()))
+        }
+        .Boolean => {
+            if args.len() == 0 { return .None }
+            .Some(.Bool(args[0].truthy()))
+        }
+        .IsNil => {
+            if args.len() == 0 { return .None }
+            match args[0] { .Nil => .Some(.Bool(true)), _ => .Some(.Bool(false)) }
+        }
+        .IsSome => {
+            if args.len() == 0 { return .None }
+            match args[0] { .Nil => .Some(.Bool(false)), _ => .Some(.Bool(true)) }
+        }
+        .IsTrue => {
+            if args.len() == 0 { return .None }
+            match args[0] { .Bool(true) => .Some(.Bool(true)), _ => .Some(.Bool(false)) }
+        }
+        .IsFalse => {
+            if args.len() == 0 { return .None }
+            match args[0] { .Bool(false) => .Some(.Bool(true)), _ => .Some(.Bool(false)) }
+        }
+        .IsBoolean => {
+            if args.len() == 0 { return .None }
+            match args[0] { .Bool(_) => .Some(.Bool(true)), _ => .Some(.Bool(false)) }
+        }
+        .IsNumber => {
+            if args.len() == 0 { return .None }
+            match args[0] { .Number(_) => .Some(.Bool(true)), _ => .Some(.Bool(false)) }
+        }
+        .IsString => {
+            if args.len() == 0 { return .None }
+            match args[0] { .String(_) => .Some(.Bool(true)), _ => .Some(.Bool(false)) }
+        }
+        .IsKeyword => {
+            if args.len() == 0 { return .None }
+            match args[0] { .Keyword(_) => .Some(.Bool(true)), _ => .Some(.Bool(false)) }
+        }
+        .IsZero => {
+            if args.len() == 0 { return .None }
+            match args[0] { .Number(v) => .Some(.Bool(v == 0.0)), _ => .Some(.Bool(false)) }
+        }
+        .IsPositive => {
+            let .Some(v) = one_number(args) else { return .None }
+            .Some(.Bool(v > 0.0))
+        }
+        .IsNegative => {
+            let .Some(v) = one_number(args) else { return .None }
+            .Some(.Bool(v < 0.0))
+        }
+        .Str => {
+            let units: Vec<u16> = []
+            for i in 0..args.len() {
+                match args[i] {
+                    .Nil => ()
+                    .String(s) => {
+                        units.reserve(s.len())
+                        for j in 0..s.len() { units.push(s[j]) }
+                    }
+                    .Bool(b) => push_utf16_ascii(mut units, if b { "true" } else { "false" })
+                    .Number(v) => push_utf16_ascii(mut units, js_number(v))
+                    .Keyword(_) | .Symbol(_) | .Collection(_) => return .None
+                }
+            }
+            .Some(.String(move units))
+        }
+        _ => .None
+    }
+}
+
+pub fn evaluate(
+    prog: light_cljs.ir.Program,
+    core: light_cljs.core_fn_id.CoreFnId,
+    args: [Constant]
+) -> Option<Constant> {
+    let ov = FoldOverlay.empty(prog)
+    evaluate_ov(prog, ov, core, args)
+}
+
+priv fn replaced_contains(replaced: [str], name: str) -> bool {
+    let lo: u64 = 0
+    let hi: u64 = replaced.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        match replaced[mid].cmp(name) {
+            .Less => { lo = mid + 1 }
+            .Greater => { hi = mid }
+            .Equal => return true
+        }
+    }
+    false
+}
+
+priv fn is_scalar_kind(kind: light_cljs.ir.ExprKind) -> bool {
+    match kind {
+        .Nil | .Bool(_) | .Number(_) | .String(_) | .Keyword(_) | .Symbol(_) => true
+        _ => false
+    }
+}
+
+@overflow(wrap)
+priv fn sat_add_u32(a: u32, b: u32) -> u32 {
+    let sum = a + b
+    if sum < a { 0xFFFFFFFFu32 } else { sum }
+}
+
+pub fn constant_nodes_ov(
+    prog: light_cljs.ir.Program,
+    ov: FoldOverlay,
+    replaced: [str],
+    mut classes: Map<u64, ConstantClass>,
+    id: light_cljs.ir.ExprId
+) -> Option<u32> {
+    if classes.get_cloned(id.index) is .Some(cached) {
+        return match cached {
+            .Constant(nodes) => .Some(nodes)
+            .Variable => .None
+            .Unknown => .None
+        }
+    }
+    let kind = overlay_kind(prog, ov, id)
+    let nodes: Option<u32> = if is_scalar_kind(kind) {
+        .Some(1)
+    } else {
+        match kind {
+            .Vector(items_sp) => {
+                let items = overlay_expr_slice(prog, ov, items_sp)
+                if items.len() == 0 {
+                    if !replaced_contains(replaced, "PersistentVector") { .Some(1) } else { .None }
+                } else {
+                    let acc: u32 = 1
+                    let ok = for i in 0..items.len() {
+                        match constant_nodes_ov(prog, ov, replaced, mut classes, items[i]) {
+                            .Some(c) => { acc = sat_add_u32(acc, c) }
+                            .None => break false
+                        }
+                    } else {
+                        true
+                    }
+                    if ok { .Some(acc) } else { .None }
+                }
+            }
+            .Map(items_sp) => {
+                let items = overlay_expr_slice(prog, ov, items_sp)
+                if items.len() == 0 {
+                    if !replaced_contains(replaced, "PersistentArrayMap") { .Some(1) } else { .None }
+                } else {
+                    let acc: u32 = 1
+                    let ok = for i in 0..items.len() {
+                        match constant_nodes_ov(prog, ov, replaced, mut classes, items[i]) {
+                            .Some(c) => { acc = sat_add_u32(acc, c) }
+                            .None => break false
+                        }
+                    } else {
+                        true
+                    }
+                    if ok { .Some(acc) } else { .None }
+                }
+            }
+            .List(items_sp) => {
+                let items = overlay_expr_slice(prog, ov, items_sp)
+                if items.len() == 0 {
+                    if !replaced_contains(replaced, "List") { .Some(1) } else { .None }
+                } else {
+                    let acc: u32 = 1
+                    let ok = for i in 0..items.len() {
+                        match constant_nodes_ov(prog, ov, replaced, mut classes, items[i]) {
+                            .Some(c) => { acc = sat_add_u32(acc, c) }
+                            .None => break false
+                        }
+                    } else {
+                        true
+                    }
+                    if ok { .Some(acc) } else { .None }
+                }
+            }
+            .LiteralMap(items_sp) | .LiteralSet(items_sp) => {
+                let items = overlay_expr_slice(prog, ov, items_sp)
+                let acc: u32 = 1
+                let ok = for i in 0..items.len() {
+                    match constant_nodes_ov(prog, ov, replaced, mut classes, items[i]) {
+                        .Some(c) => { acc = sat_add_u32(acc, c) }
+                        .None => break false
+                    }
+                } else {
+                    true
+                }
+                if ok { .Some(acc) } else { .None }
+            }
+            .Set(items_sp) => {
+                let items = overlay_expr_slice(prog, ov, items_sp)
+                if items.len() == 0 {
+                    if !replaced_contains(replaced, "PersistentHashSet") { .Some(1) } else { .None }
+                } else {
+                    let all_scalar = for i in 0..items.len() {
+                        if !is_scalar_kind(overlay_kind(prog, ov, items[i])) {
+                            break false
+                        }
+                    } else {
+                        true
+                    }
+                    if !all_scalar {
+                        .None
+                    } else {
+                        let acc: u32 = 1
+                        let ok = for i in 0..items.len() {
+                            match constant_nodes_ov(prog, ov, replaced, mut classes, items[i]) {
+                                .Some(c) => { acc = sat_add_u32(acc, c) }
+                                .None => break false
+                            }
+                        } else {
+                            true
+                        }
+                        if ok { .Some(acc) } else { .None }
+                    }
+                }
+            }
+            .WithMeta { value, metadata } => {
+                let vk = overlay_kind(prog, ov, value)
+                let blocked_reader = match vk {
+                    .ReaderLiteral { kind: lk, quoted, .. } => {
+                        quoted && (lk == .JsArray || lk == .JsObject)
+                    }
+                    _ => false
+                }
+                let allowed_val = match vk {
+                    .Vector(_) | .List(_) | .Map(_) | .Set(_)
+                    | .LiteralMap(_) | .LiteralSet(_) | .Symbol(_) | .WithMeta { .. } => true
+                    _ => false
+                }
+                if replaced_contains(replaced, "withMeta") || blocked_reader || !allowed_val {
+                    .None
+                } else {
+                    match constant_nodes_ov(prog, ov, replaced, mut classes, value) {
+                        .Some(v) => match constant_nodes_ov(prog, ov, replaced, mut classes, metadata) {
+                            .Some(m) => .Some(sat_add_u32(sat_add_u32(1, v), m))
+                            .None => .None
+                        }
+                        .None => .None
+                    }
+                }
+            }
+            .ReaderLiteral { kind: lk, items: items_sp, .. } => {
+                let items = overlay_expr_slice(prog, ov, items_sp)
+                if lk != .Uuid || replaced_contains(replaced, "uuid") {
+                    .None
+                } else {
+                    let acc: u32 = 1
+                    let ok = for i in 0..items.len() {
+                        match constant_nodes_ov(prog, ov, replaced, mut classes, items[i]) {
+                            .Some(c) => { acc = sat_add_u32(acc, c) }
+                            .None => break false
+                        }
+                    } else {
+                        true
+                    }
+                    if ok { .Some(acc) } else { .None }
+                }
+            }
+            _ => .None
+        }
+    }
+    let cls: ConstantClass = match nodes {
+        .Some(c) => .Constant(c)
+        .None => .Variable
+    }
+    classes.insert(id.index, cls)
+    nodes
+}
+
+@overflow(wrap)
+pub fn scoped_ov(
+    prog: light_cljs.ir.Program,
+    ov: FoldOverlay,
+    id_in: light_cljs.ir.ExprId
+) -> bool {
+    match overlay_kind(prog, ov, id_in) {
+        .Nil | .Bool(_) | .Number(_) | .String(_) | .Keyword(_) | .Symbol(_)
+        | .CoreFn(_) | .Local(_) | .Global(_) | .JsGlobal(_) | .LoadableType
+        | .DefProtocol(_) | .Fn(_) => return false
+        .JsArguments | .CopyArguments(_) | .JsTemplate(_) => return true
+        .Def { init, test_expr, .. } => {
+            if test_expr.is_some() { return true }
+            match init.to_opt() {
+                .None => return false
+                .Some(inid) => match overlay_kind(prog, ov, inid) {
+                    .Nil | .Bool(_) | .Number(_) | .String(_) | .Keyword(_) | .Symbol(_)
+                    | .CoreFn(_) | .Local(_) | .Global(_) | .JsGlobal(_) | .LoadableType
+                    | .DefProtocol(_) | .Fn(_) => return false
+                    _ => ()
+                }
+            }
+        }
+        _ => ()
+    }
+    let pending: Vec<light_cljs.ir.ExprId> = [id_in]
+    while pending.len() > 0 {
+        let id = pending.pop() catch { std.NotFound { .. } => break }
+        let kind = overlay_kind(prog, ov, id)
+        match kind {
+            .Nil | .Bool(_) | .Number(_) | .String(_) | .Keyword(_) | .Symbol(_)
+            | .CoreFn(_) | .Local(_) | .Global(_) | .JsGlobal(_) | .LoadableType
+            | .DefProtocol(_) | .Fn(_) => ()
+            .JsArguments | .CopyArguments(_) | .JsTemplate(_) => return true
+            .Def { test_expr, .. } => {
+                if test_expr.is_some() { return true }
+                push_children_ov(prog, ov, kind, mut pending)
+            }
+            _ => push_children_ov(prog, ov, kind, mut pending)
+        }
+    }
+    false
+}
+
+pub fn scoped(prog: light_cljs.ir.Program, id: light_cljs.ir.ExprId) -> bool {
+    let ov = FoldOverlay.empty(prog)
+    scoped_ov(prog, ov, id)
+}
+
+@overflow(wrap)
+pub fn constant_like_ov(
+    prog: light_cljs.ir.Program,
+    ov: FoldOverlay,
+    kind: light_cljs.ir.ExprKind
+) -> bool {
+    match kind {
+        .Nil | .Bool(_) | .Number(_) | .String(_) | .Keyword(_) | .Symbol(_) => true
+        .Vector(items_sp) | .List(items_sp) | .Map(items_sp) | .Set(items_sp)
+        | .LiteralMap(items_sp) | .LiteralSet(items_sp) | .ReaderLiteral { items: items_sp, .. } => {
+            let items = overlay_expr_slice(prog, ov, items_sp)
+            for i in 0..items.len() {
+                if !constant_like_ov(prog, ov, overlay_kind(prog, ov, items[i])) {
+                    return false
+                }
+            }
+            true
+        }
+        .WithMeta { value, metadata } => {
+            constant_like_ov(prog, ov, overlay_kind(prog, ov, value))
+                && constant_like_ov(prog, ov, overlay_kind(prog, ov, metadata))
+        }
+        _ => false
+    }
+}
+
+pub fn constant_like(prog: light_cljs.ir.Program, kind: light_cljs.ir.ExprKind) -> bool {
+    let ov = FoldOverlay.empty(prog)
+    constant_like_ov(prog, ov, kind)
+}
+
+@overflow(wrap)
+pub fn effect_free_ov(
+    prog: light_cljs.ir.Program,
+    ov: FoldOverlay,
+    kind: light_cljs.ir.ExprKind
+) -> bool {
+    match kind {
+        .Nil | .Bool(_) | .Number(_) | .String(_) | .Keyword(_) | .Symbol(_)
+        | .Local(_) | .Global(_) | .CoreFn(_) | .Fn(_) => true
+        .Vector(items_sp) | .List(items_sp) => {
+            let items = overlay_expr_slice(prog, ov, items_sp)
+            for i in 0..items.len() {
+                if !effect_free_ov(prog, ov, overlay_kind(prog, ov, items[i])) {
+                    return false
+                }
+            }
+            true
+        }
+        .Map(items_sp) | .LiteralMap(items_sp) => {
+            let items = overlay_expr_slice(prog, ov, items_sp)
+            let i: u64 = 0
+            while i + 1 < items.len() {
+                if !is_scalar_kind(overlay_kind(prog, ov, items[i])) {
+                    return false
+                }
+                if !effect_free_ov(prog, ov, overlay_kind(prog, ov, items[i + 1])) {
+                    return false
+                }
+                i += 2
+            }
+            true
+        }
+        .Set(items_sp) | .LiteralSet(items_sp) => {
+            let items = overlay_expr_slice(prog, ov, items_sp)
+            for i in 0..items.len() {
+                if !is_scalar_kind(overlay_kind(prog, ov, items[i])) {
+                    return false
+                }
+            }
+            true
+        }
+        _ => false
+    }
+}
+
+pub fn effect_free(prog: light_cljs.ir.Program, kind: light_cljs.ir.ExprKind) -> bool {
+    let ov = FoldOverlay.empty(prog)
+    effect_free_ov(prog, ov, kind)
+}
+
+@inline
+@overflow(wrap)
+pub fn literal_truth_ov(
+    prog: light_cljs.ir.Program,
+    ov: FoldOverlay,
+    kind: light_cljs.ir.ExprKind
+) -> Option<bool> {
+    if constant_of_kind_ov(prog, ov, kind) is .Some(c) {
+        return .Some(c.truthy())
+    }
+    match kind {
+        .Symbol(_) | .Fn(_) | .Vector(_) | .List(_) | .Map(_) | .Set(_)
+        | .LiteralMap(_) | .LiteralSet(_) => {
+            if effect_free_ov(prog, ov, kind) { .Some(true) } else { .None }
+        }
+        _ => .None
+    }
+}
+
+test "js_number matches ECMAScript" {
+    assert js_number(0.0) == "0"
+    assert js_number(-0.0) == "0"
+    assert js_number(1.0) == "1"
+    assert js_number(-1.5) == "-1.5"
+    assert js_number(100.0) == "100"
+    assert js_number(0.1) == "0.1"
+    assert js_number(0.1 + 0.2) == "0.30000000000000004"
+    assert js_number(1e21) == "1e+21"
+    assert js_number(1e20) == "100000000000000000000"
+    assert js_number(123456789012345680000.0) == "123456789012345680000"
+    assert js_number(1.5e300) == "1.5e+300"
+    assert js_number(0.000001) == "0.000001"
+    assert js_number(1e-7) == "1e-7"
+    assert js_number(1.25e-7) == "1.25e-7"
+    assert js_number(9007199254740992.0) == "9007199254740992"
+    assert js_number(std.f64.MAX) == "1.7976931348623157e+308"
+    assert js_number(5e-324) == "5e-324"
+    assert js_number(std.f64.NAN) == "NaN"
+    assert js_number(std.f64.INFINITY) == "Infinity"
+    assert js_number(std.f64.NEG_INFINITY) == "-Infinity"
+}
+
+test "folding_eval keys lookups counts select" {
+    let src = "[0 -0.0] [##NaN ##NaN] [1 1.0] [\"a\" :a] [:a :a] [:n/a :n/a] [:n/a :a] ['a :a] ['a 'a] [nil nil] [nil false] [true 1] [:a [:a]] [[1] [1]]"
+    let tree = light_cljs.parser.parse(src)?
+    let prog = light_cljs.analyzer.analyze(src, tree)?
+    let top: Vec<light_cljs.ir.ExprId> = []
+    light_cljs.ir.flatten_top_level(prog, prog.root, mut top)
+    let ov = FoldOverlay.empty(prog)
+    let expected: Vec<Option<bool>> = [
+        .None, .None, .Some(true), .Some(false), .Some(true), .Some(true), .Some(false),
+        .Some(false), .Some(true), .Some(true), .Some(false), .Some(false), .Some(false), .None
+    ]
+    for i in 0..expected.len() {
+        let .Vector(items_sp) = prog.exprs[top[i].index].kind else {
+            assert false
+            continue
+        }
+        let items = prog.expr_slice(items_sp)
+        let .Some(lk) = constant_item_ov(prog, ov, items[0]) else {
+            assert false
+            continue
+        }
+        assert same_key_ov(prog, ov, lk, items[1]) == expected[i]
+    }
+    let src2 = "{:a 1 :b 2} {1 :one 1.0 :onef} {[1] :v '(1) :w} {0 :zero 1 :one} #{1 2} '#{1 1.0} [5 6]"
+    let tree2 = light_cljs.parser.parse(src2)?
+    let prog2 = light_cljs.analyzer.analyze(src2, tree2)?
+    let top2: Vec<light_cljs.ir.ExprId> = []
+    light_cljs.ir.flatten_top_level(prog2, prog2.root, mut top2)
+    let ov2 = FoldOverlay.empty(prog2)
+    assert count_ov(prog2, ov2, top2[1]) == .Some(2)
+    assert count_ov(prog2, ov2, top2[2]) == .None
+    assert count_ov(prog2, ov2, top2[3]) == .Some(2)
+    assert count_ov(prog2, ov2, top2[4]) == .Some(2)
+    assert count_ov(prog2, ov2, top2[5]) == .Some(2)
+    let vec_c: Option<Constant> = .Some(.Collection(top2[6]))
+    assert select_ov(prog2, ov2, .Nth, [vec_c.clone(), .Some(.Number(2.0))]) == .None
+    assert select_ov(prog2, ov2, .Nth, [vec_c.clone(), .Some(.Number(2.0)), .None]) == .Some(.Argument(2))
+}

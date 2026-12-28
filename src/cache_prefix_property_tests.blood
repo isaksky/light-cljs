@@ -1,0 +1,323 @@
+namespace light_cljs.compile_cache
+
+priv fn key_environment() -> light_cljs.cache_key.KeyEnvironment {
+    light_cljs.cache_key.KeyEnvironment {
+        compiler: light_cljs.sha256.digest_str("compiler")
+        options: light_cljs.sha256.digest_str("options")
+        config: light_cljs.sha256.digest_str("configuration")
+    }
+}
+
+priv fn add_source(
+    mut loader: light_cljs.dependency_manifest.LoaderRecord
+    name: str
+    deps: [str]
+    has_half: bool
+) {
+    let file = "$name.cljs"
+    let lookup = light_cljs.dependency_manifest.LookupId { index: loader.lookups.len().to_u32() }
+    loader.lookups.push(light_cljs.dependency_manifest.Lookup {
+        ns_name: name.clone(), requester: "", candidates: [], found: .Some(file.clone())
+        compile_half_found: if has_half { .Some("$name.cljc") } else { .None }
+    })
+    let reqs: Vec<light_cljs.dependency_manifest.LoadedRequire> = []
+    for dep in deps {
+        reqs.push(light_cljs.dependency_manifest.LoadedRequire {
+            written: dep.clone(), target: dep.clone(), form: .Declared, lookups: []
+        })
+    }
+    loader.sources.push(light_cljs.dependency_manifest.LoadedSource {
+        name: name.clone(), file, kind: .Cljs, origin: .Provider, lookup, reqs
+        compile_half: if has_half {
+            .Some(light_cljs.dependency_manifest.CompileHalfIdentity { file: "$name.cljc", kind: .Cljc })
+        } else { .None }
+    })
+}
+
+// Rejected probes can leave interned but unreferenced data. Only the records
+// visible through the accepted prefix and the keys they produce must agree.
+priv fn reject_suffix(
+    mut prefix: light_cljs.manifest_prefix.ManifestPrefix
+    mut keys: light_cljs.cache_key.NamespaceKeys
+    loader: light_cljs.dependency_manifest.LoaderRecord
+    env: light_cljs.cache_key.KeyEnvironment
+    width: u64
+) -> bool {
+    let start = prefix.len()
+    let before = keys.declaration_chain()
+    for _ in 0..width {
+        let id = prefix.push_stored(loader, light_cljs.manifest_prefix.ManifestFields {
+            dependencies: [], coarse: true, declarations: .None, absent: ["app.unwanted"], inputs: [.ViewConfig]
+        }, true)
+        keys.push_on_prefix(env, prefix, id, "unaccepted", .None, "")
+    }
+    for _ in 0..width {
+        prefix.pop()
+        keys.pop()
+        if prefix.id(loader.sources[prefix.len()].name).is_some() { return false }
+    }
+    prefix.len() == start && keys.len() == start && keys.declaration_chain() == before
+}
+
+priv fn matching_keys(a: light_cljs.cache_key.NamespaceKeys, b: light_cljs.cache_key.NamespaceKeys) -> bool {
+    if a.len() != b.len() || a.declaration_chain() != b.declaration_chain() { return false }
+    for i in 0..a.len() {
+        // The fast path intentionally omits the diagnostic dependency list.
+        if a.keys[i].components != b.keys[i].components || a.keys[i].digest != b.keys[i].digest { return false }
+        for kind in [
+            light_cljs.dependency_manifest.EDGE_RUNTIME, light_cljs.dependency_manifest.EDGE_MACRO_PROVIDER,
+            light_cljs.dependency_manifest.EDGE_HELPER, light_cljs.dependency_manifest.EDGE_OBSERVED
+        ] {
+            if a.dependency(i, kind) != b.dependency(i, kind) { return false }
+        }
+    }
+    true
+}
+
+priv fn key_trial(mut t: std.Tape) -> bool {
+    let n = 2 + t.pick(5)
+    let entry = "app.n${n - 1}"
+    let loader = light_cljs.dependency_manifest.LoaderRecord.empty()
+    let log = light_cljs.dependency_manifest.ObservationLog.empty()
+    let names: Vec<str> = []
+    let texts: Vec<str> = []
+    let halves: Vec<str> = []
+    let macro_names: Set<str> = Set.new()
+    let positions: Map<str, u64> = Map.new()
+    let env = key_environment()
+    if t.pick(2) == 1 { log.configuration = .Some(env.config) }
+
+    for i in 0..n {
+        let name = "app.n$i"
+        let deps: Vec<str> = []
+        if t.pick(2) == 1 { deps.push("cljs.core") }
+        for j in 0..i {
+            if t.pick(2) == 1 || (i == 1 && j == 0) { deps.push(names[j].clone()) }
+            if t.pick(4) == 1 { log.loaded_ns(i, j) }
+        }
+        if t.pick(2) == 1 { log.executes_ns(i) }
+        if t.pick(2) == 1 { log.absent_ns(i, "app.missing") }
+        if t.pick(2) == 1 {
+            log.inputs.push(light_cljs.dependency_manifest.InputRecord {
+                own: i.to_u32(), helpers: [], initializer: false, input: .ViewDeclarations
+            })
+        }
+        if t.pick(2) == 1 {
+            let resource = light_cljs.dependency_manifest.ResourceDependency {
+                path: "data.edn", candidates: [], stable: true
+                found: if t.pick(2) == 1 {
+                    .Some(light_cljs.dependency_manifest.ResolvedResource {
+                        identity: .Some("src/data.edn"), sha256: env.config, bytes: 7
+                    })
+                } else { .None }
+            }
+            log.inputs.push(light_cljs.dependency_manifest.InputRecord {
+                own: i.to_u32(), helpers: [], initializer: false, input: .Resource(move resource)
+            })
+        }
+        let has_half = t.pick(3) == 1
+        if has_half { halves.push("(ns $name) (defmacro m [] $i)") }
+        if has_half || t.pick(3) == 1 { let _ = macro_names.insert(name.clone()) }
+        add_source(mut loader, name, deps.view_of(), has_half)
+        texts.push("(ns $name) (def v ${t.pick(100)})")
+        names.push(name.clone())
+        positions.insert(name, i)
+    }
+
+    let analyzed = light_cljs.manifest_prefix.ManifestPrefix.new()
+    let restored = light_cljs.manifest_prefix.ManifestPrefix.new()
+    let keys = light_cljs.cache_key.NamespaceKeys.new()
+    let reject = t.pick(n)
+    let half_index: u64 = 0
+    for i in 0..n {
+        let macros = macro_names.contains(names[i])
+        let id = analyzed.push_analyzed(loader, log, names.view_of(), macros)
+        if t.pick(2) == 1 {
+            analyzed.set_declarations(id, .Some(light_cljs.dependency_manifest.DeclarationView {
+                iface: env.options, prefix: if t.pick(2) == 1 { .Some(env.compiler) } else { .None }
+            }))
+        }
+        if i == reject && !reject_suffix(mut restored, mut keys, loader, env, 1 + t.pick(n - i)) {
+            t.show("rollback", "prefix changed before ${names[i]}")
+            return false
+        }
+
+        // Go through the same conversion as a cache write and a candidate read.
+        let half = loader.sources[i].compile_half.is_some()
+        let half_text = if half { halves[half_index].clone() } else { "" }
+        if half { half_index += 1 }
+        let src = light_cljs.cache_key.source_digest_loaded_borrowed(loader.sources[i], texts[i], half, half_text, entry)
+        let res = light_cljs.cache_key.resolution_digest_loaded(loader, i, positions)
+        let expected = keys.next_on_prefix_with_src_digest(env, analyzed, id, src)
+        let stored = to_codec_fields(analyzed, id, move expected)
+        let rid = restored.push_stored(loader, to_prefix_fields(stored), macros)
+        if rid != id || restored.id(names[i]) != .Some(id) {
+            t.show("record", "wrong namespace ID for ${names[i]}")
+            return false
+        }
+        let key = keys.next_on_prefix_with_precomputed_fast(env, restored, rid, src, res)
+        if stored.front_end_key.mismatch(key) is .Some(reason) {
+            t.show("fast key", "${names[i]} ${reason.format()}")
+            return false
+        }
+        keys.append(restored.record_view(rid), move key)
+    }
+
+    let batch = light_cljs.dependency_manifest.build(move loader, move log, names.view_of(), { name => macro_names.contains(name) })
+    let replay = restored.to_manifest([])
+    for i in 0..n {
+        let id = light_cljs.dependency_manifest.NamespaceId { index: i.to_u32() }
+        if batch.dependencies(id) != replay.dependencies(id) || batch.dependents(id) != replay.dependents(id)
+            || batch.namespaces[i].absent != replay.namespaces[i].absent {
+            t.show("manifest", "edges or absent namespaces changed for ${names[i]}")
+            return false
+        }
+        batch.namespaces[i].declarations = std.mem.replace(mut analyzed.namespaces[i].declarations, .None)
+    }
+    texts.append_move(move halves)
+    let reference = light_cljs.cache_key.NamespaceKeys.compute(env, batch, texts.view_of(), entry)
+    if !matching_keys(keys, reference) {
+        t.show("batch", "replay of $n namespaces diverged after rollback at $reject")
+        return false
+    }
+    true
+}
+
+test "cache replay and speculative rollback preserve dependency graphs and all key components" {
+    verify.property(name: "cache_rewind", seed: 42, trials: 512) { mut t => key_trial(mut t) }
+}
+
+// A symbolic runtime call only needs the provider's interface. A macro may
+// execute its implementation, including the bodies of its own dependencies.
+priv fn provider_keys(body: str, iface: str) -> light_cljs.cache_key.NamespaceKeys {
+    let env = key_environment()
+    let loader = light_cljs.dependency_manifest.LoaderRecord.empty()
+    add_source(mut loader, "base", [], false)
+    add_source(mut loader, "lib", ["base"], false)
+    let prefix = light_cljs.manifest_prefix.ManifestPrefix.new()
+    let keys = light_cljs.cache_key.NamespaceKeys.new()
+    let log = light_cljs.dependency_manifest.ObservationLog.empty()
+    for i in 0..2 {
+        let id = prefix.push_analyzed(loader, log, [], false)
+        let sig = if i == 0 { iface } else { "lib/f" }
+        prefix.set_declarations(id, .Some(light_cljs.dependency_manifest.DeclarationView {
+            iface: light_cljs.sha256.digest_str(sig), prefix: .None
+        }))
+        let text = if i == 0 { body } else { "(defn f [x] (base/f x))" }
+        keys.push_on_prefix(env, prefix, id, text, .None, "lib")
+    }
+    move keys
+}
+
+test "runtime cache edges ignore body-only edits while macro and helper edges see transitive changes" {
+    let original = provider_keys("(defn f [x] x)", "f/1")
+    let edited = provider_keys("(defn f [x] (inc x))", "f/1")
+    let changed = provider_keys("(defn f [x y] (+ x y))", "f/2")
+    assert original.keys[0].digest != edited.keys[0].digest
+    assert original.keys[1].digest == edited.keys[1].digest
+    assert original.declaration_chain() == edited.declaration_chain()
+    assert original.declaration_chain() != changed.declaration_chain()
+    let runtime = light_cljs.dependency_manifest.EDGE_RUNTIME
+    for i in 0..2 {
+        assert original.dependency(i, runtime) == edited.dependency(i, runtime)
+        assert original.dependency(i, runtime) != changed.dependency(i, runtime)
+        for kind in [
+            light_cljs.dependency_manifest.EDGE_MACRO_PROVIDER,
+            light_cljs.dependency_manifest.EDGE_HELPER,
+            light_cljs.dependency_manifest.EDGE_OBSERVED
+        ] {
+            assert original.dependency(i, kind) != edited.dependency(i, kind)
+            assert original.dependency(i, kind | runtime) != edited.dependency(i, kind | runtime)
+        }
+    }
+}
+
+priv fn append_candidate(
+    mut prefix: light_cljs.manifest_prefix.ManifestPrefix
+    mut keys: light_cljs.cache_key.NamespaceKeys
+    loader: light_cljs.dependency_manifest.LoaderRecord
+    env: light_cljs.cache_key.KeyEnvironment
+    text: str
+) {
+    let id = prefix.push_stored(loader, light_cljs.manifest_prefix.ManifestFields {
+        dependencies: [], coarse: false, declarations: .None, absent: [], inputs: [.ViewDeclarations]
+    }, false)
+    keys.push_on_prefix(env, prefix, id, text, .None, "main")
+}
+
+test "partial cache admission discards every rejected record and permits a clean retry" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, light_cljs.program_facts.SerialTasks } {
+        let loader = light_cljs.dependency_manifest.LoaderRecord.empty()
+        for name in ["base", "a", "b", "main"] {
+            add_source(mut loader, name, [], false)
+        }
+        let digests = [light_cljs.sha256.digest_str("a"), light_cljs.sha256.digest_str("b"), light_cljs.sha256.digest_str("main")]
+        let macros = [true, false, true]
+        for admitted in 0..=3 {
+            let c = CompileCache.open_with_config_slots(
+                CacheOptions.for_dir("/cache"), light_cljs.analyzer.default_options(), true,
+                light_cljs.cache_key.empty_config(), "main", light_cljs.scheduler.SLOTS_ONE
+            )
+            let env = c.environment
+            append_candidate(mut c.prefix, mut c.keys, loader, env, "base")
+            c.finalize_kept_batch_hits(0, 1, [env.compiler], [false])
+            for i in 0..3 { append_candidate(mut c.prefix, mut c.keys, loader, env, "candidate $i") }
+            c.finalize_kept_batch_hits(1, admitted, digests, macros)
+            let keep = 1 + admitted
+            assert c.prefix.len() == keep && c.keys.len() == keep
+            assert c.counts.hits == keep && c.artifacts.len() == keep
+            assert c.propagated.len() == keep && c.in_use.len() == keep
+            let clean = light_cljs.manifest_prefix.ManifestPrefix.new()
+            let keys = light_cljs.cache_key.NamespaceKeys.new()
+            append_candidate(mut clean, mut keys, loader, env, "base")
+            for i in 0..3 {
+                if i < admitted {
+                    assert c.prefix.macros[i + 1] == macros[i]
+                    assert c.artifacts[i + 1] == .Some(digests[i])
+                    assert c.in_use[i + 1] == digests[i]
+                    append_candidate(mut clean, mut keys, loader, env, "candidate $i")
+                } else {
+                    assert c.prefix.id(loader.sources[i + 1].name).is_none()
+                    append_candidate(mut c.prefix, mut c.keys, loader, env, "retry $i")
+                    append_candidate(mut clean, mut keys, loader, env, "retry $i")
+                }
+            }
+            assert matching_keys(c.keys, keys)
+        }
+    }
+}
+
+// A key can be computed and rejected before append. Even a pop on the key
+// sequence cannot be relied on to undo work done by such a probe.
+priv fn check_reader_after_probe(fast: bool) needs { std.r#test.Asserts } {
+    let loader = light_cljs.dependency_manifest.LoaderRecord.empty()
+    add_source(mut loader, "base", [], false)
+    add_source(mut loader, "reader", [], false)
+    let prefix = light_cljs.manifest_prefix.ManifestPrefix.new()
+    let keys = light_cljs.cache_key.NamespaceKeys.new()
+    let env = key_environment()
+    let view = light_cljs.manifest_prefix.ManifestFields {
+        dependencies: [], coarse: false, declarations: .None, absent: [], inputs: [.ViewNamespaces]
+    }
+    let rejected = prefix.push_stored(loader, view, false)
+    let _ = keys.next_on_prefix(env, prefix, rejected, "probe", .None, "reader")
+    prefix.pop()
+    append_candidate(mut prefix, mut keys, loader, env, "accepted")
+    let id = prefix.push_stored(loader, view, false)
+    let after = if fast {
+        let src = light_cljs.cache_key.source_digest_loaded_borrowed(loader.sources[1], "read", false, "", "reader")
+        let positions: Map<str, u64> = Map.new()
+        let res = light_cljs.cache_key.resolution_digest_loaded(loader, 1, positions)
+        keys.next_on_prefix_with_precomputed_fast(env, prefix, id, src, res)
+    } else {
+        keys.next_on_prefix(env, prefix, id, "read", .None, "reader")
+    }
+    // The final reader sees exactly the complete batch inventory.
+    let batch = light_cljs.cache_key.NamespaceKeys.compute(env, prefix.to_manifest([]), ["accepted", "read"], "reader")
+    assert after.components == batch.keys[1].components
+    assert after.digest == batch.keys[1].digest
+}
+
+test "rejected key probes cannot change the namespace inventory of a later reader" {
+    for fast in [false, true] { check_reader_after_probe(fast) }
+}

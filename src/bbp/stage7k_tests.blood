@@ -1,0 +1,65 @@
+namespace bbp.stage7k_tests
+
+test "vm_date_strings parse and format" {
+    let u1 = light_cljs.compiler_data.utf8_to_utf16("1970-01-01T00:00:00.000Z")
+    assert bbp.vm.date_strings.parse_date_u16(u1) == 0.0f64
+    let u2 = light_cljs.compiler_data.utf8_to_utf16("Thu, 01 Jan 1970 00:00:00 GMT")
+    assert bbp.vm.date_strings.parse_date_u16(u2) == 0.0f64
+    assert match bbp.vm.date_strings.format_iso_string(0.0f64) {
+        .Ok(s) => s == "1970-01-01T00:00:00.000Z"
+        .Err(()) => false
+    }
+    assert bbp.vm.date_strings.format_iso_string(std.f64.NAN).is_err()
+    assert bbp.vm.date_strings.format_date_text(.Utc, 0.0f64) == "Thu, 01 Jan 1970 00:00:00 GMT"
+    assert bbp.vm.date_strings.format_date_text(.Full, std.f64.NAN) == "Invalid Date"
+}
+
+test "vm_uri encode, decode, surrogate pairs, and legacy escape" {
+    let u = light_cljs.compiler_data.utf8_to_utf16("a b/café😀")
+    let enc = bbp.vm.uri.encode_uri(u, .Component)
+    assert enc is .Ok(_)
+    if enc is .Ok(e) {
+        assert match bbp.vm.uri.decode_uri(e, .Component) {
+            .Ok(d) => d == u
+            .Err(()) => false
+        }
+    }
+    let lone: [u16] = [0xD800]
+    assert bbp.vm.uri.encode_uri(lone, .Full).is_err()
+    let esc = bbp.vm.uri.encode_uri(lone, .Legacy)
+    assert esc is .Ok(_)
+    if esc is .Ok(e2) {
+        assert match bbp.vm.uri.decode_uri(e2, .Legacy) {
+            .Ok(d2) => d2 == lone
+            .Err(()) => false
+        }
+    }
+    let res = light_cljs.compiler_data.utf8_to_utf16("%2F")
+    if bbp.vm.uri.decode_uri(res, .Full) is .Ok(d) {
+        assert d == res
+    } else {
+        assert false
+    }
+}
+
+test "vm_bigint_core parse, format, narrow, binary, and unary" {
+    let u1 = light_cljs.compiler_data.utf8_to_utf16("  0xdeadBEEF  ")
+    let .Some(b1) = bbp.vm.bigint_core.parse_bigint_u16(u1) else { assert false; return }
+    assert bbp.vm.bigint_core.format_bigint(b1, 16) == "deadbeef"
+    let u2 = light_cljs.compiler_data.utf8_to_utf16("-1")
+    let .Some(b2) = bbp.vm.bigint_core.parse_bigint_u16(u2) else { assert false; return }
+    assert bbp.vm.bigint_core.format_bigint(bbp.vm.bigint_core.bigint_as_uint_n(8, b2), 10) == "255"
+    assert bbp.vm.bigint_core.format_bigint(bbp.vm.bigint_core.bigint_as_int_n(8, b2), 10) == "-1"
+    let u_bad = light_cljs.compiler_data.utf8_to_utf16("0x")
+    assert bbp.vm.bigint_core.parse_bigint_u16(u_bad).is_none()
+    let u_empty = light_cljs.compiler_data.utf8_to_utf16("   ")
+    let .Some(bz) = bbp.vm.bigint_core.parse_bigint_u16(u_empty) else { assert false; return }
+    assert bbp.vm.bigint_core.format_bigint(bz, 10) == "0"
+    let neg_b1 = bbp.vm.bigint_core.bigint_unary(35, b1)
+    assert bbp.vm.bigint_core.format_bigint(neg_b1, 16) == "-deadbeef"
+    if bbp.vm.bigint_core.bigint_binary(7, b1, neg_b1) is .Some(z) {
+        assert bbp.vm.bigint_core.format_bigint(z, 10) == "0"
+    } else {
+        assert false
+    }
+}

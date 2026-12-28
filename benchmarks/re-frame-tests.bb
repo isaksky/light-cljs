@@ -4,7 +4,7 @@
 ;; pass/fail table per test namespace and every test that does not pass:
 ;;   bb benchmarks/re-frame-tests.bb [--light BIN] [--runs N] [--port DIR] [--work DIR]
 ;;                                   [--re-frame DIR] [--porter DIR] [--timeout-ms N]
-;; --light   light-cljs binary (default target/release/light-cljs)
+;; --light   light-cljs binary (default target/light-cljs)
 ;; --runs    runs per build (default 3); a test passes for a build only if it passes in every run
 ;; --port    the light-cljs port of the suite (default research/shadow-credibility/re-frame-test-port).
 ;;           Made with the porter when missing, then the edits below are applied; an existing

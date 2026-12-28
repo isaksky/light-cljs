@@ -1,0 +1,190 @@
+namespace light_cljs.stage8a_tests
+
+priv fn make_ping_form(val: i64) -> (light_cljs.compiler_data.Form, light_cljs.compiler_data.DatumArena, light_cljs.compiler_data.DatumId) {
+    let arena = light_cljs.compiler_data.DatumArena.new()
+    let s = arena.symbol(light_cljs.compiler_data.Name.new(.None, "ping"))
+    let n = arena.integer(val)
+    let call_id = arena.list([s, n])
+    let sp = light_cljs.compiler_data.SpanRef { source_id: light_cljs.compiler_data.SourceId { id: 0 }, start: 0, end: 0 }
+    let form = light_cljs.compiler_data.Form.from_data(move arena, call_id, sp, .SuppliedData)
+    let env_arena = light_cljs.compiler_data.DatumArena.new()
+    let env_id = env_arena.map([])
+    (move form, move env_arena, env_id)
+}
+
+priv fn form_mode_str(form: light_cljs.compiler_data.Form) -> str {
+    let root = form.data[form.root.index]
+    match form.arena.entries[root.index].kind {
+        .Vector(cs) if cs.len() >= 3 => {
+            match form.arena.entries[cs[2].index].kind {
+                .String(u) => light_cljs.compiler_data.utf16_to_utf8_lossy(u)
+                _ => ""
+            }
+        }
+        _ => ""
+    }
+}
+
+test "stage8a MacroHost BBPS snapshot forks into CompilationSession EngineWorkerSlot" {
+    provide { std.sys.Host } {
+        let .Ok(mh) = light_cljs.macro_host.MacroHost.boot_cached() else { assert false; return }
+        mh.set_config(":mode", "parent")
+        mh.register_cached_macro(
+            "demo.m/ping",
+            "function(r) { return function(form, env, x) { return r.vectorFromArray([r.keyword(null, 'ok'), x, globalThis.lightCljsBuild.config(':mode')]); }; }",
+            "demo.cljs",
+            0,
+            1
+        )
+        let (form, env_arena, env_id) = make_ping_form(7)
+        let prog = light_cljs.ir.Program.new()
+        let .Ok(p_out1) = mh.expand_macro("demo.m/ping", prog, form, env_arena, env_id) else { assert false; return }
+        assert form_mode_str(p_out1) == "parent"
+
+        let .Ok(snap) = light_cljs.compilation_session.EngineSnapshot.from_macro_host(mut mh, 1, 0, 0, 0) else {
+            assert false
+            return
+        }
+        let .Some(slots) = light_cljs.scheduler.Slots.new(4) else { assert false; return }
+        let sess = light_cljs.compilation_session.CompilationSession.with_bbps_engine(slots, 2)
+        assert sess.engine_worker_count() == 2
+        sess.publish_engine_snapshot(move snap)
+
+        let slot = light_cljs.compilation_session.EngineWorkerSlot.inactive(0, sess.caps)
+        assert !slot.can_run_engine()
+        assert slot.fork_from_snapshot(sess.engine_snapshot)
+        assert slot.can_run_engine()
+        assert slot.macro_version == 1
+
+        let .Some(worker) = std.mem.replace(mut slot.host, .None) else { assert false; return }
+        worker.set_config(":mode", "worker-fork")
+        let .Ok(w_out) = worker.expand_macro("demo.m/ping", prog, form, env_arena, env_id) else { assert false; return }
+        assert form_mode_str(w_out) == "worker-fork"
+        slot.host = .Some(move worker)
+
+        // Parent MacroHost stays isolated after worker config mutation.
+        let .Ok(p_out2) = mh.expand_macro("demo.m/ping", prog, form, env_arena, env_id) else { assert false; return }
+        assert form_mode_str(p_out2) == "parent"
+
+        slot.retire()
+        assert !slot.can_run_engine() && slot.host.is_none()
+        sess.close()
+    }
+}
+
+test "stage8a EvalSession cached boot, base snapshot fork, reset_from_snapshot, and option isolation" {
+    provide { std.sys.Host } {
+        let .Ok(base) = light_cljs.eval_session.EvalSession.capture_base_snapshot() else { assert false; return }
+        let img = bbp.vm.service_image.encode(base.snap)
+
+        let opts_a = light_cljs.eval_session.EvalOptions.default_options()
+        let opts_b = light_cljs.eval_session.EvalOptions.default_options()
+        opts_b.print.length = .Some(2)
+
+        let .Ok(sa) = light_cljs.eval_session.EvalSession.from_snapshot(base, move opts_a, 1) else { assert false; return }
+        let .Ok(sb) = light_cljs.eval_session.EvalSession.from_bbps_bytes(img, move opts_b, 2) else { assert false; return }
+        let .Ok(sc) = light_cljs.eval_session.EvalSession.new_cached(light_cljs.eval_session.EvalOptions.default_options()) else { assert false; return }
+        let .Ok(sd) = light_cljs.eval_session.EvalSession.new_cached_with_id(light_cljs.eval_session.EvalOptions.default_options(), 9) else { assert false; return }
+        assert sd.identity == 9
+
+        let .Ok(ra) = sa.eval_string("[1 2 3 4]") else { assert false; return }
+        assert (sa.print(ra.value).ok() ?? "") == "[1 2 3 4]"
+        let .Ok(rb) = sb.eval_string("[1 2 3 4]") else { assert false; return }
+        assert (sb.print(rb.value).ok() ?? "") == "[1 2 ...]"
+
+        assert sc.eval_string("(def ephem 123)").is_ok()
+        let .Ok(rc1) = sc.eval_string("ephem") else { assert false; return }
+        assert (sc.print(rc1.value).ok() ?? "") == "123"
+        assert sc.reset_from_snapshot(base).is_ok()
+        assert sc.eval_string("ephem").is_err()
+    }
+}
+
+test "stage8b Module.fingerprint is deterministic and sensitive to fields" {
+    let m1 = light_cljs.module.Module.empty()
+    m1.entries = ["app.main"]
+    let d1 = m1.fingerprint()
+    assert d1 == m1.fingerprint()
+
+    let m2 = light_cljs.module.Module.empty()
+    m2.entries = ["app.other"]
+    assert m2.fingerprint() != d1
+
+    let m3 = light_cljs.module.Module.empty()
+    m3.entries = ["app.main"]
+    m3.has_init_fn = true
+    m3.init_fn = "app.main/init"
+    assert m3.fingerprint() != d1
+
+    let m4 = light_cljs.module.Module.empty()
+    m4.entries = ["app.main"]
+    m4.exports = [("default", "app.main/main")]
+    assert m4.fingerprint() != d1
+}
+
+test "stage8b OutputCache roundtrip stores and reuses built files" {
+    provide { std.sys.Host } {
+        provide { std.tasks.PoolTasks } {
+            let tmp = std.r#test.TempDir.with_prefix("blood-stage8b-outcache") catch { _ => { assert false; return } }
+            defer { let _ = try tmp.close() }
+            let src_dir = std.path.join_in(std.path.host_flavor(), tmp.path(), "src")
+            let app_dir = std.path.join_in(std.path.host_flavor(), src_dir, "app")
+            let cache_dir = std.path.join_in(std.path.host_flavor(), tmp.path(), "cache")
+            std.sys.Fs.make_dir_all(app_dir) catch { _ => { assert false; return } }
+            std.sys.write_text(
+                std.path.join_in(std.path.host_flavor(), app_dir, "dep.cljs"),
+                "(ns app.dep)\n(defn add [a b] (+ a b))\n"
+            ) catch { _ => { assert false; return } }
+            std.sys.write_text(
+                std.path.join_in(std.path.host_flavor(), app_dir, "main.cljs"),
+                "(ns app.main (:require [app.dep :as d]))\n(defn main [] (d/add 20 22))\n"
+            ) catch { _ => { assert false; return } }
+
+            let m = light_cljs.module.Module.empty()
+            m.entries = ["app.main"]
+            m.exports = [("default", "app.main/main")]
+            let cfg = light_cljs.compiler.CompileConfig {
+                options: light_cljs.analyzer.default_options()
+                slots: light_cljs.scheduler.SLOTS_ONE
+                assertions_enabled: false
+                scope_override: .None
+            }
+            let bcfg = light_cljs.build_config.BuildConfiguration.new()
+            let eopts = light_cljs.cache_key.EmissionOptions {
+                application: light_cljs.application.ApplicationOptions.new(.Advanced)
+                layout: .Chunks
+                source_map: .None
+                include_sources: false
+                modules: .Some(m.fingerprint())
+            }
+
+            let r1 = light_cljs.compiler.analyze_module_from_roots_cached_with_config(
+                m, [src_dir.clone()], cfg, light_cljs.compile_cache.CacheOptions.for_dir(cache_dir), bcfg
+            ) catch { _ => { assert false; return } }
+            let .Some(k1) = r1.output_cache.key(eopts) else { assert false; return }
+            assert r1.output_cache.load(k1).is_none()
+            let files: Vec<(str, str)> = [("app.main.js", "export default 42;"), ("chunks.json", "{}")]
+            r1.output_cache.save(k1, files.view_of())
+            let c1 = r1.output_cache.counts()
+            assert c1.stored
+            assert !c1.reused
+            assert c1.bytes_written > 0
+
+            let r2 = light_cljs.compiler.analyze_module_from_roots_cached_with_config(
+                m, [src_dir.clone()], cfg, light_cljs.compile_cache.CacheOptions.for_dir(cache_dir), bcfg
+            ) catch { _ => { assert false; return } }
+            let .Some(k2) = r2.output_cache.key(eopts) else { assert false; return }
+            assert k1 == k2
+            let .Some(loaded) = r2.output_cache.load(k2) else { assert false; return }
+            assert loaded.len() == 2
+            assert loaded[0].0 == "app.main.js"
+            assert loaded[0].1 == "export default 42;"
+            assert loaded[1].0 == "chunks.json"
+            assert loaded[1].1 == "{}"
+            let c2 = r2.output_cache.counts()
+            assert c2.reused
+            assert !c2.stored
+            assert c2.bytes_read == 20
+        }
+    }
+}

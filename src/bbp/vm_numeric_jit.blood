@@ -1,0 +1,477 @@
+namespace bbp.vm.numeric_jit
+
+// Native MAP_JIT (`@indirect`) numeric-loop compiler, code cache, and driver.
+// Wires Stage 7F (`bbp.vm.jit_plan`, `bbp.vm.jit_arm64`, `bbp.vm.jit_x64`,
+// `bbp.host.jit`) into `bbp.vm.eval_core` while keeping `vm_eval_core` and
+// `vm_numeric_loop` strictly pure (`0 needs`).
+
+const BANK_SLOTS: u64 = 16896
+const BANK_BYTES: u64 = BANK_SLOTS * 8
+
+@derive(Copy, Eq)
+pub struct JitStats {
+    pub compiled: u64
+    pub reused: u64
+    pub integer_plans: u64
+    pub float_plans: u64
+    pub iterations: u64
+    pub exits: u64
+    pub retries: u64
+    pub skipped: u64
+}
+
+pub fn JitStats.empty() -> JitStats {
+    JitStats {
+        compiled: 0
+        reused: 0
+        integer_plans: 0
+        float_plans: 0
+        iterations: 0
+        exits: 0
+        retries: 0
+        skipped: 0
+    }
+}
+
+pub struct JitPage {
+    pub addr: u64
+    pub words: bool
+    pub key_start: u64
+    pub key_len: u64
+    pub tables: Vec<bbp.vm.jit_plan.Table>
+    pub word_inputs: Vec<bbp.vm.jit_plan.WordInput>
+}
+
+pub struct JitCache {
+    pub pool: bbp.host.jit.SharedCodePool
+    pub bank_addr: u64
+    pub pages: Vec<JitPage>
+    pub keys: Vec<u8>
+    pub stats: JitStats
+}
+
+pub fn JitCache.new() -> JitCache {
+    JitCache {
+        pool: bbp.host.jit.SharedCodePool.new()
+        bank_addr: 0
+        pages: []
+        keys: []
+        stats: JitStats.empty()
+    }
+}
+
+pub fn JitCache.destroy(mut c: JitCache) needs { bbp.host.sys.BbpHostSys } {
+    c.pool.destroy()
+    if c.bank_addr != 0 {
+        bbp.host.jit.drop_page(c.bank_addr, BANK_BYTES.to_i64())
+        c.bank_addr = 0
+    }
+    c.pages.clear()
+    c.keys.clear()
+}
+
+priv fn ensure_bank(mut c: JitCache) -> bool needs { bbp.host.sys.BbpHostSys } {
+    if c.bank_addr != 0 { return true }
+    let prot = bbp.host.sys.PROT_READ | bbp.host.sys.PROT_WRITE
+    let flags = bbp.host.sys.MAP_PRIVATE | bbp.host.sys.map_anon_flag()
+    let p = bbp.host.sys.BbpHostSys.mmap(0, BANK_BYTES, prot, flags, -1, 0)
+    if p == 0 || p == bbp.host.sys.MAP_FAILED {
+        return false
+    }
+    c.bank_addr = p
+    true
+}
+
+priv fn fill_bank_tables(
+    bank_addr: u64,
+    h: bbp.vm.eval_core.VmHeap,
+    t: bbp.vm.numeric_loop_types.NumericTrace,
+    tables: [bbp.vm.jit_plan.Table]
+) -> (bool, bool) needs { std.Unsafe } {
+    let ptr = std.ffi.MutPtr.from_raw<u64>(bank_addr)
+    ptr.write_at(272, (1.0f64).to_bits())
+    ptr.write_at(273, (-0.0f64).to_bits())
+    let all_int = true
+    for tbl in tables {
+        let off = tbl.offset.to_u64()
+        let cnt = tbl.count.to_u64()
+        if off + cnt > BANK_SLOTS { return (false, false) }
+        if tbl.op is .ViewRead {
+            let oid = tbl.start.to_u64()
+            if oid >= h.objs.len() || !(h.objs[oid].kind is .JsTypedArray) {
+                return (false, false)
+            }
+            let ta = h.typed_arrays[h.objs[oid].func_id.to_u64()]
+            if ta.elem_kind >= 9 || ta.length != cnt { return (false, false) }
+            for i in 0..cnt {
+                let fv = bbp.vm.numeric_loop.ta_read_f64(h, ta, i)
+                if !bbp.vm.jit_plan.fits_integer(fv, bbp.vm.jit_plan.ENTRY_BOUND) {
+                    all_int = false
+                }
+                ptr.write_at(off + i, fv.to_bits())
+            }
+        } else if tbl.op is .Element {
+            let oid = tbl.start.to_u64()
+            if oid >= h.objs.len() || cnt > h.objs[oid].elems.len() {
+                return (false, false)
+            }
+            for i in 0..cnt {
+                let ev = h.objs[oid].elems[i]
+                if !bbp.vm.value.is_number(ev) { return (false, false) }
+                let fv = bbp.vm.value.num(ev)
+                if !bbp.vm.jit_plan.fits_integer(fv, bbp.vm.jit_plan.ENTRY_BOUND) {
+                    all_int = false
+                }
+                ptr.write_at(off + i, fv.to_bits())
+            }
+        } else {
+            let st = tbl.start.to_u64()
+            if st + cnt > t.data.len() { return (false, false) }
+            for i in 0..cnt {
+                let fv = t.data[st + i].value
+                if !bbp.vm.jit_plan.fits_integer(fv, bbp.vm.jit_plan.ENTRY_BOUND) {
+                    all_int = false
+                }
+                ptr.write_at(off + i, fv.to_bits())
+            }
+        }
+    }
+    (true, all_int)
+}
+
+priv fn bytes_eq_slice(keys: [u8], start: u64, len: u64, buf: [u8]) -> bool {
+    if len != buf.len() { return false }
+    for i in 0..len {
+        if keys[start + i] != buf[i] { return false }
+    }
+    true
+}
+
+priv fn compile_trace(
+    mut c: JitCache,
+    h: bbp.vm.eval_core.VmHeap,
+    t: bbp.vm.numeric_loop_types.NumericTrace,
+    force_float: bool
+) -> i64 needs { bbp.host.sys.BbpHostSys, std.Unsafe } {
+    if !bbp.host.jit.native_jit_supported() { return -1 }
+    if !ensure_bank(mut c) { return -1 }
+    let is_arm = bbp.host.jit.is_arm64()
+    let body = bbp.vm.jit_plan.Body.new()
+    let words = false
+    let w_inputs: Vec<bbp.vm.jit_plan.WordInput> = []
+    if !force_float {
+        let (wok, wi) = bbp.vm.jit_plan.word_plan_inputs(t, if is_arm { 12 } else { 5 }, mut body, !is_arm)
+        if wok {
+            let (tok, all_int) = fill_bank_tables(c.bank_addr, h, t, body.tables)
+            if tok && all_int {
+                words = true
+                w_inputs = move wi
+            }
+        }
+    }
+    if !words {
+        body = bbp.vm.jit_plan.Body.new()
+        if !bbp.vm.jit_plan.plan(t, if is_arm { 21 } else { 13 }, mut body, false) {
+            return -1
+        }
+        let (tok, _) = fill_bank_tables(c.bank_addr, h, t, body.tables)
+        if !tok { return -1 }
+    }
+    let buf: Vec<u8> = []
+    let enc_ok = if is_arm {
+        bbp.vm.jit_arm64.encode(body, mut buf, words)
+    } else {
+        bbp.vm.jit_x64.encode(body, mut buf, words)
+    }
+    if !enc_ok || buf.is_empty() { return -1 }
+
+    let tables_copy: Vec<bbp.vm.jit_plan.Table> = Vec.with_capacity(body.tables.len())
+    for tbl in body.tables { tables_copy.push(tbl) }
+
+    // Deduplicate machine code bytes across compilations.
+    let reused_addr: u64 = 0
+    for pg in c.pages {
+        if pg.words == words && bytes_eq_slice(c.keys, pg.key_start, pg.key_len, buf) {
+            reused_addr = pg.addr
+            c.stats.reused += 1
+            break
+        }
+    }
+    let addr = if reused_addr != 0 {
+        reused_addr
+    } else {
+        let a = c.pool.publish_code(buf)
+        if a == 0 { return -1 }
+        c.stats.compiled += 1
+        a
+    }
+    if words { c.stats.integer_plans += 1 } else { c.stats.float_plans += 1 }
+    let key_start = c.keys.len()
+    let key_len = buf.len()
+    for b in buf { c.keys.push(b) }
+    let pidx = c.pages.len().to_i64()
+    c.pages.push(JitPage {
+        addr
+        words
+        key_start
+        key_len
+        tables: move tables_copy
+        word_inputs: move w_inputs
+    })
+    pidx
+}
+
+pub fn advance(
+    mut c: JitCache,
+    mut lc: bbp.vm.numeric_loop.LoopCache,
+    mut h: bbp.vm.eval_core.VmHeap,
+    step_limit: i64
+) -> bool needs { bbp.host.sys.BbpHostSys, std.Unsafe } {
+    if !bbp.host.jit.native_jit_supported() {
+        lc.native_failed = true
+        lc.native_ready = false
+        return false
+    }
+    if !lc.native_ready || lc.native_failed || !h.jit_enabled || lc.reclaims != h.gc_collections {
+        return false
+    }
+    if h.frames.is_empty() {
+        lc.native_ready = false
+        return false
+    }
+    let top = h.frames.len() - 1
+    let fr = h.frames[top]
+    if fr.fid != lc.fid || fr.pc.to_i64() != lc.header || fr.local_base.to_i64() != lc.base {
+        lc.native_ready = false
+        return false
+    }
+    if lc.trace.steps <= 0 || lc.trace.steps > bbp.vm.jit_plan.BATCH_STEPS {
+        lc.native_failed = true
+        lc.native_ready = false
+        return false
+    }
+    if !bbp.vm.numeric_loop.load_loop(mut lc.trace, lc.member_keys, h) {
+        lc.native_ready = false
+        lc.active = false
+        return false
+    }
+    let force_float = false
+    if lc.native_attempted && lc.native_page >= 0 {
+        let p_old = lc.native_page.to_u64()
+        if p_old < c.pages.len() && c.pages[p_old].words && !c.pages[p_old].word_inputs.is_empty() {
+            if !bbp.vm.jit_plan.integer_inputs(lc.trace, c.pages[p_old].word_inputs) {
+                force_float = true
+                c.stats.retries += 1
+            }
+        }
+    }
+    if !lc.native_attempted || force_float || lc.native_page < 0 {
+        lc.native_attempted = true
+        let compiled_idx = compile_trace(mut c, h, lc.trace, force_float)
+        if compiled_idx < 0 {
+            c.stats.skipped += 1
+            lc.native_failed = true
+            lc.native_ready = false
+            return false
+        }
+        lc.native_page = compiled_idx
+    }
+    let pidx = lc.native_page.to_u64()
+    if pidx >= c.pages.len() || c.bank_addr == 0 {
+        lc.native_failed = true
+        lc.native_ready = false
+        return false
+    }
+    let ptr = std.ffi.MutPtr.from_raw<u64>(c.bank_addr)
+    let did_any = false
+    while h.steps + lc.trace.steps <= step_limit {
+        if !c.pages[pidx].tables.is_empty() {
+            let (tok, all_int) = fill_bank_tables(c.bank_addr, h, lc.trace, c.pages[pidx].tables)
+            if !tok {
+                lc.native_ready = false
+                lc.active = false
+                return did_any
+            }
+            if c.pages[pidx].words && !all_int {
+                c.stats.retries += 1
+                let widened = compile_trace(mut c, h, lc.trace, true)
+                if widened < 0 {
+                    c.stats.skipped += 1
+                    lc.native_failed = true
+                    lc.native_ready = false
+                    return did_any
+                }
+                pidx = widened.to_u64()
+                lc.native_page = widened
+            }
+        }
+        for i in 0..lc.trace.regs.len() {
+            ptr.write_at(i, lc.trace.regs[i].to_bits())
+        }
+        let batch_max = bbp.vm.jit_plan.BATCH_STEPS / lc.trace.steps
+        let rem_max = (step_limit - h.steps) / lc.trace.steps
+        let limit = if batch_max < rem_max { batch_max } else { rem_max }
+        if limit <= 0 { break }
+
+        let raw = bbp.host.jit.enter_f64_loop(c.pages[pidx].addr, c.bank_addr, limit)
+        let retry = raw < 0
+        let runs = if retry { -1 - raw } else { raw }
+        if runs > 0 {
+            did_any = true
+            c.stats.iterations += runs.to_u64()
+            h.steps += runs * lc.trace.steps
+            let nw = lc.trace.writes.len()
+            for i in 0..nw {
+                let w = lc.trace.writes[i]
+                let v = std.f64.from_bits(ptr.read_at(128 + i))
+                h.locals[w.slot.to_u64()] = bbp.vm.value.number(v)
+            }
+            for j in 0..lc.trace.members.len() {
+                let m = lc.trace.members[j]
+                let v = std.f64.from_bits(ptr.read_at(128 + nw + j))
+                h.objs[m.owner.to_u64()].props[m.slot.to_u64()].value = bbp.vm.value.number(v)
+                lc.trace.regs[m.initial.to_u64()] = v
+            }
+        }
+        if retry {
+            c.stats.retries += 1
+            let widened = compile_trace(mut c, h, lc.trace, true)
+            if widened < 0 {
+                c.stats.skipped += 1
+                lc.native_failed = true
+                lc.native_ready = false
+                return did_any
+            }
+            pidx = widened.to_u64()
+            lc.native_page = widened
+            if !bbp.vm.numeric_loop.load_loop(mut lc.trace, lc.member_keys, h) {
+                lc.native_ready = false
+                return did_any
+            }
+            continue
+        }
+        if runs < limit {
+            c.stats.exits += 1
+            lc.native_ready = false
+            return did_any
+        }
+        if !bbp.vm.numeric_loop.load_loop(mut lc.trace, lc.member_keys, h) {
+            lc.native_ready = false
+            return did_any
+        }
+    }
+    lc.native_ready = false
+    did_any
+}
+
+pub fn evaluate_jit(
+    mut c: JitCache,
+    mut h: bbp.vm.eval_core.VmHeap,
+    mut code: bbp.vm.code.Code,
+    step_limit: i64
+) -> bbp.vm.eval_core.EvalResult needs { bbp.host.sys.BbpHostSys, std.Unsafe } {
+    let lc = bbp.vm.numeric_loop.LoopCache.new()
+    loop {
+        if lc.native_ready && !h.frames.is_empty() {
+            let ran_native = advance(mut c, mut lc, mut h, step_limit)
+            if !ran_native && lc.native_failed {
+                let _ = bbp.vm.numeric_loop.run_numeric_loop(mut lc, mut h, step_limit - h.steps)
+            }
+            // Clear yield flag so interpreter executes the loop exit guard or next step.
+            lc.native_ready = false
+        }
+        match bbp.vm.eval_core.run_until_depth_jit_step(mut h, mut code, step_limit, 0, mut lc) {
+            .Some(res) => return res
+            .None => {
+                if lc.native_ready && !h.frames.is_empty() {
+                    continue
+                }
+                let rv = if !h.operands.is_empty() {
+                    h.operands.pop() catch { std.NotFound { .. } => bbp.vm.value.js_undefined() }
+                } else {
+                    bbp.vm.value.js_undefined()
+                }
+                return bbp.vm.eval_core.EvalResult {
+                    status: .Returned
+                    value: rv
+                    fault: .None
+                    steps: h.steps
+                }
+            }
+        }
+    }
+}
+
+pub fn run_code_jit(
+    mut code: bbp.vm.code.Code,
+    step_limit: i64,
+    mut c: JitCache
+) -> (bbp.vm.eval_core.VmHeap, bbp.vm.eval_core.EvalResult) needs { bbp.host.sys.BbpHostSys, std.Unsafe } {
+    let (h, ok) = bbp.vm.eval_core.prepare_run_code(mut code, step_limit)
+    if !ok {
+        return (move h, bbp.vm.eval_core.EvalResult {
+            status: .Faulted
+            value: bbp.vm.value.js_undefined()
+            fault: .InvalidState
+            steps: 0
+        })
+    }
+    let res = evaluate_jit(mut c, mut h, mut code, step_limit)
+    (move h, res)
+}
+
+pub fn eval_js_jit(
+    source: [u8],
+    step_limit: i64,
+    mut c: JitCache
+) -> (bbp.vm.eval_core.VmHeap, bbp.vm.eval_core.EvalResult) needs { bbp.host.sys.BbpHostSys, std.Unsafe } {
+    let p = bbp.vm.js_syntax.Tree.new()
+    p.mode = .Script
+    p.inherited_strict = false
+    let gsp: Vec<u8> = []
+    if !bbp.vm.js_lower.compile(mut p, source, mut gsp) {
+        return (bbp.vm.eval_core.empty_heap_pub(.SyntaxError), bbp.vm.eval_core.EvalResult {
+            status: .Faulted
+            value: bbp.vm.value.js_undefined()
+            fault: .SyntaxError
+            steps: 0
+        })
+    }
+    let code = bbp.vm.code.Code.default()
+    if !bbp.vm.code.load_bytes(mut code, gsp) {
+        return (bbp.vm.eval_core.empty_heap_pub(.InvalidState), bbp.vm.eval_core.EvalResult {
+            status: .Faulted
+            value: bbp.vm.value.js_undefined()
+            fault: .InvalidState
+            steps: 0
+        })
+    }
+    run_code_jit(mut code, step_limit, mut c)
+}
+
+pub fn eval_script_jit(
+    mut s: bbp.vm.eval_core.SessionVm,
+    source: [u8],
+    step_limit: i64,
+    mut c: JitCache
+) -> bbp.vm.eval_core.EvalResult needs { bbp.host.sys.BbpHostSys, std.Unsafe } {
+    let (ok, limit) = bbp.vm.eval_core.prepare_session_script(mut s, source, step_limit)
+    if !ok {
+        return bbp.vm.eval_core.EvalResult {
+            status: .Faulted
+            value: bbp.vm.value.js_undefined()
+            fault: s.heap.fault
+            steps: s.heap.steps
+        }
+    }
+    let res = evaluate_jit(mut c, mut s.heap, mut s.code, limit)
+    if res.status != .Returned {
+        s.heap.frames.clear()
+        s.heap.locals.clear()
+        s.heap.operands.clear()
+        s.heap.handlers.clear()
+        s.heap.threw = false
+        s.heap.fault = .None
+    }
+    res
+}

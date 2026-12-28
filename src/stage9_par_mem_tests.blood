@@ -1,0 +1,396 @@
+namespace light_cljs.stage9_par_mem_tests
+
+// Track 2 / Stage 9 tests: prompt SyntaxTree release & `memory.parsed-trees`,
+// `--stats` counter parity across `j=1` and `j=4`, 2-tier
+// `CompactResolutionSnapshot` + `CompactResolutionDelta` lookups, zero-clone
+// `orig_form` fallback recovery, and byte-exact determinism across `--jobs 1,2,4,8`.
+
+priv struct TestCompileOut {
+    stats: light_cljs.compile_stats.CompilerPhaseStats
+    files: Vec<light_cljs.compiler.SourceFileEntry>
+    warnings: Vec<light_cljs.ir.AnalysisWarning>
+    namespaces: Vec<str>
+    js: str
+}
+
+priv fn compile_and_emit(
+    entry: str
+    files: [(str, str)]
+    jobs: u64
+    warn_mode: bool
+) -> TestCompileOut needs { std.sys.Fs, std.tasks.Tasks } fails { light_cljs.compiler.NamespaceCompileError } {
+    let prov = light_cljs.source_provider.MemorySourceProvider.new(files)
+    let opts = light_cljs.analyzer.default_options()
+    opts.warning_mode = warn_mode
+    let cfg = light_cljs.compiler.CompileConfig {
+        options: opts
+        scope_override: .Some(99)
+        assertions_enabled: true
+        slots: light_cljs.scheduler.Slots { count: jobs }
+    }
+    let compiled = light_cljs.compiler.analyze_entry_with_backend(entry, .None, .Memory(move prov), cfg)?
+    let ns_list: Vec<str> = Vec.with_capacity(compiled.program.namespaces.len())
+    for i in 0..compiled.program.namespaces.len() {
+        ns_list.push(compiled.program.namespaces[i].clone())
+    }
+    let ctx = light_cljs.application.PrepareContext.embedded()
+    let prep = light_cljs.application.prepare_owned_application_ctx(move compiled.program, light_cljs.application.ApplicationOptions.new(.None), ctx)
+    let js = prep.emit_js_ctx(ctx)
+    TestCompileOut {
+        stats: move compiled.stats
+        files: move compiled.files
+        warnings: move compiled.warnings
+        namespaces: move ns_list
+        js: move js
+    }
+}
+
+priv fn base_macro_fixture() -> Vec<(str, str)> {
+    let files: Vec<(str, str)> = [
+        ("s9/macros.cljc", "(ns s9.macros)\n(defmacro wrap [x] (list '+ x 1))\n"),
+        ("s9/proto.cljs", "(ns s9.proto)\n(defprotocol P9 (score [this]))\n(defrecord R9 [a b] P9 (score [this] (+ a b)))\n(deftype T9 [v] P9 (score [this] (* v 2)))\n"),
+        ("s9/m1.cljs", "(ns s9.m1 (:require [s9.macros :as m] [s9.proto :as p]))\n(defn compute [x] (let [y (m/wrap x)] (+ y (p/score (p/->R9 x 3)))))\n(defn helper [x] (+ (compute x) (p/score (p/T9. x))))\n"),
+        ("s9/m2.cljs", "(ns s9.m2 (:require [s9.m1 :as m1] [s9.macros :refer [wrap]]))\n(defmulti tag (fn [x] (if (> x 0) :pos :neg)))\n(defmethod tag :pos [x] (wrap (m1/helper x)))\n(defmethod tag :neg [x] (m1/compute x))\n"),
+        ("s9/m3.cljs", "(ns s9.m3 (:require [s9.proto :as p]))\n(defn plain-a [x] (let [y (+ x 1) z (* y 3)] (+ y z)))\n(defn plain-b [x] (+ (plain-a x) (p/score (p/->R9 x 5))))\n"),
+        ("s9/m4.cljs", "(ns s9.m4 (:require [s9.proto :as p]))\n(defn plain-c [x] (loop [k 0 acc 0] (if (< k 4) (recur (+ k 1) (+ acc x k)) acc)))\n(defn plain-d [x] (+ (plain-c x) (p/score (p/T9. x))))\n"),
+        ("s9/main.cljs", "(ns s9.main (:require [s9.m2 :as m2] [s9.m3 :as m3] [s9.m4 :as m4]))\n(js/console.log (+ (m2/tag 4) (m3/plain-b 2) (m4/plain-d 3)))\n")
+    ]
+    move files
+}
+
+test "stage9 prompt tree release tracks parsed_trees and preserves diagnostic sources" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let files = base_macro_fixture()
+        for jobs in [1u64, 4u64] {
+            let compiled = compile_and_emit("s9.main", files.view_of(), jobs, false) catch {
+                e => {
+                    let _ = e.format()
+                    assert false
+                    return
+                }
+            }
+            assert !compiled.js.is_empty()
+            assert compiled.stats.parsed_trees.bytes > 0
+            assert compiled.stats.parsed_trees.files >= files.len()
+            // Diagnostic SourceFileEntry text & paths stay intact even after tree release.
+            assert compiled.files.len() >= files.len()
+            let saw_cljc = false
+            for i in 0..compiled.files.len() {
+                assert !compiled.files[i].path.is_empty()
+                assert !compiled.files[i].source.is_empty()
+                if compiled.files[i].path.contains(".cljc") {
+                    saw_cljc = true
+                }
+            }
+            assert saw_cljc
+        }
+    }
+}
+
+test "stage9 stats counters populated for j1 and j4 and formatted in report" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let files = base_macro_fixture()
+        let c1 = compile_and_emit("s9.main", files.view_of(), 1, false) catch {
+            e => {
+                let _ = e.format()
+                assert false
+                return
+            }
+        }
+        let c4 = compile_and_emit("s9.main", files.view_of(), 4, false) catch {
+            e => {
+                let _ = e.format()
+                assert false
+                return
+            }
+        }
+        // Serial stats
+        assert c1.stats.deferred_units.registered > 0
+        assert c1.stats.deferred_units.analyzed == c1.stats.deferred_units.registered
+        assert c1.stats.deferred_units.prepared == c1.stats.deferred_units.registered
+        assert c1.stats.deferred_units.executed > 0
+        assert c1.stats.deferred_units.macro_free > 0
+        assert c1.stats.deferred_units_ns > 0
+        assert c1.stats.peak_macro_nodes > 0
+        // `base_macro_fixture()` expands `wrap` twice; core forms (`defn`, `let`, `defmulti`) now lower directly without invoking macros.
+        assert c1.stats.total_macro_calls >= 2
+        assert c1.stats.parsed_trees.bytes > 0
+        assert c1.stats.parsed_trees.files > 0
+        assert c1.stats.queued_ir.bytes > 0
+        assert c1.stats.queued_ir.units > 0
+        assert c1.stats.live == light_cljs.compile_stats.LiveCounts.zero()
+
+        // Parallel stats
+        assert c4.stats.deferred_units.registered == c1.stats.deferred_units.registered
+        assert c4.stats.deferred_units.analyzed == c1.stats.deferred_units.analyzed
+        assert c4.stats.deferred_units.prepared == c1.stats.deferred_units.prepared
+        assert c4.stats.deferred_units.executed > 0
+        assert c4.stats.deferred_units.macro_free > 0
+        assert c4.stats.deferred_units.pool_workers > 0
+        assert c4.stats.deferred_units.pool.started > 0
+        assert c4.stats.peak_macro_nodes > 0
+        assert c4.stats.total_macro_calls == c1.stats.total_macro_calls
+        assert c4.stats.parsed_trees.bytes > 0
+        assert c4.stats.parsed_trees.files > 0
+        assert c4.stats.queued_ir.bytes > 0
+        assert c4.stats.queued_ir.units > 0
+        assert c4.stats.live == light_cljs.compile_stats.LiveCounts.zero()
+
+        let st = light_cljs.compile_stats.CompileStats.new()
+        light_cljs.compile_cli.apply_compiled_stats(mut st, c4.stats, c4.namespaces.view_of(), 0)
+        let rep = st.report()
+        assert rep.contains("macro-nodes.peak ")
+        assert !rep.contains("macro-nodes.peak 0\n")
+        assert rep.contains("deferred-units.registered ")
+        assert !rep.contains("deferred-units.registered 0\n")
+        assert rep.contains("deferred-units.analyzed ")
+        assert !rep.contains("deferred-units.analyzed 0\n")
+        assert rep.contains("deferred-units.prepared ")
+        assert !rep.contains("deferred-units.prepared 0\n")
+        assert rep.contains("deferred-units.executed ")
+        assert !rep.contains("deferred-units.executed 0\n")
+        assert rep.contains("deferred-units.macro-free ")
+        assert !rep.contains("deferred-units.macro-free 0\n")
+        assert rep.contains("memory.parsed-trees.peak-bytes ")
+        assert !rep.contains("memory.parsed-trees.peak-bytes 0\n")
+        assert rep.contains("memory.parsed-trees.peak-files ")
+        assert !rep.contains("memory.parsed-trees.peak-files 0\n")
+        assert rep.contains("memory.queued-ir.peak-bytes ")
+        assert !rep.contains("memory.queued-ir.peak-bytes 0\n")
+        assert rep.contains("memory.queued-ir.peak-units ")
+        assert !rep.contains("memory.queued-ir.peak-units 0\n")
+        assert rep.contains("pool.workers ")
+        assert rep.contains("pool.jobs ")
+    }
+}
+
+test "stage9 two-tier compact snapshot and delta overlay resolution" {
+    let base_flags = light_cljs.analyzer.empty_global_flags()
+    let mut_flags = light_cljs.analyzer.empty_global_flags()
+    mut_flags.declared = true
+    mut_flags.meta_private = true
+
+    let g0 = light_cljs.analyzer.CompactGlobal {
+        ns: "demo.core"
+        name: "alpha"
+        span: light_cljs.tokenizer.Span { start: 0, end: 5 }
+        source_index: 0
+        metadata: .None
+        flags: base_flags
+    }
+    let base_lookup_inner: Map<str, u64> = Map.new()
+    base_lookup_inner.insert("alpha", 0u64)
+    let base_lookup: Map<str, Map<str, u64>> = Map.new()
+    base_lookup.insert("demo.core", move base_lookup_inner)
+    let base_ns: Set<str> = Set.new()
+    let _ = base_ns.insert("demo.core")
+    let base_rc: Set<u64> = Set.new()
+    let _ = base_rc.insert(0u64)
+
+    let base_snap = light_cljs.analyzer.CompactResolutionSnapshot {
+        globals: [move g0]
+        global_lookup: move base_lookup
+        declared_arglists: Map.new()
+        namespaces: move base_ns
+        js_globals: [["console"]]
+        js_globals_index: Map.new()
+        protocols: Map.new()
+        record_constructors: move base_rc
+        record_field_counts: Map.new()
+        lazy_namespaces: Map.new()
+        reader_refers: Map.new()
+        namespace_imports: Map.new()
+        known_macros: Set.new()
+        shared_exprs: 0
+        shared_locals: 0
+        shared_recurs: 0
+        shared_strings: 0
+        shared_named: 0
+        shared_globals: 1
+        shared_js: 1
+        shared_namespaces: 1
+        shared_lazy_ns: 0
+        base_mutation_len: 0
+    }
+    let delta = light_cljs.analyzer.CompactResolutionDelta.empty_for(base_snap)
+    // Mutate base global 0 flags in delta.
+    delta.mutated_globals.insert(0u64, light_cljs.analyzer.CompactGlobal {
+        ns: "demo.core"
+        name: "alpha"
+        span: light_cljs.tokenizer.Span { start: 0, end: 5 }
+        source_index: 0
+        metadata: .None
+        flags: mut_flags
+    })
+    // Add global 1 in same namespace and global 2 in a new namespace.
+    delta.added_globals.push(light_cljs.analyzer.CompactGlobal {
+        ns: "demo.core"
+        name: "beta"
+        span: light_cljs.tokenizer.Span { start: 6, end: 10 }
+        source_index: 0
+        metadata: .None
+        flags: base_flags
+    })
+    delta.added_globals.push(light_cljs.analyzer.CompactGlobal {
+        ns: "demo.extra"
+        name: "gamma"
+        span: light_cljs.tokenizer.Span { start: 0, end: 5 }
+        source_index: 1
+        metadata: .None
+        flags: base_flags
+    })
+    let d_core: Map<str, u64> = Map.new()
+    d_core.insert("beta", 1u64)
+    delta.added_global_lookup.insert("demo.core", move d_core)
+    let d_extra: Map<str, u64> = Map.new()
+    d_extra.insert("gamma", 2u64)
+    delta.added_global_lookup.insert("demo.extra", move d_extra)
+    let _ = delta.added_namespaces.insert("demo.extra")
+    delta.added_declared_arglists.insert(0u64, "([x])")
+    let _ = delta.removed_record_constructors.insert(0u64)
+    let _ = delta.added_record_constructors.insert(1u64)
+    delta.added_record_field_counts.insert(1u64, 3u64)
+    let pms: Vec<light_cljs.ir.ProtocolMethod> = [
+        light_cljs.ir.ProtocolMethod {
+            global: light_cljs.ir.GlobalId { index: 1 }
+            key: "beta"
+            arities: [1u64]
+            variadic: .None
+        }
+    ]
+    delta.added_protocols.insert(2u64, move pms)
+
+    let s_base = std.sync.Shared.new(move base_snap)
+    let s_delta = std.sync.Shared.new(move delta)
+    provide { light_cljs.analyzer.ResolutionBase.SharedOverlayDelta(s_base, s_delta) } {
+        assert light_cljs.analyzer.ResolutionBase.is_active()
+        assert light_cljs.analyzer.ResolutionBase.has_namespace("demo.core")
+        assert light_cljs.analyzer.ResolutionBase.has_namespace("demo.extra")
+        assert light_cljs.analyzer.ResolutionBase.lookup_global("demo.core", "alpha") == .Some(0u64)
+        assert light_cljs.analyzer.ResolutionBase.lookup_global("demo.core", "beta") == .Some(1u64)
+        assert light_cljs.analyzer.ResolutionBase.lookup_global("demo.extra", "gamma") == .Some(2u64)
+        let f0 = light_cljs.analyzer.ResolutionBase.get_global_flags(0u64)
+        assert f0 is .Some(fl) && fl.declared && fl.meta_private
+        assert light_cljs.analyzer.ResolutionBase.get_declared_arglists(0u64) == .Some("([x])")
+        assert light_cljs.analyzer.ResolutionBase.get_global_name(1u64) == .Some("beta")
+        assert light_cljs.analyzer.ResolutionBase.get_global_ns_name(2u64) == .Some(("demo.extra", "gamma"))
+        assert !light_cljs.analyzer.ResolutionBase.is_record_constructor(0u64)
+        assert light_cljs.analyzer.ResolutionBase.is_record_constructor(1u64)
+        assert light_cljs.analyzer.ResolutionBase.get_record_field_count(1u64) == .Some(3u64)
+        assert light_cljs.analyzer.ResolutionBase.has_protocol(2u64)
+        assert light_cljs.analyzer.ResolutionBase.find_protocol_method(2u64, "beta").is_some()
+        match light_cljs.analyzer.ResolutionBase.get_ns_globals("demo.core") {
+            .Some(ids) => {
+                assert ids.len() == 2 && ids[0] == 0u64 && ids[1] == 1u64
+            }
+            .None => assert false
+        }
+    }
+    light_cljs.analyzer.release_compact_delta(move s_delta)
+    light_cljs.analyzer.release_compact_snap(move s_base)
+}
+
+test "stage9 macro fallback restores orig_form and matches serial output" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let files: Vec<(str, str)> = [
+            ("fb/mac.cljc", "(ns fb.mac)\n(defmacro dup-add [x] (list '+ x x))\n"),
+            ("fb/u0.cljs", "(ns fb.u0 (:require [fb.mac :as m]))\n(defn a0 [x] (m/dup-add x))\n(defn p0 [x] (+ x 1))\n"),
+            ("fb/u1.cljs", "(ns fb.u1 (:require [fb.mac :as m] [fb.u0 :as u0]))\n(defn a1 [x] (m/dup-add (u0/a0 x)))\n(defn p1 [x] (* x 3))\n"),
+            ("fb/u2.cljs", "(ns fb.u2 (:require [fb.mac :as m] [fb.u1 :as u1]))\n(defn a2 [x] (+ (m/dup-add x) (u1/a1 x)))\n(defn p2 [x] (+ (u1/p1 x) 7))\n"),
+            ("fb/u3.cljs", "(ns fb.u3 (:require [fb.mac :as m] [fb.u2 :as u2]))\n(defn a3 [x] (m/dup-add (u2/a2 x)))\n(defn p3 [x] (+ (u2/p2 x) 9))\n"),
+            ("fb/main.cljs", "(ns fb.main (:require [fb.u3 :as u3]))\n(js/console.log (+ (u3/a3 5) (u3/p3 4)))\n")
+        ]
+        let c1 = compile_and_emit("fb.main", files.view_of(), 1, false) catch {
+            e => {
+                let _ = e.format()
+                assert false
+                return
+            }
+        }
+        let c4 = compile_and_emit("fb.main", files.view_of(), 4, false) catch {
+            e => {
+                let _ = e.format()
+                assert false
+                return
+            }
+        }
+        assert c1.js == c4.js
+        assert c1.stats.total_macro_calls >= 4
+        assert c4.stats.total_macro_calls == c1.stats.total_macro_calls
+        assert c4.stats.deferred_units.executed > 0
+        assert c4.stats.deferred_units.registered == c1.stats.deferred_units.registered
+    }
+}
+
+test "stage9 byte-exact js and warnings across jobs 1 2 4 8" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let files = base_macro_fixture()
+        for i in 0..8 {
+            let nm = "s9.extra$i"
+            let src = "(ns $nm (:require [s9.proto :as p] [s9.macros :as m]))\n"
+            src.push("(defn work$i [x] (let [t (+ x $i)] (+ (m/wrap t) (p/score (p/->R9 t $i)))))\n")
+            src.push("(defn pure$i [x] (loop [n 0 s 0] (if (< n 3) (recur (+ n 1) (+ s x n)) s)))\n")
+            files.push(("s9/extra$i.cljs", move src))
+        }
+        let main_req = std.bytes.Bytes.new()
+        let main_sum = std.bytes.Bytes.new()
+        for i in 0..8 {
+            main_req.push_str(" [s9.extra$i :as e$i]")
+            main_sum.push_str(" (e$i/work$i $i) (e$i/pure$i $i)")
+        }
+        let mr = main_req.to_str() ?? ""
+        let ms = main_sum.to_str() ?? ""
+        files[6] = ("s9/main.cljs", "(ns s9.main (:require [s9.m2 :as m2] [s9.m3 :as m3] [s9.m4 :as m4]$mr))\n(js/console.log (+ (m2/tag 4) (m3/plain-b 2) (m4/plain-d 3)$ms))\n")
+
+        let outs: Vec<str> = []
+        let warns: Vec<u64> = []
+        let regs: Vec<u64> = []
+        let jobs: [u64; 4] = [1, 2, 4, 8]
+        for ji in 0..jobs.len() {
+            let comp = compile_and_emit("s9.main", files.view_of(), jobs[ji], true) catch {
+                e => {
+                    let _ = e.format()
+                    assert false
+                    return
+                }
+            }
+            outs.push(move comp.js)
+            warns.push(comp.warnings.len())
+            regs.push(comp.stats.deferred_units.registered)
+            assert comp.stats.deferred_units.analyzed == comp.stats.deferred_units.registered
+            assert comp.stats.deferred_units.prepared == comp.stats.deferred_units.registered
+        }
+        assert outs[0] == outs[1]
+        assert outs[0] == outs[2]
+        assert outs[0] == outs[3]
+        assert warns[0] == warns[1] && warns[0] == warns[2] && warns[0] == warns[3]
+        assert regs[0] == regs[1] && regs[0] == regs[2] && regs[0] == regs[3]
+    }
+}
+
+test "stage9 lazy loadable sibling targets declared across jobs 1 2 4" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let files: Vec<(str, str)> = [
+            ("app/common.cljs", "(ns app.common)\n(defn show [label value] (js/console.log label (pr-str value)))\n"),
+            ("app/editor.cljs", "(ns app.editor (:require [app.common :as common]))\n(def layout {:both-features \"editor-map\" :editor-only 1})\n(defn start [] (common/show \"editor:\" [layout {:both-features \"shared-map\"} :editor-and-settings :all-features]))\n"),
+            ("app/reports.cljs", "(ns app.reports (:require [app.common :as common]))\n(defn start [] (common/show \"reports:\" [{:both-features \"shared-map\"} :both-features :reports-only :all-features]))\n"),
+            ("app/settings.cljs", "(ns app.settings)\n(defn start [] (js/console.log \"settings:\" (pr-str [:editor-and-settings :settings-only :all-features])))\n"),
+            ("app/main.cljs", "(ns app.main (:require [light.lazy :as lazy]))\n(js/console.log \"menu:\" (pr-str [:menu-item]))\n(def editor (lazy/loadable app.editor/start))\n(def reports (lazy/loadable app.reports/start))\n(def settings (lazy/loadable app.settings/start))\n(defn start [] (-> (lazy/load editor) (.then (fn [f] (f) (lazy/load reports))) (.then (fn [f] (f) (lazy/load settings))) (.then (fn [f] (f) nil))))\n")
+        ]
+        let outs: Vec<str> = []
+        let jobs: [u64; 3] = [1, 2, 4]
+        for ji in 0..jobs.len() {
+            let comp = compile_and_emit("app.main", files.view_of(), jobs[ji], false) catch {
+                e => {
+                    let _ = e.format()
+                    assert false
+                    return
+                }
+            }
+            assert !comp.js.is_empty()
+            outs.push(move comp.js)
+        }
+        assert outs[0] == outs[1]
+        assert outs[0] == outs[2]
+    }
+}

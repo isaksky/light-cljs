@@ -1,0 +1,442 @@
+namespace light_cljs.stage9_prepare_emit_tests
+
+priv fn is_strictly_sorted(xs: [str]) -> bool {
+    if xs.len() <= 1 {
+        return true
+    }
+    for i in 1..xs.len() {
+        let a: [u8] = xs[i - 1]
+        let b: [u8] = xs[i]
+        match std.bytes.cmp(a, b) {
+            .Less => ()
+            .Equal | .Greater => return false
+        }
+    }
+    true
+}
+
+priv fn make_synthetic_source(form_count: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(form_count * 380 + 2048)
+    out.push_str("(defprotocol PWork (step [this x]) (tag [this]))\n")
+    out.push_str("(deftype Worker [base label]\n")
+    out.push_str("  PWork\n")
+    out.push_str("  (step [this x] (+ base x))\n")
+    out.push_str("  (tag [this] label))\n")
+    out.push_str("(def state-atom (atom {:count 0 :items [] :flag false}))\n")
+    out.push_str("(defn update-meta [m k v] (vary-meta m assoc k v))\n")
+    out.push_str("(defn edit-chain [m x]\n")
+    out.push_str("  (let [m1 (assoc m :a x :b (+ x 1))\n")
+    out.push_str("        m2 (assoc-in m1 [:nested :k] (* x 2))\n")
+    out.push_str("        m3 (if (> x 5) (assoc m2 :big true) (dissoc m2 :b))]\n")
+    out.push_str("    (update m3 :a (fn [n] (+ n 3)))))\n")
+    out.push_str("(defn closure-box [seed]\n")
+    out.push_str("  (let [f (fn [x] (+ seed x))\n")
+    out.push_str("        g (fn [y] (if (number? y) (f y) 0))]\n")
+    out.push_str("    (fn [z] (+ (g z) (g (+ z 1))))))\n")
+    out.push_str("(defn run-worker [w n] (step w (+ n 1)))\n")
+    for i in 0..form_count {
+        out.push_str("(defn f")
+        out.push_u64(i)
+        out.push_str(" [x] (let [a (+ x ")
+        out.push_u64(i % 17 + 1)
+        out.push_str(") b (if (number? a) (+ a 2) 0) c (edit-chain {:n b} a) d (closure-box b) w (->Worker a :w")
+        out.push_u64(i % 7)
+        out.push_str(")] (let [r (run-worker w (d b)) m (update-meta c :r r)] (if (> r 10) (+ (get m :a 0) r) (swap! state-atom update :count inc)))))\n")
+    }
+    out.push_str("(defn ^:export main [] (let [acc 0")
+    for i in 0..form_count {
+        if i % 8 == 0 {
+            out.push_str(" x")
+            out.push_u64(i)
+            out.push_str(" (f")
+            out.push_u64(i)
+            out.push_str(" ")
+            out.push_u64(i)
+            out.push_str(")")
+        }
+    }
+    out.push_str("] (+ acc")
+    for i in 0..form_count {
+        if i % 8 == 0 {
+            out.push_str(" (if (map? x")
+            out.push_u64(i)
+            out.push_str(") 1 x")
+            out.push_u64(i)
+            out.push_str(")")
+        }
+    }
+    out.push_str(")))\n")
+    std.bytes.Bytes.into_str(move out) ?? ""
+}
+
+priv fn parse_and_analyze(src: str) -> light_cljs.ir.Program fails { light_cljs.parser.ParseError, light_cljs.ir.AnalysisError } {
+    let tree = light_cljs.parser.parse(src)?
+    light_cljs.analyzer.analyze(src, tree)?
+}
+
+priv fn expected_release_key(texts: [str], level: light_cljs.opt_level.OptimizationLevel, runtime_key: Option<str>) -> light_cljs.runtime_key.RuntimeKey {
+    let fp = light_cljs.sha256.Fingerprint.new("light-cljs release runtime key 1")
+    fp.text(level.name())
+    fp.optional_text(runtime_key)
+    for t in texts {
+        fp.present()
+        fp.text(t)
+    }
+    fp.absent()
+    let d = fp.finish()
+    let key = light_cljs.runtime_key.RuntimeKey.release([], level, runtime_key)
+    // Recompute hash/key via Fingerprint directly to cross-check FastFp.
+    let key_str = encode_key_check(d)
+    let hash_str = hex_slice_check(d)
+    let _ = key
+    light_cljs.runtime_key.RuntimeKey.new_raw(key_str, .Some(hash_str))
+}
+
+priv fn encode_key_check(d: light_cljs.sha256.Digest) -> str {
+    let digits: [u8] = "0123456789abcdefghijklmnopqrstuvwxyz"
+    let val: u64 = 0
+    for i in 0..8u64 {
+        val = val | (d.byte(i).to_u64() << (i * 8).to_u32())
+    }
+    let buf: Vec<u8> = Vec.with_capacity(8)
+    for _ in 0..8u64 { buf.push('0') }
+    let i = 8u64
+    while i > 0 {
+        i -= 1
+        buf[i] = digits[val % 36]
+        val /= 36
+    }
+    std.text.from_utf8(buf) ?? ""
+}
+
+priv fn hex_slice_check(d: light_cljs.sha256.Digest) -> str {
+    let out = std.bytes.Bytes.with_capacity(16)
+    for i in 8..16u64 {
+        let b = d.byte(i)
+        let hi = b >> 4
+        let lo = b & 0x0f
+        out.push_byte(if hi < 10 { '0' + hi } else { 'a' + (hi - 10) })
+        out.push_byte(if lo < 10 { '0' + lo } else { 'a' + (lo - 10) })
+    }
+    std.bytes.Bytes.into_str(move out) ?? ""
+}
+
+test "RuntimeManifest embedded_slim matches embedded parity" {
+    let full = light_cljs.runtime_manifest.RuntimeManifest.embedded()
+    let slim = light_cljs.runtime_manifest.RuntimeManifest.embedded_slim()
+
+    assert slim.unit_count() == full.unit_count()
+    assert slim.runtime_text_trimmed() == light_cljs.runtime_source_data.runtime_source().trim()
+    assert slim.runtime_text_trimmed() == full.runtime_text_trimmed()
+
+    let full_roots = full.export_roots()
+    let slim_roots = slim.export_roots()
+    assert slim_roots.len() == full_roots.len()
+    for i in 0..full_roots.len() {
+        assert slim_roots[i] == full_roots[i]
+    }
+
+    let sample_bindings = ["cljs$$core$$map", "cljs$$core$$reduce", "cljs$$core$$assoc", "cljs$$core$$vary_meta", "cljs$$core$$swap_BANG_", "nonexistent_binding"]
+    for i in 0..sample_bindings.len() {
+        let b = sample_bindings[i]
+        assert slim.unit_of(b) == full.unit_of(b)
+        assert slim.is_core_dispatcher(b) == full.is_core_dispatcher(b)
+    }
+
+    let sample_names = ["map", "reduce", "assoc", "swap!", "vary-meta", "nonexistent-name"]
+    for i in 0..sample_names.len() {
+        let n = sample_names[i]
+        assert slim.unit_named(n) == full.unit_named(n)
+        assert slim.core_reference(n) == full.core_reference(n)
+        assert slim.core_dispatcher(n) == full.core_dispatcher(n)
+    }
+
+    let demands: Vec<light_cljs.runtime_manifest.RootDemand> = []
+    for i in 0..full_roots.len() {
+        if i < 8 {
+            demands.push(light_cljs.runtime_manifest.RootDemand { unit: full_roots[i], root_use: .Value })
+        }
+    }
+    let full_reached = full.reached_by_uses(demands)
+    let slim_reached = slim.reached_by_uses(demands)
+    assert slim_reached.len() == full_reached.len()
+    for i in 0..full_reached.len() {
+        assert slim_reached[i] == full_reached[i]
+    }
+
+    let sig_demands: Vec<light_cljs.runtime_manifest.SignatureDemand> = []
+    if demands.len() > 0 {
+        sig_demands.push(light_cljs.runtime_manifest.SignatureDemand { unit: demands[0].unit, root_use: .Value, roots: [0] })
+    }
+    assert slim.signatures(sig_demands, 1) == full.signatures(sig_demands, 1)
+}
+
+test "TerseRuntime embedded lists are strictly sorted and searchable" {
+    let rt = light_cljs.terse.TerseRuntime.embedded()
+    assert is_strictly_sorted(rt.bindings)
+    assert is_strictly_sorted(rt.kept_list)
+    assert is_strictly_sorted(rt.globals_list)
+    assert rt.bindings.len() > 0
+    assert rt.kept_list.len() > 0
+    assert rt.globals_list.len() > 0
+
+    let b0 = rt.bindings[0]
+    let blast = rt.bindings[rt.bindings.len() - 1]
+    assert rt.has_binding(b0)
+    assert rt.has_binding(blast)
+    assert rt.binding_index(b0) == 0
+    assert rt.binding_index(blast) == rt.bindings.len() - 1
+    assert !rt.has_binding("___no_such_binding___")
+
+    assert rt.keeps_name(rt.kept_list[0])
+    assert rt.keeps_name(rt.kept_list[rt.kept_list.len() - 1])
+    assert !rt.keeps_name("___no_such_kept___")
+
+    assert rt.is_global(rt.globals_list[0])
+    assert rt.is_global(rt.globals_list[rt.globals_list.len() - 1])
+    assert !rt.is_global("___no_such_global___")
+}
+
+test "core_operations load_operations count and key entries" {
+    let ops = light_cljs.core_operations.load_operations()?
+    assert ops.len() == light_cljs.core_fn_id.all_count()
+
+    let .Some(map_id) = light_cljs.core_fn_id.CoreFnId.resolve("map") else { assert false; return }
+    let map_op = ops[map_id.table_row()]
+    assert map_op.name == "map"
+    assert map_op.arities.is_some()
+    assert map_op.elements.is_some()
+
+    let .Some(red_id) = light_cljs.core_fn_id.CoreFnId.resolve("reduce") else { assert false; return }
+    let red_op = ops[red_id.table_row()]
+    assert red_op.name == "reduce"
+    assert red_op.arities.is_some()
+
+    let .Some(swap_id) = light_cljs.core_fn_id.CoreFnId.resolve("swap!") else { assert false; return }
+    let swap_op = ops[swap_id.table_row()]
+    assert swap_op.name == "swap!"
+    assert swap_op.purity == .Effect
+    assert swap_op.arities.is_some()
+    if swap_op.arities is .Some(arities) {
+        assert arities.len() == 1
+        let has_rest = for ai in 0..arities.len() {
+            if arities[ai].rest.is_some() { break true }
+        } else { false }
+        assert has_rest
+        let has_cb = for ai in 0..arities.len() {
+            if arities[ai].callbacks.len() > 0 { break true }
+        } else { false }
+        assert has_cb
+    }
+    assert swap_op.calls != .None
+    assert swap_op.units.len() > 0 || swap_op.calls != .None
+}
+
+test "PrepareContext for_level lazy vary-meta matches embedded" {
+    let ops = light_cljs.core_operations.load_operations()?
+    let full_manifest = light_cljs.runtime_manifest.RuntimeManifest.embedded()
+    let full_vm = light_cljs.application.VaryMetaManifestInfo.new(full_manifest)
+    let ctx_emb = light_cljs.application.PrepareContext {
+        ops
+        manifest: move full_manifest
+        tr: light_cljs.terse.TerseRuntime.embedded()
+        vary_meta: move full_vm
+    }
+    let ctx_adv = light_cljs.application.PrepareContext.for_level(.Advanced, false)
+    let opts = light_cljs.application.ApplicationOptions.new(.Advanced)
+
+    let srcs = [
+        "(defn main [x] (+ x 1)) (main 41)",
+        "(defn main [m] (vary-meta m assoc :k 1)) (main {:a 1})"
+    ]
+    for si in 0..srcs.len() {
+        let p1 = parse_and_analyze(srcs[si])?
+        let p2 = parse_and_analyze(srcs[si])?
+        let p_emb = light_cljs.application.prepare_owned_application_ctx(move p1, opts, ctx_emb)
+        let p_adv = light_cljs.application.prepare_owned_application_ctx(move p2, opts, ctx_adv)
+        assert p_emb.emit_js_ctx(ctx_emb) == p_adv.emit_js_ctx(ctx_adv)
+        assert p_emb.emit_esm_ctx(ctx_emb) == p_adv.emit_esm_ctx(ctx_adv)
+    }
+}
+
+test "RuntimeKey FastFp matches Fingerprint and written_growth is exact" {
+    let texts = ["console.log(1);", "const cljs$$$$core$$$$IFn = 2;"]
+    let rk_rel = light_cljs.runtime_key.RuntimeKey.release(texts, .Advanced, .None)
+    let rk_exp = expected_release_key(texts, .Advanced, .None)
+    assert rk_rel.key == rk_exp.key
+    assert rk_rel.hash == rk_exp.hash
+
+    let pieces = ["console.", "log(1);", "const cljs$$$$core$$$$IFn = 2;"]
+    let total: u64 = 0
+    for i in 0..pieces.len() { total += pieces[i].len() }
+    let rk_pcs = light_cljs.runtime_key.RuntimeKey.release_pieces(pieces, total, .Advanced, .Some("seed"))
+    let fp_p = light_cljs.sha256.Fingerprint.new("light-cljs release runtime key 1")
+    fp_p.text("advanced")
+    fp_p.optional_text(.Some("seed"))
+    fp_p.present()
+    fp_p.text_pieces(pieces, total)
+    fp_p.absent()
+    let dp = fp_p.finish()
+    assert rk_pcs.key == encode_key_check(dp)
+    assert rk_pcs.hash == .Some(hex_slice_check(dp))
+
+    let rk_dev = light_cljs.runtime_key.RuntimeKey.dev("dev-identity-42")
+    let rt_fp = light_cljs.sha256.Fingerprint.new("light-cljs dev runtime 1")
+    rt_fp.text(light_cljs.runtime_source_data.runtime_source())
+    let rt_d = rt_fp.finish()
+    let fp_d = light_cljs.sha256.Fingerprint.new("light-cljs dev runtime key 2")
+    fp_d.digest(rt_d)
+    fp_d.text("dev-identity-42")
+    let dd = fp_d.finish()
+    assert rk_dev.key == encode_key_check(dd)
+    assert rk_dev.hash == .Some(hex_slice_check(dd))
+
+    let samples = [
+        "plain ascii text",
+        "$$$$LKEY $$$$LHASH $$$$LNAMES",
+        "pre_$$$$LKEY_post $$$$LKEY! \"$$$$LHASH\" café 😀 $$$$LNAMES",
+        "cljs$$$$core$$$$IFn $$$$LKEY cljs$$$$core$$$$ISeq $$$$LKEY$$$$LHASH"
+    ]
+    let rk_short = light_cljs.runtime_key.RuntimeKey.release(samples, .Advanced, .None).shortened(samples)
+    for i in 0..samples.len() {
+        let s = samples[i]
+        let out_plain = rk_rel.apply(s)
+        let g_plain = rk_rel.written_growth(s)
+        assert out_plain.len().to_i64() - s.len().to_i64() == g_plain
+        let out_short = rk_short.apply(s)
+        let g_short = rk_short.written_growth(s)
+        assert out_short.len().to_i64() - s.len().to_i64() == g_short
+    }
+}
+
+test "source_map SIMD LineStarts Cursor json_string_into and terse_slice_marks_with_bytes" {
+    let jb = std.bytes.Bytes.new()
+    light_cljs.source_map.json_string_into(mut jb, "hello \"world\" \\ \n\r\t café 😀")
+    let js = std.bytes.Bytes.into_str(move jb) ?? ""
+    assert js.contains("\\\"world\\\"")
+    assert js.contains("\\\\")
+    assert js.contains("\\n\\r\\t")
+    assert js.contains("café 😀")
+
+    let rt_src = "line0\r\nline1\r\x0cline2\n😀end"
+    let user_src = "a\nb😀c\r\nd"
+    let marks = light_cljs.source_map.Marks.new()
+    marks.position(0, 0, 0)
+    marks.position(2, 0, 2)
+    marks.position(7, 0, 7)
+    marks.position(10, light_cljs.source_map.RUNTIME, 0)
+    marks.position(16, light_cljs.source_map.RUNTIME, 7)
+    marks.position(22, light_cljs.source_map.RUNTIME, 14)
+    let out_code = "012345\r\n89abcdef\n😀xyz"
+    let mapping = marks.finish(out_code)
+    let sources: Vec<light_cljs.source_map.SourceFile> = [
+        light_cljs.source_map.SourceFile { url: "u.cljs", text: user_src }
+    ]
+    let json = mapping.to_json(.Some("out.js"), sources, true)
+    assert json.contains("\"mappings\":\"")
+    assert json.contains(light_cljs.source_map.RUNTIME_SOURCE_URL)
+    let _ = rt_src
+    let url = light_cljs.source_map.data_url(json)
+    assert url.starts_with("data:application/json;charset=utf-8;base64,")
+
+    let manifest = light_cljs.runtime_manifest.RuntimeManifest.embedded_slim()
+    let trt = light_cljs.terse.TerseRuntime.embedded()
+    let kept: Vec<bool> = Vec.with_capacity(manifest.unit_count())
+    for i in 0..manifest.unit_count() {
+        kept.push(i < 4)
+    }
+    let (txt_s, bytes_s) = light_cljs.terse.terse_slice(trt, manifest, kept, [])
+    let (txt_a, marks_a) = light_cljs.terse.terse_slice_marks(trt, manifest, kept, [])
+    let (txt_b, marks_b, bytes_b) = light_cljs.terse.terse_slice_marks_with_bytes(trt, manifest, kept, [])
+    assert txt_s == txt_b
+    assert txt_a == txt_b
+    assert marks_a == marks_b
+    assert bytes_b == bytes_s
+}
+
+test "parallel prepare and emit are deterministic across slots 1 2 4 8" {
+    let src = make_synthetic_source(120)
+    let ops = light_cljs.core_operations.load_operations()?
+    let ctx = light_cljs.application.PrepareContext.for_level(.Advanced, false)
+    let opts = light_cljs.application.ApplicationOptions.new(.Advanced)
+    let widths: [u64; 4] = [1, 2, 4, 8]
+
+    let ref_exprs: u64 = 0
+    let ref_js = ""
+    let ref_esm = ""
+    let ref_mapped_js = ""
+    let ref_map_json = ""
+    let ref_facts_count: u64 = 0
+    let ref_direct_calls: u64 = 0
+    let ref_rounds: u64 = 0
+    let ref_typed_params: u64 = 0
+    let ref_rta_direct: u64 = 0
+
+    provide { std.tasks.PoolTasks } {
+        for wi in 0..widths.len() {
+            let .Some(slots) = light_cljs.scheduler.Slots.new(widths[wi]) else { assert false; return }
+
+            // Direct per-pass determinism checks on fresh programs.
+            let p_direct = parse_and_analyze(src)?
+            let empty_c: Vec<bool> = []
+            let empty_p: Vec<bool> = []
+            let _ = light_cljs.program_fragment.compact_expressions_in_place_scratch(mut p_direct, mut empty_c, mut empty_p, .None, [], slots)
+            if wi == 0 {
+                ref_exprs = p_direct.exprs.len()
+                assert ref_exprs > 8192
+            } else {
+                assert p_direct.exprs.len() == ref_exprs
+            }
+            let top: Vec<light_cljs.ir.ExprId> = []
+            light_cljs.ir.flatten_top_level(p_direct, p_direct.root, mut top)
+            assert top.len() >= 64
+            let _ = light_cljs.program_facts.ProgramFacts.new_light_with_emitted_scratch(p_direct, top, .None, [], false, [], slots)
+            let facts = light_cljs.program_facts.ProgramFacts.new_with_emitted_with_slots_scratch(p_direct, top, .None, [], false, [], slots)
+            let built = light_cljs.folding.built_literals_with_slots(p_direct, slots)
+            let _ = light_cljs.folding.fold_with_facts_with_slots(mut p_direct, mut built, facts, ops, slots)
+            let top2: Vec<light_cljs.ir.ExprId> = []
+            light_cljs.ir.flatten_top_level(p_direct, p_direct.root, mut top2)
+            let facts2 = light_cljs.program_facts.ProgramFacts.new_with_emitted_with_slots_scratch(p_direct, top2, .None, [], false, [], slots)
+            let cs_inl = light_cljs.call_shapes.analyze_for_inlining_with_slots(p_direct, ops, [], slots)
+            let (closed, _) = light_cljs.call_shapes.closed_functions_with_slots_scratch(p_direct, ops, [], [], slots)
+            let inf = light_cljs.inference.Inference.new_with_slots(p_direct, ops, move facts2, closed, slots)
+            let cs_inf = light_cljs.call_shapes.analyze_with_inference_with_slots(p_direct, ops, inf, [], slots)
+            let cands: Vec<bool> = Vec.with_capacity(p_direct.exprs.len())
+            for _ in 0..p_direct.exprs.len() { cands.push(false) }
+            let ta = light_cljs.rta.analyze_with_slots(p_direct, inf, cands, [], slots)
+
+            // Full prepare + emit determinism.
+            let p_app = parse_and_analyze(src)?
+            let prep = light_cljs.application.prepare_owned_application_with_slots(move p_app, opts, ctx, slots)
+            let esm = prep.emit_esm_with_slots(ctx, slots)
+            let (mapped_js, mapping) = prep.emit_js_mapped_with_slots(ctx, slots)
+            let js = prep.emit_js_with_slots(ctx, slots)
+            let sources: Vec<light_cljs.source_map.SourceFile> = [
+                light_cljs.source_map.SourceFile { url: "synth.cljs", text: src.clone() }
+            ]
+            let map_json = mapping.to_json(.Some("synth.js"), sources, false)
+
+            if wi == 0 {
+                ref_facts_count = cs_inl.direct_calls()
+                ref_direct_calls = cs_inf.direct_calls()
+                ref_rounds = inf.rounds()
+                ref_typed_params = inf.typed_parameters()
+                ref_rta_direct = ta.direct_calls_len()
+                ref_js = move js
+                ref_esm = move esm
+                ref_mapped_js = move mapped_js
+                ref_map_json = move map_json
+            } else {
+                assert cs_inl.direct_calls() == ref_facts_count
+                assert cs_inf.direct_calls() == ref_direct_calls
+                assert inf.rounds() == ref_rounds
+                assert inf.typed_parameters() == ref_typed_params
+                assert ta.direct_calls_len() == ref_rta_direct
+                assert js == ref_js
+                assert esm == ref_esm
+                assert mapped_js == ref_mapped_js
+                assert map_json == ref_map_json
+            }
+        }
+    }
+}

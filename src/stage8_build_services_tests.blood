@@ -1,0 +1,323 @@
+namespace light_cljs.stage8_build_services_tests
+
+// Milestone 1 tests: end-to-end `light.build` services (`resource`, `resource?`,
+// `config`, `depend!`, `depend-on!`, `classify`), cache invalidation, `dev_watch`
+// resource invalidation, and custom `data_readers.cljc` / `DataReader` execution.
+
+priv fn setup_resource_project(root: str) -> Result<(), str> needs { std.sys.Fs } {
+    let flavor = std.path.host_flavor()
+    try {
+        std.sys.Fs.make_dir_all(std.path.join_in(flavor, root, "app"))?
+        std.sys.Fs.make_dir_all(std.path.join_in(flavor, root, "data"))?
+        std.sys.write_text(std.path.join_in(flavor, root, "data/greeting.txt"), "hello-v1")?
+        std.sys.write_text(std.path.join_in(flavor, root, "app/local.txt"), "sibling-v1")?
+        std.sys.write_text(std.path.join_in(flavor, root, "app/defs.cljs"),
+            "(ns app.defs)\n(defn my-fn [x] (+ x 1))\n(def my-val 42)\n(defprotocol Greeter (greet [this]))\n"
+        )?
+        std.sys.write_text(std.path.join_in(flavor, root, "app/macros.cljs"),
+            "(ns app.macros (:require [light.build :as build]))\n(defmacro embed-root [] (build/resource \"data/greeting.txt\"))\n(defmacro embed-rel [] (build/resource \"./local.txt\"))\n(defmacro embed-opt [] (or (build/resource? \"data/opt.txt\") \"absent\"))\n(defmacro embed-cfg [] (or (build/config :app/flavor) \"default\"))\n(defmacro classify-sym [s] (name (build/classify &env s)))\n(defmacro track-deps []\n  (build/depend! {:resource \"data/greeting.txt\"})\n  (build/depend! {:namespace 'app.defs})\n  \"tracked\")\n"
+        )?
+        std.sys.write_text(std.path.join_in(flavor, root, "app/main.cljs"),
+            "(ns app.main (:require [app.defs :as defs] [app.macros :as m]))\n(def r-root (m/embed-root))\n(def r-rel (m/embed-rel))\n(def r-opt (m/embed-opt))\n(def r-cfg (m/embed-cfg))\n(def r-fn (m/classify-sym defs/my-fn))\n(def r-val (m/classify-sym defs/my-val))\n(def r-mac (m/classify-sym m/embed-root))\n(def r-pm (m/classify-sym defs/greet))\n(def r-proto (m/classify-sym defs/Greeter))\n(def r-tracked (m/track-deps))\n[r-root r-rel r-opt r-cfg r-fn r-val r-mac r-pm r-proto r-tracked]\n"
+        )?
+        .Ok(())
+    } catch {
+        std.sys.IoError { kind, .. } => .Err(kind.message())
+    }
+}
+
+priv fn compile_to_js(
+    root: str
+    cache_dir: str
+    jobs: u64
+    cfg: light_cljs.build_config.BuildConfiguration
+) -> Result<(str, light_cljs.compile_stats.CacheCounts, light_cljs.dependency_manifest.ObservationLog), str> needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    let prov = match try light_cljs.source_provider.FileSourceProvider.from_roots([root.clone()]) {
+        .Ok(p) => move p
+        .Err(e) => return .Err(e.message())
+    }
+    let cc = light_cljs.compiler.CompileConfig.default_cfg()
+    cc.slots = light_cljs.scheduler.Slots { count: jobs }
+    let copts = light_cljs.compile_cache.CacheOptions.for_dir(cache_dir)
+    let res = match try light_cljs.compiler.analyze_entry_with_backend_cached_config(
+        "app.main", .None, .Files(move prov), cc, copts, cfg
+    ) {
+        .Ok(r) => move r
+        .Err(e) => return .Err(e.format())
+    }
+    let obs = res.compiled.observations.clone_log()
+    let ctx = light_cljs.application.PrepareContext.embedded()
+    let prep = light_cljs.application.prepare_owned_application_ctx(
+        move res.compiled.program,
+        light_cljs.application.ApplicationOptions.new(.None),
+        ctx
+    )
+    let js = prep.emit_js_ctx(ctx)
+    .Ok((move js, move res.cache_counts, move obs))
+}
+
+priv fn write_file_str(path: str, text: str) -> Result<(), str> needs { std.sys.Fs } {
+    try { std.sys.write_text(path, text)?; .Ok(()) } catch { std.sys.IoError { kind, .. } => .Err(kind.message()) }
+}
+
+priv fn mkdir_str(path: str) -> Result<(), str> needs { std.sys.Fs } {
+    try { std.sys.Fs.make_dir_all(path)?; .Ok(()) } catch { std.sys.IoError { kind, .. } => .Err(kind.message()) }
+}
+
+priv fn remove_str(path: str) -> Result<(), str> needs { std.sys.Fs } {
+    try { std.sys.Fs.remove(path)?; .Ok(()) } catch { std.sys.IoError { kind, .. } => .Err(kind.message()) }
+}
+
+priv fn read_file_str(path: str) -> Result<str, str> needs { std.sys.Fs } {
+    try { .Ok(std.sys.Fs.read_text(path)?) } catch {
+        std.sys.IoError { kind, .. } => .Err(kind.message())
+        std.Malformed { .. } => .Err("malformed utf-8")
+    }
+}
+
+priv fn run_cache_invalidation_case(base: str) -> Result<(), str> needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    let flavor = std.path.host_flavor()
+    let root = std.path.join_in(flavor, base, "src")
+    let cache_dir = std.path.join_in(flavor, base, "cache")
+    setup_resource_project(root)?
+    let bcfg = light_cljs.build_config.BuildConfiguration.new()
+    if (try bcfg.set("app/flavor", "\"prod\"")) is .Err(e) { return .Err(e.msg) }
+
+    // 1. Cold build (jobs=1)
+    let (js1, c1, obs1) = compile_to_js(root, cache_dir, 1, bcfg)?
+    if !js1.contains("\"hello-v1\"") { return .Err("missing hello-v1 in js1") }
+    if !js1.contains("\"sibling-v1\"") { return .Err("missing sibling-v1 in js1") }
+    if !js1.contains("\"absent\"") { return .Err("missing absent in js1") }
+    if !js1.contains("\"prod\"") { return .Err("missing prod in js1") }
+    if !js1.contains("\"fn-var\"") {
+        let tail = if js1.len() > 600 { js1[(js1.len() - 600)..js1.len()].clone() } else { js1.clone() }
+        return .Err("missing fn-var in js1 tail: $tail")
+    }
+    if !js1.contains("\"var\"") { return .Err("missing var in js1") }
+    if !js1.contains("\"macro\"") { return .Err("missing macro in js1") }
+    if !js1.contains("\"tracked\"") { return .Err("missing tracked in js1") }
+    if c1.hits != 0 { return .Err("expected 0 hits on cold build") }
+    if c1.misses.len() < 3 { return .Err("expected >=3 misses on cold build") }
+    let has_res_input = for ii in 0..obs1.inputs.len() {
+        if obs1.inputs[ii].input is .Resource(_) { break true }
+    } else { false }
+    if !has_res_input { return .Err("expected Resource input in cold observations") }
+
+    // 2. Warm build (jobs=1): 100% cache hit, observations still collected
+    let (js2, c2, obs2) = compile_to_js(root, cache_dir, 1, bcfg)?
+    if js2 != js1 { return .Err("warm JS differs from cold JS") }
+    if !c2.misses.is_empty() { return .Err("expected 0 misses on warm build") }
+    if c2.hits < 3 { return .Err("expected >=3 hits on warm build") }
+    let has_res_warm = for ii in 0..obs2.inputs.len() {
+        if obs2.inputs[ii].input is .Resource(_) { break true }
+    } else { false }
+    if !has_res_warm { return .Err("expected Resource input in warm observations") }
+
+    // 3. Edit root resource -> cache invalidates app.main!
+    write_file_str(std.path.join_in(flavor, root, "data/greeting.txt"), "hello-v2")?
+    let (js3, c3, _) = compile_to_js(root, cache_dir, 1, bcfg)?
+    if !js3.contains("\"hello-v2\"") || js3.contains("\"hello-v1\"") { return .Err("resource edit did not invalidate cache") }
+    if c3.hits < 2 { return .Err("expected >=2 hits on unchanged deps after resource edit") }
+    if c3.misses.is_empty() { return .Err("expected >=1 miss after resource edit") }
+    if !js3.contains("\"fn-var\"") { return .Err("classify fn-var lost on cached app.defs") }
+
+    // 4. Create previously-absent optional resource -> cache invalidates (jobs=4)!
+    write_file_str(std.path.join_in(flavor, root, "data/opt.txt"), "present-now")?
+    let (js4, c4, _) = compile_to_js(root, cache_dir, 4, bcfg)?
+    if !js4.contains("\"present-now\"") || js4.contains("\"absent\"") { return .Err("creating optional resource did not invalidate cache") }
+    if c4.misses.is_empty() { return .Err("expected >=1 miss after creating optional resource") }
+
+    // 5. Delete optional resource -> cache switches back to the absent artifact (re-hits step 3's cached entry!)
+    remove_str(std.path.join_in(flavor, root, "data/opt.txt"))?
+    let (js5, c5, _) = compile_to_js(root, cache_dir, 4, bcfg)?
+    if !js5.contains("\"absent\"") || js5.contains("\"present-now\"") { return .Err("deleting optional resource did not invalidate cache") }
+    if c5.hits < 3 { return .Err("expected cache re-hit on prior absent artifact after deleting opt.txt") }
+    .Ok(())
+}
+
+test "light.build resource, optional, config, depend, classify & cache invalidation (serial and parallel)" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("blood-cljs-build-svc")?
+        let r = run_cache_invalidation_case(tmp.path())
+        tmp.close()?
+        match r {
+            .Ok(()) => ()
+            .Err(m) => { dbg(m); assert false }
+        }
+    }
+}
+
+priv fn run_init_err_case(base: str) -> Result<(), str> needs { std.sys.Fs, std.tasks.Tasks } {
+    let flavor = std.path.host_flavor()
+    let root = std.path.join_in(flavor, base, "src")
+    mkdir_str(std.path.join_in(flavor, root, "app"))?
+    write_file_str(std.path.join_in(flavor, root, "app/local.txt"), "hi")?
+    write_file_str(std.path.join_in(flavor, root, "app/m.cljs"),
+        "(ns app.m (:require [light.build :as build]))\n(def bad (build/resource \"./local.txt\"))\n(defmacro use-bad [] bad)\n"
+    )?
+    write_file_str(std.path.join_in(flavor, root, "app/main.cljs"),
+        "(ns app.main (:require [app.m :as m]))\n(m/use-bad)\n"
+    )?
+    let prov = match try light_cljs.source_provider.FileSourceProvider.from_roots([root.clone()]) {
+        .Ok(p) => move p
+        .Err(e) => return .Err(e.message())
+    }
+    let res = try light_cljs.compiler.analyze_entry_with_backend_config(
+        "app.main",
+        .None,
+        .Files(move prov),
+        light_cljs.compiler.CompileConfig.default_cfg(),
+        light_cljs.build_config.BuildConfiguration.new()
+    )
+    match res {
+        .Ok(_) => .Err("expected initializer relative path error")
+        .Err(e) => {
+            let msg = e.format()
+            if !msg.contains("has no expansion site") {
+                return .Err("unexpected error message: $msg")
+            }
+            .Ok(())
+        }
+    }
+}
+
+test "light.build initializer relative path fails with exact expansion-site error" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("blood-cljs-init-err")?
+        let r = run_init_err_case(tmp.path())
+        tmp.close()?
+        match r {
+            .Ok(()) => ()
+            .Err(m) => { dbg(m); assert false }
+        }
+    }
+}
+
+priv fn run_watch_resource_case(base: str) -> Result<(), str> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, bbp.host.sys.BbpHostSys, std.Unsafe } {
+    let flavor = std.path.host_flavor()
+    let root = std.path.join_in(flavor, base, "src")
+    let out_dir = std.path.join_in(flavor, base, "out")
+    setup_resource_project(root)?
+    let opts = light_cljs.dev_watch_cli.WatchOptions {
+        entry: "app.main"
+        module: light_cljs.module.Module { entries: ["app.main"], has_init_fn: false, init_fn: "", exports: [] }
+        roots: [root.clone()]
+        deps: light_cljs.source_deps.DepsFlag { source: .Disabled, aliases: [] }
+        out_dir: out_dir.clone()
+        poll_ms: 100
+        assertions: true
+        serve: .None
+        port_rule: .Exact
+        serve_host: .None
+        reload_dependents: false
+        bundler: .Host
+        nrepl: .None
+        no_nrepl: true
+        nrepl_port_dir: base.clone()
+        http_port_file: .None
+        mount: .None
+        stats: false
+        configuration: light_cljs.build_config.BuildConfiguration.new()
+        blockers: []
+        cache_dir: .None
+        cache_retention: .None
+        macro_limits: light_cljs.cli_help.MacroLimitFlags.empty()
+        test_build: .None
+    }
+    let (ws, _) = light_cljs.dev_watch.WatchBuildState.init(opts, [root.clone()], light_cljs.scheduler.SLOTS_ONE)?
+    let unit_path = std.path.join_in(flavor, out_dir, "app.main.js")
+    let u1 = read_file_str(unit_path)?
+    if !u1.contains("\"hello-v1\"") || !u1.contains("\"absent\"") { return .Err("initial watch unit missing expected strings") }
+
+    // Initially no resources changed.
+    let p0 = ws.poll_resources()
+    if !p0.is_empty() { return .Err("expected no changed resources initially") }
+
+    // Edit watched resource -> poll_resources reports it -> step recompiles app.main!
+    write_file_str(std.path.join_in(flavor, root, "data/greeting.txt"), "hello-watch-v2")?
+    let p1 = ws.poll_resources()
+    if p1.is_empty() { return .Err("expected poll_resources to detect edit") }
+    let step1 = ws.step(p1.view_of(), [], .Server)
+    if step1.error is .Some(em) { return .Err("watch step1 err: $em") }
+    if !step1.did_work { return .Err("watch step1 did_work=false") }
+    let u2 = read_file_str(unit_path)?
+    if !u2.contains("\"hello-watch-v2\"") { return .Err("watch unit did not update to hello-watch-v2") }
+
+    // Create previously-absent optional resource -> poll_resources reports it -> step recompiles!
+    write_file_str(std.path.join_in(flavor, root, "data/opt.txt"), "opt-appeared")?
+    let p2 = ws.poll_resources()
+    if p2.is_empty() { return .Err("expected poll_resources to detect opt.txt creation") }
+    let step2 = ws.step(p2.view_of(), [], .Server)
+    if step2.error is .Some(em) { return .Err("watch step2 err: $em") }
+    if !step2.did_work { return .Err("watch step2 did_work=false") }
+    let u3 = read_file_str(unit_path)?
+    if !u3.contains("\"opt-appeared\"") { return .Err("watch unit did not update to opt-appeared") }
+    .Ok(())
+}
+
+test "dev_watch invalidates consumer namespace when watched resource changes or appears" {
+    provide { std.sys.Host } {
+        provide { std.tasks.PoolTasks } {
+            provide { std.Unsafe } {
+                provide { bbp.host.sys.BbpHostSys } {
+                    let tmp = std.r#test.TempDir.with_prefix("blood-cljs-watch-res")?
+                    let r = run_watch_resource_case(tmp.path())
+                    tmp.close()?
+                    match r {
+                        .Ok(()) => ()
+                        .Err(m) => { dbg(m); assert false }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn run_data_readers_case(base: str) -> Result<(), str> needs { std.sys.Fs } {
+    let flavor = std.path.host_flavor()
+    let root = std.path.join_in(flavor, base, "src")
+    mkdir_str(std.path.join_in(flavor, root, "data"))?
+    write_file_str(std.path.join_in(flavor, root, "data/tag.txt"), "from-resource")?
+
+    let opts = light_cljs.eval_session.EvalOptions.default_options()
+    opts.roots = [root.clone()]
+    opts.has_provider = true
+    opts.data_readers = [
+        (light_cljs.compiler_data.Name.new(.Some("my"), "inc"), "(fn [v] (+ v 10))"),
+        (light_cljs.compiler_data.Name.new(.Some("my"), "res"), "(fn [p] (.resource js/lightCljsBuild p))")
+    ]
+    opts.default_data_reader = .Some("(fn [tag v] [(str tag) v])")
+
+    let sess = match light_cljs.eval_session.EvalSession.new_with_id(move opts, 1) {
+        .Ok(s) => move s
+        .Err(e) => return .Err(e.format())
+    }
+    let r1 = match sess.eval_string("#my/inc 32") { .Ok(r) => r, .Err(e) => return .Err(e.format()) }
+    let s1 = match sess.print(r1.value) { .Ok(s) => s, .Err(e) => return .Err(e.format()) }
+    if s1 != "42" { return .Err("expected 42, got $s1") }
+
+    let r2 = match sess.eval_string("#other/tag [1 2]") { .Ok(r) => r, .Err(e) => return .Err(e.format()) }
+    let s2 = match sess.print(r2.value) { .Ok(s) => s, .Err(e) => return .Err(e.format()) }
+    if s2 != "[\"other/tag\" [1 2]]" { return .Err("expected [\"other/tag\" [1 2]], got $s2") }
+
+    let r3 = match sess.eval_string("(read-string \"#my/inc 5\")") { .Ok(r) => r, .Err(e) => return .Err(e.format()) }
+    let s3 = match sess.print(r3.value) { .Ok(s) => s, .Err(e) => return .Err(e.format()) }
+    if s3 != "15" { return .Err("expected 15, got $s3") }
+
+    let r4 = match sess.eval_string("#my/res \"data/tag.txt\"") { .Ok(r) => r, .Err(e) => return .Err(e.format()) }
+    let s4 = match sess.print(r4.value) { .Ok(s) => s, .Err(e) => return .Err(e.format()) }
+    if s4 != "\"from-resource\"" { return .Err("expected \"from-resource\", got $s4") }
+    .Ok(())
+}
+
+test "custom named/default data readers and light.build/resource in EvalSession" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("blood-cljs-dr")?
+        let r = run_data_readers_case(tmp.path())
+        tmp.close()?
+        match r {
+            .Ok(()) => ()
+            .Err(m) => { dbg(m); assert false }
+        }
+    }
+}

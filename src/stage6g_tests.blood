@@ -1,0 +1,103 @@
+namespace light_cljs.stage6g_tests
+
+test "dependency_manifest EdgeKinds and ManifestPrefix parity" {
+    let e_rt = light_cljs.dependency_manifest.EdgeKinds.runtime()
+    let e_mp = light_cljs.dependency_manifest.EdgeKinds.macro_provider()
+    let e_c = light_cljs.dependency_manifest.EdgeKinds.coarse()
+    let both = e_rt.bitor(e_c)
+    assert both.contains(e_rt)
+    assert both.contains(e_c)
+    assert !both.contains(e_mp)
+    assert both.intersects(e_mp.bitor(e_rt))
+    assert both.stored() is .Some(st) && st.bits == e_rt.bits
+    assert e_c.stored().is_none()
+
+    let loader = light_cljs.dependency_manifest.LoaderRecord {
+        lookups: [
+            light_cljs.dependency_manifest.Lookup { ns_name: "a", requester: "a", candidates: [], found: .Some("a.cljs"), compile_half_found: .None },
+            light_cljs.dependency_manifest.Lookup { ns_name: "b", requester: "b", candidates: [], found: .Some("b.cljs"), compile_half_found: .None }
+        ]
+        sources: [
+            light_cljs.dependency_manifest.LoadedSource { name: "a", file: "a.cljs", kind: .Cljs, origin: .Provider, lookup: light_cljs.dependency_manifest.LookupId { index: 0 }, compile_half: .None, reqs: [] },
+            light_cljs.dependency_manifest.LoadedSource {
+                name: "b", file: "b.cljs", kind: .Cljs, origin: .Provider, lookup: light_cljs.dependency_manifest.LookupId { index: 1 }, compile_half: .None
+                reqs: [light_cljs.dependency_manifest.LoadedRequire { written: "a", target: "a", form: .Declared, lookups: [] }]
+            }
+        ]
+        lazy: []
+    }
+    let log = light_cljs.dependency_manifest.ObservationLog.empty()
+    log.executes_ns(1)
+    let pref = light_cljs.manifest_prefix.ManifestPrefix.new()
+    let prog_ns: [str; 0] = []
+    let _ = pref.push_analyzed(loader, log, prog_ns, false)
+    let _ = pref.push_analyzed(loader, log, prog_ns, false)
+    let from_pref = pref.to_manifest([])
+    let built = light_cljs.dependency_manifest.build(move loader, move log, prog_ns, { _n => false })
+    assert from_pref.edge_count() == built.edge_count()
+    let id_a = light_cljs.dependency_manifest.NamespaceId { index: 0 }
+    let id_b = light_cljs.dependency_manifest.NamespaceId { index: 1 }
+    let .Some(ek) = from_pref.edge(id_b, id_a) else { assert false; return }
+    assert ek.contains(e_rt) && ek.contains(e_c)
+    let .Some(bk) = built.edge(id_b, id_a) else { assert false; return }
+    assert bk.bits == ek.bits
+    assert pref.len() == 2 && !pref.is_empty()
+}
+
+test "cache_policy bypass order and shortest path" {
+    let loader = light_cljs.dependency_manifest.LoaderRecord {
+        lookups: [
+            light_cljs.dependency_manifest.Lookup { ns_name: "base", requester: "base", candidates: [], found: .Some("base.cljs"), compile_half_found: .None },
+            light_cljs.dependency_manifest.Lookup { ns_name: "mid", requester: "mid", candidates: [], found: .Some("mid.cljs"), compile_half_found: .None },
+            light_cljs.dependency_manifest.Lookup { ns_name: "app", requester: "app", candidates: [], found: .Some("app.cljs"), compile_half_found: .None }
+        ]
+        sources: [
+            light_cljs.dependency_manifest.LoadedSource { name: "base", file: "base.cljs", kind: .Cljs, origin: .Provider, lookup: light_cljs.dependency_manifest.LookupId { index: 0 }, compile_half: .None, reqs: [] },
+            light_cljs.dependency_manifest.LoadedSource {
+                name: "mid", file: "mid.cljs", kind: .Cljs, origin: .Provider, lookup: light_cljs.dependency_manifest.LookupId { index: 1 }, compile_half: .None
+                reqs: [light_cljs.dependency_manifest.LoadedRequire { written: "base", target: "base", form: .Declared, lookups: [] }]
+            },
+            light_cljs.dependency_manifest.LoadedSource {
+                name: "app", file: "app.cljs", kind: .Cljs, origin: .Provider, lookup: light_cljs.dependency_manifest.LookupId { index: 2 }, compile_half: .None
+                reqs: [
+                    light_cljs.dependency_manifest.LoadedRequire { written: "mid", target: "mid", form: .Declared, lookups: [] },
+                    light_cljs.dependency_manifest.LoadedRequire { written: "base", target: "base", form: .Declared, lookups: [] }
+                ]
+            }
+        ]
+        lazy: []
+    }
+    let m = light_cljs.dependency_manifest.build(move loader, light_cljs.dependency_manifest.ObservationLog.empty(), [], { _n => false })
+    let meta = [
+        light_cljs.cache_policy.NamespaceMetadata { no_cache: false, always: true },
+        light_cljs.cache_policy.NamespaceMetadata { no_cache: true, always: false },
+        light_cljs.cache_policy.NamespaceMetadata.empty()
+    ]
+    let pol = light_cljs.cache_policy.evaluate(m, light_cljs.cache_policy.CacheSettings.enabled_with(["mid"]), meta, [])
+    let id_base = light_cljs.dependency_manifest.NamespaceId { index: 0 }
+    let id_mid = light_cljs.dependency_manifest.NamespaceId { index: 1 }
+    let id_app = light_cljs.dependency_manifest.NamespaceId { index: 2 }
+    assert !pol.may_use_cache(id_app)
+    assert pol.reason(id_base) is .Some(.AlwaysCompile)
+    assert pol.reason(id_mid) is .Some(.NoCache)
+    assert pol.has(id_mid, .Blocked)
+    let shortest = pol.path(id_app, .AlwaysCompile)
+    assert shortest.len() == 2 && shortest[0].index == 0 && shortest[1].index == 2
+}
+
+test "compile_stats fmt_ms_1 round half to even" {
+    assert light_cljs.compile_stats.fmt_ms_1(0) == "0.0"
+    assert light_cljs.compile_stats.fmt_ms_1(1_500_000) == "1.5"
+    assert light_cljs.compile_stats.fmt_ms_1(50_000) == "0.0"
+    assert light_cljs.compile_stats.fmt_ms_1(150_000) == "0.2"
+    assert light_cljs.compile_stats.fmt_ms_1(250_000) == "0.2"
+}
+
+test "cache_key parse_hex_digest and core_table" {
+    let ct = light_cljs.cache_key.core_table()
+    let hx = light_cljs.sha256.hex(ct)
+    assert hx.len() == 64
+    assert light_cljs.cache_key.parse_hex_digest(hx) is .Some(d) && d == ct
+    assert light_cljs.cache_key.parse_hex_digest("short").is_none()
+    assert light_cljs.cache_key.empty_config() == light_cljs.build_config.BuildConfiguration.new().fingerprint()
+}

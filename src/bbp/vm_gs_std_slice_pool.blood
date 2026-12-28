@@ -1,0 +1,29 @@
+namespace bbp.vm.gs_std_slice_pool
+
+pub struct SlicePoolU8 {
+    pub items: Vec<u8>
+    pub nodes: Vec<bbp.vm.gs_std_slice_pool_internal.Node>
+    pub tree: bbp.vm.gs_std_slice_pool_internal.Tree
+}
+
+pub fn SlicePoolU8.default() -> SlicePoolU8 {
+    SlicePoolU8 {
+        items: []
+        nodes: []
+        tree: bbp.vm.gs_std_slice_pool_internal.Tree.default()
+    }
+}
+
+pub struct SlicePoolI64 {
+    pub items: Vec<i64>
+    pub nodes: Vec<bbp.vm.gs_std_slice_pool_internal.Node>
+    pub tree: bbp.vm.gs_std_slice_pool_internal.Tree
+}
+
+pub fn SlicePoolI64.default() -> SlicePoolI64 {
+    SlicePoolI64 {
+        items: []
+        nodes: []
+        tree: bbp.vm.gs_std_slice_pool_internal.Tree.default()
+    }
+}

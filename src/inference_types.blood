@@ -1,0 +1,542 @@
+namespace light_cljs.inference_types
+
+pub const ROUND_LIMIT: u64 = 64
+pub const NO_ID: u32 = 0xFFFFFFFFu32
+
+pub const KNOWN_UNKNOWN: u8 = 0
+pub const KNOWN_FUNCTION: u8 = 1
+pub const KNOWN_INSTANCE: u8 = 2
+pub const KNOWN_VECTOR: u8 = 3
+pub const KNOWN_ARRAY: u8 = 4
+pub const KNOWN_UNVISITED: u8 = 255
+
+pub const REF_VECTOR: u8 = 1 << 0
+pub const REF_ARRAY: u8 = 1 << 1
+
+pub fn sequential_type() -> light_cljs.core_operations.Type {
+    light_cljs.core_operations.SEQ.union(light_cljs.core_operations.LIST).union(light_cljs.core_operations.VECTOR).union(light_cljs.core_operations.SET)
+}
+
+pub fn instance_classes() -> light_cljs.core_operations.Type {
+    light_cljs.core_operations.RECORD.union(light_cljs.core_operations.OBJECT)
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum Known {
+    Unknown
+    Function(light_cljs.ir.ExprId)
+    Instance(light_cljs.ir.GlobalId)
+    Vector
+    Array
+}
+
+pub fn Known.classes(k: Known) -> light_cljs.core_operations.Type {
+    match k {
+        .Unknown => light_cljs.core_operations.NEVER
+        .Function(_) => light_cljs.core_operations.FN
+        .Instance(_) => instance_classes()
+        .Vector => light_cljs.core_operations.VECTOR
+        .Array => light_cljs.core_operations.HOST
+    }
+}
+
+pub fn join_type_known(a_ty: light_cljs.core_operations.Type, a_known: Known, b_ty: light_cljs.core_operations.Type, b_known: Known) -> (light_cljs.core_operations.Type, Known) {
+    let known: Known = if a_known == b_known {
+        a_known
+    } else if a_known == .Unknown && a_ty.intersection(b_known.classes()).is_never() {
+        b_known
+    } else if b_known == .Unknown && b_ty.intersection(a_known.classes()).is_never() {
+        a_known
+    } else {
+        .Unknown
+    }
+    let ty = a_ty.union(b_ty)
+    if ty.intersection(known.classes()).is_never() {
+        (ty, .Unknown)
+    } else {
+        (ty, known)
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct Element {
+    pub ty: light_cljs.core_operations.Type
+    pub known: Known
+}
+
+pub fn element_never() -> Element { Element { ty: light_cljs.core_operations.NEVER, known: .Unknown } }
+pub fn element_any() -> Element { Element { ty: light_cljs.core_operations.ANY, known: .Unknown } }
+
+pub fn Element.union(a: Element, b: Element) -> Element {
+    let (ty, known) = join_type_known(a.ty, a.known, b.ty, b.known)
+    Element { ty, known }
+}
+
+@derive(Copy, Eq, Show)
+pub struct Inferred {
+    pub ty: light_cljs.core_operations.Type
+    pub known: Known
+    pub elements: Element
+}
+
+pub fn inferred_never() -> Inferred { Inferred.of(light_cljs.core_operations.NEVER) }
+pub fn inferred_any() -> Inferred { Inferred.of(light_cljs.core_operations.ANY) }
+
+pub fn Inferred.of(ty: light_cljs.core_operations.Type) -> Inferred {
+    let elements = if ty.intersection(sequential_type()).is_never() {
+        element_never()
+    } else {
+        element_any()
+    }
+    Inferred { ty, known: .Unknown, elements }
+}
+
+pub fn Inferred.normalized(inf: Inferred) -> Inferred {
+    let known: Known = if inf.ty.intersection(inf.known.classes()).is_never() {
+        .Unknown
+    } else {
+        inf.known
+    }
+    let elements = if inf.ty.intersection(sequential_type()).is_never() {
+        element_never()
+    } else {
+        inf.elements
+    }
+    Inferred { ty: inf.ty, known, elements }
+}
+
+pub fn Inferred.with_known(ty: light_cljs.core_operations.Type, known: Known) -> Inferred {
+    let base = Inferred.of(ty)
+    Inferred { ty: base.ty, known, elements: base.elements }.normalized()
+}
+
+pub fn Inferred.with_elements(inf: Inferred, element: Inferred) -> Inferred {
+    let (ty, known) = join_type_known(element.ty, element.known, light_cljs.core_operations.NEVER, .Unknown)
+    Inferred { ty: inf.ty, known: inf.known, elements: Element { ty, known } }.normalized()
+}
+
+pub fn Inferred.union(a: Inferred, b: Inferred) -> Inferred {
+    if a.ty.is_never() { return b }
+    if b.ty.is_never() { return a }
+    let (ty, known) = join_type_known(a.ty, a.known, b.ty, b.known)
+    Inferred { ty, known, elements: a.elements.union(b.elements) }
+}
+
+pub fn Inferred.keep(inf: Inferred, classes: light_cljs.core_operations.Type) -> Inferred {
+    Inferred { ty: inf.ty.intersection(classes), known: inf.known, elements: inf.elements }.normalized()
+}
+
+pub fn Inferred.remove(inf: Inferred, classes: light_cljs.core_operations.Type) -> Inferred {
+    Inferred { ty: inf.ty.difference(classes), known: inf.known, elements: inf.elements }.normalized()
+}
+
+pub fn Inferred.element(inf: Inferred) -> Inferred {
+    let seq_t = sequential_type()
+    let elem = inferred_never()
+    if !inf.ty.intersection(seq_t).is_never() {
+        elem = Inferred.with_known(inf.elements.ty, inf.elements.known)
+    }
+    if !inf.ty.intersection(light_cljs.core_operations.MAP).is_never() {
+        elem = elem.union(Inferred.of(light_cljs.core_operations.VECTOR))
+    }
+    if !inf.ty.intersection(light_cljs.core_operations.STRING).is_never() {
+        elem = elem.union(Inferred.of(light_cljs.core_operations.STRING))
+    }
+    let other = inf.ty.difference(seq_t.union(light_cljs.core_operations.MAP).union(light_cljs.core_operations.STRING).union(light_cljs.core_operations.NIL))
+    if !other.is_never() {
+        elem = inferred_any()
+    }
+    elem
+}
+
+pub fn Inferred.truth_is_js(inf: Inferred) -> bool {
+    inf.ty.intersection(light_cljs.core_operations.NUMBER.union(light_cljs.core_operations.STRING).union(light_cljs.core_operations.HOST)).is_never()
+}
+
+pub fn known_classes_tag(tag: u8) -> light_cljs.core_operations.Type {
+    match tag {
+        KNOWN_FUNCTION => light_cljs.core_operations.FN
+        KNOWN_INSTANCE => instance_classes()
+        KNOWN_VECTOR => light_cljs.core_operations.VECTOR
+        KNOWN_ARRAY => light_cljs.core_operations.HOST
+        _ => light_cljs.core_operations.NEVER
+    }
+}
+
+pub fn decode_known(tag: u8, id: u32) -> Known {
+    match tag {
+        KNOWN_FUNCTION => .Function(light_cljs.ir.ExprId { index: id.to_u64() })
+        KNOWN_INSTANCE => .Instance(light_cljs.ir.GlobalId { index: id.to_u64() })
+        KNOWN_VECTOR => .Vector
+        KNOWN_ARRAY => .Array
+        _ => .Unknown
+    }
+}
+
+pub fn join_pair(
+    a_ty: light_cljs.core_operations.Type, a_tag: u8, a_id: u32,
+    b_ty: light_cljs.core_operations.Type, b_tag: u8, b_id: u32
+) -> (light_cljs.core_operations.Type, u8, u32) {
+    if a_ty.is_never() { return (b_ty, b_tag, b_id) }
+    if b_ty.is_never() { return (a_ty, a_tag, a_id) }
+    let (tag, id): (u8, u32) = if a_tag == b_tag && a_id == b_id {
+        (a_tag, a_id)
+    } else if a_tag == KNOWN_UNKNOWN && a_ty.intersection(known_classes_tag(b_tag)).is_never() {
+        (b_tag, b_id)
+    } else if b_tag == KNOWN_UNKNOWN && b_ty.intersection(known_classes_tag(a_tag)).is_never() {
+        (a_tag, a_id)
+    } else {
+        (KNOWN_UNKNOWN, 0)
+    }
+    let ty = a_ty.union(b_ty)
+    if tag != KNOWN_UNKNOWN && ty.intersection(known_classes_tag(tag)).is_never() {
+        (ty, KNOWN_UNKNOWN, 0)
+    } else {
+        (ty, tag, id)
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct CompactInferred {
+    pub ty: light_cljs.core_operations.Type
+    pub elem_ty: light_cljs.core_operations.Type
+    pub known_tag: u8
+    pub elem_tag: u8
+    pub known_id: u32
+    pub elem_id: u32
+}
+
+pub fn compact_never() -> CompactInferred { CompactInferred.of(light_cljs.core_operations.NEVER) }
+pub fn compact_any() -> CompactInferred { CompactInferred.of(light_cljs.core_operations.ANY) }
+pub fn compact_unvisited() -> CompactInferred {
+    CompactInferred {
+        ty: light_cljs.core_operations.ANY,
+        elem_ty: light_cljs.core_operations.ANY,
+        known_tag: KNOWN_UNVISITED,
+        elem_tag: KNOWN_UNKNOWN,
+        known_id: 0,
+        elem_id: 0
+    }
+}
+
+pub fn CompactInferred.of(ty: light_cljs.core_operations.Type) -> CompactInferred {
+    let elem_ty = if ty.intersection(sequential_type()).is_never() { light_cljs.core_operations.NEVER } else { light_cljs.core_operations.ANY }
+    CompactInferred {
+        ty,
+        elem_ty,
+        known_tag: KNOWN_UNKNOWN,
+        elem_tag: KNOWN_UNKNOWN,
+        known_id: 0,
+        elem_id: 0
+    }
+}
+
+pub fn CompactInferred.union(a: CompactInferred, b: CompactInferred) -> CompactInferred {
+    if a == b || b.ty.is_never() { return a }
+    if a.ty.is_never() { return b }
+    let (ty, known_tag, known_id) = join_pair(a.ty, a.known_tag, a.known_id, b.ty, b.known_tag, b.known_id)
+    let (elem_ty, elem_tag, elem_id) = if a.elem_ty == b.elem_ty && a.elem_tag == b.elem_tag && a.elem_id == b.elem_id {
+        (a.elem_ty, a.elem_tag, a.elem_id)
+    } else {
+        join_pair(a.elem_ty, a.elem_tag, a.elem_id, b.elem_ty, b.elem_tag, b.elem_id)
+    }
+    CompactInferred { ty, elem_ty, known_tag, elem_tag, known_id, elem_id }
+}
+
+pub fn CompactInferred.to_inferred(c: CompactInferred) -> Inferred {
+    Inferred {
+        ty: c.ty,
+        known: decode_known(c.known_tag, c.known_id),
+        elements: Element { ty: c.elem_ty, known: decode_known(c.elem_tag, c.elem_id) }
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct Refined {
+    pub ty: light_cljs.core_operations.Type
+    pub flags: u8
+    pub fn_id: u32
+    pub inst_id: u32
+}
+
+pub fn refined_never() -> Refined { Refined.of(light_cljs.core_operations.NEVER) }
+pub fn refined_any() -> Refined { Refined.of(light_cljs.core_operations.ANY) }
+
+pub fn Refined.of(ty: light_cljs.core_operations.Type) -> Refined {
+    Refined { ty, flags: 0, fn_id: NO_ID, inst_id: NO_ID }
+}
+
+pub fn Refined.normalized(r: Refined) -> Refined {
+    let fn_id = if r.fn_id != NO_ID && r.ty.intersection(light_cljs.core_operations.FN).is_never() { NO_ID } else { r.fn_id }
+    let inst_id = if r.inst_id != NO_ID && r.ty.intersection(instance_classes()).is_never() { NO_ID } else { r.inst_id }
+    let flags = r.flags
+    if (flags & REF_VECTOR) != 0 && r.ty.intersection(light_cljs.core_operations.VECTOR).is_never() {
+        flags = flags & (REF_VECTOR ^ 0xFFu8)
+    }
+    if (flags & REF_ARRAY) != 0 && r.ty.intersection(light_cljs.core_operations.HOST).is_never() {
+        flags = flags & (REF_ARRAY ^ 0xFFu8)
+    }
+    Refined { ty: r.ty, flags, fn_id, inst_id }
+}
+
+pub fn Refined.union(a: Refined, b: Refined) -> Refined {
+    if a == b || b.ty.is_never() { return a }
+    if a.ty.is_never() { return b }
+    let ty = a.ty.union(b.ty)
+
+    let a_has_vec = !a.ty.intersection(light_cljs.core_operations.VECTOR).is_never()
+    let b_has_vec = !b.ty.intersection(light_cljs.core_operations.VECTOR).is_never()
+    let vec_flag: u8 = if (a_has_vec || b_has_vec)
+        && (!a_has_vec || (a.flags & REF_VECTOR) != 0)
+        && (!b_has_vec || (b.flags & REF_VECTOR) != 0)
+    {
+        REF_VECTOR
+    } else { 0 }
+
+    let a_has_host = !a.ty.intersection(light_cljs.core_operations.HOST).is_never()
+    let b_has_host = !b.ty.intersection(light_cljs.core_operations.HOST).is_never()
+    let array_flag: u8 = if (a_has_host || b_has_host)
+        && (!a_has_host || (a.flags & REF_ARRAY) != 0)
+        && (!b_has_host || (b.flags & REF_ARRAY) != 0)
+    {
+        REF_ARRAY
+    } else { 0 }
+
+    let a_has_fn = !a.ty.intersection(light_cljs.core_operations.FN).is_never()
+    let b_has_fn = !b.ty.intersection(light_cljs.core_operations.FN).is_never()
+    let fn_id: u32 = if a_has_fn && b_has_fn {
+        if a.fn_id == b.fn_id { a.fn_id } else { NO_ID }
+    } else if a_has_fn {
+        a.fn_id
+    } else if b_has_fn {
+        b.fn_id
+    } else {
+        NO_ID
+    }
+
+    let inst_cls = instance_classes()
+    let a_has_inst = !a.ty.intersection(inst_cls).is_never()
+    let b_has_inst = !b.ty.intersection(inst_cls).is_never()
+    let inst_id: u32 = if a_has_inst && b_has_inst {
+        if a.inst_id == b.inst_id { a.inst_id } else { NO_ID }
+    } else if a_has_inst {
+        a.inst_id
+    } else if b_has_inst {
+        b.inst_id
+    } else {
+        NO_ID
+    }
+
+    Refined { ty, flags: vec_flag | array_flag, fn_id, inst_id }
+}
+
+pub fn Refined.project_known(r: Refined) -> (u8, u32) {
+    let has_fn = r.fn_id != NO_ID
+    let has_inst = r.inst_id != NO_ID
+    let has_vec = (r.flags & REF_VECTOR) != 0
+    let has_array = (r.flags & REF_ARRAY) != 0
+    let count: u8 = (if has_fn { 1u8 } else { 0u8 })
+        + (if has_inst { 1u8 } else { 0u8 })
+        + (if has_vec { 1u8 } else { 0u8 })
+        + (if has_array { 1u8 } else { 0u8 })
+    if count != 1 {
+        return (KNOWN_UNKNOWN, 0)
+    }
+    if has_fn {
+        (KNOWN_FUNCTION, r.fn_id)
+    } else if has_inst {
+        (KNOWN_INSTANCE, r.inst_id)
+    } else if has_vec {
+        (KNOWN_VECTOR, 0)
+    } else {
+        (KNOWN_ARRAY, 0)
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct LatticeValue {
+    pub value: Refined
+    pub elements: Refined
+}
+
+pub fn lv_never() -> LatticeValue { LatticeValue.of(light_cljs.core_operations.NEVER) }
+pub fn lv_any() -> LatticeValue { LatticeValue.of(light_cljs.core_operations.ANY) }
+
+pub fn LatticeValue.of(ty: light_cljs.core_operations.Type) -> LatticeValue {
+    let elements = if ty.intersection(sequential_type()).is_never() {
+        refined_never()
+    } else {
+        refined_any()
+    }
+    LatticeValue { value: Refined.of(ty), elements }
+}
+
+pub fn LatticeValue.from_refined(value: Refined) -> LatticeValue {
+    let elements = if value.ty.intersection(sequential_type()).is_never() {
+        refined_never()
+    } else {
+        refined_any()
+    }
+    LatticeValue { value, elements }.normalized()
+}
+
+pub fn LatticeValue.ty(lv: LatticeValue) -> light_cljs.core_operations.Type { lv.value.ty }
+
+pub fn LatticeValue.known_function(id: light_cljs.ir.ExprId) -> LatticeValue {
+    LatticeValue.from_refined(Refined { ty: light_cljs.core_operations.FN, flags: 0, fn_id: id.index.to_u32(), inst_id: NO_ID })
+}
+
+pub fn LatticeValue.known_instance_raw(ty: light_cljs.core_operations.Type, global: u32) -> LatticeValue {
+    LatticeValue.from_refined(Refined { ty, flags: 0, fn_id: NO_ID, inst_id: global })
+}
+
+pub fn LatticeValue.known_instance(ty: light_cljs.core_operations.Type, global: light_cljs.ir.GlobalId) -> LatticeValue {
+    LatticeValue.known_instance_raw(ty, global.index.to_u32())
+}
+
+pub fn LatticeValue.known_vector(ty: light_cljs.core_operations.Type) -> LatticeValue {
+    LatticeValue.from_refined(Refined { ty, flags: REF_VECTOR, fn_id: NO_ID, inst_id: NO_ID })
+}
+
+pub fn LatticeValue.known_array(ty: light_cljs.core_operations.Type) -> LatticeValue {
+    LatticeValue.from_refined(Refined { ty, flags: REF_ARRAY, fn_id: NO_ID, inst_id: NO_ID })
+}
+
+pub fn LatticeValue.normalized(lv: LatticeValue) -> LatticeValue {
+    let value = lv.value.normalized()
+    let elements = if value.ty.intersection(sequential_type()).is_never() {
+        refined_never()
+    } else {
+        lv.elements
+    }
+    LatticeValue { value, elements }
+}
+
+pub fn LatticeValue.with_elements(lv: LatticeValue, element: LatticeValue) -> LatticeValue {
+    LatticeValue { value: lv.value, elements: element.value.normalized() }.normalized()
+}
+
+pub fn LatticeValue.union(a: LatticeValue, b: LatticeValue) -> LatticeValue {
+    if a == b || b.value.ty.is_never() { return a }
+    if a.value.ty.is_never() { return b }
+    LatticeValue {
+        value: a.value.union(b.value),
+        elements: a.elements.union(b.elements)
+    }
+}
+
+pub fn LatticeValue.keep(lv: LatticeValue, classes: light_cljs.core_operations.Type) -> LatticeValue {
+    LatticeValue {
+        value: Refined { ty: lv.value.ty.intersection(classes), flags: lv.value.flags, fn_id: lv.value.fn_id, inst_id: lv.value.inst_id },
+        elements: lv.elements
+    }.normalized()
+}
+
+pub fn LatticeValue.remove(lv: LatticeValue, classes: light_cljs.core_operations.Type) -> LatticeValue {
+    LatticeValue {
+        value: Refined { ty: lv.value.ty.difference(classes), flags: lv.value.flags, fn_id: lv.value.fn_id, inst_id: lv.value.inst_id },
+        elements: lv.elements
+    }.normalized()
+}
+
+pub fn LatticeValue.element(lv: LatticeValue) -> LatticeValue {
+    let seq_t = sequential_type()
+    let elem = lv_never()
+    if !lv.value.ty.intersection(seq_t).is_never() {
+        elem = LatticeValue.from_refined(lv.elements)
+    }
+    if !lv.value.ty.intersection(light_cljs.core_operations.MAP).is_never() {
+        elem = elem.union(LatticeValue.of(light_cljs.core_operations.VECTOR))
+    }
+    if !lv.value.ty.intersection(light_cljs.core_operations.STRING).is_never() {
+        elem = elem.union(LatticeValue.of(light_cljs.core_operations.STRING))
+    }
+    let other = lv.value.ty.difference(seq_t.union(light_cljs.core_operations.MAP).union(light_cljs.core_operations.STRING).union(light_cljs.core_operations.NIL))
+    if !other.is_never() {
+        elem = lv_any()
+    }
+    elem
+}
+
+pub fn LatticeValue.to_compact(lv: LatticeValue) -> CompactInferred {
+    let (known_tag, known_id) = lv.value.project_known()
+    let (elem_tag, elem_id) = lv.elements.project_known()
+    CompactInferred {
+        ty: lv.value.ty,
+        elem_ty: lv.elements.ty,
+        known_tag,
+        elem_tag,
+        known_id,
+        elem_id
+    }
+}
+
+/// `src/inference.rs::short_circuit`.
+pub fn short_circuit(
+    prog: light_cljs.ir.Program,
+    bindings: [light_cljs.ir.LocalInit],
+    body_in: light_cljs.ir.ExprId
+) -> Option<(light_cljs.ir.LocalId, light_cljs.ir.ExprId, light_cljs.ir.ExprId, bool)> {
+    if bindings.len() != 1 {
+        return .None
+    }
+    let temporary = bindings[0].local
+    let init = bindings[0].init
+    let body = body_in
+    loop {
+        match prog.exprs[body.index].kind {
+            .Do(items) => {
+                if items.len != 1 {
+                    return .None
+                }
+                body = prog.expr_at(items, 0)
+            }
+            _ => break
+        }
+    }
+    let .If { test_expr, yes, no } = prog.exprs[body.index].kind else {
+        return .None
+    }
+    let test_is_temp = match prog.exprs[test_expr.index].kind {
+        .Local(l) => l.index == temporary.index
+        _ => false
+    }
+    if !test_is_temp {
+        return .None
+    }
+    let no_is_temp = match prog.exprs[no.index].kind {
+        .Local(l) => l.index == temporary.index
+        _ => false
+    }
+    if no_is_temp {
+        return .Some((temporary, init, yes, true))
+    }
+    let yes_is_temp = match prog.exprs[yes.index].kind {
+        .Local(l) => l.index == temporary.index
+        _ => false
+    }
+    if yes_is_temp {
+        return .Some((temporary, init, no, false))
+    }
+    .None
+}
+
+test "known representations survive joins outside their class" {
+    let f = Inferred.with_known(light_cljs.core_operations.FN, .Function(light_cljs.ir.ExprId { index: 7 }))
+    let n = Inferred.of(light_cljs.core_operations.NIL)
+    assert inferred_never().union(f) == f
+    assert f.union(n) == Inferred.with_known(light_cljs.core_operations.FN.union(light_cljs.core_operations.NIL), .Function(light_cljs.ir.ExprId { index: 7 }))
+    assert f.union(Inferred.with_known(light_cljs.core_operations.FN, .Function(light_cljs.ir.ExprId { index: 8 }))) == Inferred.of(light_cljs.core_operations.FN)
+}
+
+test "refined and compact lattice conversions match" {
+    let v = LatticeValue.known_vector(light_cljs.core_operations.VECTOR).with_elements(LatticeValue.of(light_cljs.core_operations.NUMBER))
+    let c = v.to_compact()
+    assert c.ty == light_cljs.core_operations.VECTOR
+    assert c.known_tag == KNOWN_VECTOR
+    assert c.elem_ty == light_cljs.core_operations.NUMBER
+    let inf = c.to_inferred()
+    assert inf.element() == Inferred.of(light_cljs.core_operations.NUMBER)
+    let j = v.union(LatticeValue.of(light_cljs.core_operations.NIL))
+    assert j.to_compact().known_tag == KNOWN_VECTOR
+}

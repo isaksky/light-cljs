@@ -1,0 +1,568 @@
+namespace bbp.vm.js_syntax
+
+@derive(Copy, Eq, Show)
+pub enum Kind {
+    Empty
+    Script
+    Block
+    Expression
+    Declaration
+    Declarator
+    Function
+    Return
+    Throw
+    If
+    While
+    DoWhile
+    For
+    ForEach
+    Break
+    Continue
+    Label
+    Switch
+    Case
+    Try
+    Catch
+    With
+    Debugger
+    Class
+    Field
+    StaticBlock
+    Name
+    Literal
+    This
+    Super
+    NewTarget
+    Array
+    Hole
+    Object
+    Property
+    Spread
+    Unary
+    Update
+    Binary
+    Assignment
+    Conditional
+    Member
+    Call
+    Construct
+    Template
+    Tagged
+    Yield
+    Await
+}
+
+@derive(Copy, Eq, Show)
+pub enum BindingKind {
+    Parameter
+    Var
+    Let
+    Const
+    Function
+    Self_
+    Arguments
+    Receiver
+    Target
+    Catch
+    External
+    Private
+    Internal
+    Home
+}
+
+@derive(Copy, Eq, Show)
+pub enum Mode {
+    Script
+    IndirectEval
+    DirectEval
+    DynamicFunction
+}
+
+pub struct Node {
+    pub kind: Kind
+    pub tok: bbp.vm.js_lexer.Token
+    pub start: i64
+    pub end: i64
+    pub a: i64
+    pub b: i64
+    pub c: i64
+    pub d: i64
+    pub flags: i64
+    pub next: i64
+    pub scope: i64
+    pub binding: i64
+    pub ref_slot: i64
+}
+
+pub fn Node.default() -> Node {
+    Node {
+        kind: .Empty
+        tok: bbp.vm.js_lexer.Token.empty()
+        start: 0
+        end: 0
+        a: 0
+        b: 0
+        c: 0
+        d: 0
+        flags: 0
+        next: 0
+        scope: 0
+        binding: 0
+        ref_slot: -1
+    }
+}
+
+@derive(Copy, Eq)
+pub struct List {
+    pub first: i64
+    pub last: i64
+}
+
+pub fn List.empty() -> List {
+    List { first: 0, last: 0 }
+}
+
+pub struct Binding {
+    pub kind: BindingKind
+    pub name: bbp.vm.js_lexer.Token
+    pub scope: i64
+    pub owner: i64
+    pub slot: i64
+    pub next: i64
+    pub node: i64
+    pub cell: bool
+    pub fixed: bool
+    pub global: bool
+    pub referenced: bool
+    pub initialized: bool
+    pub ready: i64
+    pub eval_target: i64
+    pub lexical: bool
+    pub reassigned: bool
+}
+
+pub fn Binding.default() -> Binding {
+    Binding {
+        kind: .Parameter
+        name: bbp.vm.js_lexer.Token.empty()
+        scope: 0
+        owner: 0
+        slot: -1
+        next: 0
+        node: 0
+        cell: false
+        fixed: false
+        global: false
+        referenced: false
+        initialized: false
+        ready: 0
+        eval_target: 0
+        lexical: false
+        reassigned: false
+    }
+}
+
+@derive(Copy, Eq)
+pub struct Scope {
+    pub parent: i64
+    pub owner: i64
+    pub head: i64
+    pub tail: i64
+    pub environment: i64
+    pub variables: bool
+}
+
+pub fn Scope.default() -> Scope {
+    Scope { parent: 0, owner: 0, head: 0, tail: 0, environment: 0, variables: false }
+}
+
+@derive(Copy, Eq)
+pub struct Capture {
+    pub binding: i64
+    pub slot: i64
+    pub next: i64
+}
+
+pub struct Function {
+    pub node: i64
+    pub parent: i64
+    pub scope: i64
+    pub body: i64
+    pub params: i64
+    pub length: i64
+    pub locals: i64
+    pub simple: bool
+    pub captures: i64
+    pub first_capture: i64
+    pub last_capture: i64
+    pub strict: bool
+    pub arrow: bool
+    pub mapped: bool
+    pub name: bbp.vm.js_lexer.Token
+    pub arguments: i64
+    pub receiver: i64
+    pub target: i64
+    pub result: i64
+    pub self_name: i64
+    pub class_node: i64
+    pub fields: i64
+    pub home: i64
+}
+
+pub fn Function.default() -> Function {
+    Function {
+        node: 0
+        parent: -1
+        scope: 0
+        body: 0
+        params: 0
+        length: 0
+        locals: 0
+        simple: true
+        captures: 0
+        first_capture: 0
+        last_capture: 0
+        strict: false
+        arrow: false
+        mapped: false
+        name: bbp.vm.js_lexer.Token.empty()
+        arguments: 0
+        receiver: 0
+        target: 0
+        result: -1
+        self_name: 0
+        class_node: 0
+        fields: 0
+        home: 0
+    }
+}
+
+pub struct Tree {
+    pub external: Vec<u8>
+    pub site: Vec<u8>
+    pub parameter_end: i64
+    pub source: Vec<u8>
+    pub cur: bbp.vm.js_lexer.Token
+    pub previous: i64
+    pub root: i64
+    pub message: Vec<u8>
+    pub error_at: i64
+    pub refused: bool
+    pub nodes: Vec<Node>
+    pub scopes: Vec<Scope>
+    pub bindings: Vec<Binding>
+    pub functions: Vec<Function>
+    pub captures: Vec<Capture>
+    pub depth: i64
+    pub in_function: bool
+    pub context: i64
+    pub no_in: bool
+    pub mode: Mode
+    pub inherited_strict: bool
+}
+
+pub fn Tree.new() -> Tree {
+    Tree {
+        external: []
+        site: []
+        parameter_end: 0
+        source: []
+        cur: bbp.vm.js_lexer.Token.empty()
+        previous: 0
+        root: 0
+        message: []
+        error_at: 0
+        refused: false
+        nodes: []
+        scopes: []
+        bindings: []
+        functions: []
+        captures: []
+        depth: 0
+        in_function: false
+        context: 0
+        no_in: false
+        mode: .Script
+        inherited_strict: false
+    }
+}
+
+pub const FLAG_ARROW: i64 = 1
+pub const FLAG_DECLARATION: i64 = 2
+pub const FLAG_METHOD: i64 = 4
+pub const FLAG_GENERATOR: i64 = 8
+pub const FLAG_ASYNC: i64 = 16
+pub const FLAG_GETTER: i64 = 32
+pub const FLAG_SETTER: i64 = 64
+pub const FLAG_COMPUTED: i64 = 128
+pub const FLAG_POSTFIX: i64 = 256
+pub const FLAG_OPTIONAL: i64 = 512
+pub const FLAG_PARENTHESIZED: i64 = 1024
+pub const FLAG_STATIC: i64 = 2048
+pub const FLAG_PRIVATE: i64 = 4096
+pub const FLAG_DELEGATED: i64 = 8192
+pub const FLAG_SHORTHAND: i64 = 16384
+pub const FLAG_OF: i64 = 32768
+pub const FLAG_STRICT: i64 = 65536
+pub const FLAG_CONSTRUCTOR: i64 = 131072
+pub const FLAG_DERIVED: i64 = 262144
+pub const FLAG_EXPRESSION_BODY: i64 = 524288
+pub const FLAG_CHAIN: i64 = 1048576
+pub const FLAG_REFERENCE: i64 = 2097152
+pub const FLAG_WRITTEN: i64 = 4194304
+pub const FLAG_DEFAULT_CONSTRUCTOR: i64 = 8388608
+pub const FLAG_FIELD_INITIALIZER: i64 = 16777216
+pub const FLAG_DYNAMIC: i64 = 33554432
+
+priv fn max_i64(a: i64, b: i64) -> i64 { if b > a { b } else { a } }
+
+pub fn bytes_eq(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0..a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn eq_str(a: [u8], b: str) -> bool {
+    let bs: [u8] = b
+    bytes_eq(a, bs)
+}
+
+pub fn fail_at(mut p: Tree, tok: bbp.vm.js_lexer.Token, reason: [u8], refused: bool) {
+    if p.message.len() != 0 {
+        return
+    }
+    p.error_at = tok.start
+    p.message.reserve(reason.len())
+    for b in reason {
+        p.message.push(b)
+    }
+    p.refused = refused
+    let slen = p.source.len().to_i64()
+    p.cur = bbp.vm.js_lexer.Token { kind: .End, start: slen, end: slen, newline: false, escaped: false, external: false }
+}
+
+pub fn fail_msg(mut p: Tree, reason: [u8]) {
+    let cur = p.cur
+    fail_at(mut p, cur, reason, false)
+}
+
+pub fn done(p: Tree) -> bool {
+    p.cur.kind == .End
+}
+
+pub fn text(p: Tree, tok: bbp.vm.js_lexer.Token) -> [u8] {
+    if tok.external {
+        p.external.view_of()[tok.start.to_u64()..tok.end.to_u64()]
+    } else {
+        p.source.view_of()[tok.start.to_u64()..tok.end.to_u64()]
+    }
+}
+
+pub fn at(p: Tree, word: [u8]) -> bool {
+    bytes_eq(text(p, p.cur), word)
+}
+
+pub fn enter(mut p: Tree) -> bool {
+    if p.message.len() != 0 {
+        return false
+    }
+    if p.depth >= 256 {
+        let cur = p.cur
+        fail_at(mut p, cur, "JavaScript nesting limit exceeded", true)
+        return false
+    }
+    p.depth += 1
+    true
+}
+
+pub fn advance(mut p: Tree) -> bbp.vm.js_lexer.Token {
+    let t = p.cur
+    if t.kind == .Invalid {
+        fail_msg(mut p, "Invalid or unexpected token")
+    }
+    if p.message.len() == 0 {
+        p.previous = t.end
+        p.cur = bbp.vm.js_lexer.scan(p.source.view_of(), t.end)
+    }
+    t
+}
+
+pub fn eat(mut p: Tree, word: [u8]) -> bool {
+    if !at(p, word) {
+        return false
+    }
+    let _ = advance(mut p)
+    true
+}
+
+pub fn add(mut p: Tree, kind: Kind, tok: bbp.vm.js_lexer.Token, a: i64, b: i64, c: i64, d: i64, flags: i64) -> i64 {
+    if p.message.len() != 0 {
+        return 0
+    }
+    let n = p.nodes.len().to_i64()
+    if n >= 16777216 {
+        fail_at(mut p, tok, "JavaScript syntax tree limit exceeded", true)
+        return 0
+    }
+    let end_val = max_i64(tok.end, p.previous)
+    p.nodes.push(Node {
+        kind
+        tok
+        start: tok.start
+        end: end_val
+        a
+        b
+        c
+        d
+        flags
+        next: 0
+        scope: 0
+        binding: 0
+        ref_slot: -1
+    })
+    n
+}
+
+pub fn expect(mut p: Tree, word: [u8]) {
+    if !eat(mut p, word) {
+        let msg: Vec<u8> = Vec.with_capacity<u8>(word.len() + 12)
+        let prefix: [u8] = "Expected '"
+        for b in prefix {
+            msg.push(b)
+        }
+        for b in word {
+            msg.push(b)
+        }
+        msg.push(39)
+        fail_msg(mut p, msg.view_of())
+    }
+}
+
+pub fn ahead(p: Tree) -> bbp.vm.js_lexer.Token {
+    bbp.vm.js_lexer.scan(p.source.view_of(), p.cur.end)
+}
+
+pub fn follows(p: Tree, word: [u8]) -> bool {
+    bytes_eq(text(p, ahead(p)), word)
+}
+
+pub fn link(mut p: Tree, mut list: List, n: i64) {
+    if n == 0 {
+        return
+    }
+    if list.last == 0 {
+        list.first = n
+    } else {
+        p.nodes[list.last.to_u64()].next = n
+    }
+    list.last = n
+}
+
+pub fn join(mut p: Tree, kind: Kind, tok: bbp.vm.js_lexer.Token, left: i64, right: i64, flags: i64) -> i64 {
+    let n = add(mut p, kind, tok, left, right, 0, 0, flags)
+    if n != 0 {
+        let ls = p.nodes[left.to_u64()].start
+        p.nodes[n.to_u64()].start = ls
+    }
+    n
+}
+
+pub fn name_token(mut p: Tree) -> i64 {
+    if p.cur.kind != .Identifier {
+        fail_msg(mut p, "Expected identifier")
+        return 0
+    }
+    let token = advance(mut p)
+    add(mut p, .Name, token, 0, 0, 0, 0, 0)
+}
+
+pub fn spelling(p: Tree, n: i64) -> [u8] {
+    text(p, p.nodes[n.to_u64()].tok)
+}
+
+pub fn list_length(p: Tree, first: i64) -> i64 {
+    let len: i64 = 0
+    let n: i64 = first
+    while n != 0 {
+        len += 1
+        n = p.nodes[n.to_u64()].next
+    }
+    len
+}
+
+pub fn semi(mut p: Tree) {
+    if !eat(mut p, ";") && !done(p) && !at(p, "}") && !p.cur.newline {
+        fail_msg(mut p, "Missing semicolon")
+    }
+}
+
+pub fn keyword(s: [u8]) -> bool {
+    eq_str(s, "break") || eq_str(s, "case") || eq_str(s, "catch") || eq_str(s, "class")
+        || eq_str(s, "const") || eq_str(s, "continue") || eq_str(s, "debugger") || eq_str(s, "default")
+        || eq_str(s, "delete") || eq_str(s, "do") || eq_str(s, "else") || eq_str(s, "enum")
+        || eq_str(s, "export") || eq_str(s, "extends") || eq_str(s, "false") || eq_str(s, "finally")
+        || eq_str(s, "for") || eq_str(s, "function") || eq_str(s, "if") || eq_str(s, "import")
+        || eq_str(s, "in") || eq_str(s, "instanceof") || eq_str(s, "new") || eq_str(s, "null")
+        || eq_str(s, "return") || eq_str(s, "super") || eq_str(s, "switch") || eq_str(s, "this")
+        || eq_str(s, "throw") || eq_str(s, "true") || eq_str(s, "try") || eq_str(s, "typeof")
+        || eq_str(s, "var") || eq_str(s, "void") || eq_str(s, "while") || eq_str(s, "with")
+}
+
+pub fn kind_name(k: Kind) -> str {
+    match k {
+        .Empty => "Kind.Empty"
+        .Script => "Kind.Script"
+        .Block => "Kind.Block"
+        .Expression => "Kind.Expression"
+        .Declaration => "Kind.Declaration"
+        .Declarator => "Kind.Declarator"
+        .Function => "Kind.Function"
+        .Return => "Kind.Return"
+        .Throw => "Kind.Throw"
+        .If => "Kind.If"
+        .While => "Kind.While"
+        .DoWhile => "Kind.DoWhile"
+        .For => "Kind.For"
+        .ForEach => "Kind.ForEach"
+        .Break => "Kind.Break"
+        .Continue => "Kind.Continue"
+        .Label => "Kind.Label"
+        .Switch => "Kind.Switch"
+        .Case => "Kind.Case"
+        .Try => "Kind.Try"
+        .Catch => "Kind.Catch"
+        .With => "Kind.With"
+        .Debugger => "Kind.Debugger"
+        .Class => "Kind.Class"
+        .Field => "Kind.Field"
+        .StaticBlock => "Kind.StaticBlock"
+        .Name => "Kind.Name"
+        .Literal => "Kind.Literal"
+        .This => "Kind.This"
+        .Super => "Kind.Super"
+        .NewTarget => "Kind.NewTarget"
+        .Array => "Kind.Array"
+        .Hole => "Kind.Hole"
+        .Object => "Kind.Object"
+        .Property => "Kind.Property"
+        .Spread => "Kind.Spread"
+        .Unary => "Kind.Unary"
+        .Update => "Kind.Update"
+        .Binary => "Kind.Binary"
+        .Assignment => "Kind.Assignment"
+        .Conditional => "Kind.Conditional"
+        .Member => "Kind.Member"
+        .Call => "Kind.Call"
+        .Construct => "Kind.Construct"
+        .Template => "Kind.Template"
+        .Tagged => "Kind.Tagged"
+        .Yield => "Kind.Yield"
+        .Await => "Kind.Await"
+    }
+}

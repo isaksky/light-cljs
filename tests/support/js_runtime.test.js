@@ -5,11 +5,11 @@
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const path = require("node:path");
-const runtime = (0, eval)(fs.readFileSync(path.join(__dirname, "../../src/js_runtime.js"), "utf8"));
+const runtime = (0, eval)(fs.readFileSync(path.join(__dirname, "../../runtime/js_runtime.js"), "utf8"));
 const c = runtime.core;
 // Whether a value's (or its prototype's) keyed masks hold a core protocol's
 // bit, the last of a duplicated name in `protocolMaskNames`.
-const maskNames = /const protocolMaskNames = "([^"]+)"/.exec(fs.readFileSync(path.join(__dirname, '../../src/js_runtime.js'), 'utf8'))[1].split(' ');
+const maskNames = /const protocolMaskNames = "([^"]+)"/.exec(fs.readFileSync(path.join(__dirname, '../../runtime/js_runtime.js'), 'utf8'))[1].split(' ');
 const declares = (value, protocol) => { const index = maskNames.lastIndexOf(protocol); return (value['cljs$lang$protocol_mask$partition' + (index >> 5) + '$$LKEY'] & (1 << (index % 32))) !== 0; };
 const throwsError = thunk => assert.throws(thunk, error => error.constructor === Error);
 const v = runtime.vector(10, 20, 30);
@@ -26,7 +26,7 @@ const kw = runtime.keyword("demo", "x");
   assert.equal(c.get(c.hashMap(first, 42), c.symbol('G__1')), 42);
   assert.equal(c.name(c.apply(c.gensym, c.list('arg__'))), 'arg__3');
   assert.throws(() => c.gensym('x', 'y'), /Invalid arity: 2/);
-  const fresh = (0, eval)(fs.readFileSync(path.join(__dirname, '../../src/js_runtime.js'), 'utf8'));
+  const fresh = (0, eval)(fs.readFileSync(path.join(__dirname, '../../runtime/js_runtime.js'), 'utf8'));
   assert.equal(fresh.core.name(fresh.core.gensym()), 'G__1');
 
   const form = c.withMeta(c.list(c.symbol('sample/m'), c.vector(1)), c.hashMap('source', true));
@@ -1137,7 +1137,7 @@ for (const nonString of [null, undefined, 42]) {
 // Booting the runtime constructs no Error; lazyErrorStack is probed on the first
 // successful ExceptionInfo construction (both lazy V8 and eager fallback engines).
 {
-  const runtimeSrc = fs.readFileSync(path.join(__dirname, '../../src/js_runtime.js'), 'utf8');
+  const runtimeSrc = fs.readFileSync(path.join(__dirname, '../../runtime/js_runtime.js'), 'utf8');
   const RealError = globalThis.Error;
   const prevPrepare = RealError.prepareStackTrace;
   let errorConstructs = 0;
@@ -1503,7 +1503,7 @@ console.log('protocol identities, receiver, metadata and fallback assertions pas
 
 {
   // A fresh runtime isolates mutable native protocol tables from earlier checks.
-  const r = (0, eval)(fs.readFileSync(path.join(__dirname, '../../src/js_runtime.js'), 'utf8'));
+  const r = (0, eval)(fs.readFileSync(path.join(__dirname, '../../runtime/js_runtime.js'), 'utf8'));
   const core = r.core;
   const marker = r.makeReify([['ILookup', 0, null], ['IReduce', 0, null], ['ISeqable', 0, null]]);
   assert.equal(core.satisfies(core.ILookup, marker), true);
@@ -1583,7 +1583,7 @@ console.log('public core protocol consumers and reduction boundaries passed');
 // prototype. Neither is exported, so this reads them from a copy of the
 // runtime that exports them too.
 {
-  const source = fs.readFileSync(path.join(__dirname, '../../src/js_runtime.js'), 'utf8');
+  const source = fs.readFileSync(path.join(__dirname, '../../runtime/js_runtime.js'), 'utf8');
   const anchor = 'return Object.freeze({setDeclarationDemand, ';
   assert.equal(source.split(anchor).length, 2);
   const r = (0, eval)(source.replace(anchor, 'return Object.freeze({defineClass, TypeBrand, ' + anchor.slice(22)));
@@ -1634,7 +1634,7 @@ console.log('class type brands passed');
 // Collection helper checks use literal expectations and private payload inspection,
 // independent of the differential encoder and compiler macro expansion.
 {
-  const r = (0, eval)(fs.readFileSync(path.join(__dirname, '../../src/js_runtime.js'), 'utf8'));
+  const r = (0, eval)(fs.readFileSync(path.join(__dirname, '../../runtime/js_runtime.js'), 'utf8'));
   const core = r.core, key = core.keyword('k'), keyPath = core.vector(key, 1);
   for (const makeMap of [core.arrayMap, core.hashMap])
     assert.throws(() => makeMap('missing'), error => error.message === 'No value supplied for key: missing');
@@ -1861,7 +1861,7 @@ console.log('seq payloads are private fields that host objects cannot copy');
   try {
     // A runtime evaluated now, as the hash tries' stores keep the `set` they
     // find (`trieBrand`).
-    const fresh = (0, eval)(fs.readFileSync(path.join(__dirname, '../../src/js_runtime.js'), 'utf8')), f = fresh.core;
+    const fresh = (0, eval)(fs.readFileSync(path.join(__dirname, '../../runtime/js_runtime.js'), 'utf8')), f = fresh.core;
     const key = f.keyword('a'), map = f.arrayMap(key, 1), members = f.hashSet(1);
     writes = 0;
     const built = {
@@ -2155,7 +2155,7 @@ for (const make of [() => c.hashSet(1), () => c.set(c.range(20)), () => c.vector
 // finds what a transaction installs, replaces, rolls back, undoes, redoes and
 // restores, beside an unrelated extension that stays.
 {
-  const r = (0, eval)(fs.readFileSync(path.join(__dirname, '../../src/js_runtime.js'), 'utf8'));
+  const r = (0, eval)(fs.readFileSync(path.join(__dirname, '../../runtime/js_runtime.js'), 'utf8'));
   const core = r.core;
   const outcome = thunk => { try { return thunk(); } catch (error) { return 'error'; } };
   const answers = () => [outcome(() => core.deref(5)), outcome(() => core.count(5)), outcome(() => core.deref('s')), outcome(() => core.count(true))];
@@ -2251,7 +2251,7 @@ console.log('kind tables stay private to the runtime');
     repeat: ['cell$LKEY', 'remaining$LKEY', 'first$LKEY', 'next$LKEY'],
     iterate: ['cell$LKEY', 'f$LKEY', 'prev$LKEY', 'seed$LKEY', 'realized$LKEY', 'next$LKEY'],
     cycle: ['cell$LKEY', 'all$LKEY', 'prev$LKEY', 'current$LKEY', 'next$LKEY'], keySeq: ['cell$LKEY', 'mseq$LKEY'],
-    arrayMap: ['cnt$LKEY', 'arr$LKEY'], hashMap: ['cnt$LKEY', 'root$LKEY', 'nil$LKEY', 'lit$LKEY'], sortedMap: ['comp$LKEY', 'tree$LKEY', 'cnt$LKEY'],
+    arrayMap: ['cnt$LKEY', 'arr$LKEY'], hashMap: ['cnt$LKEY', 'root$LKEY', 'nil$LKEY', 'lit$LKEY'], sortedMap: ['comp$LKEY', 'tree$LKEY', 'cnt$LKEY', 'pageStore$LKEY'],
     transientArrayMap: ['editable$LKEY', 'arr$LKEY'], transientHashMap: ['edit$LKEY', 'cnt$LKEY', 'root$LKEY', 'nil$LKEY'],
     arraySet: ['entries$LKEY', 'skind$LKEY'], hashSet: ['entries$LKEY', 'skind$LKEY'], transientSet: ['state$LKEY'], queue: ['front$LKEY', 'rear$LKEY', 'cnt$LKEY'],
     reduced: ['val$LKEY'], iteratorSeq: [], delay: ['state$LKEY'], uuid: ['uuid$LKEY', 'hash$LKEY'], eduction: [],
@@ -2296,7 +2296,7 @@ console.log('kind tables stay private to the runtime');
   assert.equal(core.isVar(core.withMeta(noSym, core.hashMap(1, 2))), true);
   // Two loads of one build recognize each other's vars by the shared key;
   // a copy `with-meta` makes in either is callable (the second Sol review).
-  const other = (0, eval)(fs.readFileSync(path.join(__dirname, '../../src/js_runtime.js'), 'utf8'));
+  const other = (0, eval)(fs.readFileSync(path.join(__dirname, '../../runtime/js_runtime.js'), 'utf8'));
   for (const [from, to] of [[r, other], [other, r]]) {
     const v = from.makeVar(() => x => x + 1, from.core.symbol('f')), copy = to.core.withMeta(v, to.core.hashMap(1, 2));
     assert.equal(to.core.isVar(copy), true);
@@ -2355,7 +2355,7 @@ console.log('runtime_value_enumeration_contract: keyed fields enumerate, JSON is
 // its operation does. `implements?` and `satisfies?` give every value of
 // these kinds, its prototype's or another constructor's, the same answers.
 {
-  const source = fs.readFileSync(path.join(__dirname, '../../src/js_runtime.js'), 'utf8');
+  const source = fs.readFileSync(path.join(__dirname, '../../runtime/js_runtime.js'), 'utf8');
   const masks = new Map(maskNames.map((name, index) => [name, [index >> 5, 1 << (index % 32)]]));
   const protocols = Object.keys(c).filter(name => /^I[A-Z]|^ASeq$|^Fn$|^Inst$/.test(name) && typeof c[name] === 'function');
   const vectorLike = 'IFn ICounted IEmptyableCollection ICollection IIndexed ILookup IAssociative IStack IVector IMeta IWithMeta IReduce IEquiv IHash ISeqable ISequential IReversible IPrintWithWriter IComparable IIterable IDrop IFind';
@@ -2519,7 +2519,7 @@ console.log('class_protocol_masks: masks of the other runtime classes');
   // The old paths, which a compiler session demanding declarations takes
   // (`operationPaths`), of a fresh runtime: the oracle for the slots whose
   // operations have no path of their own in release since light-cljs-1066.
-  const oracle = (0, eval)(fs.readFileSync(path.join(__dirname, '../../src/js_runtime.js'), 'utf8'));
+  const oracle = (0, eval)(fs.readFileSync(path.join(__dirname, '../../runtime/js_runtime.js'), 'utf8'));
   oracle.setDeclarationDemand(null);
   const kindsOf = c => [
     ['set', [c.hashSet(), c.hashSet(1, 2), c.set(c.range(40)), c.withMeta(c.hashSet(3), c.hashMap('m', 1)), c.PersistentHashSet(null, null, null),
@@ -2580,7 +2580,7 @@ console.log('set, queue and vector contains slots answer as their operations');
 {
   const reduce2 = 'cljs$core$IReduce$_reduce$arity$2$LKEY', reduce3 = 'cljs$core$IReduce$_reduce$arity$3$LKEY';
   const kv = 'cljs$core$IKVReduce$_kv_reduce$arity$3$LKEY', seq = 'cljs$core$ISeqable$_seq$arity$1$LKEY';
-  const oracle = (0, eval)(fs.readFileSync(path.join(__dirname, '../../src/js_runtime.js'), 'utf8'));
+  const oracle = (0, eval)(fs.readFileSync(path.join(__dirname, '../../runtime/js_runtime.js'), 'utf8'));
   oracle.setDeclarationDemand(null);
   const outcome = (r, thunk) => { try { return 'ok ' + r.prStr(thunk()); } catch (error) { return 'error ' + error.message; } };
   const kit = c => {
@@ -2652,7 +2652,7 @@ console.log('vector and map reduce and kv-reduce slots answer as their operation
 // as the old path of a fresh runtime that demands declarations.
 {
   const reduce2 = 'cljs$core$IReduce$_reduce$arity$2$LKEY', reduce3 = 'cljs$core$IReduce$_reduce$arity$3$LKEY', seq = 'cljs$core$ISeqable$_seq$arity$1$LKEY';
-  const oracle = (0, eval)(fs.readFileSync(path.join(__dirname, '../../src/js_runtime.js'), 'utf8'));
+  const oracle = (0, eval)(fs.readFileSync(path.join(__dirname, '../../runtime/js_runtime.js'), 'utf8'));
   oracle.setDeclarationDemand(null);
   const outcome = (r, thunk) => { try { return 'ok ' + r.prStr(thunk()); } catch (error) { return 'error ' + error.message; } };
   const kit = (c, runtime) => {
@@ -2810,7 +2810,7 @@ console.log('editable collection -as-transient and -with-meta slots answer as th
 // in array maps and hash maps; a host object holding the same field names
 // without the keyed kind is no keyword.
 {
-  const other = (0, eval)(fs.readFileSync(path.join(__dirname, '../../src/js_runtime.js'), 'utf8'));
+  const other = (0, eval)(fs.readFileSync(path.join(__dirname, '../../runtime/js_runtime.js'), 'utf8'));
   const a = runtime.core, b = other.core;
   const ka = a.keyword('n', 'k'), kb = b.keyword('n', 'k'), sa = a.symbol('n', 's'), sb = b.symbol('n', 's');
   assert.notEqual(ka, kb);
@@ -2880,7 +2880,7 @@ console.log('lazy seq and chunked cons fields keep undefined');
 // and the same text loaded twice finds its own hash.
 {
   const vm = require('node:vm');
-  const source = fs.readFileSync(path.join(__dirname, '../../src/js_runtime.js'), 'utf8');
+  const source = fs.readFileSync(path.join(__dirname, '../../runtime/js_runtime.js'), 'utf8');
   const registry = Symbol.for('light-cljs.runtime-keys');
   assert.equal(Object.getOwnPropertySymbols(globalThis).includes(registry), false);
   // Placeholders end names, as src/runtime_key.rs substitutes them.
@@ -3189,6 +3189,22 @@ console.log('sorted maps are red-black trees of map entries');
 }
 console.log('public sorted map trees update as nodes and entry fields take shadow writes');
 
+// Persistent updates keep ordinary leaves for fast repeated slices. A seq
+// can retain the original leaf across both persistent and transient edits.
+{
+  const base = c.conj(c.vector(...Array.from({length: 32}, (_, i) => i)), 32);
+  const saved = c.seq(base);
+  const changed = c.assoc(base, 0, 100);
+  assert.equal(Object.isFrozen(base.root$LKEY[0]), false);
+  assert.equal(Object.isFrozen(changed.root$LKEY[0]), false);
+  const edited = c.persistentBang(c.assocBang(c.transient(changed), 0, 200));
+  c.seq(changed).node[0] = -1;
+  assert.equal(c.first(saved), 0);
+  assert.equal(c.nth(base, 0), 0);
+  assert.equal(c.nth(changed, 0), 100);
+  assert.equal(c.nth(edited, 0), 200);
+}
+
 // Sol findings #2, #4, #6, #7 (light-cljs-1108): transient vector edit tokens
 // stay non-enumerable on public chunk nodes and tails, constructor tails keep
 // slice semantics on persistent!, owned leaves move between tail and trie
@@ -3267,7 +3283,7 @@ console.log('transient vector edit tokens stay hidden, preserve constructor tail
   // Sol #3 (light-cljs-1115): single-arity core protocol extensions must keep
   // a null JS `this` receiver even when core consumers call the table entry
   // with the protocol value as `this`.
-  const rtCore = (0, eval)(fs.readFileSync(path.join(__dirname, '../../src/js_runtime.js'), 'utf8'));
+  const rtCore = (0, eval)(fs.readFileSync(path.join(__dirname, '../../runtime/js_runtime.js'), 'utf8'));
   rtCore.extendType('number', [
     ['ICounted', 0, true],
     ['ICounted/-count', 1, function () { 'use strict'; return this === null ? 1 : 2; }],
@@ -3280,7 +3296,7 @@ console.log('transient vector edit tokens stay hidden, preserve constructor tail
   // Sol #1 & #2 (run 2, light-cljs-1115): user protocol host table entries keep
   // a null receiver even on direct member calls `dispatcher.number(7)`, and
   // multi-arity host wrappers preserve `.apply` overrides and throwing `.call`.
-  const rtUser = (0, eval)(fs.readFileSync(path.join(__dirname, '../../src/js_runtime.js'), 'utf8'));
+  const rtUser = (0, eval)(fs.readFileSync(path.join(__dirname, '../../runtime/js_runtime.js'), 'utf8'));
   const P = rtUser.protocol('demo/NullRecv');
   const f = rtUser.protocolMethod('demo/NullRecv/f', 'demo/f', [1], false, null, null,
     (miss, s1) => function (r0) { return r0 != null && r0[s1] != null ? r0[s1](r0) : miss(r0); });
@@ -3313,7 +3329,7 @@ console.log('transient vector edit tokens stay hidden, preserve constructor tail
   // Sol #3 (run 2, light-cljs-1115): a saved protocol method stays current
   // across declarationTransaction undo, non-transactional redeclaration, and
   // patch replay.
-  const rtReplay = (0, eval)(fs.readFileSync(path.join(__dirname, '../../src/js_runtime.js'), 'utf8'));
+  const rtReplay = (0, eval)(fs.readFileSync(path.join(__dirname, '../../runtime/js_runtime.js'), 'utf8'));
   const makeFast = (miss, s1) => function (r0) { return r0 != null && r0[s1] != null ? r0[s1](r0) : miss(r0); };
   const install = rtReplay.declarationTransaction(() => {
     rtReplay.protocol('demo/Replay');
@@ -3736,7 +3752,7 @@ console.log('transient vector edit tokens stay hidden, preserve constructor tail
   assert.equal(c.meta(Object.create(Object.getPrototypeOf(mf1))), null);
 
   // Two loads of the same build interoperate on MetaFnCell values.
-  const other = (0, eval)(fs.readFileSync(path.join(__dirname, '../../src/js_runtime.js'), 'utf8'));
+  const other = (0, eval)(fs.readFileSync(path.join(__dirname, '../../runtime/js_runtime.js'), 'utf8'));
   for (const [from, to] of [[runtime, other], [other, runtime]]) {
     const wrapped = from.core.withMeta((x, y) => x * 10 + y, from.core.hashMap(1, 2));
     const rewrapped = to.core.withMeta(wrapped, to.core.hashMap(3, 4));
@@ -3779,7 +3795,7 @@ console.log('transient vector edit tokens stay hidden, preserve constructor tail
 // declaration-demand (`setDeclarationDemand` / `disjPath`) runtimes (light-cljs-1218).
 {
   const loadFresh = demand => {
-    const rt = (0, eval)(fs.readFileSync(path.join(__dirname, '../../src/js_runtime.js'), 'utf8'));
+    const rt = (0, eval)(fs.readFileSync(path.join(__dirname, '../../runtime/js_runtime.js'), 'utf8'));
     if (demand) rt.setDeclarationDemand(null);
     return rt;
   };
@@ -3999,7 +4015,7 @@ console.log('transient vector edit tokens stay hidden, preserve constructor tail
   // construct cells with their final meta$LKEY and hash$LKEY upfront while
   // preserving undefined metadata, custom IMeta, error ordering, printing,
   // and property enumeration order.
-  const rt = (0, eval)(fs.readFileSync(path.join(__dirname, '../../src/js_runtime.js'), 'utf8'));
+  const rt = (0, eval)(fs.readFileSync(path.join(__dirname, '../../runtime/js_runtime.js'), 'utf8'));
   const c = rt.core;
   const kw = name => c.keyword(null, name);
   const m = c.arrayMap(kw('tag'), 1, kw('k'), 2);
@@ -4211,8 +4227,8 @@ console.log('transient vector edit tokens stay hidden, preserve constructor tail
 {
   // light-cljs-1222: symbol-keyed VarCell fields (no Object.defineProperties,
   // no post-construction cell writes) and deferred definitionVar metadata.
-  const rt = (0, eval)(fs.readFileSync(path.join(__dirname, '../../src/js_runtime.js'), 'utf8'));
-  const other = (0, eval)(fs.readFileSync(path.join(__dirname, '../../src/js_runtime.js'), 'utf8'));
+  const rt = (0, eval)(fs.readFileSync(path.join(__dirname, '../../runtime/js_runtime.js'), 'utf8'));
+  const other = (0, eval)(fs.readFileSync(path.join(__dirname, '../../runtime/js_runtime.js'), 'utf8'));
   const c = rt.core;
   const kw = name => c.keyword(null, name);
   const sym = rt.symbol('demo', 'f');
@@ -4413,7 +4429,7 @@ console.log('transient vector edit tokens stay hidden, preserve constructor tail
 // light-cljs-1233: calling protocol -invoke directly passes each argument once
 // across callable types, arities 0..25, host extend-type, and transaction rollback.
 {
-  const rt = (0, eval)(fs.readFileSync(path.join(__dirname, '../../src/js_runtime.js'), 'utf8'));
+  const rt = (0, eval)(fs.readFileSync(path.join(__dirname, '../../runtime/js_runtime.js'), 'utf8'));
   const c = rt.core;
   const seqRange = n => Array.from({length: n}, (_, i) => i + 1);
   const makeVarMethod = (prefixLen, body) => {
@@ -4522,7 +4538,7 @@ console.log('transient vector edit tokens stay hidden, preserve constructor tail
 // classes) throws Invalid arity: N on any other count, while single variadic
 // IFn and non-IFn single-arity host protocols stay unchecked.
 {
-  const rt = (0, eval)(fs.readFileSync(path.join(__dirname, '../../src/js_runtime.js'), 'utf8'));
+  const rt = (0, eval)(fs.readFileSync(path.join(__dirname, '../../runtime/js_runtime.js'), 'utf8'));
   const c = rt.core;
   const seqRange = n => Array.from({length: n}, (_, i) => i + 1);
   const makeVarMethod = (fixedUserArgs, delegate) => {
@@ -4631,7 +4647,7 @@ console.log('transient vector edit tokens stay hidden, preserve constructor tail
 // Lazy sequence tails in `apply` through Vars, MetaFns, `partial`, and `comp`
 // (light-cljs-1230).
 {
-  const rt = (0, eval)(fs.readFileSync(path.join(__dirname, '../../src/js_runtime.js'), 'utf8'));
+  const rt = (0, eval)(fs.readFileSync(path.join(__dirname, '../../runtime/js_runtime.js'), 'utf8'));
   const c = rt.core;
 
   const makeCountedLazy = (limit, start = 0) => {
@@ -4795,14 +4811,14 @@ console.log('transient vector edit tokens stay hidden, preserve constructor tail
   }
 
   // Slow path with invalidated fast-path flags (hostExt.seq) still unwraps lazily.
-  const rtSlow = (0, eval)(fs.readFileSync(path.join(__dirname, '../../src/js_runtime.js'), 'utf8'));
+  const rtSlow = (0, eval)(fs.readFileSync(path.join(__dirname, '../../runtime/js_runtime.js'), 'utf8'));
   rtSlow.extendType('string', [['ISeqable', 0, null], ['ISeqable/-seq', 1, s => rtSlow.core.seq(s)]]);
   const vSlow = rtSlow.makeVar(() => f, rtSlow.symbol('demo', 's'), null);
   const lzSlow = makeCountedLazy(10);
   assert.deepEqual(rtSlow.core.apply(vSlow, 1, 2, lzSlow.seq), [1, 2, 0]);
 
   // Cross-load interop: another runtime copy unwraps Var and MetaFn lazily.
-  const rt2 = (0, eval)(fs.readFileSync(path.join(__dirname, '../../src/js_runtime.js'), 'utf8'));
+  const rt2 = (0, eval)(fs.readFileSync(path.join(__dirname, '../../runtime/js_runtime.js'), 'utf8'));
   const lzCross1 = makeCountedLazy(10), lzCross2 = makeCountedLazy(10);
   assert.deepEqual(rt2.core.apply(vHeld, 1, 2, lzCross1.seq), [1, 2, 0]);
   assert.deepEqual(rt2.core.apply(mf, 1, 2, lzCross2.seq), [1, 2, 0]);
@@ -4829,7 +4845,7 @@ console.log('transient vector edit tokens stay hidden, preserve constructor tail
   assert.deepEqual(c.apply(customVar, lzCustom.seq), ['custom', 0]);
 
   // extend-type Var IFn in an isolated runtime copy is NOT bypassed; non-IFn extend-type still unwraps.
-  const rtExt = (0, eval)(fs.readFileSync(path.join(__dirname, '../../src/js_runtime.js'), 'utf8'));
+  const rtExt = (0, eval)(fs.readFileSync(path.join(__dirname, '../../runtime/js_runtime.js'), 'utf8'));
   const vExt = rtExt.makeVar(() => f, rtExt.symbol('demo', 'e'), null);
   rtExt.extendType(rtExt.core.Var, [['ICounted', 0, null], ['ICounted/-count', 1, () => 42]]);
   const lzNonIfn = makeCountedLazy(10);
@@ -4876,7 +4892,7 @@ console.log('transient vector edit tokens stay hidden, preserve constructor tail
   // strict this === null for custom getters and called roots, falsy/nullish roots,
   // warm-then-late extend-type Var IDeref / IFn and specify!, with-meta copy,
   // meta/pr-str/equality/21+ args/lazy apply.
-  const loadFresh = () => (0, eval)(fs.readFileSync(path.join(__dirname, '../../src/js_runtime.js'), 'utf8'));
+  const loadFresh = () => (0, eval)(fs.readFileSync(path.join(__dirname, '../../runtime/js_runtime.js'), 'utf8'));
 
   // 1. Custom new Var(getter, ...) preserves strict this === null on deref, call, apply, isMacro, and 21+ args.
   const rt = loadFresh();
@@ -4956,7 +4972,7 @@ console.log('transient vector edit tokens stay hidden, preserve constructor tail
 
 // light-cljs-1227: vectorFromArray seeds hash$LKEY in the VectorCell constructor
 {
-  const rt = (0, eval)(fs.readFileSync(path.join(__dirname, '../../src/js_runtime.js'), 'utf8'));
+  const rt = (0, eval)(fs.readFileSync(path.join(__dirname, '../../runtime/js_runtime.js'), 'utf8'));
   const c = rt.core;
   const smallPlain = rt.vectorFromArray([1, 2]);
   assert.equal(smallPlain.__hash, null);
@@ -4982,7 +4998,7 @@ console.log('transient vector edit tokens stay hidden, preserve constructor tail
 
 // light-cljs-1227: UUIDCell accessors live on uuidPrototype rather than per-instance defineProperties
 {
-  const rt = (0, eval)(fs.readFileSync(path.join(__dirname, '../../src/js_runtime.js'), 'utf8'));
+  const rt = (0, eval)(fs.readFileSync(path.join(__dirname, '../../runtime/js_runtime.js'), 'utf8'));
   const c = rt.core;
   const u1 = c.uuid('550E8400-E29B-41D4-A716-446655440000');
   const u2 = c.uuid('550e8400-e29b-41d4-a716-446655440000');
@@ -5017,7 +5033,7 @@ console.log('transient vector edit tokens stay hidden, preserve constructor tail
 // light-cljs-1236: lazy sequence tails in `apply` on variadic IFn (`reify`,
 // `deftype`, `defrecord`, `extend-type` host class, `specify!`) and `MultiFn`.
 {
-  const rt = (0, eval)(fs.readFileSync(path.join(__dirname, '../../src/js_runtime.js'), 'utf8'));
+  const rt = (0, eval)(fs.readFileSync(path.join(__dirname, '../../runtime/js_runtime.js'), 'utf8'));
   const c = rt.core;
 
   const makeCountedLazy = limit => {
@@ -5290,7 +5306,7 @@ console.log('transient vector edit tokens stay hidden, preserve constructor tail
   assert.deepEqual(c.apply(mfInv, kChild, boundedRange()), ['def', kChild, 0]);
 
   // Slow path with invalidated fast-path flags (hostExt.seq) still stays lazy
-  const rtSlow = (0, eval)(fs.readFileSync(path.join(__dirname, '../../src/js_runtime.js'), 'utf8'));
+  const rtSlow = (0, eval)(fs.readFileSync(path.join(__dirname, '../../runtime/js_runtime.js'), 'utf8'));
   rtSlow.extendType('string', [['ISeqable', 0, null], ['ISeqable/-seq', 1, s => rtSlow.core.seq(s)]]);
   const slowVar = function (...args) {
     return slowDel.call(this, ...args.slice(0, 2), args.length > 2 ? rtSlow.core.list(...args.slice(2)) : null);
@@ -5315,7 +5331,7 @@ console.log('transient vector edit tokens stay hidden, preserve constructor tail
 // passes the IFn value as both `self` (first arg) and JS `this` for every
 // tail kind, leading count, and wrapper, without altering plain/fixed/host semantics.
 {
-  const rt = (0, eval)(fs.readFileSync(path.join(__dirname, '../../src/js_runtime.js'), 'utf8'));
+  const rt = (0, eval)(fs.readFileSync(path.join(__dirname, '../../runtime/js_runtime.js'), 'utf8'));
   const c = rt.core;
 
   const makeMethodVariadic = (userFixed, delegate) => {
@@ -5477,7 +5493,7 @@ console.log('transient vector edit tokens stay hidden, preserve constructor tail
 // variadic, nearest-wins overrides (both orders), late subclasses, and
 // declarationTransaction rollback/redo.
 {
-  const rt = (0, eval)(fs.readFileSync(path.join(__dirname, '../../src/js_runtime.js'), 'utf8'));
+  const rt = (0, eval)(fs.readFileSync(path.join(__dirname, '../../runtime/js_runtime.js'), 'utf8'));
   const c = rt.core;
   const seqRange = n => Array.from({length: n}, (_, i) => i + 1);
   const makeVarMethod = (fixedUserArgs, delegate) => {
@@ -5791,7 +5807,7 @@ console.log('transient vector edit tokens stay hidden, preserve constructor tail
   };
   checkCustomCallFns(rt);
   {
-    const freshSrc = fs.readFileSync(path.join(__dirname, '../../src/js_runtime.js'), 'utf8')
+    const freshSrc = fs.readFileSync(path.join(__dirname, '../../runtime/js_runtime.js'), 'utf8')
       .replace(/\$LKEY(?![\p{ID_Continue}$])/gu, '$xrlm1237')
       .replace(/"\$LHASH"/g, '"cccccccccccccccc"');
     const freshRt = vm.runInNewContext(freshSrc, {});
@@ -6141,7 +6157,7 @@ console.log('transient vector edit tokens stay hidden, preserve constructor tail
   // Regression: zero WeakRefs created for specify!, makeReify, or subclass extendType,
   // and linear O(N) extension for 2,000 subclasses under one extended ancestor.
   {
-    const baseSrc = fs.readFileSync(path.join(__dirname, '../../src/js_runtime.js'), 'utf8');
+    const baseSrc = fs.readFileSync(path.join(__dirname, '../../runtime/js_runtime.js'), 'utf8');
     let weakRefCreated = 0;
     const realm = vm.createContext({});
     const NativeWeakRef = vm.runInContext('WeakRef', realm);
@@ -6191,7 +6207,7 @@ console.log('transient vector edit tokens stay hidden, preserve constructor tail
 // 4) Small vectors in every, get-in, assoc-in, update-in + ISeqable invalidation.
 // 5) predicateCombination (some-fn / every-pred) and lazy predicate sequences.
 {
-  const loadFresh = () => (0, eval)(fs.readFileSync(path.join(__dirname, '../../src/js_runtime.js'), 'utf8'));
+  const loadFresh = () => (0, eval)(fs.readFileSync(path.join(__dirname, '../../runtime/js_runtime.js'), 'utf8'));
   // 1) Amortized O(1) PersistentQueue
   {
     const rt = loadFresh(), c = rt.core;
@@ -6393,7 +6409,7 @@ console.log('transient vector edit tokens stay hidden, preserve constructor tail
 
 // A callback can change dispatch for the very next step of a traversal.
 {
-  const fresh = () => (0, eval)(fs.readFileSync(path.join(__dirname, '../../src/js_runtime.js'), 'utf8'));
+  const fresh = () => (0, eval)(fs.readFileSync(path.join(__dirname, '../../runtime/js_runtime.js'), 'utf8'));
   for (const kind of ['List', 'Cons', 'ChunkedCons']) {
     const rt = fresh(), c = rt.core;
     const xs = kind === 'List' ? c.list(1, 2, 3) : kind === 'Cons' ? c.cons(1, c.list(2, 3))
@@ -6468,7 +6484,7 @@ console.log('transient vector edit tokens stay hidden, preserve constructor tail
 // Reading .call can itself replace the chunk's indexed lookup. Each lookup
 // must follow the getter and precede the corresponding invocation.
 {
-  const rt = (0, eval)(fs.readFileSync(path.join(__dirname, '../../src/js_runtime.js'), 'utf8'));
+  const rt = (0, eval)(fs.readFileSync(path.join(__dirname, '../../runtime/js_runtime.js'), 'utf8'));
   const c = rt.core, events = [];
   const chunk = c.arrayChunk([1, 2]), xs = c.chunkCons(chunk, null);
   const f = Object.defineProperty(() => 0, 'call', {get() {
@@ -6484,7 +6500,7 @@ console.log('transient vector edit tokens stay hidden, preserve constructor tail
 
 // Persistent HAMT multi-pair assoc batching with a private edit token (light-cljs-1277).
 {
-  const rt = (0, eval)(fs.readFileSync(path.join(__dirname, '../../src/js_runtime.js'), 'utf8'));
+  const rt = (0, eval)(fs.readFileSync(path.join(__dirname, '../../runtime/js_runtime.js'), 'utf8'));
   const rc = rt.core;
   const kw = name => rt.keyword(null, name);
 
@@ -6700,7 +6716,7 @@ console.log('transient vector edit tokens stay hidden, preserve constructor tail
   }
 
   // Mid-batch protocol override without replaying earlier pairs.
-  const reentRt = (0, eval)(fs.readFileSync(path.join(__dirname, '../../src/js_runtime.js'), 'utf8'));
+  const reentRt = (0, eval)(fs.readFileSync(path.join(__dirname, '../../runtime/js_runtime.js'), 'utf8'));
   const rrc = reentRt.core;
   const rBase = taggedHamt(reentRt, 12);
   const midLog = [];
@@ -6727,7 +6743,7 @@ console.log('transient vector edit tokens stay hidden, preserve constructor tail
   assert.equal(rrc.count(rBase), 12);
 
   // Mid-batch IMeta extension triggered during pair 1 observes each pre-edit map.
-  const metaRt = (0, eval)(fs.readFileSync(path.join(__dirname, '../../src/js_runtime.js'), 'utf8'));
+  const metaRt = (0, eval)(fs.readFileSync(path.join(__dirname, '../../runtime/js_runtime.js'), 'utf8'));
   const mrc = metaRt.core;
   const mBase = taggedHamt(metaRt);
   const metaLog = [];
@@ -6753,7 +6769,7 @@ console.log('transient vector edit tokens stay hidden, preserve constructor tail
   // Mid-batch IMeta extension triggered during pair 2 in -hash
   // observes the exact pre-pair-2 map (with pair 1 applied and original metadata).
   {
-    const meta2Rt = (0, eval)(fs.readFileSync(path.join(__dirname, '../../src/js_runtime.js'), 'utf8'));
+    const meta2Rt = (0, eval)(fs.readFileSync(path.join(__dirname, '../../runtime/js_runtime.js'), 'utf8'));
     const m2c = meta2Rt.core;
     const mk = name => meta2Rt.keyword(null, name);
     let m2Base = m2c.hashMap();
@@ -6797,7 +6813,7 @@ console.log('transient vector edit tokens stay hidden, preserve constructor tail
   // Mid-batch IMeta extension triggered inside -equiv on a batch-owned node
   // (last pair of a 64-key HAMT) must not mutate the pre-edit map before -meta runs.
   {
-    const metaEqRt = (0, eval)(fs.readFileSync(path.join(__dirname, '../../src/js_runtime.js'), 'utf8'));
+    const metaEqRt = (0, eval)(fs.readFileSync(path.join(__dirname, '../../runtime/js_runtime.js'), 'utf8'));
     const eqc = metaEqRt.core;
     const ek = name => metaEqRt.keyword(null, name);
     const eqBase = taggedHamt(metaEqRt, 64);
@@ -6841,7 +6857,7 @@ console.log('transient vector edit tokens stay hidden, preserve constructor tail
 
   // Mid-batch extend-type js/Object IMeta on pair 2 and explicit undefined metadata.
   {
-    const objMetaRt = (0, eval)(fs.readFileSync(path.join(__dirname, '../../src/js_runtime.js'), 'utf8'));
+    const objMetaRt = (0, eval)(fs.readFileSync(path.join(__dirname, '../../runtime/js_runtime.js'), 'utf8'));
     const omc = objMetaRt.core;
     const ok = name => objMetaRt.keyword(null, name);
     let uBase = omc.hashMap();
@@ -6880,7 +6896,7 @@ console.log('transient vector edit tokens stay hidden, preserve constructor tail
 
   // Mid-batch specify! IMeta on self during pair 1 affects pair 1 only.
   {
-    const spMetaRt = (0, eval)(fs.readFileSync(path.join(__dirname, '../../src/js_runtime.js'), 'utf8'));
+    const spMetaRt = (0, eval)(fs.readFileSync(path.join(__dirname, '../../runtime/js_runtime.js'), 'utf8'));
     const smc = spMetaRt.core;
     const sk = name => spMetaRt.keyword(null, name);
     const smBase = taggedHamt(spMetaRt);
@@ -6946,7 +6962,7 @@ console.log('transient vector edit tokens stay hidden, preserve constructor tail
 
   // 1. Initial instance _assoc getter returning custom method first, then saved builtin.
   {
-    const gRt = (0, eval)(fs.readFileSync(path.join(__dirname, '../../src/js_runtime.js'), 'utf8'));
+    const gRt = (0, eval)(fs.readFileSync(path.join(__dirname, '../../runtime/js_runtime.js'), 'utf8'));
     const gc = gRt.core;
     const gk = name => gRt.keyword(null, name);
     const m = taggedHamt(gRt);
@@ -6977,7 +6993,7 @@ console.log('transient vector edit tokens stay hidden, preserve constructor tail
 
   // 2. Initial prototype _assoc getter returning custom method first (checking `this === m`), then saved builtin.
   {
-    const gRt = (0, eval)(fs.readFileSync(path.join(__dirname, '../../src/js_runtime.js'), 'utf8'));
+    const gRt = (0, eval)(fs.readFileSync(path.join(__dirname, '../../runtime/js_runtime.js'), 'utf8'));
     const gc = gRt.core;
     const gk = name => gRt.keyword(null, name);
     const m = taggedHamt(gRt);
@@ -7007,7 +7023,7 @@ console.log('transient vector edit tokens stay hidden, preserve constructor tail
 
   // 3. Mid-batch prototype _assoc getter installed during pair 1 returning custom method first, then saved builtin.
   {
-    const gRt = (0, eval)(fs.readFileSync(path.join(__dirname, '../../src/js_runtime.js'), 'utf8'));
+    const gRt = (0, eval)(fs.readFileSync(path.join(__dirname, '../../runtime/js_runtime.js'), 'utf8'));
     const gc = gRt.core;
     const gk = name => gRt.keyword(null, name);
     const m = taggedHamt(gRt);
@@ -7055,7 +7071,7 @@ console.log('transient vector edit tokens stay hidden, preserve constructor tail
   // 4. Initial instance IMeta getter: not invoked before _assoc or before hash(k1),
   //    not invoked at all if hash(k1) throws, and not consumed before dispatch.
   {
-    const gRt = (0, eval)(fs.readFileSync(path.join(__dirname, '../../src/js_runtime.js'), 'utf8'));
+    const gRt = (0, eval)(fs.readFileSync(path.join(__dirname, '../../runtime/js_runtime.js'), 'utf8'));
     const gc = gRt.core;
     const gk = name => gRt.keyword(null, name);
     const m = taggedHamt(gRt);
@@ -7106,7 +7122,7 @@ console.log('transient vector edit tokens stay hidden, preserve constructor tail
   // 5. Prototype IMeta getter installed during pair 2's hash (empty slot on an
   //    owned bitmap node) sees the untouched pre-edit map.
   {
-    const gRt = (0, eval)(fs.readFileSync(path.join(__dirname, '../../src/js_runtime.js'), 'utf8'));
+    const gRt = (0, eval)(fs.readFileSync(path.join(__dirname, '../../runtime/js_runtime.js'), 'utf8'));
     const gc = gRt.core;
     const gk = name => gRt.keyword(null, name);
     const m = taggedHamt(gRt, 64);
@@ -7160,7 +7176,7 @@ console.log('transient vector edit tokens stay hidden, preserve constructor tail
 
   // 6. Prototype IMeta getter returning saved metaSlot on pair 1, custom -meta on pair 2 (nil key), saved on pair 3.
   {
-    const gRt = (0, eval)(fs.readFileSync(path.join(__dirname, '../../src/js_runtime.js'), 'utf8'));
+    const gRt = (0, eval)(fs.readFileSync(path.join(__dirname, '../../runtime/js_runtime.js'), 'utf8'));
     const gc = gRt.core;
     const gk = name => gRt.keyword(null, name);
     const m = taggedHamt(gRt);
@@ -7196,7 +7212,7 @@ console.log('transient vector edit tokens stay hidden, preserve constructor tail
 
   // 7. Object.prototype IMeta getter returning custom -meta on pair 2, undefined otherwise.
   {
-    const gRt = (0, eval)(fs.readFileSync(path.join(__dirname, '../../src/js_runtime.js'), 'utf8'));
+    const gRt = (0, eval)(fs.readFileSync(path.join(__dirname, '../../runtime/js_runtime.js'), 'utf8'));
     const gc = gRt.core;
     const gk = name => gRt.keyword(null, name);
     const m = taggedHamt(gRt);
@@ -7236,7 +7252,7 @@ console.log('transient vector edit tokens stay hidden, preserve constructor tail
   // 8. Proxy wrapping a PersistentHashMap: verify trap order, no speculative traps,
   //    custom _assoc trap skips field/meta reads, and metadata preservation (ordinary & undefined).
   {
-    const pRt = (0, eval)(fs.readFileSync(path.join(__dirname, '../../src/js_runtime.js'), 'utf8'));
+    const pRt = (0, eval)(fs.readFileSync(path.join(__dirname, '../../runtime/js_runtime.js'), 'utf8'));
     const pc = pRt.core;
     const pk = name => pRt.keyword(null, name);
     let base = pc.hashMap();
@@ -7302,7 +7318,7 @@ console.log('transient vector edit tokens stay hidden, preserve constructor tail
 
   // 9. Reentrancy: nested batch inside the outer batch's _assoc getter.
   {
-    const rRt = (0, eval)(fs.readFileSync(path.join(__dirname, '../../src/js_runtime.js'), 'utf8'));
+    const rRt = (0, eval)(fs.readFileSync(path.join(__dirname, '../../runtime/js_runtime.js'), 'utf8'));
     const rc2 = rRt.core;
     const rk = name => rRt.keyword(null, name);
     const m1 = taggedHamt(rRt, 16), m2 = taggedHamt(rRt, 16);
@@ -7334,7 +7350,7 @@ console.log('transient vector edit tokens stay hidden, preserve constructor tail
   const metaKey = 'cljs$core$IMeta$_meta$arity$1$LKEY';
   const kindKey = 'cljs$lang$kind$$LKEY';
   function fixture(install) {
-    const rt = (0, eval)(fs.readFileSync(path.join(__dirname, '../../src/js_runtime.js'), 'utf8'));
+    const rt = (0, eval)(fs.readFileSync(path.join(__dirname, '../../runtime/js_runtime.js'), 'utf8'));
     const c = rt.core, base = c.hashMap(0, 0), proto = Object.getPrototypeOf(base);
     class Trigger {}
     rt.extendType(Trigger, [
@@ -7560,7 +7576,7 @@ console.log('transient vector edit tokens stay hidden, preserve constructor tail
 // lookup timing, and pre-edit metadata receivers.
 {
   const vm = require('node:vm');
-  const baseSrc = fs.readFileSync(path.join(__dirname, '../../src/js_runtime.js'), 'utf8');
+  const baseSrc = fs.readFileSync(path.join(__dirname, '../../runtime/js_runtime.js'), 'utf8');
   const instrumentedSrc = baseSrc
     .replace(
       'function VectorCell(meta, cnt, shift, root, tail, hash) {',
@@ -8425,7 +8441,7 @@ console.log('transient vector edit tokens stay hidden, preserve constructor tail
 
 // A variadic array-map assoc may write only into its own fresh array (light-cljs-1266).
 {
-  const source = fs.readFileSync(path.join(__dirname, '../../src/js_runtime.js'), 'utf8');
+  const source = fs.readFileSync(path.join(__dirname, '../../runtime/js_runtime.js'), 'utf8');
   const arr = 'arr$LKEY', slot = 'cljs$core$IAssociative$_assoc$arity$3$LKEY';
   const steps = (c, base, pairs) => {
     for (let i = 0; i < pairs.length; i += 2)
@@ -8637,7 +8653,7 @@ console.log('transient vector edit tokens stay hidden, preserve constructor tail
 // A miss still returns a fresh map. Count distinct arrays, including the
 // first missed or repeated key, without counting the input (light-cljs-1267).
 {
-  const source = fs.readFileSync(path.join(__dirname, '../../src/js_runtime.js'), 'utf8');
+  const source = fs.readFileSync(path.join(__dirname, '../../runtime/js_runtime.js'), 'utf8');
   const sliced = source.replaceAll('hostExt.p0 = hostExt.p1 = -1; hostExt.fn = hostExt.seq = hostExt.imeta.on = hostExt.imeta.seq = hostExt.imeta.wm = true;', '');
   assert.notEqual(sliced, source);
   const arr = 'arr$LKEY', slot = 'cljs$core$IMap$_dissoc$arity$2$LKEY';
@@ -8840,4 +8856,147 @@ console.log('transient vector edit tokens stay hidden, preserve constructor tail
     assert.deepEqual(run(true), run(false), mode);
   }
   console.log('variadic_array_map_dissoc_single_copy');
+}
+
+// Shared record defaults belong to the slice. Overrides belong to one type.
+{
+  const source = fs.readFileSync(path.join(__dirname, '../../runtime/js_runtime.js'), 'utf8');
+  const r = (0, eval)(source.replace('return Object.freeze({setDeclarationDemand, ',
+    'return Object.freeze({defineType, installUserMethods, setDeclarationDemand, '));
+  const core = r.core, k = name => r.keyword(null, name);
+  const lookup = 'cljs$core$ILookup$_lookup$arity$3$LKEY';
+  const a = k('a'), b = k('b');
+  const A = r.defineType(function (x) { this.a = x; }, 'sample/A a', [
+    ['ILookup/-lookup', 3, () => 'body'], ['IHash/-hash', 1, () => 71],
+    ['IEquiv/-equiv', 2, () => false], ['Object/toString', 1, self => String(self.a)],
+    ['IFn', 0, null], ['IFn/-invoke', 1, self => self.a]
+  ], 1);
+  const B = r.defineType(function (x) { this.b = x; }, 'sample/B b', [], 1, null, null, true);
+  const Plain = r.defineType(function () {}, 'sample/Plain', []);
+  const x = new A(7), y = new B(8);
+  assert.equal(x.constructor, A);
+  assert.equal(core.isRecord(x), true);
+  assert.equal(core.isRecord(new Plain()), false);
+  assert.equal(Object.getPrototypeOf(A.prototype), Object.getPrototypeOf(B.prototype));
+  assert.equal(core.first(core.bases(A.prototype)), Object.prototype);
+  assert.equal(core.first(core.bases(x)), A.prototype);
+  assert.equal(Object.hasOwn(A.prototype, lookup), false);
+  assert.equal(x[lookup], y[lookup]);
+  assert.equal(declares(x, 'IRecord'), true);
+  assert.equal(x['cljs$core$IRecord$$LKEY'], undefined);
+  assert.ok(y['cljs$core$IRecord$$LKEY']);
+  assert.equal(core.get(x, a), 7);
+  assert.equal(core.get(y, b), 8);
+  assert.equal(core.equal(x, new A(7)), true);
+  assert.equal(core.equal(x, y), false);
+  assert.notEqual(r.hash(x), 71);
+  assert.equal(x.call(null), 7);
+  assert.equal(String(x), '7');
+  const change = () => r.extendType(A, [['ILookup/-lookup', 3, () => 'extended']]);
+  const {patches} = r.declarationTransaction(change, true);
+  assert.equal(core.get(x, a, 0), 'extended');
+  assert.equal(Object.getOwnPropertyDescriptor(A.prototype, lookup).enumerable, false);
+  r.applyDeclarationPatches(patches, false);
+  assert.equal(core.get(x, a, 0), 7);
+  change();
+  assert.equal(core.get(x, a, 0), 'extended');
+  assert.equal(core.get(y, b, 0), 8);
+  const marker = 'sample$P$$LKEY';
+  r.installUserMethods(B.prototype, [[marker]]);
+  assert.equal(core.satisfies(r.protocol('sample/P'), y), true);
+  const f = r.protocolMethod('sample/P/f', null, [1, 2], false, null, null, true, ['p1', 'p2'], true);
+  r.installUserMethods(B.prototype, [['p1', 1, function () { return this.b; }], ['p2', 2, (self, v) => self.b + v]]);
+  assert.equal(f(y), 8);
+  assert.equal(f(y, 2), 10);
+  assert.equal(Object.getOwnPropertyDescriptor(B.prototype, 'p1').enumerable, true);
+  const journal = r.declarationTransaction(() => r.installUserMethods(B.prototype, [['p3', 3, () => 3]]), true);
+  assert.equal(Object.getOwnPropertyDescriptor(B.prototype, 'p3').enumerable, false);
+  r.applyDeclarationPatches(journal.patches, false);
+  assert.equal(Object.hasOwn(B.prototype, 'p3'), false);
+  for (const Host of [Object, String, Number, Boolean, Symbol, BigInt, Array, Function, RegExp, Date, Error, Map, Set]) {
+    const slot = 'sample$Host$method$arity$1$LKEY';
+    try {
+      r.installUserMethods(Host.prototype, [[slot, 1, () => 1]]);
+      assert.equal(Object.getOwnPropertyDescriptor(Host.prototype, slot).enumerable, false);
+      delete Host.prototype[slot];
+      r.extendType(Host, [[slot, 1, () => 1]]);
+      assert.equal(Object.getOwnPropertyDescriptor(Host.prototype, slot).enumerable, false);
+    } finally {
+      delete Host.prototype[slot];
+    }
+  }
+  assert.throws(() => f(x), /No protocol method sample\/f /);
+  assert.throws(() => f(y, 1, 2), /Invalid arity/);
+  const reified = r.reify('special', ['__proto__', 'x'], [42, 7], () => []);
+  assert.equal(Object.hasOwn(reified, '__proto__'), true);
+  assert.equal(reified.__proto__, 42);
+  assert.equal(reified.x, 7);
+  for (let n = 0; n <= 5; n++) {
+    const fields = Array.from({length: n}, (_, i) => 'f' + i);
+    const Type = r.makeType(fields, [], true, null, 'sample/R' + n, null, function (...args) {
+      fields.forEach((field, i) => { this[field] = args[i]; });
+      [this.__meta, this.__extmap, this.__hash] = args.slice(n);
+    });
+    const map = core.hashMap(...fields.flatMap((field, i) => [k(field), i]));
+    const value = r.recordFromMap(Type, map);
+    assert.equal(value.__extmap, null);
+    assert.equal(core.get(r.recordFromMap(Type, core.assoc(map, a, 42)), a), 42);
+    fields.forEach((field, i) => assert.equal(core.get(value, k(field)), i));
+  }
+}
+
+// A supplied marker slot must agree with a direct predicate even when
+// no protocol object has been constructed yet.
+{
+  const key = "checks/Marker", slot = "$abcd1234x";
+  const receiver = {};
+  runtime.extendInstance(receiver, [[slot]], true);
+  assert.equal(runtime.protocolPredicate(null, key, receiver, slot), true);
+  const proto = runtime.protocol(key, slot);
+  assert.equal(runtime.protocolPredicate(proto, key, receiver, false), true);
+  assert.equal(runtime.protocolPredicate(proto, key, {}, false), false);
+}
+
+// Replacing a hash-trie leaf must also replace its literal-position
+// reference. Nil and undefined compare equal and keep the first key.
+{
+  const m = runtime.mapFromArray([kw, 1, null, 2, kw, 3, undefined, 4], "hash-map");
+  assert.equal(c.count(m), 2);
+  assert.equal(runtime.get(m, kw), 3);
+  assert.equal(runtime.get(m, null), 4);
+  assert.deepEqual(m.lit$LKEY.map(e => [e.key, e.value]), [[kw, 3], [null, 4]]);
+}
+
+// A leading slash must not alias the encoded namespace length of a
+// qualified keyword in the intern table shared by scalar and batch literals.
+{
+  const source = fs.readFileSync(path.join(__dirname, '../../runtime/js_runtime.js'), 'utf8');
+  const r = (0, eval)(source.replace('return Object.freeze({setDeclarationDemand, ',
+    'return Object.freeze({keywordBatch, setDeclarationDemand, '));
+  const a = r.keyword(null, "a"), qualified = r.keyword("a", "b");
+  const batch = r.keywordBatch("a /1/ab / /1/ab");
+  assert.equal(batch[0], a);
+  assert.notEqual(batch[1], qualified);
+  assert.equal(batch[1], r.keyword(null, "/1/ab"));
+  assert.equal(batch[2], r.keyword(null, "/"));
+  assert.equal(batch[3], batch[1]);
+}
+
+// Parallel literals keep the first representative even when a collision
+// replaces its leaf. A subsequent insertion must not reuse that result.
+{
+  const first = c.vector("Aa"), other = c.vector("BB"), equal = c.list("Aa");
+  assert.equal(runtime.hash(first), runtime.hash(other));
+  const keys = [first, undefined, other, equal, kw, null, kw, 42];
+  const values = keys.map((_, i) => i);
+  const m = runtime.mapFromArrays(keys, values);
+  const paired = runtime.mapFromArray(keys.flatMap((key, i) => [key, i]), "hash-map");
+  assert.equal(c.equal(m, paired), true);
+  assert.equal(c.count(m), 5);
+  assert.equal(m.lit$LKEY[0].key, first);
+  assert.equal(m.lit$LKEY[1].key, undefined);
+  assert.deepEqual(m.lit$LKEY.map(e => e.value), [3, 5, 2, 6, 7]);
+  assert.equal(c.get(m, equal), 3);
+  assert.equal(c.get(m, other), 2);
+  assert.equal(c.get(m, null), 5);
 }

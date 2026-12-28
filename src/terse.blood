@@ -1,0 +1,3857 @@
+namespace light_cljs.terse
+
+@derive(Copy, Eq, Show)
+pub struct SliceMark {
+    pub output: u64
+    pub source: u64
+    pub has_name: bool
+    pub name_start: u64
+    pub name_len: u64
+}
+
+@derive(Copy, Eq, Show)
+pub struct Placeholder {
+    pub start: u64
+    pub end: u64
+    pub index: u64
+}
+
+pub struct TerseRuntime {
+    pub bindings: Vec<str>
+    pub kept_list: Vec<str>
+    pub globals_list: Vec<str>
+    pub units: Vec<light_cljs.terse_runtime_data.TerseUnit>
+}
+
+pub fn TerseRuntime.empty() -> TerseRuntime {
+    TerseRuntime { bindings: [], kept_list: [], globals_list: [], units: [] }
+}
+
+pub fn TerseRuntime.embedded() -> TerseRuntime {
+    let bindings = light_cljs.terse_runtime_data.terse_bindings()
+    let kept_list = light_cljs.terse_runtime_data.terse_kept()
+    let globals_list = light_cljs.terse_runtime_data.terse_globals()
+    let units = light_cljs.terse_runtime_data.terse_units()
+    TerseRuntime { bindings, kept_list, globals_list, units }
+}
+
+pub fn TerseRuntime.embedded_light() -> TerseRuntime {
+    let bindings = light_cljs.terse_runtime_data.terse_bindings()
+    let kept_list = light_cljs.terse_runtime_data.terse_kept()
+    let globals_list = light_cljs.terse_runtime_data.terse_globals()
+    TerseRuntime { bindings, kept_list, globals_list, units: [] }
+}
+
+priv fn bsearch_str_idx(xs: [str], target: str) -> Option<u64> {
+    let tb: [u8] = target
+    let lo: u64 = 0
+    let hi = xs.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let mb: [u8] = xs[mid]
+        match std.bytes.cmp(mb, tb) {
+            .Equal => return .Some(mid)
+            .Less => lo = mid + 1
+            .Greater => hi = mid
+        }
+    }
+    .None
+}
+
+pub fn TerseRuntime.has_binding(rt: TerseRuntime, name: str) -> bool {
+    bsearch_str_idx(rt.bindings.view_of(), name).is_some()
+}
+
+pub fn TerseRuntime.keeps_name(rt: TerseRuntime, name: str) -> bool {
+    bsearch_str_idx(rt.kept_list.view_of(), name).is_some()
+}
+
+pub fn TerseRuntime.binding_index(rt: TerseRuntime, name: str) -> u64 {
+    bsearch_str_idx(rt.bindings.view_of(), name) ?? 0
+}
+
+pub fn TerseRuntime.is_global(rt: TerseRuntime, name: str) -> bool {
+    bsearch_str_idx(rt.globals_list.view_of(), name).is_some()
+}
+
+priv fn cmp_u64(a: u64, b: u64) -> Ordering {
+    if a < b { .Less } else if a > b { .Greater } else { .Equal }
+}
+
+priv fn cmp_u32(a: u32, b: u32) -> Ordering {
+    if a < b { .Less } else if a > b { .Greater } else { .Equal }
+}
+
+priv fn is_ascii_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+priv fn is_ascii_alpha(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+}
+
+priv fn is_ascii_alnum(b: u8) -> bool {
+    is_ascii_alpha(b) || is_ascii_digit(b)
+}
+
+priv fn is_ascii_bytes(bs: [u8]) -> bool {
+    for b in bs {
+        if b >= 0x80 { return false }
+    }
+    true
+}
+
+priv fn slice_str(src: str, start: u64, end: u64) -> str {
+    let v: view str = src[start..end]
+    v.to_owned()
+}
+
+priv fn unit_lines_decode(encoded: str) -> Vec<(u64, u64)> {
+    let bs: [u8] = encoded
+    let n = bs.len()
+    let pos: u64 = 0
+    let out: Vec<(u64, u64)> = []
+    let at0: i64 = 0
+    let at1: i64 = 0
+    while pos < n {
+        // decode first VLQ
+        let v0: u64 = 0
+        let s0: u32 = 0
+        let ok0 = false
+        while pos < n {
+            let b = bs[pos]
+            pos += 1
+            let d: u64 = if b >= 'A' && b <= 'Z' { (b - 'A').to_u64() }
+                else if b >= 'a' && b <= 'z' { (b - 'a' + 26).to_u64() }
+                else if b >= '0' && b <= '9' { (b - '0' + 52).to_u64() }
+                else if b == '+' { 62 }
+                else { 63 }
+            v0 = v0 | ((d & 31) << s0)
+            s0 += 5
+            if (d & 32) == 0 {
+                ok0 = true
+                break
+            }
+        }
+        if !ok0 { break }
+        let mag0 = (v0 >> 1).cast_signed()
+        let delta0 = if (v0 & 1) == 1 { 0 - mag0 } else { mag0 }
+
+        let v1: u64 = 0
+        let s1: u32 = 0
+        let ok1 = false
+        while pos < n {
+            let b = bs[pos]
+            pos += 1
+            let d: u64 = if b >= 'A' && b <= 'Z' { (b - 'A').to_u64() }
+                else if b >= 'a' && b <= 'z' { (b - 'a' + 26).to_u64() }
+                else if b >= '0' && b <= '9' { (b - '0' + 52).to_u64() }
+                else if b == '+' { 62 }
+                else { 63 }
+            v1 = v1 | ((d & 31) << s1)
+            s1 += 5
+            if (d & 32) == 0 {
+                ok1 = true
+                break
+            }
+        }
+        if !ok1 { break }
+        let mag1 = (v1 >> 1).cast_signed()
+        let delta1 = if (v1 & 1) == 1 { 0 - mag1 } else { mag1 }
+        at0 += delta0
+        at1 += delta1
+        out.push((at0.cast_unsigned(), at1.cast_unsigned()))
+    }
+    out
+}
+
+priv fn next_placeholder(bs: [u8], at: u64) -> Option<Placeholder> {
+    let n = bs.len()
+    if at >= n { return .None }
+    let s = std.bytes.find_byte(bs, at, n, 1)
+    if s >= n || s + 1 >= n { return .None }
+    let e = std.bytes.find_byte(bs, s + 1, n, 2)
+    if e >= n { return .None }
+    let idx: u64 = 0
+    for i in (s + 1)..e {
+        idx = idx * 10 + (bs[i] - '0').to_u64()
+    }
+    .Some(Placeholder { start: s, end: e + 1, index: idx })
+}
+
+priv fn space_list_contains(names: str, target: str) -> bool {
+    let nb: [u8] = names
+    let tb: [u8] = target
+    let n = nb.len()
+    let pos: u64 = 0
+    while pos < n {
+        let sp = std.bytes.find_byte(nb, pos, n, ' ')
+        if sp > pos && std.bytes.eq(nb[pos..sp], tb) {
+            return true
+        }
+        pos = sp + 1
+    }
+    false
+}
+
+priv fn avoid_push(mut lists: Vec<Vec<(u32, u32)>>, mut slot: Vec<u32>, binding: u64, ui: u64, ai: u64) {
+    let cur = slot[binding]
+    if cur == 0xFFFFFFFF {
+        slot[binding] = lists.len().to_u32()
+        lists.push([(ui.to_u32(), ai.to_u32())])
+    } else {
+        lists[cur.to_u64()].push((ui.to_u32(), ai.to_u32()))
+    }
+}
+
+priv fn avoid_contains(rt: TerseRuntime, lists: [Vec<(u32, u32)>], slot: u32, target: str) -> bool {
+    if slot == 0xFFFFFFFF { return false }
+    let entries = lists[slot.to_u64()].view_of()
+    for e in entries {
+        if space_list_contains(rt.units[e.0.to_u64()].avoid[e.1.to_u64()].names, target) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn decl_kw(k: light_cljs.terse_runtime_data.DeclKind) -> str {
+    match k {
+        .None => ""
+        .Const => "const"
+        .Let => "let"
+    }
+}
+
+priv fn split_space_insert(mut set: Set<str>, names: str) {
+    if names.is_empty() { return }
+    for part in names.split(" ") {
+        if !part.is_empty() {
+            let _ = set.insert(part.clone())
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Slice naming and writing
+
+pub struct SliceNames {
+    names: Vec<Option<u64>>
+    generated: Vec<str>
+}
+
+pub fn SliceNames.name(sn: SliceNames, rt: TerseRuntime, index: u64) -> str {
+    match sn.names[index] {
+        .Some(g) => sn.generated[g].clone()
+        .None => rt.bindings[index].clone()
+    }
+}
+
+@derive(Copy, Eq, Show)
+priv struct FreqOrder {
+    idx: u64
+    count: u64
+    first: u64
+}
+
+pub fn slice_names(rt: TerseRuntime, kept: [bool], mentioned: [str]) -> SliceNames {
+    let nbind = rt.bindings.len()
+    let count: Vec<u64> = Vec.with_capacity(nbind)
+    let first: Vec<u64> = Vec.with_capacity(nbind)
+    let avoid_slot: Vec<u32> = Vec.with_capacity(nbind)
+    for _ in 0..nbind {
+        count.push(0)
+        first.push(0xFFFFFFFFFFFFFFFF)
+        avoid_slot.push(0xFFFFFFFF)
+    }
+    let seen: u64 = 0
+    let avoid_lists: Vec<Vec<(u32, u32)>> = []
+    for ui in 0..rt.units.len() {
+        if !kept[ui] { continue }
+        let unit = rt.units[ui]
+        let ub: [u8] = unit.text
+        let pat: u64 = 0
+        while next_placeholder(ub, pat) is .Some(ph) {
+            pat = ph.end
+            let idx = ph.index
+            count[idx] += 1
+            if first[idx] == 0xFFFFFFFFFFFFFFFF {
+                first[idx] = seen
+                seen += 1
+            }
+        }
+        for ai in 0..unit.avoid.len() {
+            avoid_push(mut avoid_lists, mut avoid_slot, unit.avoid[ai].binding, ui, ai)
+        }
+    }
+    for nm in mentioned {
+        let idx = rt.binding_index(nm)
+        count[idx] += 1
+        if first[idx] == 0xFFFFFFFFFFFFFFFF {
+            first[idx] = seen
+            seen += 1
+        }
+    }
+    let order: Vec<FreqOrder> = []
+    for i in 0..nbind {
+        if count[i] > 0 && !rt.keeps_name(rt.bindings[i]) {
+            order.push(FreqOrder { idx: i, count: count[i], first: first[i] })
+        }
+    }
+    order.sort_by({ a, b =>
+        if a.count > b.count { .Less }
+        else if a.count < b.count { .Greater }
+        else { cmp_u64(a.first, b.first) }
+    })
+    let gen = light_cljs.js_syntax.NameGenerator.new()
+    let generated: Vec<str> = []
+    let taken: Vec<bool> = []
+    let first_free: u64 = 0
+    let names: Vec<Option<u64>> = Vec.with_capacity(nbind)
+    for _ in 0..nbind { names.push(.None) }
+    for item in order {
+        let aslot = avoid_slot[item.idx]
+        while first_free < taken.len() && taken[first_free] {
+            first_free += 1
+        }
+        let at = first_free
+        let chosen: u64 = 0
+        while true {
+            if at == generated.len() {
+                let cand = ""
+                while true {
+                    let c = gen.next()
+                    if !rt.keeps_name(c) {
+                        cand = c
+                        break
+                    }
+                }
+                generated.push(cand)
+                taken.push(false)
+            }
+            if !taken[at] && !avoid_contains(rt, avoid_lists.view_of(), aslot, generated[at]) {
+                chosen = at
+                break
+            }
+            at += 1
+        }
+        taken[chosen] = true
+        names[item.idx] = .Some(chosen)
+    }
+    SliceNames { names, generated }
+}
+
+@derive(Eq, Show)
+pub struct UnitMark {
+    pub offset: u64
+    pub source: u64
+    pub name: Option<str>
+}
+
+priv fn write_units_with(
+    rt: TerseRuntime
+    manifest: light_cljs.runtime_manifest.RuntimeManifest
+    mut out: std.bytes.Bytes
+    kept: [bool]
+    resolve_name: (u64) -> str
+    record_marks: bool
+    mut marks: Vec<UnitMark>
+) -> Vec<u64> {
+    let unit_bytes: Vec<u64> = Vec.with_capacity(rt.units.len())
+    for _ in 0..rt.units.len() { unit_bytes.push(0) }
+    let closes = light_cljs.terse_runtime_data.DeclKind.None
+    for id in 0..rt.units.len() {
+        if !kept[id] { continue }
+        let unit = rt.units[id]
+        let start = out.len()
+        let at: u64 = 0
+        if unit.opens != .None && unit.opens == closes {
+            let cur_len = out.len()
+            if cur_len > 0 {
+                // Replace trailing ';' with ','
+                let slice_mut = out.slice_mut(cur_len - 1, cur_len)
+                slice_mut[0] = ','
+            }
+            let kw = decl_kw(unit.opens)
+            let ub: [u8] = unit.text
+            let skip_sp: u64 = if kw.len() < ub.len() && ub[kw.len()] == ' ' { 1 } else { 0 }
+            at = kw.len() + skip_sp
+        }
+        let line_marks = if record_marks { unit_lines_decode(unit.lines) } else { [] }
+        let lm_pos: u64 = 0
+        let first_name: Option<str> = if record_marks && !manifest.units[id].declares.is_empty() {
+            .Some(manifest.units[id].declares[0].clone())
+        } else {
+            .None
+        }
+        let ub: [u8] = unit.text
+        let pat: u64 = 0
+        while next_placeholder(ub, pat) is .Some(ph) {
+            pat = ph.end
+            if ph.start < at { continue }
+            if record_marks {
+                while lm_pos < line_marks.len() && line_marks[lm_pos].0 < ph.start {
+                    let (off, src_off) = line_marks[lm_pos]
+                    lm_pos += 1
+                    let delta = if off > at { off - at } else { 0 }
+                    let nm = std.mem.replace(mut first_name, .None)
+                    marks.push(UnitMark { offset: out.len() + delta, source: src_off, name: nm })
+                }
+            }
+            out.push_bytes(ub[at..ph.start])
+            if record_marks {
+                while lm_pos < line_marks.len() && line_marks[lm_pos].0 < ph.end {
+                    let (off, src_off) = line_marks[lm_pos]
+                    lm_pos += 1
+                    let delta = if off > ph.start { off - ph.start } else { 0 }
+                    let nm = std.mem.replace(mut first_name, .None)
+                    marks.push(UnitMark { offset: out.len() + delta, source: src_off, name: nm })
+                }
+            }
+            out.push_str(resolve_name(ph.index))
+            at = ph.end
+        }
+        if record_marks {
+            while lm_pos < line_marks.len() {
+                let (off, src_off) = line_marks[lm_pos]
+                lm_pos += 1
+                let delta = if off > at { off - at } else { 0 }
+                let nm = std.mem.replace(mut first_name, .None)
+                marks.push(UnitMark { offset: out.len() + delta, source: src_off, name: nm })
+            }
+        }
+        out.push_bytes(ub[at..ub.len()])
+        unit_bytes[id] = out.len() - start
+        closes = unit.closes
+    }
+    unit_bytes
+}
+
+priv fn find_sub_str(hay: str, needle: str) -> u64 {
+    hay.find(needle) ?? 0
+}
+
+priv fn write_factory(
+    rt: TerseRuntime
+    manifest: light_cljs.runtime_manifest.RuntimeManifest
+    sn: SliceNames
+    kept: [bool]
+    has_params: bool
+    params: [str]
+    returned: [str]
+    record_marks: bool
+) -> (str, Vec<u64>, Vec<UnitMark>) {
+    let out = std.bytes.Bytes.new()
+    if has_params {
+        out.push_str("((")
+        for i in 0..params.len() {
+            if i > 0 { out.push_byte(',') }
+            out.push_str(sn.name(rt, rt.binding_index(params[i])))
+        }
+        out.push_str(")=>{")
+    } else {
+        out.push_str(light_cljs.terse_runtime_data.TERSE_PROLOGUE)
+    }
+    let marks: Vec<UnitMark> = []
+    if record_marks {
+        let prol: view str = manifest.source[manifest.prologue.start..manifest.prologue.end]
+        let off = find_sub_str(prol.to_owned(), "(() =>")
+        marks.push(UnitMark { offset: 0, source: off, name: .None })
+    }
+    let unit_bytes = write_units_with(
+        rt
+        manifest
+        mut out
+        kept
+        { idx => sn.name(rt, idx) }
+        record_marks
+        mut marks
+    )
+    if !has_params || !returned.is_empty() {
+        out.push_str("return[")
+        for i in 0..returned.len() {
+            if i > 0 { out.push_byte(',') }
+            out.push_str(sn.name(rt, rt.binding_index(returned[i])))
+        }
+        out.push_byte(']')
+    }
+    out.push_str(if has_params { "})" } else { "})()" })
+    (std.bytes.Bytes.into_str(move out) ?? "", unit_bytes, marks)
+}
+
+pub fn terse_slice(rt: TerseRuntime, manifest: light_cljs.runtime_manifest.RuntimeManifest, kept: [bool], returned: [str]) -> (str, Vec<u64>) {
+    let sn = slice_names(rt, kept, returned)
+    let (txt, ub, _) = write_factory(rt, manifest, sn, kept, false, [], returned, false)
+    (txt, ub)
+}
+
+pub fn terse_slice_marks(rt: TerseRuntime, manifest: light_cljs.runtime_manifest.RuntimeManifest, kept: [bool], returned: [str]) -> (str, Vec<UnitMark>) {
+    let sn = slice_names(rt, kept, returned)
+    let (txt, _, marks) = write_factory(rt, manifest, sn, kept, false, [], returned, true)
+    (txt, marks)
+}
+
+pub fn terse_slice_marks_with_bytes(rt: TerseRuntime, manifest: light_cljs.runtime_manifest.RuntimeManifest, kept: [bool], returned: [str]) -> (str, Vec<UnitMark>, Vec<u64>) {
+    let sn = slice_names(rt, kept, returned)
+    let (txt, ub, marks) = write_factory(rt, manifest, sn, kept, false, [], returned, true)
+    (txt, marks, ub)
+}
+
+pub fn terse_chunk_factory(rt: TerseRuntime, manifest: light_cljs.runtime_manifest.RuntimeManifest, sn: SliceNames, kept: [bool], params: [str], returned: [str]) -> (str, Vec<u64>) {
+    let (txt, ub, _) = write_factory(rt, manifest, sn, kept, true, params, returned, false)
+    (txt, ub)
+}
+
+pub fn terse_startup_factory(rt: TerseRuntime, manifest: light_cljs.runtime_manifest.RuntimeManifest, sn: SliceNames, kept: [bool], returned: [str]) -> (str, Vec<u64>) {
+    let (txt, ub, _) = write_factory(rt, manifest, sn, kept, false, [], returned, false)
+    (txt, ub)
+}
+
+pub fn terse_module_units(rt: TerseRuntime, manifest: light_cljs.runtime_manifest.RuntimeManifest, kept: [bool], name_of: (str) -> str) -> (str, Vec<u64>) {
+    let out = std.bytes.Bytes.new()
+    let dummy: Vec<UnitMark> = []
+    let ub = write_units_with(
+        rt
+        manifest
+        mut out
+        kept
+        { idx => name_of("rt$$${rt.bindings[idx]}") }
+        false
+        mut dummy
+    )
+    (out.to_str() ?? "", ub)
+}
+
+// ---------------------------------------------------------------------------
+// Compiler names & hygiene
+
+priv fn numbered_tail(bs: [u8], from: u64) -> bool {
+    if from >= bs.len() {
+        return false
+    }
+    for i in from..bs.len() {
+        let b = bs[i]
+        if !is_ascii_digit(b) && b != '_' {
+            return false
+        }
+    }
+    true
+}
+
+priv fn digits_only(bs: [u8], from: u64, to: u64) -> bool {
+    if from >= to {
+        return false
+    }
+    for i in from..to {
+        if !is_ascii_digit(bs[i]) {
+            return false
+        }
+    }
+    true
+}
+
+pub fn compiler_name(word: str) -> bool {
+    let bs: [u8] = word
+    let n = bs.len()
+    if n == 0 {
+        return false
+    }
+    match bs[0] {
+        'l' => numbered_tail(bs, 1) || word == "lazy$$"
+        'g' => numbered_tail(bs, 1) || (n >= 3 && bs[n - 1] == '$' && digits_only(bs, 1, n - 1))
+        'k' | 'm' | 'a' => numbered_tail(bs, 1)
+        'c' => {
+            numbered_tail(bs, 1)
+                || word.starts_with("core$$")
+                || word == "caught"
+                || word == "caseValue"
+                || (word.starts_with("captures") && numbered_tail(bs, 8))
+        }
+        'r' => {
+            numbered_tail(bs, 1)
+                || word == "rt"
+                || word.starts_with("rt$$")
+                || (word.starts_with("recur") && numbered_tail(bs, 5))
+                || (word.starts_with("receiver") && numbered_tail(bs, 8))
+        }
+        'o' => word.starts_with("operand") && numbered_tail(bs, 7)
+        't' => word == "truth" || word == "text" || (word.starts_with("temporary") && numbered_tail(bs, 9))
+        's' => {
+            word == "savedPrint"
+                || word == "savedNewline"
+                || (word.starts_with("saved") && numbered_tail(bs, 5))
+                || (word.starts_with("self") && numbered_tail(bs, 4))
+        }
+        'n' => {
+            word.starts_with("nativeCore$$")
+                || word.starts_with("nativeCoreGetter$$")
+                || (word.starts_with("next") && numbered_tail(bs, 4))
+        }
+        'i' => word.starts_with("installed") && numbered_tail(bs, 9)
+        'f' => word == "f"
+        'h' => word == "host"
+        'p' => word == "pkg"
+        '_' => word == "__lightSessionRuntime" || (word.starts_with("__lightUnitReify") && numbered_tail(bs, 16))
+        _ => false
+    }
+}
+
+priv fn operand_local(name: str) -> bool {
+    let bs: [u8] = name
+    name.starts_with("operand") && digits_only(bs, 7, bs.len())
+}
+
+@derive(Copy, Eq, Show)
+pub struct ByteRange {
+    pub start: u64
+    pub end: u64
+}
+
+pub fn raw_hygiene_prefix(raws: [str]) -> str {
+    let idx: u64 = 0
+    while true {
+        let cand = "__light${idx}_"
+        let hit = for r in raws {
+            if r.contains(cand) { break true }
+        } else { false }
+        if !hit {
+            return cand
+        }
+        idx += 1
+    }
+    ""
+}
+
+pub fn hygiene_prefix(source: str, raw: [ByteRange]) -> str {
+    let raws: Vec<str> = Vec.with_capacity(raw.len())
+    for r in raw {
+        raws.push(slice_str(source, r.start, r.end))
+    }
+    raw_hygiene_prefix(raws.view_of())
+}
+
+// ---------------------------------------------------------------------------
+// Scanning & hygienic renaming
+
+@derive(Eq, Show)
+pub struct ScannedName {
+    pub start: u64
+    pub end: u64
+    pub word: str
+}
+
+priv fn cmp_range_start(a: ByteRange, b: ByteRange) -> Ordering {
+    cmp_u64(a.start, b.start)
+}
+
+priv fn sort_ranges(mut rs: Vec<ByteRange>) {
+    rs.sort_by({ a, b => cmp_range_start(a, b) })
+}
+
+pub fn scanned_names(source: str, skipped_in: [ByteRange]) -> Vec<ScannedName> {
+    let skipped: Vec<ByteRange> = []
+    for r in skipped_in {
+        if r.start < r.end {
+            skipped.push(r)
+        }
+    }
+    sort_ranges(mut skipped)
+    let bs: [u8] = source
+    let n = bs.len()
+    let names: Vec<ScannedName> = []
+    let tbraces: Vec<bool> = []
+    let sk_pos: u64 = 0
+    let at: u64 = 0
+    while at < n {
+        if sk_pos < skipped.len() && skipped[sk_pos].start <= at {
+            if skipped[sk_pos].end > at {
+                at = skipped[sk_pos].end
+            }
+            sk_pos += 1
+            continue
+        }
+        let limit = if sk_pos < skipped.len() { skipped[sk_pos].start } else { n }
+        let start = at
+        let b = bs[at]
+        if b == '"' {
+            at += 1
+            while at < limit {
+                let c = bs[at]
+                at += 1
+                if c == '\\' {
+                    at += 1
+                } else if c == '"' {
+                    break
+                }
+            }
+        } else if b == '`' {
+            at += 1
+            while at < limit {
+                let c = bs[at]
+                if c == '\\' {
+                    at = if at + 2 < limit { at + 2 } else { limit }
+                } else if c == '`' {
+                    at += 1
+                    break
+                } else if c == '$' && at + 1 < limit && bs[at + 1] == '{' {
+                    at += 2
+                    tbraces.push(true)
+                    break
+                } else {
+                    at += 1
+                }
+            }
+        } else if b == '{' {
+            if !tbraces.is_empty() {
+                tbraces.push(false)
+            }
+            at += 1
+        } else if b == '}' {
+            at += 1
+            let popped = tbraces.pop() catch { std.NotFound { .. } => false }
+            if popped {
+                while at < limit {
+                    let c = bs[at]
+                    if c == '\\' {
+                        at = if at + 2 < limit { at + 2 } else { limit }
+                    } else if c == '`' {
+                        at += 1
+                        break
+                    } else if c == '$' && at + 1 < limit && bs[at + 1] == '{' {
+                        at += 2
+                        tbraces.push(true)
+                        break
+                    } else {
+                        at += 1
+                    }
+                }
+            }
+        } else if is_ascii_alpha(b) || b == '_' || b == '$' {
+            at += 1
+            while at < limit && (is_ascii_alnum(bs[at]) || bs[at] == '_' || bs[at] == '$') {
+                at += 1
+            }
+            let word = slice_str(source, start, at)
+            if compiler_name(word) {
+                names.push(ScannedName { start, end: at, word })
+            }
+        } else {
+            at += 1
+        }
+    }
+    names
+}
+
+@derive(Copy, Eq, Show)
+pub struct Anchor {
+    pub old_off: u64
+    pub new_off: u64
+}
+
+pub fn renamed_offset(anchors: [Anchor], offset: u64) -> u64 {
+    let lo: u64 = 0
+    let hi = anchors.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if anchors[mid].old_off <= offset {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    if lo == 0 {
+        offset
+    } else {
+        let a = anchors[lo - 1]
+        a.new_off + (offset - a.old_off)
+    }
+}
+
+pub fn rename_compiler_names(source: str, skipped: [ByteRange], rename: (str) -> str) -> (str, Vec<Anchor>) {
+    let sb: [u8] = source
+    let out = std.bytes.Bytes.with_capacity(sb.len())
+    let anchors: Vec<Anchor> = []
+    let at: u64 = 0
+    let found = scanned_names(source, skipped)
+    for item in found {
+        out.push_bytes(sb[at..item.start])
+        anchors.push(Anchor { old_off: item.start, new_off: out.len() })
+        out.push_str(rename(item.word))
+        anchors.push(Anchor { old_off: item.end, new_off: out.len() })
+        at = item.end
+    }
+    out.push_bytes(sb[at..sb.len()])
+    (out.to_str() ?? "", anchors)
+}
+
+// ---------------------------------------------------------------------------
+// Word stats & constrained short naming
+
+@derive(Copy, Eq, Show)
+priv struct WordStat {
+    count: u64
+    slice_idx: u64
+    tok_pos: u64
+    tie: u32
+}
+
+priv fn cmp_word_pos(a: WordStat, b: WordStat) -> Ordering {
+    let c1 = cmp_u64(a.slice_idx, b.slice_idx)
+    if c1 != .Equal { return c1 }
+    let c2 = cmp_u64(a.tok_pos, b.tok_pos)
+    if c2 != .Equal { return c2 }
+    cmp_u32(a.tie, b.tie)
+}
+
+priv struct Candidates {
+    names: Vec<str>
+    gen: light_cljs.js_syntax.NameGenerator
+}
+
+priv fn Candidates.new() -> Candidates {
+    Candidates { names: [], gen: light_cljs.js_syntax.NameGenerator.new() }
+}
+
+priv fn Candidates.get(mut c: Candidates, at: u64, is_excluded: (str) -> bool) -> str {
+    while c.names.len() <= at {
+        let nm = ""
+        while true {
+            let cand = c.gen.next()
+            if !is_excluded(cand) {
+                nm = cand
+                break
+            }
+        }
+        c.names.push(nm)
+    }
+    c.names[at].clone()
+}
+
+priv fn constrained_short_names_stats(
+    stats: Map<str, WordStat>
+    is_excluded: (str) -> bool
+    avoid: Map<str, Set<str>>
+    fixed_of: (str) -> Option<str>
+) -> Map<str, str> {
+    let names: Map<str, str> = Map.new()
+    let order_words: Vec<str> = []
+    let order_stats: Vec<WordStat> = []
+    stats.for_each({ word, st =>
+        match fixed_of(word) {
+            .Some(fx) => names.insert(word.clone(), fx)
+            .None => {
+                order_words.push(word.clone())
+                order_stats.push(st)
+            }
+        }
+    })
+    let order: Vec<u64> = Vec.with_capacity(order_words.len())
+    for i in 0..order_words.len() { order.push(i) }
+    order.sort_by({ a, b =>
+        let sa = order_stats[a]
+        let sb = order_stats[b]
+        if sa.count > sb.count { .Less }
+        else if sa.count < sb.count { .Greater }
+        else { cmp_word_pos(sa, sb) }
+    })
+    let gen = light_cljs.js_syntax.NameGenerator.new()
+    let generated: Vec<str> = []
+    let taken: Vec<bool> = []
+    let free: u64 = 0
+    let chosen: Vec<u64> = Vec.with_capacity(order.len())
+    for pos in 0..order.len() {
+        let word = order_words[order[pos]]
+        let has_av = avoid.contains(word)
+        while free < taken.len() && taken[free] {
+            free += 1
+        }
+        let at = free
+        while true {
+            if at == generated.len() {
+                let nm = ""
+                while true {
+                    let cand = gen.next()
+                    if !is_excluded(cand) {
+                        nm = cand
+                        break
+                    }
+                }
+                generated.push(nm)
+                taken.push(false)
+            }
+            let av_hit = has_av && match avoid.get_view(word) {
+                .Some(s) => s.contains(generated[at])
+                .None => false
+            }
+            if !taken[at] && !av_hit {
+                break
+            }
+            at += 1
+        }
+        taken[at] = true
+        chosen.push(at)
+    }
+    // Same-length batches for unconstrained words.
+    let max_len: u64 = 0
+    for c in chosen {
+        let ln = generated[c].len()
+        if ln > max_len { max_len = ln }
+    }
+    let batches: Vec<Vec<u64>> = Vec.with_capacity(max_len + 1)
+    for _ in 0..(max_len + 1) { batches.push([]) }
+    for pos in 0..order.len() {
+        let word = order_words[order[pos]]
+        let no_av = match avoid.get_view(word) {
+            .Some(s) => s.len() == 0
+            .None => true
+        }
+        if no_av {
+            let ln = generated[chosen[pos]].len()
+            batches[ln].push(pos)
+        }
+    }
+    for batch in batches {
+        if batch.is_empty() { continue }
+        let slots: Vec<u64> = Vec.with_capacity(batch.len())
+        for pos in batch { slots.push(chosen[pos]) }
+        slots.sort()
+        let ws = batch.clone()
+        ws.sort_by({ a, b => cmp_word_pos(order_stats[order[a]], order_stats[order[b]]) })
+        for i in 0..ws.len() {
+            chosen[ws[i]] = slots[i]
+        }
+    }
+    for pos in 0..order.len() {
+        let word = order_words[order[pos]].clone()
+        names.insert(word, generated[chosen[pos]].clone())
+    }
+    names
+}
+
+priv fn short_names_list(words: [str], is_excluded: (str) -> bool) -> Map<str, str> {
+    let stats: Map<str, WordStat> = Map.new()
+    for i in 0..words.len() {
+        let w = words[i]
+        match stats.lookup(w) {
+            .Some(st) => stats.insert(w.clone(), WordStat { count: st.count + 1, slice_idx: st.slice_idx, tok_pos: st.tok_pos, tie: st.tie })
+            .None => stats.insert(w.clone(), WordStat { count: 1, slice_idx: 0, tok_pos: i, tie: 0 })
+        }
+    }
+    constrained_short_names_stats(stats, is_excluded, Map.new(), { _ => .None })
+}
+
+// ---------------------------------------------------------------------------
+// Locals (per-scope naming)
+
+priv const WORD_BIT: u32 = 0x80000000
+priv const NO_LOCAL: u32 = 0xFFFFFFFF
+
+priv struct Locals {
+    of_token: Vec<u32>
+    count: Vec<u32>
+    first: Vec<u32>
+    starts: Vec<u32>
+    crossing: Vec<Vec<u32>>
+    words: Vec<str>
+}
+
+priv fn Locals.none(ntoks: u64) -> Locals {
+    let of_token: Vec<u32> = Vec.with_capacity(ntoks)
+    for _ in 0..ntoks { of_token.push(NO_LOCAL) }
+    Locals { of_token, count: [], first: [], starts: [0], crossing: [], words: [] }
+}
+
+@derive(Eq, Hash, Show)
+priv struct ScopeWordKey {
+    scope: u64
+    name: str
+}
+
+priv fn Locals.build(
+    source: str
+    tokens: [light_cljs.js_syntax.Token]
+    in_raw: [bool]
+    res: light_cljs.js_syntax.Resolution
+    eligible: (str) -> bool
+    canonical: (str) -> str
+) -> Locals {
+    let nd = res.declarations.len()
+    let named: Vec<bool> = Vec.with_capacity(nd)
+    for i in 0..nd {
+        let d = res.declarations[i]
+        named.push(d.scope != 0 && d.token.is_some() && compiler_name(d.name) && eligible(d.name) && !operand_local(d.name))
+    }
+    for i in 0..res.occurrences.len() {
+        if res.occurrences[i] is .Some(occ) {
+            if occ.declaration is .Some(di) {
+                if in_raw[i] || occ.shorthand {
+                    named[di] = false
+                }
+            }
+        }
+    }
+    let spelled: Map<str, Vec<u64>> = Map.new()
+    for i in 0..nd {
+        let nm = res.declarations[i].name
+        if compiler_name(nm) {
+            let list = spelled.lookup(nm) ?? []
+            list.push(i)
+            spelled.insert(nm.clone(), list)
+        }
+    }
+    let init_set: Set<u64> = Set.new()
+    for pe in res.parameter_expressions {
+        let _ = init_set.insert(pe)
+    }
+    let shadowed: Set<ScopeWordKey> = Set.new()
+    let misread: Set<str> = Set.new()
+    for i in 0..nd {
+        let d = res.declarations[i]
+        let multi = match spelled.get_view(d.name) {
+            .Some(vs) => vs.len() > 1
+            .None => false
+        }
+        if multi {
+            let _ = shadowed.insert(ScopeWordKey { scope: d.scope, name: d.name.clone() })
+        }
+        if init_set.contains(d.scope) && compiler_name(d.name) {
+            let _ = misread.insert(d.name.clone())
+        }
+    }
+    for occ_opt in res.occurrences {
+        if occ_opt is .Some(occ) {
+            if occ.declaration is .Some(di) {
+                let nm = res.declarations[di].name
+                let target = res.declarations[di].scope
+                if target == occ.scope { continue }
+                let multi = match spelled.get_view(nm) {
+                    .Some(vs) => vs.len() > 1
+                    .None => false
+                }
+                if !multi { continue }
+                let cur = occ.scope
+                while cur != target && cur != light_cljs.js_syntax.NO_SCOPE {
+                    if shadowed.contains(ScopeWordKey { scope: cur, name: nm.clone() }) {
+                        let _ = misread.insert(nm.clone())
+                        break
+                    }
+                    cur = res.parents[cur]
+                }
+            }
+        }
+    }
+    for nm in misread.items_view() {
+        if spelled.get_view(nm.clone()) is .Some(vs) {
+            for di in vs.view_of() {
+                named[di] = false
+            }
+        }
+    }
+    let nscopes = res.parents.len()
+    let declaring: Vec<u32> = Vec.with_capacity(nscopes)
+    for _ in 0..nscopes { declaring.push(NO_LOCAL) }
+    let local_of: Vec<u32> = Vec.with_capacity(nd)
+    for _ in 0..nd { local_of.push(NO_LOCAL) }
+    let starts: Vec<u32> = []
+    let nlocals: u32 = 0
+    for i in 0..nd {
+        if named[i] {
+            let sc = res.declarations[i].scope
+            if declaring[sc] == NO_LOCAL {
+                declaring[sc] = starts.len().to_u32()
+                starts.push(nlocals)
+            }
+            local_of[i] = nlocals
+            nlocals += 1
+        }
+    }
+    starts.push(nlocals)
+    let up: Vec<u64> = Vec.with_capacity(nscopes)
+    for sc in 0..nscopes {
+        let par = res.parents[sc]
+        if declaring[sc] != NO_LOCAL {
+            up.push(sc)
+        } else if par == light_cljs.js_syntax.NO_SCOPE {
+            up.push(light_cljs.js_syntax.NO_SCOPE)
+        } else {
+            up.push(up[par])
+        }
+    }
+    let n_decl_scopes = starts.len() - 1
+    let crossing: Vec<Vec<u32>> = Vec.with_capacity(n_decl_scopes)
+    for _ in 0..n_decl_scopes { crossing.push([]) }
+    let recorded: Set<u64> = Set.new()
+    let words: Vec<str> = []
+    let numbers: Map<str, u32> = Map.new()
+    let of_token: Vec<u32> = Vec.with_capacity(tokens.len())
+    for _ in 0..tokens.len() { of_token.push(NO_LOCAL) }
+    let count: Vec<u32> = Vec.with_capacity(nlocals.to_u64())
+    let first: Vec<u32> = Vec.with_capacity(nlocals.to_u64())
+    for _ in 0..nlocals.to_u64() {
+        count.push(0)
+        first.push(0xFFFFFFFF)
+    }
+    for i in 0..res.occurrences.len() {
+        let occ = match res.occurrences[i] {
+            .Some(o) => o
+            .None => continue
+        }
+        let raw_word = tokens[i].text(source)
+        if in_raw[i] || !compiler_name(raw_word) {
+            continue
+        }
+        let loc: u32 = match occ.declaration {
+            .Some(di) => local_of[di]
+            .None => NO_LOCAL
+        }
+        let key: u32 = 0
+        let target: u64 = light_cljs.js_syntax.NO_SCOPE
+        if loc == NO_LOCAL {
+            let word = canonical(raw_word)
+            let num: u32 = match numbers.lookup(word) {
+                .Some(n) => n
+                .None => {
+                    let n = words.len().to_u32()
+                    words.push(word.clone())
+                    numbers.insert(word, n)
+                    n
+                }
+            }
+            key = WORD_BIT | num
+        } else {
+            of_token[i] = loc
+            let lu = loc.to_u64()
+            count[lu] += 1
+            if i.to_u32() < first[lu] { first[lu] = i.to_u32() }
+            let di = occ.declaration ?? 0
+            key = loc
+            target = res.declarations[di].scope
+        }
+        let sc = up[occ.scope]
+        while sc != target && sc != light_cljs.js_syntax.NO_SCOPE {
+            let rkey = (sc << 32) | key.to_u64()
+            if !recorded.insert(rkey) { break }
+            crossing[declaring[sc].to_u64()].push(key)
+            let par = res.parents[sc]
+            sc = if par == light_cljs.js_syntax.NO_SCOPE { light_cljs.js_syntax.NO_SCOPE } else { up[par] }
+        }
+    }
+    Locals { of_token, count, first, starts, crossing, words }
+}
+
+priv fn constrained_scope_assign(
+    order: [u64]
+    avoided: Set<str>
+    mut candidates: Candidates
+    is_excluded: (str) -> bool
+    has_own: (u64) -> bool
+    own_contains: (u64, str) -> bool
+    first_of: (u64) -> WordStat
+) -> Vec<(u64, str)> {
+    let taken: Vec<bool> = []
+    let free: u64 = 0
+    let chosen: Vec<u64> = Vec.with_capacity(order.len())
+    let owns: Vec<bool> = Vec.with_capacity(order.len())
+    for pos in 0..order.len() {
+        let local = order[pos]
+        let has_o = has_own(local)
+        owns.push(has_o)
+        while free < taken.len() && taken[free] {
+            free += 1
+        }
+        let at = free
+        while true {
+            if at == taken.len() {
+                taken.push(false)
+            } else if taken[at] {
+                at += 1
+                continue
+            }
+            let nm = candidates.get(at, is_excluded)
+            if avoided.contains(nm) {
+                taken[at] = true
+                at += 1
+                continue
+            }
+            if !has_o || !own_contains(local, nm) {
+                break
+            }
+            at += 1
+        }
+        taken[at] = true
+        chosen.push(at)
+    }
+    let max_len: u64 = 0
+    for c in chosen {
+        let ln = candidates.get(c, is_excluded).len()
+        if ln > max_len { max_len = ln }
+    }
+    let batches: Vec<Vec<u64>> = Vec.with_capacity(max_len + 1)
+    for _ in 0..(max_len + 1) { batches.push([]) }
+    for pos in 0..chosen.len() {
+        let ln = candidates.get(chosen[pos], is_excluded).len()
+        batches[ln].push(pos)
+    }
+    for batch in batches {
+        if batch.is_empty() { continue }
+        let slots: Vec<u64> = Vec.with_capacity(batch.len())
+        for pos in batch { slots.push(chosen[pos]) }
+        slots.sort()
+        let positions = batch.clone()
+        positions.sort_by({ a, b => cmp_word_pos(first_of(order[a]), first_of(order[b])) })
+        let any_own = for pos in positions {
+            if owns[pos] { break true }
+        } else { false }
+        if !any_own {
+            for i in 0..positions.len() {
+                chosen[positions[i]] = slots[i]
+            }
+            continue
+        }
+        let used: Vec<bool> = Vec.with_capacity(slots.len())
+        for _ in 0..slots.len() { used.push(false) }
+        let first_unused: u64 = 0
+        let assigned: Vec<(u64, u64)> = []
+        let ok_all = for pos in positions {
+            while first_unused < used.len() && used[first_unused] {
+                first_unused += 1
+            }
+            let pick: Option<u64> = if !owns[pos] {
+                .Some(first_unused)
+            } else {
+                for si in first_unused..slots.len() {
+                    if !used[si] && !own_contains(order[pos], candidates.get(slots[si], is_excluded)) {
+                        break .Some(si)
+                    }
+                } else { .None }
+            }
+            match pick {
+                .Some(si) => {
+                    used[si] = true
+                    assigned.push((pos, slots[si]))
+                }
+                .None => break false
+            }
+        } else { true }
+        if ok_all {
+            for (pos, sl) in assigned {
+                chosen[pos] = sl
+            }
+        }
+    }
+    let out: Vec<(u64, str)> = Vec.with_capacity(order.len())
+    for pos in 0..order.len() {
+        out.push((order[pos], candidates.get(chosen[pos], is_excluded)))
+    }
+    out
+}
+
+priv fn Locals.assign_names(
+    loc: Locals
+    words_map: Map<str, str>
+    mut candidates: Candidates
+    is_excluded: (str) -> bool
+    avoid: Map<u32, Set<str>>
+) -> Vec<str> {
+    let names: Vec<str> = Vec.with_capacity(loc.count.len())
+    for _ in 0..loc.count.len() { names.push("") }
+    for sc in 0..loc.crossing.len() {
+        let s = loc.starts[sc].to_u64()
+        let e = loc.starts[sc + 1].to_u64()
+        let order: Vec<u64> = Vec.with_capacity(e - s)
+        for l in s..e { order.push(l) }
+        order.sort_by({ a, b =>
+            if loc.count[a] > loc.count[b] { .Less }
+            else if loc.count[a] < loc.count[b] { .Greater }
+            else { cmp_u32(loc.first[a], loc.first[b]) }
+        })
+        let avoided: Set<str> = Set.new()
+        for key in loc.crossing[sc] {
+            let nm = if (key & WORD_BIT) == 0 {
+                names[key.to_u64()].clone()
+            } else {
+                let wi = (key & (WORD_BIT ^ 0xFFFFFFFF)).to_u64()
+                words_map.lookup(loc.words[wi]) ?? ""
+            }
+            let _ = avoided.insert(nm)
+        }
+        let any_av = !avoid.is_empty() && for l in order {
+            if avoid.contains(l.to_u32()) { break true }
+        } else { false }
+        if any_av {
+            let assigned = constrained_scope_assign(
+                order.view_of()
+                avoided
+                mut candidates
+                is_excluded
+                { l => match avoid.get_view(l.to_u32()) { .Some(st) => st.len() > 0, .None => false } }
+                { l, nm => match avoid.get_view(l.to_u32()) { .Some(st) => st.contains(nm), .None => false } }
+                { l => WordStat { count: 0, slice_idx: 0, tok_pos: loc.first[l].to_u64(), tie: 0 } }
+            )
+            for (l, nm) in assigned {
+                names[l] = nm.clone()
+            }
+            continue
+        }
+        let chosen: Vec<str> = Vec.with_capacity(order.len())
+        let at: u64 = 0
+        for _ in 0..order.len() {
+            while avoided.contains(candidates.get(at, is_excluded)) {
+                at += 1
+            }
+            chosen.push(candidates.get(at, is_excluded))
+            at += 1
+        }
+        let batch: u64 = 0
+        while batch < chosen.len() {
+            let ln = chosen[batch].len()
+            let end = batch
+            while end < chosen.len() && chosen[end].len() == ln {
+                end += 1
+            }
+            let sub: Vec<u64> = Vec.with_capacity(end - batch)
+            for k in batch..end { sub.push(order[k]) }
+            sub.sort_by({ a, b => cmp_u32(loc.first[a], loc.first[b]) })
+            for k in batch..end { order[k] = sub[k - batch] }
+            batch = end
+        }
+        for i in 0..order.len() {
+            names[order[i]] = chosen[i].clone()
+        }
+    }
+    names
+}
+
+// ---------------------------------------------------------------------------
+// Raw tokens & AST-free token rewriter
+
+@derive(Eq, Show)
+priv struct RawComment {
+    at: u64
+    text: str
+    newline_before: bool
+}
+
+priv fn punct_text(source: str, tok: light_cljs.js_syntax.Token) -> str {
+    if tok.kind == .Punct { tok.text(source) } else { "" }
+}
+
+priv fn count_non_ascii(s: str) -> u64 {
+    let bs: [u8] = s
+    let c: u64 = 0
+    for b in bs {
+        if b >= 0x80 { c += 1 }
+    }
+    c
+}
+
+priv fn is_before_expr_punct(s: str) -> bool {
+    match s {
+        "(" | "[" | "{" | "," | ";" | "=" | "+=" | "-=" | "*=" | "/=" | "%="
+        | "**=" | "<<=" | ">>=" | ">>>=" | "&=" | "|=" | "^=" | "&&=" | "||="
+        | "??=" | "?" | ":" | "=>" | "!" | "~" | "+" | "-" | "*" | "/" | "%"
+        | "**" | "<" | ">" | "<=" | ">=" | "==" | "!=" | "===" | "!==" | "&&"
+        | "||" | "??" | "&" | "|" | "^" | "<<" | ">>" | ">>>" | "..." => true
+        _ => false
+    }
+}
+
+priv fn is_kw_before_expr(s: str) -> bool {
+    match s {
+        "return" | "typeof" | "void" | "delete" | "throw" | "case" | "in"
+        | "instanceof" | "else" | "do" => true
+        _ => false
+    }
+}
+
+priv fn slash_starts_regex(source: str, tokens: [light_cljs.js_syntax.Token], part: [u32], idx: u64) -> Option<bool> {
+    if idx == 0 {
+        return .Some(true)
+    }
+    let prev = tokens[idx - 1]
+    let word = prev.text(source)
+    let is_member = idx >= 2 && tokens[idx - 2].kind == .Punct && {
+        let pt = tokens[idx - 2].text(source)
+        pt == "." || pt == "?."
+    }
+    match prev.kind {
+        .Number | .Str | .Template | .TemplateTail | .Regex | .Private => .Some(false)
+        .TemplateHead | .TemplateMiddle => .Some(true)
+        .Name => {
+            if is_member { return .Some(false) }
+            match word {
+                "this" | "super" | "null" | "true" | "false" => .Some(false)
+                "return" | "typeof" | "instanceof" | "in" | "new" | "delete"
+                | "void" | "throw" | "case" | "do" | "else" => .Some(true)
+                "of" | "async" | "get" | "set" | "let" | "yield" | "await" => .None
+                _ => if light_cljs.js_syntax.reserved(word) { .None } else { .Some(false) }
+            }
+        }
+        .Punct => match word {
+            "]" => .Some(false)
+            ")" => {
+                let open = part[idx - 1]
+                if open == light_cljs.js_syntax.NO_PARTNER || open == 0 {
+                    return .Some(false)
+                }
+                let oi = open.to_u64()
+                let op_prev = tokens[oi - 1]
+                let op_w = op_prev.text(source)
+                let ctrl = op_prev.kind == .Name && (op_w == "if" || op_w == "for" || op_w == "while" || op_w == "with")
+                let op_member = oi >= 2 && tokens[oi - 2].kind == .Punct && {
+                    let pt = tokens[oi - 2].text(source)
+                    pt == "." || pt == "?."
+                }
+                .Some(ctrl && !op_member)
+            }
+            "}" | "++" | "--" => .None
+            _ => .Some(true)
+        }
+    }
+}
+
+priv fn raw_tokens(
+    source: str
+    tokens: [light_cljs.js_syntax.Token]
+    part: [u32]
+    raw: [ByteRange]
+    has_rt: bool
+    rt_range: ByteRange
+) -> Option<(Vec<bool>, Vec<RawComment>)> {
+    let ntoks = tokens.len()
+    let in_raw: Vec<bool> = Vec.with_capacity(ntoks)
+    for _ in 0..ntoks { in_raw.push(false) }
+    let comments: Vec<RawComment> = []
+    if raw.is_empty() {
+        return .Some((in_raw, comments))
+    }
+    let bs: [u8] = source
+    let needs_full = false
+    for i in 1..raw.len() {
+        if raw[i - 1].end > raw[i].start { needs_full = true }
+    }
+    if has_rt {
+        for r in raw {
+            if r.start < rt_range.end && rt_range.start < r.end { needs_full = true }
+        }
+    }
+    let rpos: u64 = 0
+    let non_ascii_in_raw_str: u64 = 0
+    let gap_start: u64 = 0
+    for idx in 0..ntoks {
+        let tok = tokens[idx]
+        let ts = tok.start.to_u64()
+        let te = tok.end.to_u64()
+        if ts - gap_start >= 2 {
+            let has_slash = for k in gap_start..ts {
+                if bs[k] == '/' { break true }
+            } else { false }
+            if has_slash {
+                let nl = false
+                let at = gap_start
+                while at < ts {
+                    let b = bs[at]
+                    if b == '\n' || b == '\r' {
+                        nl = true
+                        at += 1
+                    } else if b == '/' && at + 1 < ts && bs[at + 1] == '/' {
+                        let ce = at
+                        while ce < ts && bs[ce] != '\n' && bs[ce] != '\r' { ce += 1 }
+                        let ctext = slice_str(source, at, ce)
+                        let found_r: Option<ByteRange> = for r in raw {
+                            if r.end > at {
+                                if r.start <= at { break .Some(r) } else { break .None }
+                            }
+                        } else { .None }
+                        match found_r {
+                            .Some(fr) => {
+                                comments.push(RawComment { at: idx, text: ctext.clone(), newline_before: nl })
+                                if ce > fr.end { needs_full = true }
+                            }
+                            .None => needs_full = true
+                        }
+                        at = ce
+                    } else if b == '/' && at + 1 < ts && bs[at + 1] == '*' {
+                        let ce = ts
+                        let found_end = false
+                        let k = at + 2
+                        while k + 1 < ts {
+                            if bs[k] == '*' && bs[k + 1] == '/' {
+                                ce = k + 2
+                                found_end = true
+                                break
+                            }
+                            k += 1
+                        }
+                        if !found_end { ce = ts }
+                        let ctext = slice_str(source, at, ce)
+                        let found_r: Option<ByteRange> = for r in raw {
+                            if r.end > at {
+                                if r.start <= at { break .Some(r) } else { break .None }
+                            }
+                        } else { .None }
+                        match found_r {
+                            .Some(fr) => {
+                                comments.push(RawComment { at: idx, text: ctext.clone(), newline_before: nl })
+                                if ce > fr.end { needs_full = true }
+                            }
+                            .None => needs_full = true
+                        }
+                        if ctext.contains("\n") || ctext.contains("\r") { nl = true }
+                        at = ce
+                    } else {
+                        at += 1
+                    }
+                }
+            }
+        }
+        gap_start = te
+        while rpos < raw.len() && raw[rpos].end <= ts {
+            rpos += 1
+        }
+        if rpos < raw.len() {
+            let r = raw[rpos]
+            if r.start <= ts {
+                if te > r.end { return .None }
+                in_raw[idx] = true
+                if tok.kind == .Str {
+                    non_ascii_in_raw_str += count_non_ascii(tok.text(source))
+                }
+            } else if r.start < te {
+                return .None
+            }
+        }
+        if in_raw[idx] || (idx > 0 && in_raw[idx - 1]) {
+            if in_raw[idx] {
+                let adj_open = idx + 2 < ntoks
+                    && tokens[idx].kind == .Punct && tokens[idx].text(source) == "<"
+                    && tokens[idx + 1].kind == .Punct && tokens[idx + 1].text(source) == "!" && tokens[idx].end == tokens[idx + 1].start
+                    && tokens[idx + 2].kind == .Punct && tokens[idx + 2].text(source).starts_with("--") && tokens[idx + 1].end == tokens[idx + 2].start
+                let adj_close = idx + 1 < ntoks
+                    && tokens[idx].kind == .Punct && tokens[idx].text(source) == "--"
+                    && tokens[idx + 1].kind == .Punct && tokens[idx + 1].text(source).starts_with(">") && tokens[idx].end == tokens[idx + 1].start
+                if adj_open || adj_close { return .None }
+            }
+            let txt = tok.text(source)
+            let is_slash = tok.kind == .Regex || (tok.kind == .Punct && txt.starts_with("/"))
+            if is_slash {
+                let expected = tok.kind == .Regex
+                match slash_starts_regex(source, tokens, part, idx) {
+                    .Some(v) if v == expected => {}
+                    _ => return .None
+                }
+            }
+        }
+        if !in_raw[idx] && !needs_full {
+            let is_rt = has_rt && rt_range.start == ts && rt_range.end == te && tok.kind == .Template
+            if !is_rt {
+                match tok.kind {
+                    .Punct => {}
+                    .Name => {
+                        let txt = tok.text(source)
+                        if !is_ascii_bytes(txt) && !scanned_names(txt, []).is_empty() { return .None }
+                    }
+                    .Str => {
+                        if bs[ts] != '"' {
+                            let txt = tok.text(source)
+                            if txt.contains("\"") { needs_full = true }
+                            else if !scanned_names(txt, []).is_empty() { return .None }
+                        }
+                    }
+                    .Number => {
+                        let txt = tok.text(source)
+                        let tb: [u8] = txt
+                        let simple = for c in tb {
+                            if !is_ascii_digit(c) && c != '.' { break false }
+                        } else { true }
+                        if !simple {
+                            if te < bs.len() && bs[te] == '$' { needs_full = true }
+                            else if !scanned_names(txt, []).is_empty() { return .None }
+                        }
+                    }
+                    .Private => {
+                        if !scanned_names(tok.text(source), []).is_empty() { return .None }
+                    }
+                    _ => needs_full = true
+                }
+            }
+        }
+    }
+    // Trailing gap
+    let g_end = bs.len()
+    if g_end - gap_start >= 2 {
+        let has_slash = for k in gap_start..g_end {
+            if bs[k] == '/' { break true }
+        } else { false }
+        if has_slash {
+            let nl = false
+            let at = gap_start
+            while at < g_end {
+                let b = bs[at]
+                if b == '\n' || b == '\r' {
+                    nl = true
+                    at += 1
+                } else if b == '/' && at + 1 < g_end && bs[at + 1] == '/' {
+                    let ce = at
+                    while ce < g_end && bs[ce] != '\n' && bs[ce] != '\r' { ce += 1 }
+                    let ctext = slice_str(source, at, ce)
+                    let found_r: Option<ByteRange> = for r in raw {
+                        if r.end > at {
+                            if r.start <= at { break .Some(r) } else { break .None }
+                        }
+                    } else { .None }
+                    match found_r {
+                        .Some(fr) => {
+                            comments.push(RawComment { at: ntoks, text: ctext.clone(), newline_before: nl })
+                            if ce > fr.end { needs_full = true }
+                        }
+                        .None => needs_full = true
+                    }
+                    at = ce
+                } else if b == '/' && at + 1 < g_end && bs[at + 1] == '*' {
+                    let ce = g_end
+                    let k = at + 2
+                    while k + 1 < g_end {
+                        if bs[k] == '*' && bs[k + 1] == '/' {
+                            ce = k + 2
+                            break
+                        }
+                        k += 1
+                    }
+                    let ctext = slice_str(source, at, ce)
+                    let found_r: Option<ByteRange> = for r in raw {
+                        if r.end > at {
+                            if r.start <= at { break .Some(r) } else { break .None }
+                        }
+                    } else { .None }
+                    match found_r {
+                        .Some(fr) => {
+                            comments.push(RawComment { at: ntoks, text: ctext.clone(), newline_before: nl })
+                            if ce > fr.end { needs_full = true }
+                        }
+                        .None => needs_full = true
+                    }
+                    if ctext.contains("\n") || ctext.contains("\r") { nl = true }
+                    at = ce
+                } else {
+                    at += 1
+                }
+            }
+        }
+    }
+    let total_raw_non_ascii: u64 = 0
+    for r in raw {
+        total_raw_non_ascii += count_non_ascii(slice_str(source, r.start, r.end))
+    }
+    if total_raw_non_ascii != non_ascii_in_raw_str {
+        return .None
+    }
+    if needs_full {
+        let skipped: Vec<ByteRange> = raw.to_vec()
+        if has_rt { skipped.push(rt_range) }
+        let scanned = scanned_names(source, skipped.view_of())
+        let si: u64 = 0
+        for idx in 0..ntoks {
+            if !in_raw[idx] && tokens[idx].kind == .Name && compiler_name(tokens[idx].text(source)) {
+                if si >= scanned.len() { return .None }
+                let sc = scanned[si]
+                if sc.start != tokens[idx].start.to_u64() || sc.end != tokens[idx].end.to_u64() {
+                    return .None
+                }
+                si += 1
+            }
+        }
+        if si != scanned.len() { return .None }
+    }
+    .Some((in_raw, comments))
+}
+
+priv struct RewriteState {
+    partners: Vec<u32>
+    dropped: Vec<bool>
+    cleared: Vec<bool>
+    dotted: Vec<Option<str>>
+}
+
+priv fn RewriteState.prev(rw: RewriteState, idx: u64) -> Option<u64> {
+    let i = idx
+    while i > 0 {
+        i -= 1
+        if !rw.dropped[i] { return .Some(i) }
+    }
+    .None
+}
+
+priv fn RewriteState.next(rw: RewriteState, ntoks: u64, idx: u64) -> Option<u64> {
+    for i in (idx + 1)..ntoks {
+        if !rw.dropped[i] { return .Some(i) }
+    }
+    .None
+}
+
+priv fn RewriteState.top_level(rw: RewriteState, open: u64, close: u64) -> Vec<u64> {
+    let items: Vec<u64> = []
+    let i = open + 1
+    while i < close {
+        while i < close && rw.dropped[i] { i += 1 }
+        if i >= close { break }
+        items.push(i)
+        let p = rw.partners[i]
+        if p != light_cljs.js_syntax.NO_PARTNER && p.to_u64() > i && p.to_u64() < close {
+            i = p.to_u64() + 1
+        } else {
+            i += 1
+        }
+    }
+    items
+}
+
+priv fn RewriteState.kw_at(rw: RewriteState, source: str, tokens: [light_cljs.js_syntax.Token], idx: u64, is_match: (str) -> bool) -> bool {
+    if tokens[idx].kind != .Name || !is_match(tokens[idx].text(source)) {
+        return false
+    }
+    match rw.prev(idx) {
+        .Some(p) => {
+            let pt = punct_text(source, tokens[p])
+            pt != "." && pt != "?."
+        }
+        .None => true
+    }
+}
+
+priv fn RewriteState.operand(rw: RewriteState, source: str, tokens: [light_cljs.js_syntax.Token], idx: u64) -> bool {
+    if rw.dotted[idx].is_some() { return true }
+    let t = tokens[idx]
+    match t.kind {
+        .Name => {
+            let w = t.text(source)
+            (!light_cljs.js_syntax.reserved(w) || w == "this" || w == "super")
+                && w != "of" && w != "async" && w != "get" && w != "set" && w != "static"
+        }
+        .Str | .Template | .TemplateTail | .Regex => true
+        .Punct => {
+            let s = t.text(source)
+            if s == "]" { true }
+            else if s == ")" { !light_cljs.js_syntax.closes_control_head(source, tokens, rw.partners.view_of(), idx) }
+            else { false }
+        }
+        _ => false
+    }
+}
+
+priv fn RewriteState.is_group(rw: RewriteState, source: str, tokens: [light_cljs.js_syntax.Token], open: u64) -> bool {
+    match rw.prev(open) {
+        .None => true
+        .Some(p) => {
+            if rw.dotted[p].is_some() { false }
+            else if tokens[p].kind == .Punct { is_before_expr_punct(tokens[p].text(source)) }
+            else { !tokens[open].newline_before && rw.kw_at(source, tokens, p, is_kw_before_expr) }
+        }
+    }
+}
+
+priv fn RewriteState.holds(rw: RewriteState, source: str, tokens: [light_cljs.js_syntax.Token], open: u64, close: u64, word: str) -> bool {
+    for idx in rw.top_level(open, close) {
+        if rw.dotted[idx].is_none() && (tokens[idx].kind == .Punct || tokens[idx].kind == .Name) && tokens[idx].text(source) == word {
+            return true
+        }
+    }
+    false
+}
+
+priv fn RewriteState.is_simple(rw: RewriteState, source: str, tokens: [light_cljs.js_syntax.Token], open: u64, close: u64) -> bool {
+    let items = rw.top_level(open, close)
+    if items.is_empty() { return false }
+    let first = items[0]
+    let tok = tokens[first]
+    let starts = match tok.kind {
+        .Name => {
+            let w = tok.text(source)
+            (!light_cljs.js_syntax.reserved(w) || w == "this")
+                && w != "async" && w != "let" && w != "yield" && w != "await" && w != "of"
+        }
+        .Str => {
+            let next_is_close = match rw.next(tokens.len(), first) {
+                .Some(nx) => nx == close
+                .None => false
+            }
+            let prev_is_stmt = match rw.prev(open) {
+                .None => true
+                .Some(p) => {
+                    let pt = punct_text(source, tokens[p])
+                    pt == ";" || pt == "{"
+                }
+            }
+            !next_is_close || !prev_is_stmt
+        }
+        .Number => true
+        _ => false
+    }
+    if !starts { return false }
+    let member = false
+    for k in 1..items.len() {
+        let idx = items[k]
+        if member {
+            if tokens[idx].kind != .Name { return false }
+            member = false
+            continue
+        }
+        let pt = punct_text(source, tokens[idx])
+        if pt == "." {
+            member = true
+        } else if (pt == "(" || pt == "[") && rw.partners[idx] != light_cljs.js_syntax.NO_PARTNER && rw.partners[idx].to_u64() < close {
+        } else {
+            return false
+        }
+    }
+    !member
+}
+
+priv fn RewriteState.is_fn_expr(rw: RewriteState, source: str, tokens: [light_cljs.js_syntax.Token], open: u64, close: u64) -> bool {
+    let items = rw.top_level(open, close)
+    let pos: u64 = 0
+    if pos >= items.len() { return false }
+    if tokens[items[pos]].kind == .Name && tokens[items[pos]].text(source) == "async" {
+        pos += 1
+        if pos >= items.len() { return false }
+    }
+    if tokens[items[pos]].kind != .Name || tokens[items[pos]].text(source) != "function" {
+        return false
+    }
+    pos += 1
+    if pos >= items.len() { return false }
+    if tokens[items[pos]].kind == .Name && !light_cljs.js_syntax.reserved(tokens[items[pos]].text(source)) {
+        pos += 1
+        if pos >= items.len() { return false }
+    }
+    let cur = items[pos]
+    if punct_text(source, tokens[cur]) != "(" || rw.partners[cur] == light_cljs.js_syntax.NO_PARTNER || rw.partners[cur].to_u64() >= close {
+        return false
+    }
+    pos += 1
+    if pos >= items.len() { return false }
+    let body = items[pos]
+    punct_text(source, tokens[body]) == "{" && rw.partners[body] != light_cljs.js_syntax.NO_PARTNER && rw.partners[body].to_u64() < close && pos + 1 == items.len()
+}
+
+priv fn RewriteState.unwrap(mut rw: RewriteState, open: u64, close: u64) {
+    rw.dropped[open] = true
+    rw.dropped[close] = true
+    let inside = rw.top_level(open, close)
+    for idx in inside {
+        rw.cleared[idx] = true
+    }
+}
+
+priv fn RewriteState.run(mut rw: RewriteState, source: str, tokens: [light_cljs.js_syntax.Token], in_raw: [bool], commented: [bool]) {
+    let n = tokens.len()
+    for i in 0..n {
+        let p = rw.partners[i]
+        if punct_text(source, tokens[i]) != "[" || p == light_cljs.js_syntax.NO_PARTNER || p.to_u64() != i + 2 {
+            continue
+        }
+        if in_raw[i] || in_raw[i + 1] || in_raw[i + 2] { continue }
+        let key = tokens[i + 1]
+        if key.kind != .Str || i == 0 || !rw.operand(source, tokens, i - 1) { continue }
+        let quoted = key.text(source)
+        let nm = slice_str(quoted, 1, quoted.len() - 1)
+        let nb: [u8] = nm
+        let is_id = !nb.is_empty() && (is_ascii_alpha(nb[0]) || nb[0] == '_' || nb[0] == '$') && for j in 1..nb.len() {
+            if !(is_ascii_alnum(nb[j]) || nb[j] == '_' || nb[j] == '$') { break false }
+        } else { true }
+        if is_id && !compiler_name(nm) {
+            rw.dotted[i] = .Some(nm)
+            rw.dropped[i + 1] = true
+            rw.dropped[i + 2] = true
+        }
+    }
+    let open = n
+    while open > 0 {
+        open -= 1
+        let close_u = rw.partners[open]
+        if punct_text(source, tokens[open]) != "(" || close_u == light_cljs.js_syntax.NO_PARTNER {
+            continue
+        }
+        let close = close_u.to_u64()
+        if (match rw.next(n, open) { .Some(v) => v == close, .None => false }) {
+            continue
+        }
+        if rw.next(n, open) is .Some(inner) {
+            let ip = rw.partners[inner]
+            if punct_text(source, tokens[inner]) == "("
+                && ip != light_cljs.js_syntax.NO_PARTNER
+                && (match rw.prev(close) { .Some(pv) => pv == ip.to_u64(), .None => false })
+                && (match rw.next(n, inner) { .Some(nv) => nv != ip.to_u64(), .None => true })
+                && !rw.holds(source, tokens, inner, ip.to_u64(), ",")
+                && !in_raw[inner]
+                && !in_raw[ip.to_u64()]
+                && !commented[inner + 1]
+            {
+                rw.unwrap(inner, ip.to_u64())
+            }
+        }
+        if in_raw[open] || in_raw[close] || commented[open + 1] || !rw.is_group(source, tokens, open) {
+            continue
+        }
+        let before_opt = rw.prev(open)
+        let after_opt = rw.next(n, close)
+        let after_punct_ok = match after_opt {
+            .None => true
+            .Some(ai) => {
+                let pt = punct_text(source, tokens[ai])
+                pt == ";" || pt == "," || pt == ")" || pt == "]" || pt == "}"
+            }
+        }
+        let fn_after_ok = match after_opt {
+            .None => true
+            .Some(ai) => {
+                let pt = punct_text(source, tokens[ai])
+                pt == ";" || pt == "," || pt == ")" || pt == "]" || pt == "}" || pt == "?" || pt == ":" || pt == "&&" || pt == "||" || pt == "??"
+            }
+        }
+        let fn_before_ok = match before_opt {
+            .None => false
+            .Some(bi) => {
+                let pt = punct_text(source, tokens[bi])
+                pt == "(" || pt == "[" || pt == "," || pt == "=" || pt == "?" || pt == "&&" || pt == "||" || pt == "??"
+                    || rw.kw_at(source, tokens, bi, { w => w == "return" || w == "throw" })
+            }
+        }
+        let eq_before = match before_opt {
+            .Some(bi) => tokens[bi].text(source) == "="
+            .None => false
+        }
+        let ret_before = match before_opt {
+            .Some(bi) => rw.kw_at(source, tokens, bi, { w => w == "return" || w == "throw" })
+            .None => false
+        }
+        let ret_after_ok = match after_opt {
+            .None => true
+            .Some(ai) => {
+                let pt = punct_text(source, tokens[ai])
+                pt == ";" || pt == "}"
+            }
+        }
+        let should_unwrap = rw.is_simple(source, tokens, open, close)
+            || (rw.is_fn_expr(source, tokens, open, close) && fn_before_ok && fn_after_ok)
+            || (eq_before && after_punct_ok && !rw.holds(source, tokens, open, close, ",") && !rw.holds(source, tokens, open, close, "in"))
+            || (ret_before && ret_after_ok)
+        if should_unwrap {
+            rw.unwrap(open, close)
+        }
+    }
+}
+
+priv struct RewriteResult {
+    output: str
+    written: Vec<(u64, u64)>
+    first_token: Option<light_cljs.js_syntax.FirstToken>
+    writer_end: Option<light_cljs.js_syntax.WriterEnd>
+    ends_with_droppable_semi: bool
+}
+
+priv fn bytes_ends_nl_or_sp(out: std.bytes.Bytes, before: u64) -> u64 {
+    if before < out.len() {
+        let b = out.view_of()[before]
+        if b == ' ' || b == '\n' { before + 1 } else { before }
+    } else {
+        before
+    }
+}
+
+priv fn rewrite_tokens_inner(
+    source: str
+    has_rt: bool
+    rt_start: u64
+    tokens: [light_cljs.js_syntax.Token]
+    part: Vec<u32>
+    in_raw: [bool]
+    comments: [RawComment]
+    joins: [light_cljs.js_syntax.Join]
+    name_of: (u64, str) -> str
+    track_written: bool
+    trailing_newline: bool
+) -> RewriteResult {
+    let n = tokens.len()
+    let commented: Vec<bool> = Vec.with_capacity(n + 1)
+    for _ in 0..(n + 1) { commented.push(false) }
+    for c in comments {
+        commented[c.at] = true
+    }
+    let dropped = light_cljs.js_syntax.redundant_semicolons(source, tokens, part.view_of())
+    for i in 0..n {
+        if in_raw[i] { dropped[i] = false }
+    }
+    let cleared: Vec<bool> = Vec.with_capacity(n)
+    let dotted: Vec<Option<str>> = Vec.with_capacity(n)
+    for _ in 0..n {
+        cleared.push(false)
+        dotted.push(.None)
+    }
+    let rw = RewriteState { partners: part.clone(), dropped, cleared, dotted }
+    rw.run(source, tokens, in_raw, commented.view_of())
+
+    let writer = light_cljs.js_syntax.TerseWriter.new()
+    let written: Vec<(u64, u64)> = if track_written { Vec.with_capacity(n) } else { [] }
+    let cpos: u64 = 0
+    let first_token: Option<light_cljs.js_syntax.FirstToken> = .None
+    let has_last = false
+    let last_written: u64 = 0
+
+    for idx in 0..n {
+        let tok = tokens[idx]
+        while cpos < comments.len() && comments[cpos].at == idx {
+            let cm = comments[cpos]
+            cpos += 1
+            if first_token.is_none() {
+                first_token = .Some(light_cljs.js_syntax.FirstToken { kind: .Punct, text: "", is_comment: true, newline_before: cm.newline_before })
+            }
+            writer.comment(cm.text, cm.newline_before)
+        }
+        if rw.dropped[idx] || joins[idx] == .Drop {
+            continue
+        }
+        has_last = true
+        last_written = idx
+        let before = writer.out.len()
+        let newline = tok.newline_before && !rw.cleared[idx]
+        if joins[idx] == .Comma {
+            if first_token.is_none() {
+                first_token = .Some(light_cljs.js_syntax.FirstToken { kind: .Punct, text: ",", is_comment: false, newline_before: newline })
+            }
+            writer.write(.Punct, ",", ",", newline)
+            if track_written {
+                written.push((tok.start.to_u64(), bytes_ends_nl_or_sp(writer.out, before)))
+            }
+            continue
+        }
+        if rw.dotted[idx] is .Some(prop) {
+            if first_token.is_none() {
+                first_token = .Some(light_cljs.js_syntax.FirstToken { kind: .Punct, text: ".", is_comment: false, newline_before: newline })
+            }
+            writer.write(.Punct, ".", ".", newline)
+            writer.write(.Name, prop, prop, false)
+            if track_written {
+                written.push((tok.start.to_u64(), bytes_ends_nl_or_sp(writer.out, before)))
+            }
+            continue
+        }
+        let word = tok.text(source)
+        if has_rt && tok.start.to_u64() == rt_start {
+            if first_token.is_none() {
+                first_token = .Some(light_cljs.js_syntax.FirstToken { kind: .Punct, text: "(", is_comment: false, newline_before: newline })
+            }
+            let head = slice_str(word, 0, word.len() - 1)
+            writer.write(.Punct, "(", head, newline)
+            writer.write(.Punct, ")", ")", false)
+        } else if tok.kind == .Name && compiler_name(word) && !in_raw[idx] {
+            if first_token.is_none() {
+                first_token = .Some(light_cljs.js_syntax.FirstToken { kind: .Name, text: word.clone(), is_comment: false, newline_before: newline })
+            }
+            writer.write(.Name, word, name_of(idx, word), newline)
+        } else {
+            if first_token.is_none() {
+                first_token = .Some(light_cljs.js_syntax.FirstToken { kind: tok.kind, text: word.clone(), is_comment: false, newline_before: newline })
+            }
+            writer.write(tok.kind, word, word, newline)
+        }
+        if track_written {
+            written.push((tok.start.to_u64(), bytes_ends_nl_or_sp(writer.out, before)))
+        }
+    }
+    let had_trailing = false
+    while cpos < comments.len() {
+        let cm = comments[cpos]
+        cpos += 1
+        had_trailing = true
+        if first_token.is_none() {
+            first_token = .Some(light_cljs.js_syntax.FirstToken { kind: .Punct, text: "", is_comment: true, newline_before: cm.newline_before })
+        }
+        writer.comment(cm.text, cm.newline_before)
+    }
+    let ends_drop_semi = !had_trailing && has_last && last_written > 0
+        && joins[last_written] == .Keep
+        && rw.dotted[last_written].is_none()
+        && !in_raw[last_written]
+        && tokens[last_written].kind == .Punct
+        && tokens[last_written].text(source) == ";"
+        && {
+            let prev = tokens[last_written - 1]
+            let pw = prev.text(source)
+            let body = match prev.kind {
+                .Name => pw == "else" || pw == "do"
+                .Punct => pw == ":" || (pw == ")" && light_cljs.js_syntax.closes_control_head(source, tokens, rw.partners.view_of(), last_written - 1))
+                _ => false
+            }
+            !body
+        }
+    let wend = writer.end_state()
+    if trailing_newline {
+        let ol = writer.out.len()
+        if ol == 0 || writer.out.view_of()[ol - 1] != '\n' {
+            writer.out.push_byte('\n')
+        }
+    }
+    RewriteResult {
+        output: writer.into_str()
+        written
+        first_token
+        writer_end: wend
+        ends_with_droppable_semi: ends_drop_semi
+    }
+}
+
+priv struct Lexed {
+    tokens: Vec<light_cljs.js_syntax.Token>
+    partners: Vec<u32>
+    in_raw: Vec<bool>
+    comments: Vec<RawComment>
+    locals: Locals
+    joins: Vec<light_cljs.js_syntax.Join>
+}
+
+priv fn is_tok_punct(source: str, tok: light_cljs.js_syntax.Token, p: str) -> bool {
+    tok.kind == .Punct && tok.text(source) == p
+}
+
+pub fn resolve_unwrapping_iife(
+    source: str
+    tokens: [light_cljs.js_syntax.Token]
+    partners: [u32]
+) -> light_cljs.js_syntax.Resolution fails { light_cljs.js_syntax.ParseError } {
+    let n = tokens.len()
+    // Match optional leading directive strings ("use strict";) followed by `(() => { <body> })();`.
+    let start: u64 = 0
+    while start < n && tokens[start].kind == .Str {
+        start += 1
+        if start < n && is_tok_punct(source, tokens[start], ";") {
+            start += 1
+        }
+    }
+    let end = n
+    if end > start && is_tok_punct(source, tokens[end - 1], ";") {
+        end -= 1
+    }
+    // Need at least: ( ( ) => { } ) ( ) -> 9 tokens.
+    let can_unwrap = end >= start + 9
+        && is_tok_punct(source, tokens[start], "(")
+        && is_tok_punct(source, tokens[start + 1], "(")
+        && is_tok_punct(source, tokens[start + 2], ")")
+        && is_tok_punct(source, tokens[start + 3], "=>")
+        && is_tok_punct(source, tokens[start + 4], "{")
+        && is_tok_punct(source, tokens[end - 4], "}")
+        && is_tok_punct(source, tokens[end - 3], ")")
+        && is_tok_punct(source, tokens[end - 2], "(")
+        && is_tok_punct(source, tokens[end - 1], ")")
+        && partners[start].to_u64() == end - 3
+        && partners[start + 4].to_u64() == end - 4
+    if !can_unwrap {
+        return light_cljs.js_syntax.resolve(source, tokens)?
+    }
+    let inner_start = start + 5
+    let inner_end = end - 4
+    // Only unwrap when the inner body is large enough for scope-0 Map lookup to pay off.
+    if inner_end - inner_start < 128 {
+        return light_cljs.js_syntax.resolve(source, tokens)?
+    }
+    let inner_res = light_cljs.js_syntax.resolve(source, tokens[inner_start..inner_end])?
+    let no_sc = light_cljs.js_syntax.NO_SCOPE
+    let parents: Vec<u64> = Vec.with_capacity(inner_res.parents.len() + 1)
+    parents.push(no_sc)
+    for pi in 0..inner_res.parents.len() {
+        let p = inner_res.parents[pi]
+        parents.push(if p == no_sc { 0 } else { p + 1 })
+    }
+    let declarations: Vec<light_cljs.js_syntax.Declaration> = Vec.with_capacity(inner_res.declarations.len())
+    for di in 0..inner_res.declarations.len() {
+        let d = inner_res.declarations[di]
+        declarations.push(light_cljs.js_syntax.Declaration {
+            name: d.name.clone()
+            scope: d.scope + 1
+            token: match d.token {
+                .Some(t) => .Some(t + inner_start)
+                .None => .None
+            }
+        })
+    }
+    let occurrences: Vec<Option<light_cljs.js_syntax.Occurrence>> = Vec.with_capacity(n)
+    for _ in 0..n { occurrences.push(.None) }
+    for oi in 0..inner_res.occurrences.len() {
+        if inner_res.occurrences[oi] is .Some(occ) {
+            occurrences[oi + inner_start] = .Some(light_cljs.js_syntax.Occurrence {
+                declaration: occ.declaration
+                scope: occ.scope + 1
+                shorthand: occ.shorthand
+            })
+        }
+    }
+    let statements: Vec<light_cljs.js_syntax.StatementRange> = Vec.with_capacity(inner_res.statements.len())
+    for si in 0..inner_res.statements.len() {
+        let st = inner_res.statements[si]
+        statements.push(light_cljs.js_syntax.StatementRange {
+            keyword: st.keyword + inner_start
+            semi: st.semi + inner_start
+        })
+    }
+    let parameter_expressions: Vec<u64> = Vec.with_capacity(inner_res.parameter_expressions.len())
+    for pe in inner_res.parameter_expressions {
+        parameter_expressions.push(pe + 1)
+    }
+    light_cljs.js_syntax.Resolution {
+        parents
+        declarations
+        occurrences
+        statements
+        parameter_expressions
+    }
+}
+
+priv fn lex_program(
+    source: str
+    has_rt: bool
+    rt_range: ByteRange
+    raw: [ByteRange]
+    eligible: (str) -> bool
+) -> Option<Lexed> {
+    if source.len() >= 0xFFFFFFFF { return .None }
+    let tokens: Vec<light_cljs.js_syntax.Token> = []
+    if has_rt {
+        let t1 = try light_cljs.js_syntax.lex_section(source, 0, rt_range.start, false)
+        match t1 {
+            .Ok(vs) => { for t in vs { tokens.push(t) } }
+            .Err(_) => return .None
+        }
+        tokens.push(light_cljs.js_syntax.Token { kind: .Template, start: rt_range.start.to_u32(), end: rt_range.end.to_u32(), newline_before: false })
+        let t2 = try light_cljs.js_syntax.lex_section(source, rt_range.end, source.len(), false)
+        match t2 {
+            .Ok(vs) => { for t in vs { tokens.push(t) } }
+            .Err(_) => return .None
+        }
+    } else {
+        let t = try light_cljs.js_syntax.lex_section(source, 0, source.len(), false)
+        match t {
+            .Ok(vs) => tokens = vs
+            .Err(_) => return .None
+        }
+    }
+    if tokens.len() >= 0xFFFFFFFF { return .None }
+    let part = light_cljs.js_syntax.partners(source, tokens.view_of())
+    let (in_raw, comments) = raw_tokens(source, tokens.view_of(), part.view_of(), raw, has_rt, rt_range)?
+    let res_try = try resolve_unwrapping_iife(source, tokens.view_of(), part.view_of())
+    let (locals, joins) = match res_try {
+        .Ok(res) => {
+            let loc = Locals.build(source, tokens.view_of(), in_raw.view_of(), res, eligible, { w => w.clone() })
+            let js = light_cljs.js_syntax.joined_declarations(source, tokens.view_of(), res.statements.view_of())
+            (loc, js)
+        }
+        .Err(_) => {
+            let js: Vec<light_cljs.js_syntax.Join> = Vec.with_capacity(tokens.len())
+            for _ in 0..tokens.len() { js.push(.Keep) }
+            (Locals.none(tokens.len()), js)
+        }
+    }
+    for i in 0..tokens.len() {
+        if joins[i] == .Comma && (in_raw[i] || in_raw[i + 1]) {
+            joins[i] = .Keep
+            joins[i + 1] = .Keep
+        }
+    }
+    .Some(Lexed { tokens, partners: part, in_raw, comments, locals, joins })
+}
+
+priv fn bsearch_written(written: [(u64, u64)], offset: u64) -> Option<u64> {
+    let lo: u64 = 0
+    let hi = written.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if written[mid].0 < offset {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    if lo < written.len() { .Some(written[lo].1) } else { .None }
+}
+
+priv fn bsearch_tok_start(tokens: [light_cljs.js_syntax.Token], offset: u64) -> u64 {
+    let lo: u64 = 0
+    let hi = tokens.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if tokens[mid].start.to_u64() < offset {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    lo
+}
+
+priv fn filter_sort_raw(raw_in: [ByteRange], has_rt: bool, rt_range: ByteRange) -> Vec<ByteRange> {
+    let raw: Vec<ByteRange> = []
+    for r in raw_in {
+        if r.start < r.end && (!has_rt || r.start != rt_range.start || r.end != rt_range.end) {
+            raw.push(r)
+        }
+    }
+    sort_ranges(mut raw)
+    raw
+}
+
+priv fn hygienic(source: str, raw: [ByteRange], has_rt: bool, rt_range: ByteRange) -> (str, Vec<Anchor>) {
+    let prefix = hygiene_prefix(source, raw)
+    let skipped: Vec<ByteRange> = raw.to_vec()
+    if has_rt { skipped.push(rt_range) }
+    let found = scanned_names(source, skipped.view_of())
+    let ws: Vec<str> = Vec.with_capacity(found.len())
+    for f in found { ws.push(f.word.clone()) }
+    let names = short_names_list(ws.view_of(), { _ => false })
+    rename_compiler_names(source, skipped.view_of(), { w => "$prefix${names.lookup(w) ?? ""}" })
+}
+
+pub fn terse_program(
+    source: str
+    segments: [ByteRange]
+    runtime: Option<ByteRange>
+    track_marks: bool
+    mut marks: light_cljs.source_map.Marks
+) -> str {
+    let has_rt = runtime.is_some()
+    let rt_range = match runtime {
+        .Some(r) => r
+        .None => ByteRange { start: 0, end: 0 }
+    }
+    let raw = filter_sort_raw(segments, has_rt, rt_range)
+    match lex_program(source, has_rt, rt_range, raw.view_of(), { _ => true }) {
+        .Some(lexed) => {
+            let words: Vec<str> = []
+            let excluded: Set<str> = Set.new()
+            for i in 0..lexed.tokens.len() {
+                let tok = lexed.tokens[i]
+                if tok.kind == .Name {
+                    let w = tok.text(source)
+                    if compiler_name(w) && !lexed.in_raw[i] {
+                        if lexed.locals.of_token[i] == NO_LOCAL {
+                            words.push(w)
+                        }
+                    } else {
+                        let _ = excluded.insert(w)
+                    }
+                }
+            }
+            let names = short_names_list(words.view_of(), { nm => excluded.contains(nm) })
+            let cands = Candidates.new()
+            let locals = lexed.locals.assign_names(names, mut cands, { nm => excluded.contains(nm) }, Map.new())
+            let rw = rewrite_tokens_inner(
+                source
+                has_rt
+                rt_range.start
+                lexed.tokens.view_of()
+                lexed.partners
+                lexed.in_raw.view_of()
+                lexed.comments.view_of()
+                lexed.joins.view_of()
+                { idx, w =>
+                    let l = lexed.locals.of_token[idx]
+                    if l == NO_LOCAL { names.lookup(w) ?? w } else { locals[l.to_u64()].clone() }
+                }
+                track_marks
+                true
+            )
+            if track_marks {
+                marks.relocate({ offset =>
+                    if has_rt && rt_range.start < offset && offset < rt_range.end {
+                        match bsearch_written(rw.written.view_of(), rt_range.start) {
+                            .Some(base) => .Some(base + offset - rt_range.start)
+                            .None => .None
+                        }
+                    } else {
+                        bsearch_written(rw.written.view_of(), offset)
+                    }
+                })
+            }
+            rw.output
+        }
+        .None => {
+            if !raw.is_empty() {
+                let (out, anchors) = hygienic(source, raw.view_of(), has_rt, rt_range)
+                if track_marks {
+                    marks.relocate({ offset => .Some(renamed_offset(anchors.view_of(), offset)) })
+                }
+                out
+            } else {
+                source.clone()
+            }
+        }
+    }
+}
+
+priv fn captured_by_units(text: str, spelled: Set<str>) -> bool {
+    let toks_try = try light_cljs.js_syntax.lex_section(text, 0, text.len(), false)
+    let toks = match toks_try {
+        .Ok(t) => t
+        .Err(_) => return true
+    }
+    for tok in toks {
+        if tok.kind == .Name {
+            let w = tok.text(text)
+            if w == "eval" || w.contains("\\") { return true }
+        }
+    }
+    let bs: [u8] = text
+    let n = bs.len()
+    let i: u64 = 0
+    while i < n {
+        while i < n && !(is_ascii_alnum(bs[i]) || bs[i] == '_' || bs[i] == '$') { i += 1 }
+        let start = i
+        while i < n && (is_ascii_alnum(bs[i]) || bs[i] == '_' || bs[i] == '$') { i += 1 }
+        if i > start {
+            let w = slice_str(text, start, i)
+            if spelled.contains(w) { return true }
+        }
+    }
+    false
+}
+
+pub fn terse_program_nested(
+    rt: TerseRuntime
+    manifest: light_cljs.runtime_manifest.RuntimeManifest
+    source: str
+    segments: [ByteRange]
+    statement: ByteRange
+    factory: ByteRange
+    kept: [bool]
+    roots: [str]
+    track_marks: bool
+    mut marks: light_cljs.source_map.Marks
+) -> Option<(str, Vec<u64>)> {
+    let raw = filter_sort_raw(segments, true, factory)
+    let spelled: Set<str> = Set.new()
+    for ui in 0..manifest.units.len() {
+        if kept[ui] {
+            for b in manifest.units[ui].declares {
+                if rt.keeps_name(b) { let _ = spelled.insert(b.clone()) }
+            }
+        }
+    }
+    for r in raw {
+        if captured_by_units(slice_str(source, r.start, r.end), spelled) {
+            return .None
+        }
+    }
+    let nbind = rt.bindings.len()
+    let is_root: Vec<bool> = Vec.with_capacity(nbind)
+    for _ in 0..nbind { is_root.push(false) }
+    for r in roots { is_root[rt.binding_index(r)] = true }
+    let avoid: Map<str, Set<str>> = Map.new()
+    for ui in 0..rt.units.len() {
+        if !kept[ui] { continue }
+        for av in rt.units[ui].avoid {
+            let rword = "rt$$${rt.bindings[av.binding]}"
+            let cur = avoid.lookup(rword) ?? Set.new()
+            split_space_insert(mut cur, av.names)
+            avoid.insert(rword, cur)
+        }
+    }
+    let lexed = lex_program(source, true, factory, raw.view_of(), { _ => true })?
+    let words: Vec<str> = []
+    let excluded: Set<str> = Set.new()
+    for i in 0..lexed.tokens.len() {
+        let tok = lexed.tokens[i]
+        if tok.kind == .Name {
+            let w = tok.text(source)
+            if compiler_name(w) && !lexed.in_raw[i] {
+                if lexed.locals.of_token[i] == NO_LOCAL {
+                    words.push(w)
+                }
+            } else {
+                let _ = excluded.insert(w)
+            }
+        }
+    }
+    for sp in spelled.items_view() {
+        if excluded.contains(sp.clone()) { return .None }
+    }
+    let first = bsearch_tok_start(lexed.tokens.view_of(), statement.start)
+    let after = bsearch_tok_start(lexed.tokens.view_of(), statement.end)
+    let last_j = if after < lexed.tokens.len() { after } else { lexed.tokens.len() - 1 }
+    for j in first..=last_j { lexed.joins[j] = .Keep }
+    if first > 0 && lexed.joins[first - 1] == .Comma { lexed.joins[first - 1] = .Keep }
+
+    let root_locals: Vec<(u64, u32)> = []
+    let aliased: Vec<(u64, u32)> = []
+    for idx in first..after {
+        let tok = lexed.tokens[idx]
+        if tok.kind == .Name {
+            let w = tok.text(source)
+            if w.starts_with("rt$$") {
+                let bname = slice_str(w, 3, w.len())
+                let bi = rt.binding_index(bname)
+                let loc = lexed.locals.of_token[idx]
+                if rt.keeps_name(rt.bindings[bi]) {
+                    if loc == NO_LOCAL { return .None }
+                    aliased.push((bi, loc))
+                } else if loc != NO_LOCAL {
+                    root_locals.push((bi, loc))
+                }
+            }
+        }
+    }
+    let local_avoid: Map<u32, Set<str>> = Map.new()
+    for (bi, loc) in root_locals {
+        let rword = "rt$$${rt.bindings[bi]}"
+        if avoid.lookup(rword) is .Some(st) {
+            local_avoid.insert(loc, st)
+        }
+    }
+    let stats: Map<str, WordStat> = Map.new()
+    for i in 0..words.len() {
+        let w = words[i]
+        match stats.lookup(w) {
+            .Some(st) => stats.insert(w.clone(), WordStat { count: st.count + 1, slice_idx: 0, tok_pos: st.tok_pos, tie: 0 })
+            .None => stats.insert(w.clone(), WordStat { count: 1, slice_idx: 0, tok_pos: i, tie: 0 })
+        }
+    }
+    let names = constrained_short_names_stats(stats, { nm: str => excluded.contains(nm) || rt.keeps_name(nm) }, avoid, { _ => .None })
+    let cands = Candidates.new()
+    let locals = lexed.locals.assign_names(names, mut cands, { nm: str => excluded.contains(nm) || rt.keeps_name(nm) }, local_avoid)
+
+    let named: Vec<Option<str>> = Vec.with_capacity(nbind)
+    for _ in 0..nbind { named.push(.None) }
+    for (bi, loc) in root_locals {
+        named[bi] = .Some(locals[loc.to_u64()].clone())
+    }
+    for i in 0..nbind {
+        if is_root[i] && named[i].is_none() && !rt.keeps_name(rt.bindings[i]) {
+            named[i] = names.lookup("rt$$${rt.bindings[i]}")
+        }
+    }
+    let rooted: Set<str> = Set.new()
+    for opt in named {
+        if opt is .Some(s) { let _ = rooted.insert(s.clone()) }
+    }
+    names.for_each({ _, v => let _ = rooted.insert(v.clone()) })
+
+    let ucount: Vec<u64> = Vec.with_capacity(nbind)
+    let useen: Vec<u64> = Vec.with_capacity(nbind)
+    let int_avoid_slot: Vec<u32> = Vec.with_capacity(nbind)
+    for _ in 0..nbind { ucount.push(0); useen.push(0xFFFFFFFFFFFFFFFF); int_avoid_slot.push(0xFFFFFFFF) }
+    let seen: u64 = 0
+    let int_avoid_lists: Vec<Vec<(u32, u32)>> = []
+    for ui in 0..rt.units.len() {
+        if !kept[ui] { continue }
+        let ub: [u8] = rt.units[ui].text
+        let pat: u64 = 0
+        while next_placeholder(ub, pat) is .Some(ph) {
+            pat = ph.end
+            ucount[ph.index] += 1
+            if useen[ph.index] == 0xFFFFFFFFFFFFFFFF { useen[ph.index] = seen; seen += 1 }
+        }
+        let uav = rt.units[ui].avoid.view_of()
+        for ai in 0..uav.len() {
+            avoid_push(mut int_avoid_lists, mut int_avoid_slot, uav[ai].binding, ui, ai)
+        }
+    }
+    let internal: Vec<FreqOrder> = []
+    for i in 0..nbind {
+        if ucount[i] > 0 && named[i].is_none() && !rt.keeps_name(rt.bindings[i]) {
+            internal.push(FreqOrder { idx: i, count: ucount[i], first: useen[i] })
+        }
+    }
+    internal.sort_by({ a, b =>
+        if a.count > b.count { .Less }
+        else if a.count < b.count { .Greater }
+        else { cmp_u64(a.first, b.first) }
+    })
+    let ugen = light_cljs.js_syntax.NameGenerator.new()
+    let ugen_list: Vec<str> = []
+    let utaken: Vec<bool> = []
+    let ufree: u64 = 0
+    let uchosen: Vec<Option<u64>> = Vec.with_capacity(nbind)
+    for _ in 0..nbind { uchosen.push(.None) }
+    for item in internal {
+        let aslot = int_avoid_slot[item.idx]
+        while ufree < utaken.len() && utaken[ufree] { ufree += 1 }
+        let at = ufree
+        while true {
+            if at == ugen_list.len() {
+                let nm = ""
+                while true {
+                    let cand = ugen.next()
+                    if !excluded.contains(cand) && !rt.keeps_name(cand) && !rooted.contains(cand) && !rt.is_global(cand) {
+                        nm = cand
+                        break
+                    }
+                }
+                ugen_list.push(nm)
+                utaken.push(false)
+            }
+            if !utaken[at] && !avoid_contains(rt, int_avoid_lists.view_of(), aslot, ugen_list[at]) { break }
+            at += 1
+        }
+        utaken[at] = true
+        uchosen[item.idx] = .Some(at)
+    }
+
+    let stmt_start = lexed.tokens[first].start.to_u64()
+    let stmt_semi = lexed.tokens[after - 1].start.to_u64()
+    let rw = rewrite_tokens_inner(
+        source
+        true
+        factory.start
+        lexed.tokens.view_of()
+        lexed.partners
+        lexed.in_raw.view_of()
+        lexed.comments.view_of()
+        lexed.joins.view_of()
+        { idx, w =>
+            let l = lexed.locals.of_token[idx]
+            if l == NO_LOCAL { names.lookup(w) ?? w } else { locals[l.to_u64()].clone() }
+        }
+        true
+        true
+    )
+    let cut_start = bsearch_written(rw.written.view_of(), stmt_start) ?? rw.output.len()
+    let cut_semi = bsearch_written(rw.written.view_of(), stmt_semi) ?? rw.output.len()
+    let cut_end = cut_semi + 1
+
+    let alias_b = std.bytes.Bytes.new()
+    for (bi, loc) in aliased {
+        alias_b.push_str(if alias_b.is_empty() { "const " } else { "," })
+        alias_b.push_str(locals[loc.to_u64()])
+        alias_b.push_byte('=')
+        alias_b.push_str(rt.bindings[bi])
+    }
+    if !alias_b.is_empty() { alias_b.push_byte(';') }
+    let alias = alias_b.to_str() ?? ""
+
+    let text_b = std.bytes.Bytes.new()
+    text_b.push_str("(()=>{")
+    let umarks: Vec<UnitMark> = []
+    if track_marks {
+        let prol: view str = manifest.source[manifest.prologue.start..manifest.prologue.end]
+        umarks.push(UnitMark { offset: 0, source: find_sub_str(prol.to_owned(), "(() =>"), name: .None })
+    }
+    let unit_bytes = write_units_with(
+        rt
+        manifest
+        mut text_b
+        kept
+        { idx =>
+            match named[idx] {
+                .Some(nm) => nm.clone()
+                .None => match uchosen[idx] {
+                    .Some(gi) => ugen_list[gi].clone()
+                    .None => rt.bindings[idx].clone()
+                }
+            }
+        }
+        track_marks
+        mut umarks
+    )
+    let units_end = text_b.len()
+    text_b.push_str("return")
+    let program_at = text_b.len()
+    let ob: [u8] = rw.output
+    text_b.push_bytes(ob[0..cut_start])
+    let rest = cut_end
+    let rest_v: view str = rw.output[rest..]
+    if !alias.is_empty() && rest_v.to_owned().starts_with("const ") {
+        let ab = std.bytes.Bytes.new()
+        let alb: [u8] = alias
+        ab.push_bytes(alb[0..(alb.len() - 1)])
+        ab.push_byte(',')
+        alias = ab.to_str() ?? ""
+        rest += 6
+    }
+    text_b.push_str(alias)
+    let tail_trimmed = slice_str(rw.output, rest, ob.len())
+    let tb2: [u8] = tail_trimmed
+    let t_end = tb2.len()
+    while t_end > 0 && (tb2[t_end - 1] == ' ' || tb2[t_end - 1] == '\n' || tb2[t_end - 1] == '\r' || tb2[t_end - 1] == '\t') {
+        t_end -= 1
+    }
+    text_b.push_bytes(tb2[0..t_end])
+    text_b.push_str("})()\n")
+
+    if track_marks {
+        marks.relocate({ offset =>
+            if statement.start <= offset && offset < statement.end {
+                .None
+            } else {
+                let nw = bsearch_written(rw.written.view_of(), offset) ?? ob.len()
+                if nw >= cut_end {
+                    let sub = if nw > rest { nw - rest } else { 0 }
+                    .Some(program_at + cut_start + alias.len() + sub)
+                } else {
+                    .Some(program_at + nw)
+                }
+            }
+        })
+        for um in umarks {
+            match um.name {
+                .Some(nm) => marks.named(um.offset, true, light_cljs.source_map.RUNTIME, um.source, nm)
+                .None => marks.position(um.offset, light_cljs.source_map.RUNTIME, um.source)
+            }
+        }
+        marks.unmapped(units_end)
+        marks.unmapped(program_at + cut_start)
+    }
+    .Some((text_b.to_str() ?? "", unit_bytes))
+}
+
+// ---------------------------------------------------------------------------
+// Multi-text chunk naming (`terse_texts`)
+
+pub struct TerseTextInput {
+    pub source: str
+    pub raw: Vec<ByteRange>
+    pub has_rt: bool
+    pub rt_range: ByteRange
+    pub has_units: bool
+    pub units: Vec<bool>
+}
+
+priv fn mod_fixed_name(rt: TerseRuntime, is_mod: bool, word: str) -> Option<str> {
+    if is_mod && word.starts_with("rt$$") {
+        let b = slice_str(word, 3, word.len())
+        if rt.keeps_name(b) { .Some(b) } else { .None }
+    } else {
+        .None
+    }
+}
+
+pub fn terse_texts(rt: TerseRuntime, texts: [TerseTextInput]) -> (Vec<str>, Map<str, str>) {
+    let is_mod = for t in texts {
+        if t.has_units { break true }
+    } else { false }
+    let avoid: Map<str, Set<str>> = Map.new()
+    for t in texts {
+        if !t.has_units { continue }
+        for ui in 0..rt.units.len() {
+            if !t.units[ui] { continue }
+            for av in rt.units[ui].avoid {
+                let rword = "rt$$${rt.bindings[av.binding]}"
+                let cur = avoid.lookup(rword) ?? Set.new()
+                split_space_insert(mut cur, av.names)
+                avoid.insert(rword, cur)
+            }
+        }
+    }
+    let raws: Vec<Vec<ByteRange>> = []
+    let lexed_list: Vec<Lexed> = []
+    let all_ok = true
+    let stats: Map<str, WordStat> = Map.new()
+    let excluded: Set<str> = Set.new()
+
+    for ti in 0..texts.len() {
+        let t = texts[ti]
+        let raw = filter_sort_raw(t.raw.view_of(), t.has_rt, t.rt_range)
+        raws.push(raw.clone())
+        if !all_ok { continue }
+        match lex_program(t.source, t.has_rt, t.rt_range, raw.view_of(), { word: str => mod_fixed_name(rt, is_mod, word).is_none() && !avoid.contains(word) }) {
+            .None => all_ok = false
+            .Some(lexed) => {
+                let pos: u64 = 0
+                if t.has_units {
+                    for ui in 0..rt.units.len() {
+                        if !t.units[ui] { continue }
+                        let ub: [u8] = rt.units[ui].text
+                        let pat: u64 = 0
+                        while next_placeholder(ub, pat) is .Some(ph) {
+                            pat = ph.end
+                            let w = "rt$$${rt.bindings[ph.index]}"
+                            match stats.lookup(w) {
+                                .Some(st) => stats.insert(w, WordStat { count: st.count + 1, slice_idx: st.slice_idx, tok_pos: st.tok_pos, tie: st.tie })
+                                .None => stats.insert(w, WordStat { count: 1, slice_idx: ti, tok_pos: pos, tie: 0 })
+                            }
+                            pos += 1
+                        }
+                    }
+                }
+                for i in 0..lexed.tokens.len() {
+                    let tok = lexed.tokens[i]
+                    if tok.kind == .Name {
+                        let rw = tok.text(t.source)
+                        if compiler_name(rw) && !lexed.in_raw[i] {
+                            if lexed.locals.of_token[i] == NO_LOCAL {
+                                match stats.lookup(rw) {
+                                    .Some(st) => stats.insert(rw, WordStat { count: st.count + 1, slice_idx: st.slice_idx, tok_pos: st.tok_pos, tie: st.tie })
+                                    .None => stats.insert(rw, WordStat { count: 1, slice_idx: ti, tok_pos: pos + i, tie: 0 })
+                                }
+                            }
+                        } else {
+                            let _ = excluded.insert(rw)
+                        }
+                    }
+                }
+                lexed_list.push(lexed)
+            }
+        }
+    }
+    if all_ok {
+        if is_mod {
+            let kpos: u64 = 0
+            for nm in light_cljs.terse_runtime_data.terse_kept() {
+                if rt.has_binding(nm) {
+                    let w = "rt$$$nm"
+                    match stats.lookup(w) {
+                        .Some(st) => stats.insert(w, WordStat { count: st.count + 1, slice_idx: st.slice_idx, tok_pos: st.tok_pos, tie: st.tie })
+                        .None => stats.insert(w, WordStat { count: 1, slice_idx: texts.len(), tok_pos: kpos, tie: 0 })
+                    }
+                    kpos += 1
+                }
+            }
+        }
+        let names = constrained_short_names_stats(
+            stats
+            { nm: str => excluded.contains(nm) || (is_mod && (rt.keeps_name(nm) || rt.is_global(nm))) }
+            avoid
+            { word: str => mod_fixed_name(rt, is_mod, word) }
+        )
+        let outputs: Vec<str> = Vec.with_capacity(texts.len())
+        for ti in 0..texts.len() {
+            let t = texts[ti]
+            let lx = lexed_list[ti]
+            let cands = Candidates.new()
+            let locs = lx.locals.assign_names(
+                names
+                mut cands
+                { nm: str => excluded.contains(nm) || (is_mod && (rt.keeps_name(nm) || rt.is_global(nm))) }
+                Map.new()
+            )
+            let rw = rewrite_tokens_inner(
+                t.source
+                t.has_rt
+                t.rt_range.start
+                lx.tokens.view_of()
+                lx.partners.clone()
+                lx.in_raw.view_of()
+                lx.comments.view_of()
+                lx.joins.view_of()
+                { idx, w =>
+                    let l = lx.locals.of_token[idx]
+                    if l == NO_LOCAL { names.lookup(w) ?? w } else { locs[l.to_u64()].clone() }
+                }
+                false
+                true
+            )
+            outputs.push(rw.output)
+        }
+        return (outputs, names)
+    }
+    // Hygienic fallback across all texts.
+    let all_raw_strs: Vec<str> = []
+    let skipped_all: Vec<Vec<ByteRange>> = []
+    for ti in 0..texts.len() {
+        let t = texts[ti]
+        let sk: Vec<ByteRange> = raws[ti].clone()
+        for r in raws[ti] {
+            all_raw_strs.push(slice_str(t.source, r.start, r.end))
+        }
+        if t.has_rt { sk.push(t.rt_range) }
+        skipped_all.push(sk)
+    }
+    let prefix = raw_hygiene_prefix(all_raw_strs.view_of())
+    let fstats: Map<str, WordStat> = Map.new()
+    for ti in 0..texts.len() {
+        let t = texts[ti]
+        let pos: u64 = 0
+        if t.has_units {
+            for ui in 0..rt.units.len() {
+                if !t.units[ui] { continue }
+                let ub: [u8] = rt.units[ui].text
+                let pat: u64 = 0
+                while next_placeholder(ub, pat) is .Some(ph) {
+                    pat = ph.end
+                    let w = "rt$$${rt.bindings[ph.index]}"
+                    match fstats.lookup(w) {
+                        .Some(st) => fstats.insert(w, WordStat { count: st.count + 1, slice_idx: st.slice_idx, tok_pos: st.tok_pos, tie: st.tie })
+                        .None => fstats.insert(w, WordStat { count: 1, slice_idx: ti, tok_pos: pos, tie: 0 })
+                    }
+                    pos += 1
+                }
+            }
+        }
+        for sn in scanned_names(t.source, skipped_all[ti].view_of()) {
+            let w = sn.word.clone()
+            match fstats.lookup(w) {
+                .Some(st) => fstats.insert(w, WordStat { count: st.count + 1, slice_idx: st.slice_idx, tok_pos: st.tok_pos, tie: st.tie })
+                .None => fstats.insert(w, WordStat { count: 1, slice_idx: ti, tok_pos: pos, tie: 0 })
+            }
+            pos += 1
+        }
+    }
+    if is_mod {
+        let kpos: u64 = 0
+        for nm in light_cljs.terse_runtime_data.terse_kept() {
+            if rt.has_binding(nm) {
+                let w = "rt$$$nm"
+                match fstats.lookup(w) {
+                    .Some(st) => fstats.insert(w, WordStat { count: st.count + 1, slice_idx: st.slice_idx, tok_pos: st.tok_pos, tie: st.tie })
+                    .None => fstats.insert(w, WordStat { count: 1, slice_idx: texts.len(), tok_pos: kpos, tie: 0 })
+                }
+                kpos += 1
+            }
+        }
+    }
+    let raw_names = constrained_short_names_stats(fstats, { _ => false }, Map.new(), { word: str => mod_fixed_name(rt, is_mod, word) })
+    let names: Map<str, str> = Map.new()
+    raw_names.for_each({ word, short =>
+        match mod_fixed_name(rt, is_mod, word) {
+            .Some(_) => names.insert(word.clone(), short.clone())
+            .None => names.insert(word.clone(), "$prefix$short")
+        }
+    })
+    let outputs: Vec<str> = Vec.with_capacity(texts.len())
+    for ti in 0..texts.len() {
+        let (txt, _) = rename_compiler_names(texts[ti].source, skipped_all[ti].view_of(), { w => names.lookup(w) ?? w })
+        outputs.push(txt)
+    }
+    (outputs, names)
+}
+
+pub fn keeps_spelling(rt: TerseRuntime, name: str) -> bool {
+    rt.keeps_name(name)
+}
+
+pub fn canonical_k_word(word: str, has_prefix: bool, k_prefix: str, remap: [u64], canon_k_names: [str]) -> str {
+    if has_prefix && word.starts_with(k_prefix) {
+        let tail: view str = word[k_prefix.len()..]
+        let parsed_opt: Option<u64> = try std.num.parse_u64(tail.to_owned())
+        if parsed_opt is .Some(local) {
+            if local < remap.len() {
+                let canon = remap[local]
+                if canon < canon_k_names.len() {
+                    return canon_k_names[canon].clone()
+                }
+            }
+        }
+    }
+    word.clone()
+}
+
+priv fn decl_kw_opt(text: str) -> Option<light_cljs.terse_runtime_data.DeclKind> {
+    match text {
+        "const" => .Some(.Const)
+        "let" => .Some(.Let)
+        _ => .None
+    }
+}
+
+priv fn boundary_top_decls(
+    source: str
+    tokens: [light_cljs.js_syntax.Token]
+    in_raw: [bool]
+    comments: [RawComment]
+    statements: [light_cljs.js_syntax.StatementRange]
+) -> (Option<str>, Option<str>) {
+    if tokens.is_empty() || statements.is_empty() {
+        return (.None, .None)
+    }
+    let stmts: Vec<light_cljs.js_syntax.StatementRange> = statements.to_vec()
+    stmts.sort_by({ a, b =>
+        let c = cmp_u64(a.keyword, b.keyword)
+        if c != .Equal { c } else { cmp_u64(a.semi, b.semi) }
+    })
+    let has_leading = for c in comments {
+        if c.at == 0 { break true }
+    } else { false }
+    let has_trailing = for c in comments {
+        if c.at == tokens.len() { break true }
+    } else { false }
+    let first: Option<str> = if !has_leading && !in_raw[0] && stmts[0].keyword == 0 {
+        let kw = tokens[0].text(source)
+        if kw == "var" || kw == "let" || kw == "const" { .Some(kw) } else { .None }
+    } else {
+        .None
+    }
+    let last_idx = tokens.len() - 1
+    let last: Option<str> = if !has_trailing && !in_raw[last_idx] {
+        let matched: Option<u64> = for st in stmts {
+            if st.semi == last_idx { break .Some(st.keyword) }
+        } else { .None }
+        match matched {
+            .Some(kw_idx) => {
+                if !in_raw[kw_idx] {
+                    let kw = tokens[kw_idx].text(source)
+                    let ok_var = kw != "var" || kw_idx == 0 || (tokens[kw_idx - 1].kind == .Punct && {
+                        let pt = tokens[kw_idx - 1].text(source)
+                        pt == ";" || pt == "{" || pt == "}"
+                    })
+                    if ok_var && (kw == "var" || kw == "let" || kw == "const") { .Some(kw) } else { .None }
+                } else {
+                    .None
+                }
+            }
+            .None => .None
+        }
+    } else {
+        .None
+    }
+    (first, last)
+}
+
+pub struct TerseSlice {
+    pub source: str
+    pub raw: Vec<ByteRange>
+    pub has_marks: bool
+    pub marks: light_cljs.source_map.Marks
+    pub has_k_prefix: bool
+    pub k_prefix: str
+    pub remap: Vec<u64>
+}
+
+pub struct ParallelRuntime {
+    pub kept: Vec<bool>
+    pub bindings: Vec<str>
+    pub can_nest: bool
+}
+
+pub struct ParallelTerseOutput {
+    pub pieces: Vec<str>
+    pub total_len: u64
+    pub has_marks: bool
+    pub marks: light_cljs.source_map.Marks
+    pub lkey_counts: light_cljs.runtime_key.StemCounts
+    pub runtime_bytes: u64
+    pub has_unit_bytes: bool
+    pub unit_bytes: Vec<u64>
+}
+
+priv struct SliceLexedData {
+    source: str
+    tokens: Vec<light_cljs.js_syntax.Token>
+    partners: Vec<u32>
+    in_raw: Vec<bool>
+    comments: Vec<RawComment>
+    locals: Locals
+    joins: Vec<light_cljs.js_syntax.Join>
+    has_marks: bool
+    marks: light_cljs.source_map.Marks
+    has_k_prefix: bool
+    k_prefix: str
+    remap: Vec<u64>
+    resolved_ok: bool
+    captured_by_units: bool
+    first_top_decl: Option<str>
+    last_top_decl: Option<str>
+    word_stats: Map<str, WordStat>
+    excluded: Set<str>
+    top_decls: Set<str>
+    disqualified: Set<str>
+    occ_words: Set<str>
+}
+
+priv struct SliceRewrittenData {
+    text: str
+    has_marks: bool
+    marks: light_cljs.source_map.Marks
+    lkey_counts: light_cljs.runtime_key.StemCounts
+    first_token: Option<light_cljs.js_syntax.FirstToken>
+    writer_end: Option<light_cljs.js_syntax.WriterEnd>
+    ends_with_droppable_semi: bool
+    first_top_decl: Option<str>
+    last_top_decl: Option<str>
+}
+
+priv fn starts_decl_kw(text: str, kw: str) -> bool {
+    let tb: [u8] = text
+    let klen = kw.len()
+    text.starts_with(kw) && klen < tb.len() && (tb[klen] == ' ' || tb[klen] == '[' || tb[klen] == '{')
+}
+
+priv fn strip_leading_bytes(s: str, count: u64) -> str {
+    let sb: [u8] = s
+    if count >= sb.len() { "" } else { slice_str(s, count, sb.len()) }
+}
+
+priv fn pop_trailing_byte(s: str) -> str {
+    let sb: [u8] = s
+    if sb.is_empty() { "" } else { slice_str(s, 0, sb.len() - 1) }
+}
+
+priv fn replace_trailing_with_comma(s: str) -> str {
+    let sb: [u8] = s
+    if sb.is_empty() { return "," }
+    let out = std.bytes.Bytes.with_capacity(sb.len())
+    out.push_bytes(sb[0..(sb.len() - 1)])
+    out.push_byte(',')
+    out.to_str() ?? ""
+}
+
+priv fn hygienic_slices(
+    rt: TerseRuntime
+    manifest: light_cljs.runtime_manifest.RuntimeManifest
+    slices: Vec<TerseSlice>
+    canon_k_names: [str]
+    has_runtime: bool
+    runtime: ParallelRuntime
+    package_imports: str
+    is_module: bool
+    mapped: bool
+    count_lkeys: bool
+) -> ParallelTerseOutput {
+    let all_raw_strs: Vec<str> = []
+    for sl in slices {
+        for r in sl.raw {
+            if r.start < r.end {
+                all_raw_strs.push(slice_str(sl.source, r.start, r.end))
+            }
+        }
+    }
+    let hy_prefix = raw_hygiene_prefix(all_raw_strs.view_of())
+    let gstats: Map<str, WordStat> = Map.new()
+    if has_runtime {
+        for pos in 0..runtime.bindings.len() {
+            let w = "rt$$${runtime.bindings[pos]}"
+            match gstats.lookup(w) {
+                .Some(st) => gstats.insert(w, WordStat { count: st.count + 1, slice_idx: st.slice_idx, tok_pos: st.tok_pos, tie: st.tie })
+                .None => gstats.insert(w, WordStat { count: 1, slice_idx: 0, tok_pos: pos, tie: 0 })
+            }
+        }
+    }
+    for sidx in 0..slices.len() {
+        let sl = slices[sidx]
+        let found = scanned_names(sl.source, sl.raw.view_of())
+        for pos in 0..found.len() {
+            let canon = canonical_k_word(found[pos].word, sl.has_k_prefix, sl.k_prefix, sl.remap.view_of(), canon_k_names)
+            match gstats.lookup(canon) {
+                .Some(st) => gstats.insert(canon, WordStat { count: st.count + 1, slice_idx: st.slice_idx, tok_pos: st.tok_pos, tie: st.tie })
+                .None => gstats.insert(canon, WordStat { count: 1, slice_idx: sidx + 1, tok_pos: pos, tie: 0 })
+            }
+        }
+    }
+    let raw_names = constrained_short_names_stats(gstats, { _ => false }, Map.new(), { _ => .None })
+    let names: Map<str, str> = Map.new()
+    raw_names.for_each({ word, short =>
+        names.insert(word.clone(), "$hy_prefix$short")
+    })
+    let prefix_b = std.bytes.Bytes.new()
+    if is_module { prefix_b.push_str(package_imports) }
+    prefix_b.push_str("(() => {\n")
+    let prefix_marks = light_cljs.source_map.Marks.new()
+    let rt_bytes: u64 = 0
+    let has_ub = false
+    let ub_out: Vec<u64> = []
+    if has_runtime {
+        if !runtime.bindings.is_empty() {
+            prefix_b.push_str("  const [")
+            for pos in 0..runtime.bindings.len() {
+                if pos > 0 { prefix_b.push_str(", ") }
+                let rw = "rt$$${runtime.bindings[pos]}"
+                prefix_b.push_str(names.lookup(rw) ?? rw)
+            }
+            prefix_b.push_str("] = ")
+        } else {
+            prefix_b.push_str("  ")
+        }
+        let factory_start = prefix_b.len()
+        let (factory, fmarks, raw_ub) = terse_slice_marks_with_bytes(rt, manifest, runtime.kept.view_of(), runtime.bindings.view_of())
+        let fb: [u8] = factory
+        let lead: u64 = 0
+        while lead < fb.len() && (fb[lead] == ' ' || fb[lead] == '\n' || fb[lead] == '\r' || fb[lead] == '\t') { lead += 1 }
+        let tail = fb.len()
+        while tail > lead && (fb[tail - 1] == ' ' || fb[tail - 1] == '\n' || fb[tail - 1] == '\r' || fb[tail - 1] == '\t') { tail -= 1 }
+        let trimmed = slice_str(factory, lead, tail)
+        prefix_b.push_str(trimmed)
+        prefix_b.push_str(";\n")
+        if mapped {
+            for um in fmarks {
+                let pos = factory_start + if um.offset > lead { um.offset - lead } else { 0 }
+                match um.name {
+                    .Some(nm) => prefix_marks.named(pos, true, light_cljs.source_map.RUNTIME, um.source, nm)
+                    .None => prefix_marks.position(pos, light_cljs.source_map.RUNTIME, um.source)
+                }
+            }
+            prefix_marks.unmapped(prefix_b.len())
+        }
+        ub_out = light_cljs.runtime_slice.written_unit_bytes(rt, move raw_ub)
+        has_ub = true
+        rt_bytes = light_cljs.runtime_key.written_len(trimmed)
+    }
+    let prefix = prefix_b.to_str() ?? ""
+    let lkey_counts = if count_lkeys { light_cljs.runtime_key.StemCounts.of(prefix) } else { light_cljs.runtime_key.StemCounts.new() }
+    let total_len = prefix.len()
+    let pieces: Vec<str> = [prefix]
+    for sl in slices {
+        let (text, anchors) = rename_compiler_names(sl.source, sl.raw.view_of(), { w =>
+            let canon = canonical_k_word(w, sl.has_k_prefix, sl.k_prefix, sl.remap.view_of(), canon_k_names)
+            names.lookup(canon) ?? canon
+        })
+        let sl_marks = sl.marks.clone()
+        if sl.has_marks {
+            sl_marks.relocate({ offset => .Some(renamed_offset(anchors.view_of(), offset)) })
+        }
+        if count_lkeys {
+            lkey_counts.merge(light_cljs.runtime_key.StemCounts.of(text))
+        }
+        if mapped && sl.has_marks {
+            prefix_marks.absorb(move sl_marks, total_len)
+        }
+        if !text.is_empty() {
+            total_len += text.len()
+            pieces.push(text)
+        }
+    }
+    let suffix = if is_module { "})();\n" } else { "})()\n" }
+    total_len += suffix.len()
+    pieces.push(suffix)
+    ParallelTerseOutput {
+        pieces
+        total_len
+        has_marks: mapped
+        marks: prefix_marks
+        lkey_counts
+        runtime_bytes: rt_bytes
+        has_unit_bytes: has_ub
+        unit_bytes: ub_out
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct SliceEmitOpts {
+    pub is_module: bool
+    pub mapped: bool
+    pub count_lkeys: bool
+}
+
+// A common global named 'a' shifts every local in the scopes that read it.
+// Leave the first few names for parameters and locals so repeated code in
+// different functions compresses alike, even when its free variables differ.
+pub fn exclude_slice_global(rt: TerseRuntime, excluded: Set<str>, nested: bool, name: str) -> bool {
+    (name.len() == 1 && name.byte(0) >= 'a' && name.byte(0) <= 'h')
+        || excluded.contains(name) || (nested && (rt.keeps_name(name) || rt.is_global(name)))
+}
+
+pub fn terse_program_slices(
+    rt: TerseRuntime
+    manifest: light_cljs.runtime_manifest.RuntimeManifest
+    slices: Vec<TerseSlice>
+    canon_k_names: [str]
+    runtime_opt: Option<ParallelRuntime>
+    package_imports: str
+    opts: SliceEmitOpts
+) -> ParallelTerseOutput {
+    let has_runtime = runtime_opt.is_some()
+    let runtime = match runtime_opt {
+        .Some(r) => r
+        .None => ParallelRuntime { kept: [], bindings: [], can_nest: false }
+    }
+    let is_module = opts.is_module
+    let mapped = opts.mapped
+    let count_lkeys = opts.count_lkeys
+    let spelled: Set<str> = Set.new()
+    if has_runtime && runtime.can_nest {
+        for ui in 0..manifest.units.len() {
+            if runtime.kept[ui] {
+                for b in manifest.units[ui].declares {
+                    if rt.keeps_name(b) { let _ = spelled.insert(b.clone()) }
+                }
+            }
+        }
+    }
+    let check_capture = has_runtime && runtime.can_nest
+    let lexed_slices: Vec<SliceLexedData> = []
+    let need_fallback = for sidx in 0..slices.len() {
+        let sl = slices[sidx]
+        if sl.source.len() >= 0xFFFFFFFF {
+            break true
+        }
+        let raw = filter_sort_raw(sl.raw.view_of(), false, ByteRange { start: 0, end: 0 })
+        let t_res = try light_cljs.js_syntax.lex_section(sl.source, 0, sl.source.len(), false)
+        let tokens = match t_res {
+            .Ok(ts) => ts
+            .Err(_) => break true
+        }
+        if tokens.len() >= 0xFFFFFFFF {
+            break true
+        }
+        let part = light_cljs.js_syntax.partners(sl.source, tokens.view_of())
+        let (in_raw, comments) = match raw_tokens(sl.source, tokens.view_of(), part.view_of(), raw.view_of(), false, ByteRange { start: 0, end: 0 }) {
+            .Some(pair) => pair
+            .None => break true
+        }
+        let captured = check_capture && for r in raw {
+            if captured_by_units(slice_str(sl.source, r.start, r.end), spelled) { break true }
+        } else { false }
+        let res_try = try light_cljs.js_syntax.resolve(sl.source, tokens.view_of())
+        let locals = Locals.none(tokens.len())
+        let joins: Vec<light_cljs.js_syntax.Join> = []
+        let resolved_ok = false
+        let first_top_decl: Option<str> = .None
+        let last_top_decl: Option<str> = .None
+        let top_decls: Set<str> = Set.new()
+        let disqualified: Set<str> = Set.new()
+        let occ_words: Set<str> = Set.new()
+        match res_try {
+            .Ok(res) => {
+                locals = Locals.build(
+                    sl.source
+                    tokens.view_of()
+                    in_raw.view_of()
+                    res
+                    { _ => true }
+                    { w => canonical_k_word(w, sl.has_k_prefix, sl.k_prefix, sl.remap.view_of(), canon_k_names) }
+                )
+                for d in res.declarations {
+                    if d.scope == 0 && d.token.is_some() && compiler_name(d.name) && !operand_local(d.name) {
+                        let _ = top_decls.insert(canonical_k_word(d.name, sl.has_k_prefix, sl.k_prefix, sl.remap.view_of(), canon_k_names))
+                    }
+                }
+                for i in 0..res.occurrences.len() {
+                    if res.occurrences[i] is .Some(occ) {
+                        let rw = tokens[i].text(sl.source)
+                        if !compiler_name(rw) { continue }
+                        let word = canonical_k_word(rw, sl.has_k_prefix, sl.k_prefix, sl.remap.view_of(), canon_k_names)
+                        if in_raw[i] || occ.shorthand {
+                            let _ = disqualified.insert(word)
+                        } else if locals.of_token[i] == NO_LOCAL {
+                            let _ = occ_words.insert(word)
+                        }
+                    }
+                }
+                joins = light_cljs.js_syntax.joined_declarations(sl.source, tokens.view_of(), res.statements.view_of())
+                let (fd, ld) = boundary_top_decls(sl.source, tokens.view_of(), in_raw.view_of(), comments.view_of(), res.statements.view_of())
+                first_top_decl = fd
+                last_top_decl = ld
+                resolved_ok = true
+            }
+            .Err(_) => {
+                for _ in 0..tokens.len() { joins.push(.Keep) }
+            }
+        }
+        for i in 0..tokens.len() {
+            if joins[i] == .Comma && (in_raw[i] || in_raw[i + 1]) {
+                joins[i] = .Keep
+                joins[i + 1] = .Keep
+            }
+        }
+        let wstats: Map<str, WordStat> = Map.new()
+        let excluded: Set<str> = Set.new()
+        for i in 0..tokens.len() {
+            let tok = tokens[i]
+            if tok.kind == .Name {
+                let rw = tok.text(sl.source)
+                if compiler_name(rw) && !in_raw[i] {
+                    if locals.of_token[i] == NO_LOCAL {
+                        let word = canonical_k_word(rw, sl.has_k_prefix, sl.k_prefix, sl.remap.view_of(), canon_k_names)
+                        match wstats.lookup(word) {
+                            .Some(st) => wstats.insert(word, WordStat { count: st.count + 1, slice_idx: st.slice_idx, tok_pos: st.tok_pos, tie: st.tie })
+                            .None => wstats.insert(word, WordStat { count: 1, slice_idx: sidx, tok_pos: i, tie: 0 })
+                        }
+                    }
+                } else {
+                    let _ = excluded.insert(rw)
+                }
+            }
+        }
+        lexed_slices.push(SliceLexedData {
+            source: sl.source.clone()
+            tokens
+            partners: part
+            in_raw
+            comments
+            locals
+            joins
+            has_marks: sl.has_marks
+            marks: sl.marks.clone()
+            has_k_prefix: sl.has_k_prefix
+            k_prefix: sl.k_prefix.clone()
+            remap: sl.remap.clone()
+            resolved_ok
+            captured_by_units: captured
+            first_top_decl
+            last_top_decl
+            word_stats: wstats
+            excluded
+            top_decls
+            disqualified
+            occ_words
+        })
+    } else { false }
+    if need_fallback {
+        return hygienic_slices(rt, manifest, slices, canon_k_names, has_runtime, runtime, package_imports, is_module, mapped, count_lkeys)
+    }
+
+    let gstats: Map<str, WordStat> = Map.new()
+    let excluded: Set<str> = Set.new()
+    let top_decls: Set<str> = Set.new()
+    let disqualified: Set<str> = Set.new()
+    let occ_words: Set<str> = Set.new()
+    let any_captured = false
+    let all_resolved = true
+    for sl in lexed_slices {
+        if sl.captured_by_units { any_captured = true }
+        if !sl.resolved_ok { all_resolved = false }
+        sl.word_stats.for_each({ w, st =>
+            match gstats.lookup(w) {
+                .Some(prev) => gstats.insert(w.clone(), WordStat { count: prev.count + st.count, slice_idx: prev.slice_idx, tok_pos: prev.tok_pos, tie: prev.tie })
+                .None => gstats.insert(w.clone(), st)
+            }
+        })
+        for x in sl.excluded.items_view() { let _ = excluded.insert(x.clone()) }
+        for x in sl.top_decls.items_view() { let _ = top_decls.insert(x.clone()) }
+        for x in sl.disqualified.items_view() { let _ = disqualified.insert(x.clone()) }
+        for x in sl.occ_words.items_view() { let _ = occ_words.insert(x.clone()) }
+    }
+    let use_nested = has_runtime && runtime.can_nest && !any_captured && all_resolved
+        && !(for sp in spelled.items_view() {
+            if excluded.contains(sp.clone()) { break true }
+        } else { false })
+        && !(for b in runtime.bindings {
+            if rt.keeps_name(b) && disqualified.contains("rt$$$b") { break true }
+        } else { false })
+    let avoid: Map<str, Set<str>> = Map.new()
+    if has_runtime {
+        let rt_first_tok: u64 = if !lexed_slices.is_empty() && lexed_slices[0].tokens.len() > 1 {
+            let t1 = lexed_slices[0].tokens[1]
+            if t1.kind == .Name && t1.text(lexed_slices[0].source) == "truth" { 2 } else { 0 }
+        } else {
+            0
+        }
+        for pos in 0..runtime.bindings.len() {
+            let word = "rt$$${runtime.bindings[pos]}"
+            let _ = top_decls.insert(word.clone())
+            let rt_pos = WordStat { count: 1, slice_idx: 0, tok_pos: rt_first_tok, tie: (pos + 1).to_u32() }
+            match gstats.lookup(word) {
+                .Some(prev) => {
+                    let best = if cmp_word_pos(rt_pos, prev) == .Less { rt_pos } else { prev }
+                    gstats.insert(word, WordStat { count: prev.count + 1, slice_idx: best.slice_idx, tok_pos: best.tok_pos, tie: best.tie })
+                }
+                .None => gstats.insert(word, rt_pos)
+            }
+        }
+        if use_nested {
+            for ui in 0..rt.units.len() {
+                if !runtime.kept[ui] { continue }
+                for av in rt.units[ui].avoid {
+                    if !rt.keeps_name(rt.bindings[av.binding]) {
+                        let rword = "rt$$${rt.bindings[av.binding]}"
+                        let cur = avoid.lookup(rword) ?? Set.new()
+                        split_space_insert(mut cur, av.names)
+                        avoid.insert(rword, cur)
+                    }
+                }
+            }
+        }
+    }
+
+    let global_names: Map<str, str> = Map.new()
+    let non_top_names_for_rooted: Vec<str> = []
+    if all_resolved {
+        let non_top_stats: Map<str, WordStat> = Map.new()
+        let top_words: Vec<str> = []
+        let top_stats: Vec<WordStat> = []
+        gstats.for_each({ w, st =>
+            if top_decls.contains(w) && !disqualified.contains(w) {
+                top_words.push(w.clone())
+                top_stats.push(st)
+            } else {
+                non_top_stats.insert(w.clone(), st)
+            }
+        })
+        global_names = constrained_short_names_stats(
+            non_top_stats
+            { nm: str => exclude_slice_global(rt, excluded, use_nested, nm) }
+            avoid
+            { _ => .None }
+        )
+        let top_avoided: Set<str> = Set.new()
+        global_names.for_each({ w, short =>
+            if use_nested { non_top_names_for_rooted.push(short.clone()) }
+            if occ_words.contains(w) { let _ = top_avoided.insert(short.clone()) }
+        })
+        let order: Vec<u64> = Vec.with_capacity(top_words.len())
+        for i in 0..top_words.len() { order.push(i) }
+        order.sort_by({ a, b =>
+            let sa = top_stats[a]
+            let sb = top_stats[b]
+            if sa.count > sb.count { .Less }
+            else if sa.count < sb.count { .Greater }
+            else { cmp_word_pos(sa, sb) }
+        })
+        let cands = Candidates.new()
+        let assigned = constrained_scope_assign(
+            order.view_of()
+            top_avoided
+            mut cands
+            { nm: str => exclude_slice_global(rt, excluded, use_nested, nm) }
+            { idx => match avoid.get_view(top_words[idx]) { .Some(st) => st.len() > 0, .None => false } }
+            { idx, nm => match avoid.get_view(top_words[idx]) { .Some(st) => st.contains(nm), .None => false } }
+            { idx => top_stats[idx] }
+        )
+        for (idx, short) in assigned {
+            global_names.insert(top_words[idx].clone(), short.clone())
+        }
+    } else {
+        global_names = constrained_short_names_stats(
+            gstats
+            { nm: str => exclude_slice_global(rt, excluded, use_nested, nm) }
+            avoid
+            { _ => .None }
+        )
+    }
+
+    let prefix_b = std.bytes.Bytes.new()
+    if is_module { prefix_b.push_str(package_imports) }
+    let wrapper_start = prefix_b.len()
+    let prefix_marks = light_cljs.source_map.Marks.new()
+    let alias_nonempty = false
+    let rt_bytes: u64 = 0
+    let has_ub = false
+    let ub_out: Vec<u64> = []
+    if has_runtime {
+        if use_nested {
+            let nbind = rt.bindings.len()
+            let named: Vec<Option<str>> = Vec.with_capacity(nbind)
+            for _ in 0..nbind { named.push(.None) }
+            let aliased: Vec<(u64, str)> = []
+            for b in runtime.bindings {
+                let bi = rt.binding_index(b)
+                let rw = "rt$$$b"
+                if rt.keeps_name(rt.bindings[bi]) {
+                    if global_names.lookup(rw) is .Some(sh) { aliased.push((bi, sh)) }
+                } else {
+                    named[bi] = global_names.lookup(rw)
+                }
+            }
+            let rooted: Set<str> = Set.new()
+            for opt in named {
+                if opt is .Some(s) { let _ = rooted.insert(s.clone()) }
+            }
+            for s in non_top_names_for_rooted { let _ = rooted.insert(s.clone()) }
+            let ucount: Vec<u64> = Vec.with_capacity(nbind)
+            let useen: Vec<u64> = Vec.with_capacity(nbind)
+            let int_avoid_slot: Vec<u32> = Vec.with_capacity(nbind)
+            for _ in 0..nbind { ucount.push(0); useen.push(0xFFFFFFFFFFFFFFFF); int_avoid_slot.push(0xFFFFFFFF) }
+            let seen: u64 = 0
+            let int_avoid_lists: Vec<Vec<(u32, u32)>> = []
+            for ui in 0..rt.units.len() {
+                if !runtime.kept[ui] { continue }
+                let ub: [u8] = rt.units[ui].text
+                let pat: u64 = 0
+                while next_placeholder(ub, pat) is .Some(ph) {
+                    pat = ph.end
+                    ucount[ph.index] += 1
+                    if useen[ph.index] == 0xFFFFFFFFFFFFFFFF { useen[ph.index] = seen; seen += 1 }
+                }
+                let uav = rt.units[ui].avoid.view_of()
+                for ai in 0..uav.len() {
+                    avoid_push(mut int_avoid_lists, mut int_avoid_slot, uav[ai].binding, ui, ai)
+                }
+            }
+            let internal: Vec<FreqOrder> = []
+            for i in 0..nbind {
+                if ucount[i] > 0 && named[i].is_none() && !rt.keeps_name(rt.bindings[i]) {
+                    internal.push(FreqOrder { idx: i, count: ucount[i], first: useen[i] })
+                }
+            }
+            internal.sort_by({ a, b =>
+                if a.count > b.count { .Less }
+                else if a.count < b.count { .Greater }
+                else { cmp_u64(a.first, b.first) }
+            })
+            let ugen = light_cljs.js_syntax.NameGenerator.new()
+            let ugen_list: Vec<str> = []
+            let utaken: Vec<bool> = []
+            let ufree: u64 = 0
+            let uchosen: Vec<Option<u64>> = Vec.with_capacity(nbind)
+            for _ in 0..nbind { uchosen.push(.None) }
+            for item in internal {
+                let aslot = int_avoid_slot[item.idx]
+                while ufree < utaken.len() && utaken[ufree] { ufree += 1 }
+                let at = ufree
+                while true {
+                    if at == ugen_list.len() {
+                        let nm = ""
+                        while true {
+                            let cand = ugen.next()
+                            if !excluded.contains(cand) && !rt.keeps_name(cand) && !rt.is_global(cand) && !rooted.contains(cand) {
+                                nm = cand
+                                break
+                            }
+                        }
+                        ugen_list.push(nm)
+                        utaken.push(false)
+                    }
+                    if !utaken[at] && !avoid_contains(rt, int_avoid_lists.view_of(), aslot, ugen_list[at]) { break }
+                    at += 1
+                }
+                utaken[at] = true
+                uchosen[item.idx] = .Some(at)
+            }
+            let rt_buf = std.bytes.Bytes.new()
+            rt_buf.push_str("(()=>{")
+            let umarks: Vec<UnitMark> = []
+            if mapped {
+                let prol: view str = manifest.source[manifest.prologue.start..manifest.prologue.end]
+                umarks.push(UnitMark { offset: 0, source: find_sub_str(prol.to_owned(), "(() =>"), name: .None })
+            }
+            let raw_ub = write_units_with(
+                rt
+                manifest
+                mut rt_buf
+                runtime.kept.view_of()
+                { idx =>
+                    match named[idx] {
+                        .Some(nm) => nm.clone()
+                        .None => match uchosen[idx] {
+                            .Some(gi) => ugen_list[gi].clone()
+                            .None => rt.bindings[idx].clone()
+                        }
+                    }
+                }
+                mapped
+                mut umarks
+            )
+            let units_end = wrapper_start + rt_buf.len()
+            rt_buf.push_str("return(()=>{")
+            let program_body_start = wrapper_start + rt_buf.len()
+            for ai in 0..aliased.len() {
+                rt_buf.push_str(if ai == 0 { "const " } else { "," })
+                rt_buf.push_str(aliased[ai].1)
+                rt_buf.push_byte('=')
+                rt_buf.push_str(rt.bindings[aliased[ai].0])
+            }
+            if !aliased.is_empty() {
+                rt_buf.push_byte(';')
+                alias_nonempty = true
+            }
+            prefix_b.push_bytes(rt_buf.view_of())
+            if mapped {
+                for um in umarks {
+                    match um.name {
+                        .Some(nm) => prefix_marks.named(wrapper_start + um.offset, true, light_cljs.source_map.RUNTIME, um.source, nm)
+                        .None => prefix_marks.position(wrapper_start + um.offset, light_cljs.source_map.RUNTIME, um.source)
+                    }
+                }
+                prefix_marks.unmapped(units_end)
+                prefix_marks.unmapped(program_body_start)
+            }
+            let bytes = light_cljs.runtime_slice.written_unit_bytes(rt, move raw_ub)
+            let total_b: u64 = 0
+            for b in bytes { total_b += b }
+            rt_bytes = total_b
+            ub_out = bytes
+            has_ub = true
+        } else {
+            prefix_b.push_str("(()=>{")
+            if !runtime.bindings.is_empty() {
+                prefix_b.push_str("const[")
+                for pos in 0..runtime.bindings.len() {
+                    if pos > 0 { prefix_b.push_byte(',') }
+                    let rw = "rt$$${runtime.bindings[pos]}"
+                    prefix_b.push_str(global_names.lookup(rw) ?? rw)
+                }
+                prefix_b.push_str("]=")
+            }
+            let factory_start = prefix_b.len()
+            let (factory, fmarks, raw_ub) = terse_slice_marks_with_bytes(rt, manifest, runtime.kept.view_of(), runtime.bindings.view_of())
+            let fb: [u8] = factory
+            let lead: u64 = 0
+            while lead < fb.len() && (fb[lead] == ' ' || fb[lead] == '\n' || fb[lead] == '\r' || fb[lead] == '\t') { lead += 1 }
+            let tail = fb.len()
+            while tail > lead && (fb[tail - 1] == ' ' || fb[tail - 1] == '\n' || fb[tail - 1] == '\r' || fb[tail - 1] == '\t') { tail -= 1 }
+            let trimmed = slice_str(factory, lead, tail)
+            prefix_b.push_str(trimmed)
+            prefix_b.push_byte(';')
+            if mapped {
+                for um in fmarks {
+                    let pos = factory_start + if um.offset > lead { um.offset - lead } else { 0 }
+                    match um.name {
+                        .Some(nm) => prefix_marks.named(pos, true, light_cljs.source_map.RUNTIME, um.source, nm)
+                        .None => prefix_marks.position(pos, light_cljs.source_map.RUNTIME, um.source)
+                    }
+                }
+                prefix_marks.unmapped(prefix_b.len())
+            }
+            ub_out = light_cljs.runtime_slice.written_unit_bytes(rt, move raw_ub)
+            has_ub = true
+            rt_bytes = light_cljs.runtime_key.written_len(trimmed)
+        }
+    } else {
+        prefix_b.push_str("(()=>{")
+    }
+    let prefix = prefix_b.to_str() ?? ""
+
+    let rewritten: Vec<SliceRewrittenData> = []
+    for sl in lexed_slices {
+        let cands = Candidates.new()
+        let lnames = sl.locals.assign_names(
+            global_names
+            mut cands
+            { nm: str => excluded.contains(nm) || (use_nested && rt.keeps_name(nm)) }
+            Map.new()
+        )
+        let rw = rewrite_tokens_inner(
+            sl.source
+            false
+            0
+            sl.tokens.view_of()
+            sl.partners
+            sl.in_raw.view_of()
+            sl.comments.view_of()
+            sl.joins.view_of()
+            { idx, w =>
+                let l = sl.locals.of_token[idx]
+                if l == NO_LOCAL {
+                    let canon = canonical_k_word(w, sl.has_k_prefix, sl.k_prefix, sl.remap.view_of(), canon_k_names)
+                    global_names.lookup(canon) ?? canon
+                } else {
+                    lnames[l.to_u64()].clone()
+                }
+            }
+            sl.has_marks
+            false
+        )
+        let sl_marks = sl.marks.clone()
+        if sl.has_marks {
+            let end_len = rw.output.len()
+            sl_marks.relocate({ offset => .Some(bsearch_written(rw.written.view_of(), offset) ?? end_len) })
+        }
+        let lc = if count_lkeys { light_cljs.runtime_key.StemCounts.of(rw.output) } else { light_cljs.runtime_key.StemCounts.new() }
+        rewritten.push(SliceRewrittenData {
+            text: rw.output
+            has_marks: sl.has_marks
+            marks: sl_marks
+            lkey_counts: lc
+            first_token: rw.first_token
+            writer_end: rw.writer_end
+            ends_with_droppable_semi: rw.ends_with_droppable_semi
+            first_top_decl: sl.first_top_decl.clone()
+            last_top_decl: sl.last_top_decl.clone()
+        })
+    }
+
+    let lkey_counts = if count_lkeys { light_cljs.runtime_key.StemCounts.of(prefix) } else { light_cljs.runtime_key.StemCounts.new() }
+    let joined_slices: Vec<SliceRewrittenData> = []
+    for sr in rewritten {
+        if count_lkeys {
+            lkey_counts.merge(sr.lkey_counts.clone())
+        }
+        if !sr.text.is_empty() || sr.has_marks {
+            joined_slices.push(sr.clone())
+        }
+    }
+    if alias_nonempty {
+        let first_ne: Option<u64> = for i in 0..joined_slices.len() {
+            if !joined_slices[i].text.is_empty() { break .Some(i) }
+        } else { .None }
+        if first_ne is .Some(fi) {
+            if (match joined_slices[fi].first_top_decl { .Some(k) => k == "const", .None => false }) && starts_decl_kw(joined_slices[fi].text, "const") {
+                let tb: [u8] = joined_slices[fi].text
+                let strip: u64 = if 5 < tb.len() && tb[5] == ' ' { 6 } else { 5 }
+                prefix = replace_trailing_with_comma(prefix)
+                joined_slices[fi].text = strip_leading_bytes(joined_slices[fi].text, strip)
+                if joined_slices[fi].has_marks {
+                    let fm = joined_slices[fi].marks.clone()
+                    fm.relocate({ offset => .Some(if offset > strip { offset - strip } else { 0 }) })
+                    joined_slices[fi].marks = fm
+                }
+            }
+        }
+    }
+
+    let pieces: Vec<str> = [prefix]
+    let total_len = pieces[0].len()
+    let last_ne_opt: Option<u64> = .None
+    for i in 0..joined_slices.len() {
+        if !joined_slices[i].text.is_empty() { last_ne_opt = .Some(i) }
+    }
+    let prev_end: Option<light_cljs.js_syntax.WriterEnd> = .None
+    let prev_decl: Option<str> = .None
+    for i in 0..joined_slices.len() {
+        let sr = joined_slices[i]
+        if sr.text.is_empty() {
+            if mapped && sr.has_marks {
+                prefix_marks.absorb(move sr.marks, total_len)
+            }
+            continue
+        }
+        let cur_text = sr.text.clone()
+        let cur_marks = sr.marks.clone()
+        let joined_decl = false
+        if prev_decl is .Some(kw) {
+            if sr.first_top_decl is .Some(nkw) {
+                let prev_piece = pieces[pieces.len() - 1]
+                if kw == nkw && prev_piece.ends_with(";") && starts_decl_kw(cur_text, kw) {
+                    let cb: [u8] = cur_text
+                    let strip: u64 = if kw.len() < cb.len() && cb[kw.len()] == ' ' { kw.len() + 1 } else { kw.len() }
+                    pieces[pieces.len() - 1] = replace_trailing_with_comma(prev_piece)
+                    cur_text = strip_leading_bytes(cur_text, strip)
+                    if sr.has_marks {
+                        cur_marks.relocate({ offset => .Some(if offset > strip { offset - strip } else { 0 }) })
+                    }
+                    joined_decl = true
+                }
+            }
+        }
+        if !joined_decl {
+            if prev_end is .Some(pe) {
+                if sr.first_token is .Some(nt) {
+                    let sep = light_cljs.js_syntax.TerseWriter.boundary_separator(pe, nt)
+                    if !sep.is_empty() {
+                        let lp = pieces.len() - 1
+                        let prev_s = pieces[lp]
+                        prev_s.push(sep)
+                        pieces[lp] = prev_s
+                        total_len += sep.len()
+                    }
+                }
+            }
+        }
+        if (match last_ne_opt { .Some(li) => li == i, .None => false }) && sr.ends_with_droppable_semi && cur_text.ends_with(";") {
+            cur_text = pop_trailing_byte(cur_text)
+            if sr.has_marks {
+                let new_end = cur_text.len()
+                cur_marks.relocate({ offset => .Some(if offset < new_end { offset } else { new_end }) })
+            }
+        }
+        if mapped && sr.has_marks {
+            prefix_marks.absorb(move cur_marks, total_len)
+        }
+        total_len += cur_text.len()
+        prev_end = sr.writer_end
+        prev_decl = sr.last_top_decl.clone()
+        pieces.push(cur_text)
+    }
+    let suffix_exact = if use_nested {
+        if is_module { "})()})();\n" } else { "})()})()\n" }
+    } else {
+        if is_module { "})();\n" } else { "})()\n" }
+    }
+    total_len += suffix_exact.len()
+    pieces.push(suffix_exact)
+    ParallelTerseOutput {
+        pieces
+        total_len
+        has_marks: mapped
+        marks: prefix_marks
+        lkey_counts
+        runtime_bytes: rt_bytes
+        has_unit_bytes: has_ub
+        unit_bytes: ub_out
+    }
+}
+
+test "terse basics and compiler_name" {
+    assert compiler_name("l0")
+    assert compiler_name("rt$$add")
+    assert compiler_name("core$$inc")
+    assert compiler_name("operand3")
+    assert compiler_name("g12$$")
+    assert !compiler_name("console")
+    assert !compiler_name("foo")
+    let dummy_marks = light_cljs.source_map.Marks.new()
+    let out = terse_program("const l0 = 1; const l1 = l0 + 2;", [], .None, false, mut dummy_marks)
+    assert out == "const a=1,b=a+2;\n"
+    let rt = TerseRuntime.embedded()
+    let m = light_cljs.runtime_manifest.RuntimeManifest.embedded()
+    let kept: Vec<bool> = Vec.with_capacity(m.unit_count())
+    for _ in 0..m.unit_count() { kept.push(false) }
+    if m.unit_of("isObject") is .Some(uid) { kept[uid.index] = true }
+    let (txt, _) = terse_slice(rt, m, kept.view_of(), ["isObject"])
+    assert txt.starts_with("(()=>{\"use strict\";")
+    assert txt.ends_with("})()")
+}

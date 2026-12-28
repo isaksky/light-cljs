@@ -1,0 +1,595 @@
+namespace bbp.vm.js_image
+
+@derive(Copy, Eq, Show)
+pub enum Handler {
+    Catch
+    Finally
+    Pending
+}
+
+@derive(Copy, Eq)
+pub struct Instruction {
+    pub descriptor: u32
+    pub operand: u32
+    pub start: u32
+    pub end: u32
+    pub pc: u32
+}
+
+@derive(Copy, Eq)
+pub struct Jump {
+    pub instruction: i64
+    pub level: i64
+    pub continuing: bool
+}
+
+@derive(Copy, Eq)
+pub struct Control {
+    pub loop_body: bool
+    pub switch_body: bool
+    pub label: bbp.vm.js_lexer.Token
+    pub handlers: i64
+    pub iterator: bool
+}
+
+pub struct Output {
+    pub rows: Vec<u32>
+    pub constants: Vec<u32>
+    pub children: Vec<u32>
+    pub ops: Vec<Instruction>
+    pub units: Vec<u16>
+    pub sites: Vec<u32>
+    pub sources: Vec<u32>
+    pub records: Vec<u8>
+    pub patterns: Vec<u32>
+    pub pattern_ops: Vec<u32>
+    pub pattern_units: Vec<u16>
+    pub id: i64
+    pub pc: i64
+    pub locals: i64
+    pub strict: bool
+    pub constants_start: i64
+    pub children_start: i64
+    pub ops_start: i64
+    pub token: bbp.vm.js_lexer.Token
+    pub jumps: Vec<Jump>
+    pub controls: Vec<Control>
+    pub early: Vec<i64>
+    pub excluded: Vec<i64>
+    pub handlers: Vec<Handler>
+    pub invalid: bool
+    pub const_buckets: Vec<u32>
+}
+
+pub fn Output.new() -> Output {
+    Output {
+        rows: []
+        constants: []
+        children: []
+        ops: []
+        units: []
+        sites: []
+        sources: []
+        records: []
+        patterns: []
+        pattern_ops: []
+        pattern_units: []
+        id: 0
+        pc: 0
+        locals: 0
+        strict: false
+        constants_start: 0
+        children_start: 0
+        ops_start: 0
+        token: bbp.vm.js_lexer.Token.empty()
+        jumps: []
+        controls: []
+        early: []
+        excluded: []
+        handlers: []
+        invalid: false
+        const_buckets: []
+    }
+}
+
+pub fn begin_function(p: bbp.vm.js_syntax.Tree, mut o: Output, id: i64) {
+    let iu = id.to_u64()
+    let f_node = p.functions[iu].node
+    o.id = id
+    o.pc = 0
+    o.strict = p.functions[iu].strict
+    o.locals = p.functions[iu].locals
+    o.constants_start = (o.constants.len() / 3).to_i64()
+    o.children_start = o.children.len().to_i64()
+    o.ops_start = o.ops.len().to_i64()
+    o.token = p.nodes[f_node.to_u64()].tok
+    o.const_buckets.clear()
+}
+
+pub fn emit(mut o: Output, op: i64, arg: i64) -> i64 {
+    let at = o.ops.len().to_i64()
+    let code = bbp.tables.export_schema.export_descriptor(op)
+    if code < 0 || arg < 0 || ((code >> 16) == 2 && arg > 65535) || at >= 16777216 {
+        o.invalid = true
+        return -1
+    }
+    o.ops.push(Instruction {
+        descriptor: code.to_u32()
+        operand: arg.to_u32()
+        start: o.token.start.to_u32()
+        end: o.token.end.to_u32()
+        pc: o.pc.to_u32()
+    })
+    o.pc += 1 + (code >> 16)
+    at
+}
+
+@overflow(wrap)
+priv fn const_hash_scalar(tag: u32, a: u32, b: u32) -> u64 {
+    let h: u64 = 0xcbf29ce484222325
+    h = (h ^ tag.to_u64()) * 0x100000001b3
+    h = (h ^ a.to_u64()) * 0x100000001b3
+    h = (h ^ b.to_u64()) * 0x100000001b3
+    h ^ (h >> 32)
+}
+
+@overflow(wrap)
+priv fn const_hash_units(units: [u16]) -> u64 {
+    let h: u64 = 0xcbf29ce484222325
+    h = (h ^ 4) * 0x100000001b3
+    h = (h ^ units.len()) * 0x100000001b3
+    for u in units {
+        h = (h ^ u.to_u64()) * 0x100000001b3
+    }
+    h ^ (h >> 32)
+}
+
+priv fn const_rehash(mut o: Output, new_cap: u64) {
+    let buckets: Vec<u32> = Vec.with_capacity<u32>(new_cap)
+    for _ in 0..new_cap {
+        buckets.push(0)
+    }
+    let mask = new_cap - 1
+    let total = (o.constants.len() / 3).to_i64()
+    let count = total - o.constants_start
+    for local in 0..count {
+        let row = ((o.constants_start + local) * 3).to_u64()
+        let tag = o.constants[row]
+        let a = o.constants[row + 1]
+        let b = o.constants[row + 2]
+        let h: u64 = if tag == 4 {
+            let start = a.to_u64()
+            let end = start + b.to_u64()
+            const_hash_units(o.units.view_of()[start..end])
+        } else if tag == 1 || tag == 2 || tag == 3 || tag == 6 {
+            const_hash_scalar(tag, a, b)
+        } else {
+            continue
+        }
+        let slot = h & mask
+        while buckets[slot] != 0 {
+            slot = (slot + 1) & mask
+        }
+        buckets[slot] = (local + 1).to_u32()
+    }
+    o.const_buckets = move buckets
+}
+
+priv fn const_ensure_capacity(mut o: Output) {
+    let count = (o.constants.len() / 3).to_i64() - o.constants_start
+    let cap = o.const_buckets.len()
+    if cap == 0 {
+        o.const_buckets.reserve(64)
+        for _ in 0..64 {
+            o.const_buckets.push(0)
+        }
+    } else if (count + 1).to_u64().saturating_mul(2) > cap {
+        const_rehash(mut o, cap * 2)
+    }
+}
+
+priv fn const_insert(mut o: Output, local: i64, h: u64) {
+    let mask = o.const_buckets.len() - 1
+    let slot = h & mask
+    while o.const_buckets[slot] != 0 {
+        slot = (slot + 1) & mask
+    }
+    o.const_buckets[slot] = (local + 1).to_u32()
+}
+
+pub fn constant_index(mut o: Output, tag: i64, a: i64, b: i64) -> i64 {
+    let tag_u = tag.to_u32()
+    let a_u = a.to_u32()
+    let b_u = b.to_u32()
+    if tag_u == 1 || tag_u == 2 || tag_u == 3 || tag_u == 6 {
+        let h = const_hash_scalar(tag_u, a_u, b_u)
+        if o.const_buckets.len() > 0 {
+            let mask = o.const_buckets.len() - 1
+            let slot = h & mask
+            loop {
+                let entry = o.const_buckets[slot]
+                if entry == 0 {
+                    break
+                }
+                let local = (entry - 1).to_i64()
+                let row = ((o.constants_start + local) * 3).to_u64()
+                if o.constants[row] == tag_u && o.constants[row + 1] == a_u && o.constants[row + 2] == b_u {
+                    return local
+                }
+                slot = (slot + 1) & mask
+            }
+        }
+        const_ensure_capacity(mut o)
+        let i = (o.constants.len() / 3).to_i64() - o.constants_start
+        o.constants.push(tag_u)
+        o.constants.push(a_u)
+        o.constants.push(b_u)
+        const_insert(mut o, i, h)
+        return i
+    }
+    if tag_u == 4 {
+        const_ensure_capacity(mut o)
+        let i = (o.constants.len() / 3).to_i64() - o.constants_start
+        o.constants.push(tag_u)
+        o.constants.push(a_u)
+        o.constants.push(b_u)
+        let start = a_u.to_u64()
+        let end = start + b_u.to_u64()
+        let h = const_hash_units(o.units.view_of()[start..end])
+        const_insert(mut o, i, h)
+        return i
+    }
+    let i = (o.constants.len() / 3).to_i64() - o.constants_start
+    o.constants.push(tag_u)
+    o.constants.push(a_u)
+    o.constants.push(b_u)
+    i
+}
+
+pub fn finish_string(mut o: Output, first: i64) -> i64 {
+    let first_u = first.to_u64()
+    let count_u = o.units.len() - first_u
+    let count = count_u.to_i64()
+    if o.const_buckets.len() > 0 {
+        let h = const_hash_units(o.units.view_of()[first_u..o.units.len()])
+        let mask = o.const_buckets.len() - 1
+        let slot = h & mask
+        loop {
+            let entry = o.const_buckets[slot]
+            if entry == 0 {
+                break
+            }
+            let local = (entry - 1).to_i64()
+            let row = ((o.constants_start + local) * 3).to_u64()
+            if o.constants[row] == 4 && o.constants[row + 2].to_i64() == count {
+                let base = o.constants[row + 1].to_u64()
+                let same = for k in 0..count_u {
+                    if o.units[base + k] != o.units[first_u + k] {
+                        break false
+                    }
+                } else {
+                    true
+                }
+                if same {
+                    while o.units.len() > first_u {
+                        let _ = o.units.pop() catch { std.NotFound { .. } => break }
+                    }
+                    return local
+                }
+            }
+            slot = (slot + 1) & mask
+        }
+    }
+    constant_index(mut o, 4, first, count)
+}
+
+pub fn numeric_value(mut p: bbp.vm.js_syntax.Tree, tok: bbp.vm.js_lexer.Token, strict: bool) -> f64 {
+    let t: Vec<u8> = []
+    let leading_zero_strict = false
+    {
+        let s = bbp.vm.js_syntax.text(p, tok)
+        if s.len() > 1 && s[0] == 48 && bbp.vm.js_lexer.digit(s[1].to_i64()) < 10 {
+            if strict {
+                leading_zero_strict = true
+            } else {
+                let octal = for c in s {
+                    if bbp.vm.js_lexer.digit(c.to_i64()) >= 8 {
+                        break false
+                    }
+                } else {
+                    true
+                }
+                if octal {
+                    t.push(48)
+                    t.push(111)
+                }
+            }
+        }
+        if !leading_zero_strict {
+            for c in s {
+                if c != 95 {
+                    t.push(c)
+                }
+            }
+        }
+    }
+    if leading_zero_strict {
+        bbp.vm.js_syntax.fail_at(mut p, tok, "Leading zero in strict numeric literal", false)
+        return 0.0
+    }
+    let value = bbp.vm.number_text.parse_literal(t.view_of())
+    if value != value {
+        bbp.vm.js_syntax.fail_at(mut p, tok, "Invalid numeric literal", false)
+    }
+    value
+}
+
+pub fn add_name(mut p: bbp.vm.js_syntax.Tree, mut o: Output, t: bbp.vm.js_lexer.Token) {
+    if t.kind == .String {
+        let strict = o.strict
+        let ok = {
+            let s = bbp.vm.js_syntax.text(p, t)
+            bbp.vm.js_lexer.decode(mut o.units, s[1..s.len() - 1], if strict { .Strict } else { .Sloppy })
+        }
+        if !ok {
+            bbp.vm.js_syntax.fail_at(mut p, t, "Invalid string escape", false)
+        }
+    } else if t.kind == .Number {
+        let strict = o.strict
+        let n = numeric_value(mut p, t, strict)
+        let digits: Vec<u8> = []
+        bbp.vm.number_text.append_decimal(mut digits, n)
+        let _ = bbp.vm.js_lexer.decode(mut o.units, digits.view_of(), .Raw)
+    } else {
+        let ok = {
+            let s = bbp.vm.js_syntax.text(p, t)
+            bbp.vm.js_lexer.decode(mut o.units, s, if t.escaped { .Strict } else { .Raw })
+        }
+        if !ok {
+            bbp.vm.js_syntax.fail_at(mut p, t, "Invalid identifier escape", false)
+        }
+    }
+}
+
+pub fn name_index(mut p: bbp.vm.js_syntax.Tree, mut o: Output, t: bbp.vm.js_lexer.Token) -> i64 {
+    let first = o.units.len().to_i64()
+    add_name(mut p, mut o, t)
+    finish_string(mut o, first)
+}
+
+pub fn name_op(mut p: bbp.vm.js_syntax.Tree, mut o: Output, op: i64, t: bbp.vm.js_lexer.Token) {
+    let k = name_index(mut p, mut o, t)
+    let _ = emit(mut o, op, k)
+}
+
+pub fn patch(mut o: Output, instruction: i64, pc: i64) {
+    if instruction >= 0 {
+        o.ops[instruction.to_u64()].operand = (if pc >= 0 { pc } else { o.pc }).to_u32()
+    }
+}
+
+pub fn temp(mut o: Output) -> i64 {
+    let i = o.locals
+    o.locals += 1
+    i
+}
+
+pub fn push_number(mut o: Output, n: f64) {
+    let b = bbp.vm.number_text.bits(n)
+    let index = constant_index(mut o, 3, (b & 4294967295).to_i64(), (b >> 32).to_i64())
+    let _ = emit(mut o, 1, index)
+}
+
+pub fn bigint_literal(p: bbp.vm.js_syntax.Tree, mut o: Output, t: bbp.vm.js_lexer.Token) {
+    let s = bbp.vm.js_syntax.text(p, t)
+    let first = o.units.len().to_i64()
+    o.units.push(0)
+    let base: i64 = 10
+    let pos: u64 = 0
+    if s.len() > 2 && s[0] == 48 {
+        base = match s[1] {
+            120 | 88 => 16
+            111 | 79 => 8
+            98 | 66 => 2
+            _ => 10
+        }
+        if base != 10 {
+            pos = 2
+        }
+    }
+    let end = s.len() - 1
+    for idx in pos..end {
+        let c = s[idx]
+        if c == 95 {
+            continue
+        }
+        let carry: i64 = bbp.vm.js_lexer.digit(c.to_i64())
+        let first_next = (first + 1).to_u64()
+        for i in first_next..o.units.len() {
+            carry += base * o.units[i].to_i64()
+            o.units[i] = (carry & 65535).to_u16()
+            carry >>= 16
+        }
+        if carry != 0 {
+            o.units.push(carry.to_u16())
+        }
+    }
+    let count = o.units.len().to_i64() - first
+    let k = constant_index(mut o, 7, first, count)
+    let _ = emit(mut o, 1, k)
+}
+
+pub fn push_null(mut o: Output) {
+    let i = constant_index(mut o, 1, 0, 0)
+    let _ = emit(mut o, 1, i)
+}
+
+pub fn push_boolean(mut o: Output, b: bool) {
+    let i = constant_index(mut o, 2, if b { 1 } else { 0 }, 0)
+    let _ = emit(mut o, 1, i)
+}
+
+pub fn string_index(mut o: Output, text: [u8]) -> i64 {
+    let first = o.units.len().to_i64()
+    if !bbp.vm.js_lexer.decode(mut o.units, text, .Raw) {
+        o.invalid = true
+    }
+    finish_string(mut o, first)
+}
+
+pub fn named(mut o: Output, op: i64, name: [u8]) {
+    let index = string_index(mut o, name)
+    let _ = emit(mut o, op, index)
+}
+
+pub fn write_word(mut bytes: Vec<u8>, value: i64) {
+    bytes.push((value & 255).to_u8())
+    bytes.push(((value >> 8) & 255).to_u8())
+    bytes.push(((value >> 16) & 255).to_u8())
+    bytes.push(((value >> 24) & 255).to_u8())
+}
+
+pub fn finish_function(mut p: bbp.vm.js_syntax.Tree, mut o: Output) {
+    let id = o.id.to_u64()
+    let f_node = p.functions[id].node
+    let f_strict = p.functions[id].strict
+    let f_simple = p.functions[id].simple
+    let f_class_node = p.functions[id].class_node
+    let f_name = p.functions[id].name
+    let f_params = p.functions[id].params
+    let f_captures = p.functions[id].captures
+    let f_length = p.functions[id].length
+
+    let nu = f_node.to_u64()
+    let x_kind = p.nodes[nu].kind
+    let x_tok = p.nodes[nu].tok
+    let x_d = p.nodes[nu].d
+    let x_flags = p.nodes[nu].flags
+
+    let flags: i64 = if f_strict { 1 } else { 0 }
+    if f_simple {
+        flags |= 524288
+    }
+    let lo: i64 = 0
+    let hi: i64 = 0
+    if x_kind == .Function {
+        lo = x_tok.start
+        hi = x_d
+        flags |= 262144
+        if f_class_node != 0 {
+            let cu = f_class_node.to_u64()
+            lo = p.nodes[cu].tok.start
+            hi = p.nodes[cu].end
+        }
+        if (x_flags & 8) != 0 {
+            flags |= 65536
+        }
+        if (x_flags & 16) != 0 {
+            flags |= 131072
+        }
+        if (x_flags & 131072) != 0 {
+            let ctor_tag: i64 = if (x_flags & 8650752) == 8650752 {
+                4
+            } else if (x_flags & 262144) != 0 {
+                3
+            } else {
+                2
+            }
+            flags |= ctor_tag << 8
+        } else if (x_flags & 29) == 0 {
+            flags |= 256
+        }
+    }
+    let name_start = o.units.len().to_i64()
+    if (x_flags & 32) != 0 {
+        let _ = bbp.vm.js_lexer.decode(mut o.units, "get ", .Strict)
+    }
+    if (x_flags & 64) != 0 {
+        let _ = bbp.vm.js_lexer.decode(mut o.units, "set ", .Strict)
+    }
+    if f_name.end > f_name.start {
+        add_name(mut p, mut o, f_name)
+    }
+    let count = (o.constants.len() / 3).to_i64() - o.constants_start
+    if o.invalid || o.locals > 65535 || count > 65536 || o.units.len() > 16777216 || o.constants.len() > 50331648 {
+        bbp.vm.js_syntax.fail_at(mut p, x_tok, "JavaScript program exceeds image limits", true)
+        return
+    }
+    let name_len = o.units.len().to_i64() - name_start
+    o.rows.push(o.ops_start.to_u32())
+    o.rows.push((o.ops.len().to_i64() - o.ops_start).to_u32())
+    o.rows.push(o.constants_start.to_u32())
+    o.rows.push(count.to_u32())
+    o.rows.push(o.children_start.to_u32())
+    o.rows.push((o.children.len().to_i64() - o.children_start).to_u32())
+    o.rows.push(f_params.to_u32())
+    o.rows.push(o.locals.to_u32())
+    o.rows.push(f_captures.to_u32())
+    o.rows.push(name_start.to_u32())
+    o.rows.push(name_len.to_u32())
+    o.rows.push(f_length.to_u32())
+    o.rows.push(flags.to_u32())
+    o.rows.push(lo.to_u32())
+    o.rows.push(hi.to_u32())
+}
+
+pub fn words(mut bytes: Vec<u8>, values: [u32]) {
+    for value in values {
+        write_word(mut bytes, value.to_i64())
+    }
+}
+
+pub fn write_units(mut bytes: Vec<u8>, values: [u16]) {
+    for value in values {
+        bytes.push((value & 255).to_u8())
+        bytes.push((value >> 8).to_u8())
+    }
+}
+
+pub fn write_patterns(mut bytes: Vec<u8>, o: Output) {
+    write_word(mut bytes, (o.patterns.len() / 11).to_i64())
+    write_word(mut bytes, (o.pattern_ops.len() / 5).to_i64())
+    write_word(mut bytes, o.pattern_units.len().to_i64())
+    words(mut bytes, o.patterns.view_of())
+    words(mut bytes, o.pattern_ops.view_of())
+    write_units(mut bytes, o.pattern_units.view_of())
+}
+
+pub fn write_image(mut bytes: Vec<u8>, p: bbp.vm.js_syntax.Tree, o: Output) {
+    bytes.push(71) // 'G'
+    bytes.push(83) // 'S'
+    bytes.push(80) // 'P'
+    bytes.push(0)
+    write_word(mut bytes, 7)
+    write_word(mut bytes, p.source.len().to_i64())
+    write_word(mut bytes, p.functions.len().to_i64())
+    write_word(mut bytes, (o.constants.len() / 3).to_i64())
+    write_word(mut bytes, o.children.len().to_i64())
+    write_word(mut bytes, o.ops.len().to_i64())
+    write_word(mut bytes, o.units.len().to_i64())
+    bytes.reserve(p.source.len())
+    for b in p.source {
+        bytes.push(b)
+    }
+    words(mut bytes, o.rows.view_of())
+    words(mut bytes, o.constants.view_of())
+    words(mut bytes, o.children.view_of())
+    for ins in o.ops {
+        write_word(mut bytes, ins.descriptor.to_i64())
+        write_word(mut bytes, ins.operand.to_i64())
+        write_word(mut bytes, ins.start.to_i64())
+        write_word(mut bytes, ins.end.to_i64())
+        write_word(mut bytes, ins.pc.to_i64())
+    }
+    write_units(mut bytes, o.units.view_of())
+    write_word(mut bytes, (o.sites.len() / 5).to_i64())
+    write_word(mut bytes, (o.sources.len() / 3).to_i64())
+    write_word(mut bytes, o.records.len().to_i64())
+    words(mut bytes, o.sites.view_of())
+    words(mut bytes, o.sources.view_of())
+    bytes.reserve(o.records.len())
+    for b in o.records {
+        bytes.push(b)
+    }
+    write_patterns(mut bytes, o)
+}

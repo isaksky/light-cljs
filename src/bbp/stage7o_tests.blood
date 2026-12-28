@@ -1,0 +1,104 @@
+namespace bbp.vm.stage7o_tests
+
+test "stage7o builtins: ArrayBuffer, DataView, RegExp getters, Array at/flatMap, Map/Set iters, Reflect.construct" {
+    let src = r"
+        const buf = new ArrayBuffer(8);
+        const dv = new DataView(buf);
+        dv.setFloat64(0, 3.14, true);
+        const h = dv.getInt32(0) ^ dv.getInt32(4);
+        const dvBe = new DataView(buf);
+        dvBe.setUint32(0, 0x01020304, false);
+        const re = /foo/gi;
+        const srcDesc = Object.getOwnPropertyDescriptor(RegExp.prototype, 'source').get;
+        const m = new Map([['a', 1], ['b', 2]]);
+        const s = new Set([10, 20]);
+        function Base(x) { this.x = x; }
+        function Sub() {}
+        const inst = Reflect.construct(Base, [42], Sub);
+        [
+            buf.byteLength,
+            dv.byteLength,
+            dvBe.getUint8(0),
+            dvBe.getUint8(3),
+            typeof h === 'number',
+            srcDesc.call(re),
+            re.flags,
+            re.global,
+            re.ignoreCase,
+            re.multiline,
+            [10, 20, 30].at(-1),
+            [1, 2].flatMap(x => [x, x * 10]).join(','),
+            [...m.keys()].join(','),
+            [...m.values()].join(','),
+            [...s.values()].join(','),
+            Object.getPrototypeOf(inst) === Sub.prototype,
+            inst.x
+        ].join('|');
+    "
+    let (h, res) = bbp.vm.eval_core.eval_js(src, 10000000)
+    assert res.status == .Returned
+    let got = h.str_as_utf8(res.value)
+    assert got == "8|8|1|4|true|foo|gi|true|true|false|30|1,10,2,20|a,b|1,2|10,20|true|42"
+}
+
+test "stage7o boots full dev_runtime_source on SessionVm" {
+    let rt_src = light_cljs.runtime_source_data.dev_runtime_source()
+    let boot = "globalThis.__lightRt = $rt_src; 'ok';"
+    let s = bbp.vm.eval_core.SessionVm.new()
+    let r0 = s.eval_script(boot, 200000000)
+    if r0.status != .Returned {
+        assert false
+    }
+    let r1 = s.eval_script(r"const rt = globalThis.__lightRt; rt.core.prStr(rt.vector(1, 2, 3)) + '|' + typeof rt.core.hash(3.14);", 10000000)
+    if r1.status != .Returned {
+        assert false
+    }
+    assert s.heap.str_as_utf8(r1.value) == "[1 2 3]|number"
+}
+
+test "stage7o ReplSession retains defs, history, errors, and namespaces" {
+    provide { std.sys.MemFs } {
+        let opts = light_cljs.eval_cli.EvalCliOptions.new(true)
+        let .Ok(s) = light_cljs.repl_session.ReplSession.new(opts, []) else {
+            assert false
+            return
+        }
+        let r1 = s.eval_form_text("<stdin>.cljc", "(def a 10)", 1, 1)
+        assert r1.ok && r1.printed == "10"
+        let r2 = s.eval_form_text("<stdin>.cljc", "(+ a 32)", 2, 1)
+        assert r2.ok && r2.printed == "42"
+        let r3 = s.eval_form_text("<stdin>.cljc", "*1", 3, 1)
+        assert r3.ok && r3.printed == "42"
+        let r4 = s.eval_form_text("<stdin>.cljc", "(defn sq [x] (* x x))", 4, 1)
+        assert r4.ok && r4.printed == "#object[Function]"
+        let r5 = s.eval_form_text("<stdin>.cljc", "(sq 7)", 5, 1)
+        assert r5.ok && r5.printed == "49"
+        let r6 = s.eval_form_text("<stdin>.cljc", "(throw (ex-info \"boom\" {:k 1}))", 6, 1)
+        assert !r6.ok
+        let r7 = s.eval_form_text("<stdin>.cljc", "(ex-message *e)", 7, 1)
+        assert r7.ok && r7.printed == "\"boom\""
+        let r8 = s.eval_form_text("<stdin>.cljc", "(ex-data *e)", 8, 1)
+        assert r8.ok && r8.printed == "{:k 1}"
+        let r9 = s.eval_form_text("<stdin>.cljc", "(in-ns 'foo.bar)", 9, 1)
+        assert r9.ok && r9.printed == "nil"
+        let r10 = s.eval_form_text("<stdin>.cljc", "(def x 99)", 10, 1)
+        assert r10.ok && r10.printed == "99"
+        let r11 = s.eval_form_text("<stdin>.cljc", "(+ x cljs.user/a)", 11, 1)
+        assert r11.ok && r11.printed == "109"
+        let r12 = s.eval_form_text("<stdin>.cljc", "(def ct (atom 0))", 12, 1)
+        assert r12.ok
+        let r13 = s.eval_form_text("<stdin>.cljc", "(swap! ct inc)", 13, 1)
+        assert r13.ok && r13.printed == "1"
+        let r14 = s.eval_form_text("<stdin>.cljc", "(deftype Box [v])", 14, 1)
+        assert r14.ok && r14.printed == "foo.bar/Box"
+        let r15 = s.eval_form_text("<stdin>.cljc", "(.-v (Box. 42))", 15, 1)
+        assert r15.ok && r15.printed == "42"
+        let r16 = s.eval_form_text("<stdin>.cljc", "(defrecord Pt [x y])", 16, 1)
+        assert r16.ok && r16.printed == "foo.bar/Pt"
+        let r17 = s.eval_form_text("<stdin>.cljc", "(:x (->Pt 3 4))", 17, 1)
+        assert r17.ok && r17.printed == "3"
+        let r18 = s.eval_form_text("<stdin>.cljc", "(println \"hi\" 3)", 18, 1)
+        let out18 = std.text.from_utf8_slice(r18.stdout_bytes.view_of()) catch { std.Malformed { .. } => { assert false; "" } }
+        assert r18.ok && r18.printed == "nil" && out18 == "hi 3\n"
+    }
+}

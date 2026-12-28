@@ -1,0 +1,124 @@
+namespace bbp.vm.stage7e_tests
+
+test "binary round-trip and bounds checks" {
+    let buf: Vec<u8> = []
+    bbp.vm.gs_std_binary.write_u16le(mut buf, 0xbeef)
+    bbp.vm.gs_std_binary.write_u32le(mut buf, 0x12345678)
+    bbp.vm.gs_std_binary.write_u64le(mut buf, 0x0102030405060708)
+    bbp.vm.gs_std_binary.write_i32le(mut buf, -42)
+    bbp.vm.gs_std_binary.write_i64le(mut buf, -1234567890123)
+    bbp.vm.gs_std_binary.write_f64le(mut buf, -3.25)
+    assert buf.len() == 34
+
+    let s = buf.view_of()
+    let (v16, ok16) = bbp.vm.gs_std_binary.read_u16le(s, 0)
+    assert ok16 && v16 == 0xbeef
+    let (v32, ok32) = bbp.vm.gs_std_binary.read_u32le(s, 2)
+    assert ok32 && v32 == 0x12345678
+    let (v64, ok64) = bbp.vm.gs_std_binary.read_u64le(s, 6)
+    assert ok64 && v64 == 0x0102030405060708
+    let (vi32, oki32) = bbp.vm.gs_std_binary.read_i32le(s, 14)
+    assert oki32 && vi32 == -42
+    let (vf64, okf64) = bbp.vm.gs_std_binary.read_f64le(s, 26)
+    assert okf64 && vf64.to_bits() == (-3.25f64).to_bits()
+    let (_, bad1) = bbp.vm.gs_std_binary.read_u16le(s, 33)
+    assert !bad1
+    let (_, bad2) = bbp.vm.gs_std_binary.read_u32le(s, -1)
+    assert !bad2
+    let (_, bad3) = bbp.vm.gs_std_binary.read_i32le(s, std.i64.MAX)
+    assert !bad3
+}
+
+test "math basics and special values" {
+    provide { bbp.vm.gs_std_math.BbpLibm } {
+        assert bbp.vm.gs_std_math.is_finite(0.0)
+        assert !bbp.vm.gs_std_math.is_finite(bbp.vm.gs_std_math.INF)
+        assert !bbp.vm.gs_std_math.is_finite(bbp.vm.gs_std_math.NAN)
+        assert bbp.vm.gs_std_math.round_f64(2.5).to_bits() == 3.0f64.to_bits()
+        assert bbp.vm.gs_std_math.round_f64(-0.5).to_bits() == (-1.0f64).to_bits()
+        assert bbp.vm.gs_std_math.copysign_f64(1.0, -0.0).to_bits() == (-1.0f64).to_bits()
+        assert bbp.vm.gs_std_math.mul_add_f64(2.0, 3.0, 4.0) == 10.0
+        assert bbp.vm.gs_std_math.hypot_f64(3.0, 4.0) == 5.0
+    }
+}
+
+test "cell_owner defaults and exchange returns NoOwner" {
+    let req = bbp.vm.cell_owner.Request.default()
+    let ans = bbp.vm.cell_owner.exchange(req)
+    assert !ans.ok
+    assert ans.error == bbp.vm.cell_owner.CELL_ERROR_NO_OWNER
+    assert ans.cell == -1
+    let q = bbp.vm.cell_owner.OwnerQueues.default()
+    assert !bbp.vm.cell_owner.halted(q)
+    let (_, has_reply) = bbp.vm.cell_owner.receive(mut q, 0)
+    assert !has_reply
+    q.replies.push(bbp.vm.cell_owner.Answer.default())
+    let (r, ok) = bbp.vm.cell_owner.receive(mut q, 2)
+    assert ok && r.ok
+}
+
+test "slice_pool defaults and stub errors" {
+    let p8 = bbp.vm.gs_std_slice_pool.SlicePoolU8.default()
+    let p64 = bbp.vm.gs_std_slice_pool.SlicePoolI64.default()
+    assert p8.items.is_empty() && p64.items.is_empty()
+    let trimmed = bbp.vm.gs_std_slice_pool_internal.trim_pages(mut p8.nodes, mut p8.tree, mut p8.items, 1)
+    assert !trimmed
+    let got_place = try {
+        let _ = bbp.vm.gs_std_slice_pool_internal.place(mut p8.nodes, mut p8.tree, 4, 1)?
+        false
+    } catch {
+        bbp.vm.gs_std_slice_pool_internal.SlicePoolError.UnimplementedPlace => true
+        bbp.vm.gs_std_slice_pool_internal.SlicePoolError.UnimplementedFree => false
+        bbp.vm.gs_std_slice_pool_internal.SlicePoolError.UnimplementedRegrow => false
+    }
+    assert got_place
+}
+
+test "gs_std_os file, dir, clock, random ops" {
+    provide { std.sys.MemFs } {
+        provide { std.sys.Env.Empty } {
+            provide { std.sys.Clock.Fixed } {
+                provide { std.sys.Random.Fixed } {
+                    let dir: [u8] = "work/sub"
+                    let p1: [u8] = "work/sub/a.txt"
+                    let p2: [u8] = "work/sub/b.txt"
+                    let msg: [u8] = "hello"
+                    let more: [u8] = " world"
+                    assert bbp.vm.gs_std_os.make_dir(dir)
+                    assert bbp.vm.gs_std_os.is_dir(dir)
+                    assert bbp.vm.gs_std_os.write_file(p1, msg)
+                    assert bbp.vm.gs_std_os.file_exists(p1)
+                    assert bbp.vm.gs_std_os.append_file(p1, more)
+                    let got: Vec<u8> = []
+                    assert bbp.vm.gs_std_os.read_file(p1, mut got)
+                    assert got.len() == 11
+                    let part: Vec<u8> = []
+                    assert bbp.vm.gs_std_os.read_file_range(p1, 6, 5, mut part) == 5
+                    assert part.len() == 5 && part[0] == 'w'
+                    assert bbp.vm.gs_std_os.rename_file(p1, p2)
+                    assert !bbp.vm.gs_std_os.file_exists(p1)
+                    assert bbp.vm.gs_std_os.file_exists(p2)
+                    let listing: Vec<u8> = []
+                    assert bbp.vm.gs_std_os.list_dir(dir, mut listing)
+                    assert listing.len() > 0
+                    assert bbp.vm.gs_std_os.delete_file(p2)
+                    assert bbp.vm.gs_std_os.write_file_atomic(p1, msg)
+                    assert bbp.vm.gs_std_os.delete_file(p1)
+                    assert bbp.vm.gs_std_os.delete_dir(dir)
+                    assert bbp.vm.gs_std_os.time_ns() == 0
+                    assert bbp.vm.gs_std_os.clock_ns() == 0
+                    bbp.vm.gs_std_os.sleep_ms(0)
+                    let rbuf: [u8; 4] = [0, 0, 0, 0]
+                    assert bbp.vm.gs_std_os.random_bytes(mut rbuf)
+                    let _ = bbp.vm.gs_std_os.random_seed()
+                    let _ = bbp.vm.gs_std_os.arg_count()
+                    let env_out: Vec<u8> = []
+                    let k: [u8] = "NO_SUCH_VAR"
+                    assert !bbp.vm.gs_std_os.env(k, mut env_out)
+                    assert !bbp.vm.gs_std_os.trim_memory()
+                    assert !bbp.vm.gs_std_os.resource_dir(mut env_out)
+                }
+            }
+        }
+    }
+}

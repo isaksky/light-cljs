@@ -1,0 +1,1633 @@
+namespace light_cljs.artifact_codec
+
+// Port of `src/artifact_codec.rs` (encoding, sealing, manifest types & errors).
+// Binary wire format: LCLJSART schema version 16.
+
+pub const SCHEMA_VERSION: u32 = 16
+pub const BYTE_ORDER: u32 = 0x01020304
+pub const PREFIX_LEN: u64 = 20
+pub const MANIFEST_START: u64 = 52
+pub const HEADER_LENGTH: u64 = 52
+pub const SECTION_ENTRY_LEN: u64 = 41
+pub const SECTION_COUNT: u64 = 6
+
+@derive(Copy, Eq, Hash, Show)
+pub enum Section {
+    Strings
+    Declarations
+    Ir
+    Units
+    Diagnostics
+    Names
+}
+
+pub fn Section.name(s: Section) -> str {
+    match s {
+        .Strings => "strings"
+        .Declarations => "declarations"
+        .Ir => "ir"
+        .Units => "units"
+        .Diagnostics => "diagnostics"
+        .Names => "names"
+    }
+}
+
+pub fn Section.tag(s: Section) -> u8 {
+    match s {
+        .Strings => 1
+        .Declarations => 2
+        .Ir => 3
+        .Units => 4
+        .Diagnostics => 5
+        .Names => 6
+    }
+}
+
+pub fn Section.at(idx: u64) -> Section {
+    match idx {
+        0 => .Strings
+        1 => .Declarations
+        2 => .Ir
+        3 => .Units
+        4 => .Diagnostics
+        _ => .Names
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct SectionBounds {
+    pub section: Section
+    pub offset: u32
+    pub length: u32
+    pub sha256: light_cljs.sha256.Digest
+}
+
+@derive(Eq, Show)
+pub struct Dependency {
+    pub ns_name: str
+    pub kinds: u8
+}
+
+pub struct ManifestFields {
+    pub front_end_key: light_cljs.cache_key.FrontEndKey
+    pub emission_key: light_cljs.sha256.Digest
+    pub dependencies: Vec<Dependency>
+    pub inputs: Vec<light_cljs.dependency_manifest.ExternalInput>
+    pub coarse: bool
+    pub declarations: Option<light_cljs.dependency_manifest.DeclarationView>
+    pub absent: Vec<str>
+    pub no_cache: bool
+    pub always: bool
+}
+
+pub fn ManifestFields.of(
+    manifest: light_cljs.dependency_manifest.DependencyManifest,
+    id: light_cljs.dependency_manifest.NamespaceId,
+    metadata: light_cljs.cache_policy.NamespaceMetadata,
+    move front_end_key: light_cljs.cache_key.FrontEndKey,
+    emission_key: light_cljs.sha256.Digest
+) -> ManifestFields {
+    let raw_deps = manifest.dependencies(id)
+    let dependencies: Vec<Dependency> = []
+    for d in raw_deps {
+        if d.1.stored() is .Some(sk) {
+            let target_rec = manifest.record_view(d.0)
+            dependencies.push(Dependency {
+                ns_name: target_rec.name.clone()
+                kinds: sk.bits
+            })
+        }
+    }
+    let rec = manifest.record_view(id)
+    let inputs: Vec<light_cljs.dependency_manifest.ExternalInput> = Vec.with_capacity(rec.external_inputs.len())
+    for inp_id in rec.external_inputs {
+        inputs.push(manifest.input_view(inp_id).clone_input())
+    }
+    let absent: Vec<str> = Vec.with_capacity(rec.absent.len())
+    for a in rec.absent {
+        absent.push(a.clone())
+    }
+    let declarations: Option<light_cljs.dependency_manifest.DeclarationView> = match rec.declarations {
+        .Some(dv) => .Some(dv.clone_view())
+        .None => .None
+    }
+    ManifestFields {
+        front_end_key
+        emission_key
+        dependencies
+        inputs
+        coarse: rec.coarse
+        declarations
+        absent
+        no_cache: metadata.no_cache
+        always: metadata.always
+    }
+}
+
+pub struct Manifest {
+    pub ns_name: str
+    pub path: str
+    pub source_length: u32
+    pub extension: light_cljs.namespace_artifact.SourceExtension
+    pub reader_conditionals: bool
+    pub compile_half: Option<Box<light_cljs.namespace_artifact.CompileHalfHeader>>
+    pub entry: bool
+    pub core_table: light_cljs.sha256.Digest
+    pub reqs: Vec<str>
+    pub references: Vec<str>
+    pub fields: ManifestFields
+    pub sections: Vec<SectionBounds>
+    pub length: u64
+}
+
+@derive(Copy, Eq, Show)
+pub struct DecodeLimits {
+    pub max_bytes: u64
+    pub max_entries: u64
+    pub max_string: u64
+    pub max_depth: u32
+    pub max_decoded_bytes: u64
+    pub max_ir_depth: u32
+}
+
+pub fn DecodeLimits.default() -> DecodeLimits {
+    DecodeLimits {
+        max_bytes: 1u64 << 30
+        max_entries: 1u64 << 26
+        max_string: 1u64 << 28
+        max_depth: 1024
+        max_decoded_bytes: 1u64 << 32
+        max_ir_depth: 4096
+    }
+}
+
+@derive(Eq, Show)
+pub enum DecodeError {
+    BadMagic
+    Version(u32)
+    ByteOrder
+    Truncated(str)
+    Limit { what: str, value: u64, limit: u64 }
+    Layout(str)
+    Integrity(str)
+    Tag { what: str, tag: u64 }
+    Index { what: str, index: u64, len: u64 }
+    Overflow(str)
+    Text(str)
+    TooDeep(u32)
+    Trailing(str)
+    CoreTable
+    Cancelled
+    Invalid(str)
+}
+
+pub fn DecodeError.display(e: DecodeError) -> str {
+    match e {
+        .BadMagic => "not an artifact"
+        .Version(v) => "schema version $v, this compiler reads $SCHEMA_VERSION"
+        .ByteOrder => "byte-order mark mismatch"
+        .Truncated(what) => "truncated in its $what"
+        .Limit { what, value, limit } => "its $what $value exceed the limit $limit"
+        .Layout(what) => "section table: $what"
+        .Integrity(what) => "$what fails its integrity hash"
+        .Tag { what, tag } => "unknown $what tag $tag"
+        .Index { what, index, len } => "$what $index is outside its table of $len"
+        .Overflow(what) => "$what overflows"
+        .Text(what) => "invalid text in its $what"
+        .TooDeep(limit) => "reader data nests deeper than $limit"
+        .Trailing(what) => "trailing bytes after its $what"
+        .CoreTable => "encoded with another core operation table"
+        .Cancelled => "decoding was cancelled"
+        .Invalid(reason) => "invalid: $reason"
+    }
+}
+
+pub struct EncodeError {
+    pub msg: str
+}
+
+pub fn core_table() -> light_cljs.sha256.Digest {
+    light_cljs.cache_key.core_table()
+}
+
+@inline(always)
+priv fn digest_from_bytes32(b: [u8; 32]) -> light_cljs.sha256.Digest {
+    light_cljs.sha256.Digest {
+        d0: std.bytes.load_u32_be(b, 0)
+        d1: std.bytes.load_u32_be(b, 4)
+        d2: std.bytes.load_u32_be(b, 8)
+        d3: std.bytes.load_u32_be(b, 12)
+        d4: std.bytes.load_u32_be(b, 16)
+        d5: std.bytes.load_u32_be(b, 20)
+        d6: std.bytes.load_u32_be(b, 24)
+        d7: std.bytes.load_u32_be(b, 28)
+    }
+}
+
+@inline(always)
+pub fn le32(bytes: [u8], off: u64) -> u32 {
+    std.bytes.load_u32_le(bytes, off)
+}
+
+pub fn put_le32(mut out: Vec<u8>, v: u32) {
+    out.push((v & 0xff).to_u8())
+    out.push(((v >> 8) & 0xff).to_u8())
+    out.push(((v >> 16) & 0xff).to_u8())
+    out.push(((v >> 24) & 0xff).to_u8())
+}
+
+pub fn write_le32_at(mut bytes: [u8], off: u64, v: u32) {
+    bytes[off] = (v & 0xff).to_u8()
+    bytes[off + 1] = ((v >> 8) & 0xff).to_u8()
+    bytes[off + 2] = ((v >> 16) & 0xff).to_u8()
+    bytes[off + 3] = ((v >> 24) & 0xff).to_u8()
+}
+
+pub fn put_digest(mut out: Vec<u8>, d: light_cljs.sha256.Digest) {
+    for i in 0..32 {
+        out.push(d.byte(i))
+    }
+}
+
+@overflow(wrap)
+priv fn write_be32_at(mut bytes: [u8], off: u64, w: u32) {
+    bytes[off] = ((w >> 24) & 0xff).to_u8()
+    bytes[off + 1] = ((w >> 16) & 0xff).to_u8()
+    bytes[off + 2] = ((w >> 8) & 0xff).to_u8()
+    bytes[off + 3] = (w & 0xff).to_u8()
+}
+
+@overflow(wrap)
+pub fn write_digest_at(mut bytes: [u8], off: u64, d: light_cljs.sha256.Digest) {
+    write_be32_at(mut bytes, off, d.d0)
+    write_be32_at(mut bytes, off + 4, d.d1)
+    write_be32_at(mut bytes, off + 8, d.d2)
+    write_be32_at(mut bytes, off + 12, d.d3)
+    write_be32_at(mut bytes, off + 16, d.d4)
+    write_be32_at(mut bytes, off + 20, d.d5)
+    write_be32_at(mut bytes, off + 24, d.d6)
+    write_be32_at(mut bytes, off + 28, d.d7)
+}
+
+@inline(always)
+priv fn put_digest_bytes(mut out: std.bytes.Bytes, d: light_cljs.sha256.Digest) {
+    out.push_u32_be(d.d0)
+    out.push_u32_be(d.d1)
+    out.push_u32_be(d.d2)
+    out.push_u32_be(d.d3)
+    out.push_u32_be(d.d4)
+    out.push_u32_be(d.d5)
+    out.push_u32_be(d.d6)
+    out.push_u32_be(d.d7)
+}
+
+@cold
+priv fn varint_bytes_slow(mut out: std.bytes.Bytes, value: u64) {
+    let v = value
+    while v >= 0x80 {
+        out.push_byte(((v & 0x7f) | 0x80).to_u8())
+        v >>= 7
+    }
+    out.push_byte((v & 0x7f).to_u8())
+}
+
+@inline(always)
+priv fn varint_bytes(mut out: std.bytes.Bytes, value: u64) {
+    if value < 0x80 {
+        out.push_byte(value.to_u8())
+    } else {
+        varint_bytes_slow(mut out, value)
+    }
+}
+
+pub fn varint(mut out: Vec<u8>, value: u64) {
+    let v = value
+    while v >= 0x80 {
+        out.push(((v & 0x7f) | 0x80).to_u8())
+        v >>= 7
+    }
+    out.push((v & 0x7f).to_u8())
+}
+
+pub fn manifest_len_of(bytes: [u8]) -> u64 fails { DecodeError } {
+    if bytes.len() < MANIFEST_START {
+        fail .Truncated("header")
+    }
+    let len = le32(bytes, 16).to_u64()
+    if bytes.len() - MANIFEST_START < len {
+        fail .Truncated("manifest")
+    }
+    len
+}
+
+pub fn manifest_hash_of(bytes: [u8], manifest_length: u64) -> light_cljs.sha256.Digest {
+    let h = std.crypto.Sha256.new()
+    assert !h.is_wiped()
+    h.update(bytes[0..PREFIX_LEN])
+    h.update(bytes[MANIFEST_START..MANIFEST_START + manifest_length])
+    digest_from_bytes32(h.finish())
+}
+
+pub fn manifest_end(header: [u8]) -> Option<u64> {
+    if header.len() >= MANIFEST_START {
+        .Some(MANIFEST_START + le32(header, 16).to_u64())
+    } else {
+        .None
+    }
+}
+
+pub fn seal(mut bytes: [u8]) fails { DecodeError } {
+    let mlen = manifest_len_of(bytes)?
+    let count = bytes[MANIFEST_START].to_u64()
+    if 1 + count * SECTION_ENTRY_LEN > mlen {
+        fail .Truncated("section table")
+    }
+    for i in 0..count {
+        let entry = MANIFEST_START + 1 + i * SECTION_ENTRY_LEN
+        let offset = le32(bytes, entry + 1).to_u64()
+        let length = le32(bytes, entry + 5).to_u64()
+        if offset > bytes.len() || length > bytes.len() - offset {
+            fail .Truncated("sections")
+        }
+        let hash = digest_from_bytes32(std.crypto.sha256(bytes[offset..offset + length]))
+        write_digest_at(mut bytes, entry + 9, hash)
+    }
+    let mhash = manifest_hash_of(bytes, mlen)
+    write_digest_at(mut bytes, PREFIX_LEN, mhash)
+}
+
+pub fn extension_bits(ext: light_cljs.namespace_artifact.SourceExtension) -> u8 {
+    match ext {
+        .Cljs => 0
+        .Cljc => 1
+        .Lcljs => 2
+    }
+}
+
+pub fn collection_tag(k: light_cljs.parser.CollectionKind) -> u8 {
+    match k {
+        .List => 0
+        .Vector => 1
+        .Map => 2
+        .Set => 3
+        .AnonymousFn => 4
+    }
+}
+
+pub fn literal_tag(k: light_cljs.compiler_data.CompilerLiteralKind) -> u8 {
+    match k {
+        .BigInteger => 0
+        .Regex => 1
+        .Instant => 2
+        .Uuid => 3
+        .JsArray => 4
+        .JsObject => 5
+        .Queue => 6
+    }
+}
+
+// ---------------------------------------------------------------------------
+// UTF-16 string interner (first-use order, open-addressed hash table)
+
+const INTERNER_EMPTY: u32 = 0xffffffff
+
+@derive(Copy, Eq)
+struct InternSpan {
+    start: u64
+    len: u64
+    hash: u64
+}
+
+struct Interner {
+    pool: Vec<u16>
+    spans: Vec<InternSpan>
+    buckets: Vec<u32>
+    scratch: Vec<u16>
+}
+
+priv fn Interner.new() -> Interner {
+    Interner { pool: [], spans: [], buckets: [], scratch: [] }
+}
+
+@overflow(wrap)
+priv fn hash_step(h: u64, unit: u16) -> u64 {
+    (std.u64.rotate_left(h, 5) ^ unit.to_u64()) * 0x517cc1b727220a95
+}
+
+@overflow(wrap)
+priv fn hash_finish(h: u64, len: u64) -> u64 {
+    let x = h ^ len
+    x ^= x >> 30
+    x *= 0xbf58476d1ce4e5b9
+    x ^= x >> 27
+    x *= 0x94d049bb133111eb
+    x ^ (x >> 31)
+}
+
+@overflow(wrap)
+priv fn hash_u16_slice(units: [u16]) -> u64 {
+    let h: u64 = 0
+    for u in units { h = hash_step(h, u) }
+    hash_finish(h, units.len())
+}
+
+@overflow(wrap)
+priv fn Interner.maybe_grow(mut it: Interner) {
+    let needed = it.spans.len() + 1
+    if needed * 10 < it.buckets.len() * 7 {
+        return
+    }
+    let doubled = it.buckets.len() * 2
+    let new_cap = if doubled > 256 { doubled } else { 256 }
+    let mask = new_cap - 1
+    let buckets: Vec<u32> = Vec.with_capacity(new_cap)
+    for _ in 0..new_cap { buckets.push(INTERNER_EMPTY) }
+    for id in 0..it.spans.len() {
+        let slot = it.spans[id].hash & mask
+        while buckets[slot] != INTERNER_EMPTY {
+            slot = (slot + 1) & mask
+        }
+        buckets[slot] = id.to_u32()
+    }
+    it.buckets = move buckets
+}
+
+@overflow(wrap)
+priv fn Interner.intern_units(mut it: Interner, units: [u16]) -> u32 {
+    let hash = hash_u16_slice(units)
+    if !it.buckets.is_empty() {
+        let mask = it.buckets.len() - 1
+        let slot = hash & mask
+        loop {
+            let id = it.buckets[slot]
+            if id == INTERNER_EMPTY { break }
+            let sp = it.spans[id.to_u64()]
+            if sp.hash == hash && sp.len == units.len() {
+                let eq = for k in 0..sp.len {
+                    if it.pool[sp.start + k] != units[k] {
+                        break false
+                    }
+                } else {
+                    true
+                }
+                if eq { return id }
+            }
+            slot = (slot + 1) & mask
+        }
+    }
+    it.maybe_grow()
+    let id = it.spans.len().to_u32()
+    let start = it.pool.len()
+    for u in units { it.pool.push(u) }
+    it.spans.push(InternSpan { start, len: units.len(), hash })
+    let mask = it.buckets.len() - 1
+    let slot = hash & mask
+    while it.buckets[slot] != INTERNER_EMPTY {
+        slot = (slot + 1) & mask
+    }
+    it.buckets[slot] = id
+    id
+}
+
+@cold
+priv fn Interner.intern_str_non_ascii(mut it: Interner, text: str) -> u32 {
+    let tmp = light_cljs.compiler_data.utf8_to_utf16(text)
+    it.scratch.clear()
+    for u in tmp { it.scratch.push(u) }
+    it.intern_units(it.scratch.view_of())
+}
+
+@overflow(wrap)
+priv fn Interner.intern_str(mut it: Interner, text: str) -> u32 {
+    let bs: [u8] = text
+    let h: u64 = 0
+    for b in bs {
+        if b >= 0x80 {
+            return it.intern_str_non_ascii(text)
+        }
+        h = hash_step(h, b.to_u16())
+    }
+    let hash = hash_finish(h, bs.len())
+    if !it.buckets.is_empty() {
+        let mask = it.buckets.len() - 1
+        let slot = hash & mask
+        loop {
+            let id = it.buckets[slot]
+            if id == INTERNER_EMPTY { break }
+            let sp = it.spans[id.to_u64()]
+            if sp.hash == hash && sp.len == bs.len() {
+                let eq = for k in 0..sp.len {
+                    if it.pool[sp.start + k] != bs[k].to_u16() {
+                        break false
+                    }
+                } else {
+                    true
+                }
+                if eq { return id }
+            }
+            slot = (slot + 1) & mask
+        }
+    }
+    it.maybe_grow()
+    let id = it.spans.len().to_u32()
+    let start = it.pool.len()
+    for b in bs { it.pool.push(b.to_u16()) }
+    it.spans.push(InternSpan { start, len: bs.len(), hash })
+    let mask = it.buckets.len() - 1
+    let slot = hash & mask
+    while it.buckets[slot] != INTERNER_EMPTY {
+        slot = (slot + 1) & mask
+    }
+    it.buckets[slot] = id
+    id
+}
+
+priv fn Interner.encode(it: Interner) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(it.pool.len() * 2 + it.spans.len() * 2 + 5)
+    varint_bytes(mut out, it.spans.len())
+    for sp in it.spans {
+        varint_bytes(mut out, sp.len)
+        for k in 0..sp.len {
+            out.push_u16_le(it.pool[sp.start + k])
+        }
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+// ---------------------------------------------------------------------------
+// Writer
+
+struct Writer {
+    bytes: std.bytes.Bytes
+    max_depth: u32
+    too_deep: bool
+}
+
+priv fn Writer.with_capacity(max_depth: u32, cap: u64) -> Writer {
+    Writer { bytes: std.bytes.Bytes.with_capacity(cap), max_depth, too_deep: false }
+}
+
+@inline(always)
+priv fn w_u8(mut w: Writer, v: u8) { w.bytes.push_byte(v) }
+@inline(always)
+priv fn w_bool(mut w: Writer, v: bool) { w.bytes.push_byte(if v { 1u8 } else { 0u8 }) }
+@inline(always)
+priv fn w_uint(mut w: Writer, v: u64) { varint_bytes(mut w.bytes, v) }
+@inline(always)
+priv fn w_index(mut w: Writer, v: u32) { varint_bytes(mut w.bytes, v.to_u64()) }
+
+@inline(always)
+@overflow(wrap)
+priv fn w_int(mut w: Writer, v: i64) {
+    let z = ((v << 1) ^ (v >> 63)).to_u64()
+    varint_bytes(mut w.bytes, z)
+}
+
+@inline(always)
+priv fn w_f64(mut w: Writer, v: f64) {
+    w.bytes.push_u64_le(v.to_bits())
+}
+
+@inline(always)
+priv fn w_opt_u32(mut w: Writer, v: Option<u32>) {
+    match v {
+        .None => w_uint(mut w, 0)
+        .Some(x) => w_uint(mut w, x.to_u64() + 1)
+    }
+}
+
+priv fn w_opt_bool(mut w: Writer, v: Option<bool>) {
+    match v {
+        .None => w_u8(mut w, 0)
+        .Some(false) => w_u8(mut w, 1)
+        .Some(true) => w_u8(mut w, 2)
+    }
+}
+
+priv fn w_str(mut w: Writer, mut it: Interner, text: str) {
+    w_index(mut w, it.intern_str(text))
+}
+
+priv fn w_units(mut w: Writer, mut it: Interner, units: [u16]) {
+    w_index(mut w, it.intern_units(units))
+}
+
+priv fn w_opt_str(mut w: Writer, mut it: Interner, text: Option<str>) {
+    match text {
+        .None => w_u8(mut w, 0)
+        .Some(s) => {
+            w_u8(mut w, 1)
+            w_str(mut w, mut it, s)
+        }
+    }
+}
+
+priv fn w_opt_units(mut w: Writer, mut it: Interner, units: Option<Vec<u16>>) {
+    match units {
+        .None => w_u8(mut w, 0)
+        .Some(u) => {
+            w_u8(mut w, 1)
+            w_units(mut w, mut it, u)
+        }
+    }
+}
+
+priv fn w_strs(mut w: Writer, mut it: Interner, items: [str]) {
+    w_uint(mut w, items.len())
+    for s in items { w_str(mut w, mut it, s) }
+}
+
+priv fn w_pairs(mut w: Writer, mut it: Interner, items: [light_cljs.namespace_artifact.StrPair]) {
+    w_uint(mut w, items.len())
+    for p in items {
+        w_str(mut w, mut it, p.first)
+        w_str(mut w, mut it, p.second)
+    }
+}
+
+priv fn w_triples(mut w: Writer, mut it: Interner, items: [light_cljs.namespace_artifact.StrTriple]) {
+    w_uint(mut w, items.len())
+    for t in items {
+        w_str(mut w, mut it, t.first)
+        w_str(mut w, mut it, t.second)
+        w_str(mut w, mut it, t.third)
+    }
+}
+
+@inline(always)
+priv fn w_bytes(mut w: Writer, b: light_cljs.namespace_artifact.Bytes) {
+    w_index(mut w, b.start)
+    w_index(mut w, b.end)
+}
+
+priv fn w_source(mut w: Writer, s: light_cljs.namespace_artifact.SourceRef) {
+    match s {
+        .Own => w_uint(mut w, 0)
+        .Namespace(idx) => w_uint(mut w, idx.to_u64() + 1)
+    }
+}
+
+priv fn w_global(mut w: Writer, g: light_cljs.namespace_artifact.GlobalRef) {
+    match g {
+        .Own(idx) => w_uint(mut w, idx.to_u64() << 1)
+        .External(idx) => w_uint(mut w, (idx.to_u64() << 1) | 1)
+    }
+}
+
+priv fn w_opt_global(mut w: Writer, g: Option<light_cljs.namespace_artifact.GlobalRef>) {
+    match g {
+        .None => w_u8(mut w, 0)
+        .Some(gv) => {
+            w_u8(mut w, 1)
+            w_global(mut w, gv)
+        }
+    }
+}
+
+priv fn w_exprs(mut w: Writer, items: [light_cljs.namespace_artifact.ExprRef]) {
+    w_uint(mut w, items.len())
+    for e in items { w_index(mut w, e.index) }
+}
+
+priv fn w_locals(mut w: Writer, items: [light_cljs.namespace_artifact.LocalRef]) {
+    w_uint(mut w, items.len())
+    for l in items { w_index(mut w, l.index) }
+}
+
+priv fn w_flags(mut w: Writer, f: light_cljs.namespace_artifact.GlobalFlags) {
+    let b: u8 = (if f.type_descriptor { 1u8 } else { 0u8 })
+        | (if f.declared { 2u8 } else { 0u8 })
+        | (if f.constant { 4u8 } else { 0u8 })
+        | (if f.define { 8u8 } else { 0u8 })
+        | (if f.boolean_tag { 16u8 } else { 0u8 })
+    w_u8(mut w, b)
+}
+
+priv fn w_policy(mut w: Writer, p: light_cljs.namespace_artifact.AnalysisPolicy) {
+    let checks: u8 = match p.array_checks {
+        .Off => 0
+        .Warn => 1
+        .Error => 2
+    }
+    let b: u8 = (if p.warning_mode { 1u8 } else { 0u8 })
+        | (if p.checked_arrays { 2u8 } else { 0u8 })
+        | (checks << 2)
+    w_u8(mut w, b)
+}
+
+priv fn w_patches(mut w: Writer, patches: [light_cljs.namespace_artifact.GlobalPatch]) {
+    w_uint(mut w, patches.len())
+    for p in patches {
+        w_global(mut w, p.global)
+        w_flags(mut w, p.flags)
+        let m: Option<u32> = match p.metadata { .Some(e) => .Some(e.index), .None => .None }
+        w_opt_u32(mut w, m)
+    }
+}
+
+priv fn w_external_globals(mut w: Writer, mut it: Interner, globals: [light_cljs.namespace_artifact.ExternalGlobal]) {
+    w_uint(mut w, globals.len())
+    for g in globals {
+        w_str(mut w, mut it, g.ns_name)
+        w_str(mut w, mut it, g.name)
+        w_bool(mut w, g.declared)
+        w_opt_bool(mut w, g.priv_flag)
+        w_bool(mut w, g.function)
+    }
+}
+
+priv fn w_site(mut w: Writer, mut it: Interner, site: light_cljs.namespace_artifact.Site) {
+    w_str(mut w, mut it, site.source)
+    w_bytes(mut w, site.bytes)
+}
+
+priv fn w_code(mut w: Writer, mut it: Interner, code: light_cljs.namespace_artifact.RelocatableCode) {
+    w_str(mut w, mut it, code.text)
+    w_uint(mut w, code.units.len())
+    for u in code.units {
+        w_bytes(mut w, u.range)
+        w_index(mut w, u.unit.index)
+    }
+}
+
+priv fn w_reader_context(mut w: Writer, mut it: Interner, ctx: light_cljs.namespace_artifact.ReaderContext) {
+    w_pairs(mut w, mut it, ctx.aliases)
+    w_triples(mut w, mut it, ctx.refers)
+    w_strs(mut w, mut it, ctx.excludes)
+    w_strs(mut w, mut it, ctx.macros)
+}
+
+priv fn w_view(mut w: Writer, mut it: Interner, view: light_cljs.namespace_artifact.RegistrationView) {
+    w_index(mut w, view.own_globals)
+    w_uint(mut w, view.added.len())
+    for a in view.added {
+        w_str(mut w, mut it, a.ns_name)
+        w_str(mut w, mut it, a.name)
+        w_flags(mut w, a.flags)
+    }
+    match view.reader_context {
+        .None => w_u8(mut w, 0)
+        .Some(ctx) => {
+            w_u8(mut w, 1)
+            w_reader_context(mut w, mut it, ctx)
+        }
+    }
+}
+
+priv fn w_protocol_method(mut w: Writer, mut it: Interner, pm: light_cljs.namespace_artifact.ProtocolMethod) {
+    w_global(mut w, pm.global)
+    w_str(mut w, mut it, pm.key)
+    w_uint(mut w, pm.arities.len())
+    for a in pm.arities { w_index(mut w, a) }
+    w_opt_u32(mut w, pm.variadic)
+}
+
+priv fn w_datum(mut w: Writer, mut it: Interner, d: light_cljs.namespace_artifact.Datum, depth: u32) {
+    if depth >= w.max_depth {
+        w.too_deep = true
+        return
+    }
+    match d.kind {
+        .Nil => w_u8(mut w, 0)
+        .Boolean(v) => {
+            w_u8(mut w, 1)
+            w_bool(mut w, v)
+        }
+        .Integer(v) => {
+            w_u8(mut w, 2)
+            w_int(mut w, v)
+        }
+        .Double(v) => {
+            w_u8(mut w, 3)
+            w_f64(mut w, v)
+        }
+        .Ratio { numerator, denominator } => {
+            w_u8(mut w, 4)
+            w_int(mut w, numerator)
+            w_int(mut w, denominator)
+        }
+        .Character(u) => {
+            w_u8(mut w, 5)
+            w_uint(mut w, u.to_u64())
+        }
+        .String(u) => {
+            w_u8(mut w, 6)
+            w_units(mut w, mut it, u)
+        }
+        .Symbol { ns_units, name_units } => {
+            w_u8(mut w, 7)
+            w_opt_units(mut w, mut it, ns_units)
+            w_units(mut w, mut it, name_units)
+        }
+        .Keyword { ns_units, name_units } => {
+            w_u8(mut w, 8)
+            w_opt_units(mut w, mut it, ns_units)
+            w_units(mut w, mut it, name_units)
+        }
+        .Collection { kind, children } => {
+            w_u8(mut w, 9)
+            w_u8(mut w, collection_tag(kind))
+            w_uint(mut w, children.len())
+            for ch in children {
+                w_datum(mut w, mut it, ch, depth + 1)
+            }
+        }
+        .CompilerLiteral { kind, payload } => {
+            w_u8(mut w, 10)
+            w_u8(mut w, literal_tag(kind))
+            w_datum(mut w, mut it, payload.view(), depth + 1)
+        }
+    }
+    match d.metadata {
+        .None => w_u8(mut w, 0)
+        .Some(m) => {
+            w_u8(mut w, 1)
+            w_datum(mut w, mut it, m.view(), depth + 1)
+        }
+    }
+}
+
+priv fn w_opt_datum(mut w: Writer, mut it: Interner, d: Option<light_cljs.namespace_artifact.Datum>) {
+    match d {
+        .None => w_u8(mut w, 0)
+        .Some(dv) => {
+            w_u8(mut w, 1)
+            w_datum(mut w, mut it, dv, 0)
+        }
+    }
+}
+
+priv fn w_declarations(mut w: Writer, mut it: Interner, d: light_cljs.namespace_artifact.Declarations) {
+    w_uint(mut w, d.globals.len())
+    for g in d.globals {
+        w_str(mut w, mut it, g.ns_name)
+        w_str(mut w, mut it, g.name)
+        w_flags(mut w, g.flags)
+        let gm: Option<u32> = match g.metadata { .Some(e) => .Some(e.index), .None => .None }
+        w_opt_u32(mut w, gm)
+        w_bytes(mut w, g.span)
+        w_source(mut w, g.source)
+        w_opt_bool(mut w, g.priv_flag)
+        w_bool(mut w, g.function)
+        let bt: u8 = match g.binding {
+            .None => 0
+            .Some(.Value) => 1
+            .Some(.Macro) => 2
+        }
+        w_u8(mut w, bt)
+    }
+    w_uint(mut w, d.protocols.len())
+    for p in d.protocols {
+        w_global(mut w, p.global)
+        w_uint(mut w, p.methods.len())
+        for pm in p.methods { w_protocol_method(mut w, mut it, pm) }
+    }
+    w_uint(mut w, d.record_constructors.len())
+    for g in d.record_constructors { w_global(mut w, g) }
+    w_uint(mut w, d.field_bindings.len())
+    for fb in d.field_bindings {
+        w_index(mut w, fb.binding.index)
+        w_index(mut w, fb.target.index)
+        w_bool(mut w, fb.is_mut)
+    }
+    w_uint(mut w, d.type_methods.len())
+    for r in d.type_methods { w_index(mut w, r.index) }
+    w_exprs(mut w, d.macro_functions)
+    w_uint(mut w, d.macros.len())
+    for m in d.macros {
+        w_str(mut w, mut it, m.name)
+        w_index(mut w, m.generation)
+        w_datum(mut w, mut it, m.metadata, 0)
+        w_site(mut w, mut it, m.definition)
+        w_code(mut w, mut it, m.code)
+        w_view(mut w, mut it, m.view)
+    }
+    w_pairs(mut w, mut it, d.aliases)
+    w_triples(mut w, mut it, d.refers)
+    w_strs(mut w, mut it, d.excludes)
+    w_uint(mut w, d.js_refers.len())
+    for jr in d.js_refers {
+        w_str(mut w, mut it, jr.local)
+        match jr.refer {
+            .Global(name) => {
+                w_u8(mut w, 0)
+                w_str(mut w, mut it, name)
+            }
+            .Package { pkg, export_name } => {
+                w_u8(mut w, 1)
+                w_str(mut w, mut it, pkg)
+                w_opt_str(mut w, mut it, export_name)
+            }
+        }
+    }
+    w_reader_context(mut w, mut it, d.reader_context)
+    w_uint(mut w, d.imports.len())
+    for imp in d.imports {
+        w_str(mut w, mut it, imp.ns_name)
+        w_opt_str(mut w, mut it, imp.alias)
+        w_strs(mut w, mut it, imp.refers)
+    }
+    w_triples(mut w, mut it, d.renames)
+    w_pairs(mut w, mut it, d.namespace_imports)
+    w_opt_datum(mut w, mut it, d.namespace_symbol)
+    w_opt_datum(mut w, mut it, d.namespace_doc)
+    w_uint(mut w, d.lazy_targets.len())
+    for lt in d.lazy_targets {
+        w_index(mut w, lt.site.index)
+        w_str(mut w, mut it, lt.ns_name)
+        w_opt_global(mut w, lt.global)
+    }
+}
+
+priv fn w_fn_method(mut w: Writer, m: light_cljs.namespace_artifact.FnMethod) {
+    w_locals(mut w, m.params)
+    let r: Option<u32> = match m.rest { .Some(l) => .Some(l.index), .None => .None }
+    w_opt_u32(mut w, r)
+    w_index(mut w, m.body.index)
+    w_index(mut w, m.target.index)
+    w_locals(mut w, m.captures)
+    w_bool(mut w, m.asynchronous)
+}
+
+priv fn w_methods(mut w: Writer, mut it: Interner, methods: [light_cljs.namespace_artifact.DispatchMethod]) {
+    w_uint(mut w, methods.len())
+    for dm in methods {
+        match dm.dispatch {
+            .Protocol(name) => {
+                w_u8(mut w, 0)
+                w_str(mut w, mut it, name)
+            }
+            .Builtin(name) => {
+                w_u8(mut w, 1)
+                w_str(mut w, mut it, name)
+            }
+        }
+        w_fn_method(mut w, dm.method)
+    }
+}
+
+priv fn w_bindings(mut w: Writer, bindings: [light_cljs.namespace_artifact.LocalExpr]) {
+    w_uint(mut w, bindings.len())
+    for b in bindings {
+        w_index(mut w, b.local.index)
+        w_index(mut w, b.expr.index)
+    }
+}
+
+priv fn w_kind(mut w: Writer, mut it: Interner, ir: light_cljs.namespace_artifact.SemanticIr, kind: light_cljs.namespace_artifact.ExprKind) {
+    match kind {
+        .Nil => w_u8(mut w, 0)
+        .Bool(v) => { w_u8(mut w, 1); w_bool(mut w, v) }
+        .Number(v) => { w_u8(mut w, 2); w_f64(mut w, v) }
+        .String(s) => { w_u8(mut w, 3); w_index(mut w, s.index) }
+        .Keyword(n) => { w_u8(mut w, 8); w_index(mut w, n.index) }
+        .Symbol(n) => { w_u8(mut w, 9); w_index(mut w, n.index) }
+        .List(items) => { w_u8(mut w, 10); w_exprs(mut w, ir.expr_span_slice(items)) }
+        .Vector(items) => { w_u8(mut w, 11); w_exprs(mut w, ir.expr_span_slice(items)) }
+        .Map(items) => { w_u8(mut w, 12); w_exprs(mut w, ir.expr_span_slice(items)) }
+        .Set(items) => { w_u8(mut w, 13); w_exprs(mut w, ir.expr_span_slice(items)) }
+        .LiteralMap(items) => { w_u8(mut w, 14); w_exprs(mut w, ir.expr_span_slice(items)) }
+        .LiteralSet(items) => { w_u8(mut w, 15); w_exprs(mut w, ir.expr_span_slice(items)) }
+        .CoreFn(id) => { w_u8(mut w, 16); w_uint(mut w, id.table_row()) }
+        .Local(l) => { w_u8(mut w, 17); w_index(mut w, l.index) }
+        .Global(g) => { w_u8(mut w, 18); w_global(mut w, g) }
+        .JsGlobal(j) => { w_u8(mut w, 19); w_index(mut w, j.index) }
+        .Def { global, init, test_expr, once } => {
+            w_u8(mut w, 34)
+            w_global(mut w, global)
+            let io: Option<u32> = match init { .Some(i) => .Some(i.index), .None => .None }
+            w_opt_u32(mut w, io)
+            let to: Option<u32> = match test_expr { .Some(t) => .Some(t.index), .None => .None }
+            w_opt_u32(mut w, to)
+            w_bool(mut w, once)
+        }
+        .BooleanHint(v) => { w_u8(mut w, 42); w_index(mut w, v.index) }
+        .Property { receiver, property } => {
+            w_u8(mut w, 43)
+            w_index(mut w, receiver.index)
+            w_str(mut w, mut it, property)
+        }
+        .MethodCall { receiver, method, args } => {
+            w_u8(mut w, 44)
+            w_index(mut w, receiver.index)
+            w_str(mut w, mut it, method)
+            w_exprs(mut w, ir.expr_span_slice(args))
+        }
+        .If { test_expr, yes, no } => {
+            w_u8(mut w, 45)
+            w_index(mut w, test_expr.index)
+            w_index(mut w, yes.index)
+            w_index(mut w, no.index)
+        }
+        .Do(items) => { w_u8(mut w, 46); w_exprs(mut w, ir.expr_span_slice(items)) }
+        .Let { bindings, body } => {
+            w_u8(mut w, 47)
+            w_bindings(mut w, ir.local_init_slice(bindings))
+            w_index(mut w, body.index)
+        }
+        .Loop { target, bindings, body } => {
+            w_u8(mut w, 49)
+            w_index(mut w, target.index)
+            w_bindings(mut w, ir.local_init_slice(bindings))
+            w_index(mut w, body.index)
+        }
+        .Recur { target, args } => {
+            w_u8(mut w, 50)
+            w_index(mut w, target.index)
+            w_exprs(mut w, ir.expr_span_slice(args))
+        }
+        .Fn { name, methods } => {
+            w_u8(mut w, 55)
+            let no: Option<u32> = match name { .Some(n) => .Some(n.index), .None => .None }
+            w_opt_u32(mut w, no)
+            w_uint(mut w, methods.len())
+            for m in methods { w_fn_method(mut w, m) }
+        }
+        .Call { callee, args } => {
+            w_u8(mut w, 56)
+            w_index(mut w, callee.index)
+            w_exprs(mut w, ir.expr_span_slice(args))
+        }
+        other => w_kind_rare(mut w, mut it, ir, other)
+    }
+}
+
+@cold
+priv fn w_kind_rare(mut w: Writer, mut it: Interner, ir: light_cljs.namespace_artifact.SemanticIr, kind: light_cljs.namespace_artifact.ExprKind) {
+    match kind {
+        .ReaderLiteral { kind: lk, items, quoted } => {
+            w_u8(mut w, 4)
+            w_u8(mut w, literal_tag(lk))
+            w_exprs(mut w, ir.expr_span_slice(items))
+            w_bool(mut w, quoted)
+        }
+        .DefinitionTest { value, unit } => {
+            w_u8(mut w, 5)
+            w_index(mut w, value.index)
+            w_index(mut w, unit.index)
+        }
+        .WithMeta { value, metadata } => {
+            w_u8(mut w, 6)
+            w_index(mut w, value.index)
+            w_index(mut w, metadata.index)
+        }
+        .Var { definition, value, symbol, metadata } => {
+            w_u8(mut w, 7)
+            w_bool(mut w, definition)
+            w_index(mut w, value.index)
+            w_index(mut w, symbol.index)
+            match metadata.tag {
+                1 => { w_u8(mut w, 1); w_index(mut w, metadata.idx) }
+                2 => { w_u8(mut w, 2); w_global(mut w, .Own(metadata.idx)) }
+                3 => { w_u8(mut w, 2); w_global(mut w, .External(metadata.idx)) }
+                _ => w_u8(mut w, 0)
+            }
+        }
+        .ThisAs { binding, body } => {
+            w_u8(mut w, 20)
+            w_index(mut w, binding.index)
+            w_index(mut w, body.index)
+        }
+        .JsArguments => w_u8(mut w, 21)
+        .JsTemplate { segments, args } => {
+            w_u8(mut w, 22)
+            w_strs(mut w, mut it, segments)
+            w_exprs(mut w, ir.expr_span_slice(args))
+        }
+        .JsIndex { receiver, indices } => {
+            w_u8(mut w, 23)
+            w_index(mut w, receiver.index)
+            w_exprs(mut w, ir.expr_span_slice(indices))
+        }
+        .JsDelete { receiver, key } => {
+            w_u8(mut w, 24)
+            w_index(mut w, receiver.index)
+            w_index(mut w, key.index)
+        }
+        .QualifiedMethod { class, method } => {
+            w_u8(mut w, 25)
+            w_index(mut w, class.index)
+            w_opt_str(mut w, mut it, method)
+        }
+        .CopyArguments(v) => { w_u8(mut w, 26); w_index(mut w, v.index) }
+        .DefProtocol { global, methods, via_metadata } => {
+            w_u8(mut w, 27)
+            w_global(mut w, global)
+            w_uint(mut w, methods.len())
+            for pm in methods { w_protocol_method(mut w, mut it, pm) }
+            w_bool(mut w, via_metadata)
+        }
+        .ProtocolPredicate { protocol, value, key, direct } => {
+            w_u8(mut w, 28)
+            w_index(mut w, protocol.index)
+            w_index(mut w, value.index)
+            w_str(mut w, mut it, key)
+            w_bool(mut w, direct)
+        }
+        .ExtendType { instance, return_target, target, methods } => {
+            w_u8(mut w, 29)
+            w_bool(mut w, instance)
+            w_bool(mut w, return_target)
+            w_index(mut w, target.index)
+            w_methods(mut w, mut it, methods)
+        }
+        .Reify { metadata, captures, methods } => {
+            w_u8(mut w, 30)
+            let mo: Option<u32> = match metadata { .Some(m) => .Some(m.index), .None => .None }
+            w_opt_u32(mut w, mo)
+            w_locals(mut w, captures)
+            w_methods(mut w, mut it, methods)
+        }
+        .DefType { record, global, methods, layout } => {
+            w_u8(mut w, 31)
+            w_bool(mut w, record)
+            w_global(mut w, global)
+            w_methods(mut w, mut it, methods)
+            let l = layout.view()
+            w_opt_global(mut w, l.constructor)
+            let bo: Option<u32> = match l.body { .Some(b) => .Some(b.index), .None => .None }
+            w_opt_u32(mut w, bo)
+            let mko: Option<u32> = match l.masks { .Some(mk) => .Some(mk.index), .None => .None }
+            w_opt_u32(mut w, mko)
+            w_opt_global(mut w, l.map_constructor)
+            w_strs(mut w, mut it, l.fields)
+            w_bool(mut w, l.is_mut)
+        }
+        .Construct { callee, args } => {
+            w_u8(mut w, 32)
+            w_index(mut w, callee.index)
+            w_exprs(mut w, ir.expr_span_slice(args))
+        }
+        .Assert { test_expr, message, form } => {
+            w_u8(mut w, 33)
+            w_index(mut w, test_expr.index)
+            let mo: Option<u32> = match message { .Some(m) => .Some(m.index), .None => .None }
+            w_opt_u32(mut w, mo)
+            w_index(mut w, form.index)
+        }
+        .SetGlobal { target, value } => {
+            w_u8(mut w, 35)
+            w_index(mut w, target.index)
+            w_index(mut w, value.index)
+        }
+        .Binding { bindings, body } => {
+            w_u8(mut w, 36)
+            let bslice = ir.expr_pair_slice(bindings)
+            w_uint(mut w, bslice.len())
+            for p in bslice {
+                w_index(mut w, p.first.index)
+                w_index(mut w, p.second.index)
+            }
+            w_index(mut w, body.index)
+        }
+        .WithOutStr(v) => { w_u8(mut w, 37); w_index(mut w, v.index) }
+        .Exists(v) => { w_u8(mut w, 38); w_index(mut w, v.index) }
+        .Loadable { target, class } => {
+            w_u8(mut w, 39)
+            w_index(mut w, target.index)
+            w_index(mut w, class.index)
+        }
+        .LoadableType => w_u8(mut w, 40)
+        .BindingExists(v) => { w_u8(mut w, 41); w_index(mut w, v.index) }
+        .LetFn { bindings, body } => {
+            w_u8(mut w, 48)
+            w_bindings(mut w, ir.local_init_slice(bindings))
+            w_index(mut w, body.index)
+        }
+        .Throw(v) => { w_u8(mut w, 51); w_index(mut w, v.index) }
+        .Await(v) => { w_u8(mut w, 52); w_index(mut w, v.index) }
+        .Try { body, catches, finally } => {
+            w_u8(mut w, 53)
+            w_index(mut w, body.index)
+            w_uint(mut w, catches.len())
+            for cl in catches {
+                let co: Option<u32> = match cl.class { .Some(c) => .Some(c.index), .None => .None }
+                w_opt_u32(mut w, co)
+                w_index(mut w, cl.binding.index)
+                w_index(mut w, cl.body.index)
+            }
+            let fo: Option<u32> = match finally { .Some(f) => .Some(f.index), .None => .None }
+            w_opt_u32(mut w, fo)
+        }
+        .Case { strict, keyword_tests, test_expr, branches, default } => {
+            w_u8(mut w, 54)
+            w_bool(mut w, strict)
+            w_bool(mut w, keyword_tests)
+            w_index(mut w, test_expr.index)
+            let brslice = ir.expr_pair_slice(branches)
+            w_uint(mut w, brslice.len())
+            for b in brslice {
+                w_index(mut w, b.first.index)
+                w_index(mut w, b.second.index)
+            }
+            let do_opt: Option<u32> = match default { .Some(d) => .Some(d.index), .None => .None }
+            w_opt_u32(mut w, do_opt)
+        }
+        .InstanceOf { class, value } => {
+            w_u8(mut w, 57)
+            w_index(mut w, class.index)
+            w_index(mut w, value.index)
+        }
+        .NamespaceView { ns_ref, value } => {
+            w_u8(mut w, 58)
+            w_index(mut w, ns_ref.index)
+            w_index(mut w, value.index)
+        }
+        _ => ()
+    }
+}
+
+priv fn w_ir(mut w: Writer, mut it: Interner, ir: light_cljs.namespace_artifact.SemanticIr) {
+    w_uint(mut w, ir.strings.len())
+    for s in ir.strings { w_units(mut w, mut it, s) }
+    w_uint(mut w, ir.named_literals.len())
+    for lit in ir.named_literals {
+        let nso: Option<u32> = match lit.ns_ref { .Some(ns) => .Some(ns.index), .None => .None }
+        w_opt_u32(mut w, nso)
+        w_index(mut w, lit.name.index)
+    }
+    w_uint(mut w, ir.js_globals.len())
+    for path in ir.js_globals { w_strs(mut w, mut it, path) }
+    w_uint(mut w, ir.locals.len())
+    for l in ir.locals {
+        w_str(mut w, mut it, l.name)
+        w_bytes(mut w, l.span)
+        w_source(mut w, l.source)
+    }
+    w_uint(mut w, ir.recur_targets.len())
+    for t in ir.recur_targets {
+        w_locals(mut w, t.params)
+        let bits: u8 = (if t.protocol_impl { 1u8 } else { 0u8 })
+            | (if t.receiver_from_this { 2u8 } else { 0u8 })
+            | (if t.used { 4u8 } else { 0u8 })
+        w_u8(mut w, bits)
+        w_uint(mut w, t.argument_slots.len())
+        for sl in t.argument_slots { w_opt_u32(mut w, sl) }
+    }
+    w_uint(mut w, ir.exprs.len())
+    for e in ir.exprs {
+        let ctx_tag: u8 = match e.context {
+            .Value => 0
+            .Discard => 1
+            .Return => 2
+        }
+        w_u8(mut w, ctx_tag | (if e.compile_half { 4u8 } else { 0u8 }))
+        w_bytes(mut w, e.span)
+        w_source(mut w, e.source)
+        w_kind(mut w, mut it, ir, e.kind)
+    }
+}
+
+priv fn w_deferred_units(mut w: Writer, mut it: Interner, units: light_cljs.namespace_artifact.DeferredUnits) {
+    w_uint(mut w, units.units.len())
+    for u in units.units {
+        match u.name {
+            .Var(n) => { w_u8(mut w, 0); w_str(mut w, mut it, n) }
+            .Declaration => w_u8(mut w, 1)
+            .Test(n) => { w_u8(mut w, 2); w_str(mut w, mut it, n) }
+        }
+        w_index(mut w, u.generation)
+        w_index(mut w, u.analyses)
+        w_bool(mut w, u.emitted)
+        w_code(mut w, mut it, u.code)
+        w_view(mut w, mut it, u.view)
+        w_index(mut w, u.extension_frontier)
+    }
+    w_uint(mut w, units.registrations.len())
+    for reg in units.registrations {
+        match reg {
+            .Root { name, unit, test_unit, once, location } => {
+                w_u8(mut w, 0)
+                w_str(mut w, mut it, name)
+                let uo: Option<u32> = match unit { .Some(u) => .Some(u.index), .None => .None }
+                let to: Option<u32> = match test_unit { .Some(t) => .Some(t.index), .None => .None }
+                w_opt_u32(mut w, uo)
+                w_opt_u32(mut w, to)
+                w_bool(mut w, once)
+                w_str(mut w, mut it, location)
+            }
+            .Bundle { products, unit, extensions, once, group, location } => {
+                w_u8(mut w, 1)
+                w_strs(mut w, mut it, products)
+                w_index(mut w, unit.index)
+                w_uint(mut w, extensions.len())
+                for ex in extensions {
+                    w_str(mut w, mut it, ex.protocol)
+                    w_opt_str(mut w, mut it, ex.selector)
+                    match ex.identity {
+                        .Method(off) => { w_u8(mut w, 0); w_index(mut w, off) }
+                        .Text(txt) => { w_u8(mut w, 1); w_str(mut w, mut it, txt) }
+                    }
+                }
+                w_bool(mut w, once)
+                w_bool(mut w, group)
+                w_str(mut w, mut it, location)
+            }
+        }
+    }
+}
+
+priv fn w_diagnostics(mut w: Writer, mut it: Interner, diag: light_cljs.namespace_artifact.Diagnostics) {
+    w_uint(mut w, diag.warnings.len())
+    for wn in diag.warnings {
+        w_str(mut w, mut it, wn.kind)
+        w_str(mut w, mut it, wn.message)
+        w_bytes(mut w, wn.span)
+        let base: u64 = match wn.source {
+            .Own => 0
+            .Namespace(i) => i.to_u64() + 1
+        }
+        let ch: u64 = if wn.compile_half { 1 } else { 0 }
+        w_uint(mut w, (base << 1) | ch)
+    }
+    w_uint(mut w, diag.expansions.len())
+    for ex in diag.expansions {
+        w_str(mut w, mut it, ex.macro_namespace)
+        w_str(mut w, mut it, ex.name)
+        w_index(mut w, ex.generation)
+        w_bytes(mut w, ex.call)
+        w_source(mut w, ex.source)
+        w_site(mut w, mut it, ex.definition)
+    }
+}
+
+priv fn w_names(mut w: Writer, mut it: Interner, names: light_cljs.generated_names.GeneratedNames) {
+    w_uint(mut w, names.from.syntax_quote)
+    w_uint(mut w, names.from.anonymous)
+    w_uint(mut w, names.from.binding)
+    w_uint(mut w, names.from.destructure)
+    w_uint(mut w, names.to.syntax_quote)
+    w_uint(mut w, names.to.anonymous)
+    w_uint(mut w, names.to.binding)
+    w_uint(mut w, names.to.destructure)
+    w_uint(mut w, names.gensym_to)
+    w_uint(mut w, names.gensyms.len())
+    for gs in names.gensyms { w_units(mut w, mut it, gs) }
+}
+
+priv fn w_registry(mut w: Writer, mut it: Interner, items: [light_cljs.namespace_artifact.RegistryEntry]) {
+    w_uint(mut w, items.len())
+    for r in items {
+        w_str(mut w, mut it, r.ns_name)
+        w_bool(mut w, r.registered)
+        let ut: u8 = match r.unit {
+            .None => 0
+            .Some(.Definition) => 1
+            .Some(.Bundle) => 2
+            .Some(.Coordinator) => 3
+        }
+        w_u8(mut w, ut)
+    }
+}
+
+@inline(always)
+priv fn put_manifest_str_bytes(mut manifest: std.bytes.Bytes, s: str) {
+    let bs: [u8] = s
+    varint_bytes(mut manifest, bs.len())
+    manifest.push_bytes(bs)
+}
+
+priv fn write_external_inputs_bytes(
+    mut manifest: std.bytes.Bytes,
+    inputs: [light_cljs.dependency_manifest.ExternalInput]
+) {
+    varint_bytes(mut manifest, inputs.len())
+    for inp in inputs {
+        match inp {
+            .Resource(r) => {
+                manifest.push_byte(0)
+                put_manifest_str_bytes(mut manifest, r.path)
+                varint_bytes(mut manifest, r.candidates.len())
+                for c in r.candidates {
+                    put_manifest_str_bytes(mut manifest, c.path)
+                    manifest.push_byte(if c.present { 1u8 } else { 0u8 })
+                }
+                match r.found {
+                    .None => manifest.push_byte(0)
+                    .Some(f) => {
+                        match f.identity {
+                            .None => manifest.push_byte(1)
+                            .Some(id) => {
+                                manifest.push_byte(2)
+                                put_manifest_str_bytes(mut manifest, id)
+                            }
+                        }
+                        put_digest_bytes(mut manifest, f.sha256)
+                        varint_bytes(mut manifest, f.bytes)
+                    }
+                }
+                manifest.push_byte(if r.stable { 1u8 } else { 0u8 })
+            }
+            .Namespace(n) => {
+                manifest.push_byte(1)
+                put_manifest_str_bytes(mut manifest, n)
+            }
+            .Provider { token, fingerprint } => {
+                manifest.push_byte(2)
+                put_manifest_str_bytes(mut manifest, token)
+                put_manifest_str_bytes(mut manifest, fingerprint)
+            }
+            .Configuration { sha256 } => {
+                manifest.push_byte(3)
+                put_digest_bytes(mut manifest, sha256)
+            }
+            .ViewNamespaces => { manifest.push_byte(4); manifest.push_byte(0) }
+            .ViewDeclarations => { manifest.push_byte(4); manifest.push_byte(1) }
+            .ViewConfig => { manifest.push_byte(4); manifest.push_byte(2) }
+        }
+    }
+}
+
+pub fn encode(
+    artifact: light_cljs.namespace_artifact.NamespaceArtifact,
+    fields: ManifestFields
+) -> Vec<u8> fails { EncodeError } {
+    let h = artifact.header
+    let it = Interner.new()
+    let max_depth = DecodeLimits.default().max_depth
+    let sections: Vec<Vec<u8>> = Vec.with_capacity(SECTION_COUNT)
+
+    // Section 0: placeholder for interned strings.
+    sections.push([])
+
+    // Section 1: Declarations
+    let w1 = Writer.with_capacity(max_depth, 64 + artifact.declarations.globals.len() * 24 + artifact.declarations.macros.len() * 64)
+    w_opt_str(mut w1, mut it, h.source_name)
+    w_index(mut w1, h.root.index)
+    w_policy(mut w1, h.policy)
+    w_declarations(mut w1, mut it, artifact.declarations)
+    w_patches(mut w1, artifact.patches)
+    w_external_globals(mut w1, mut it, artifact.references.globals)
+    match artifact.bodies {
+        .None => w_u8(mut w1, 0)
+        .Some(b) => {
+            let bv = b.view()
+            w_u8(mut w1, 1)
+            w_declarations(mut w1, mut it, bv.declarations)
+            w_patches(mut w1, bv.patches)
+            w_strs(mut w1, mut it, bv.references.namespaces)
+            w_external_globals(mut w1, mut it, bv.references.globals)
+        }
+    }
+    if w1.too_deep { fail EncodeError { msg: "reader data nests deeper than $max_depth" } }
+    sections.push(std.bytes.Bytes.into_vec(move w1.bytes))
+
+    // Section 2: Ir
+    let w2 = Writer.with_capacity(max_depth, artifact.ir.exprs.len() * 12 + artifact.ir.locals.len() * 8 + 256)
+    w_ir(mut w2, mut it, artifact.ir)
+    if artifact.bodies is .Some(b) {
+        let bv = b.view()
+        w_ir(mut w2, mut it, bv.ir)
+        w_uint(mut w2, bv.placeholders.len())
+        for p in bv.placeholders {
+            w_index(mut w2, p.placeholder.index)
+            w_index(mut w2, p.root.index)
+        }
+    }
+    if w2.too_deep { fail EncodeError { msg: "reader data nests deeper than $max_depth" } }
+    sections.push(std.bytes.Bytes.into_vec(move w2.bytes))
+
+    // Section 3: Units
+    let w3 = Writer.with_capacity(max_depth, 64 + artifact.units.units.len() * 48)
+    w_deferred_units(mut w3, mut it, artifact.units)
+    if w3.too_deep { fail EncodeError { msg: "reader data nests deeper than $max_depth" } }
+    sections.push(std.bytes.Bytes.into_vec(move w3.bytes))
+
+    // Section 4: Diagnostics
+    let w4 = Writer.with_capacity(max_depth, 32 + artifact.diagnostics.warnings.len() * 24 + artifact.diagnostics.expansions.len() * 24)
+    w_diagnostics(mut w4, mut it, artifact.diagnostics)
+    if w4.too_deep { fail EncodeError { msg: "reader data nests deeper than $max_depth" } }
+    sections.push(std.bytes.Bytes.into_vec(move w4.bytes))
+
+    // Section 5: Names, accounting, bodies charges, registry
+    let w5 = Writer.with_capacity(max_depth, 64 + artifact.names.gensyms.len() * 4 + artifact.registry.len() * 8)
+    w_names(mut w5, mut it, artifact.names)
+    match artifact.accounting {
+        .None => w_u8(mut w5, 0)
+        .Some(a) => {
+            w_u8(mut w5, 1)
+            w_uint(mut w5, a.expansions)
+            w_uint(mut w5, a.generated_nodes)
+            w_uint(mut w5, a.node_peak)
+            w_index(mut w5, a.macro_depth)
+            w_index(mut w5, a.analysis_depth)
+            w_index(mut w5, a.unit_depth)
+            w_uint(mut w5, a.conversion_peak)
+        }
+    }
+    if artifact.bodies is .Some(b) {
+        let bv = b.view()
+        w_uint(mut w5, bv.charges.len())
+        for ch in bv.charges {
+            w_index(mut w5, ch.unit.index)
+            w_index(mut w5, ch.warnings)
+            w_uint(mut w5, ch.expansions.len())
+            for ex in ch.expansions {
+                w_opt_str(mut w5, mut it, ex.operator)
+                w_bytes(mut w5, ex.call)
+                w_uint(mut w5, ex.nodes)
+            }
+        }
+    }
+    w_registry(mut w5, mut it, artifact.registry)
+    if w5.too_deep { fail EncodeError { msg: "reader data nests deeper than $max_depth" } }
+    sections.push(std.bytes.Bytes.into_vec(move w5.bytes))
+
+    // Now encode interned strings as section 0.
+    sections[0] = it.encode()
+
+    // Manifest
+    let manifest = std.bytes.Bytes.with_capacity(768 + fields.front_end_key.dependencies.len() * 48)
+    manifest.push_byte(SECTION_COUNT.to_u8())
+    manifest.resize(1 + SECTION_ENTRY_LEN * SECTION_COUNT, 0)
+    put_manifest_str_bytes(mut manifest, h.ns_name)
+    put_manifest_str_bytes(mut manifest, h.path)
+    varint_bytes(mut manifest, h.source_length.to_u64())
+    let id_flags: u8 = (if h.reader_conditionals { 1u8 } else { 0u8 })
+        | (if h.entry { 2u8 } else { 0u8 })
+        | (extension_bits(h.extension) << 2)
+    match h.compile_half {
+        .None => manifest.push_byte(id_flags)
+        .Some(hf) => {
+            let hfv = hf.view()
+            manifest.push_byte(id_flags | (1u8 << 4) | (extension_bits(hfv.extension) << 5))
+            put_manifest_str_bytes(mut manifest, hfv.path)
+            varint_bytes(mut manifest, hfv.source_length.to_u64())
+        }
+    }
+    put_digest_bytes(mut manifest, fields.front_end_key.digest)
+    for ci in 0..8 {
+        put_digest_bytes(mut manifest, fields.front_end_key.components[ci])
+    }
+    put_digest_bytes(mut manifest, fields.emission_key)
+    put_digest_bytes(mut manifest, core_table())
+    varint_bytes(mut manifest, artifact.declarations.reqs.len())
+    for req in artifact.declarations.reqs { put_manifest_str_bytes(mut manifest, req) }
+    varint_bytes(mut manifest, artifact.references.namespaces.len())
+    for ns in artifact.references.namespaces { put_manifest_str_bytes(mut manifest, ns) }
+    varint_bytes(mut manifest, fields.dependencies.len())
+    for dep in fields.dependencies {
+        put_manifest_str_bytes(mut manifest, dep.ns_name)
+        manifest.push_byte(dep.kinds)
+    }
+    varint_bytes(mut manifest, fields.front_end_key.dependencies.len())
+    for dk in fields.front_end_key.dependencies {
+        put_manifest_str_bytes(mut manifest, dk.ns_name)
+        manifest.push_byte(dk.kinds)
+        put_digest_bytes(mut manifest, dk.key)
+    }
+    write_external_inputs_bytes(mut manifest, fields.inputs)
+    varint_bytes(mut manifest, fields.absent.len())
+    for ab in fields.absent { put_manifest_str_bytes(mut manifest, ab) }
+    let policy_byte: u8 = (if fields.coarse { 1u8 } else { 0u8 })
+        | (if fields.no_cache { 2u8 } else { 0u8 })
+        | (if fields.always { 4u8 } else { 0u8 })
+    manifest.push_byte(policy_byte)
+    match fields.declarations {
+        .None => manifest.push_byte(0)
+        .Some(dv) => {
+            manifest.push_byte(if dv.prefix.is_some() { 2u8 } else { 1u8 })
+            put_digest_bytes(mut manifest, dv.iface)
+            if dv.prefix is .Some(pf) {
+                put_digest_bytes(mut manifest, pf)
+            }
+        }
+    }
+
+    let max32 = std.u32.MAX.to_u64()
+    if manifest.len() > max32 {
+        fail EncodeError { msg: "the manifest exceeds 4 GiB" }
+    }
+    let body_len: u64 = 0
+    for s in sections { body_len += s.len() }
+    let bytes = std.bytes.Bytes.with_capacity(MANIFEST_START + manifest.len() + body_len)
+    let magic: [u8] = "LCLJSART"
+    bytes.push_bytes(magic)
+    bytes.push_u32_le(SCHEMA_VERSION)
+    bytes.push_u32_le(BYTE_ORDER)
+    bytes.push_u32_le(manifest.len().to_u32())
+    bytes.resize(MANIFEST_START, 0)
+    let table_off = bytes.len() + 1
+    bytes.push_bytes(manifest.view_of())
+    for idx in 0..SECTION_COUNT {
+        let content = sections[idx]
+        if bytes.len() > max32 {
+            fail EncodeError { msg: "the artifact exceeds 4 GiB" }
+        }
+        let off = bytes.len().to_u32()
+        let entry = table_off + idx * SECTION_ENTRY_LEN
+        let slot = bytes.slice_mut(entry, entry + 1)
+        slot[0] = Section.at(idx).tag()
+        bytes.put_u32_le(entry + 1, off)
+        bytes.put_u32_le(entry + 5, content.len().to_u32())
+        bytes.push_bytes(content)
+    }
+    if bytes.len() > max32 {
+        fail EncodeError { msg: "the artifact exceeds 4 GiB" }
+    }
+    let final_vec = std.bytes.Bytes.into_vec(move bytes)
+    seal(mut final_vec) catch {
+        err => fail EncodeError { msg: "sealing the artifact: ${err.display()}" }
+    }
+    move final_vec
+}

@@ -1,0 +1,529 @@
+namespace light_cljs.stage10_cache_dev_tests
+
+// Wave 2 Track 2 tests:
+// 1. Explicit `light.build/depend-on! :declarations` view invalidation (j=1 & j=4)
+// 2. Coarse source-macro consumer + earlier declaring namespace (`view_earlier` / `view_declaring` & `view` miss)
+// 3. Coarse source-macro consumer + earlier plain namespace (body edit hits; shadowing def / require misses with `view`)
+// 4. Streaming `dev_build.write_dev_build_on` (j=1 vs j=4 byte-exact, stale facade removal, error propagation)
+// 5. Tracked `artifact_capture` parity with legacy full capture + error-path tracker reset
+
+priv fn write_text_err(path: str, text: str) -> Result<(), str> needs { std.sys.Fs } {
+    try {
+        std.sys.write_text(path, text)?
+        .Ok(())
+    } catch {
+        std.sys.IoError { kind, .. } => .Err("write $path: ${kind.message()}")
+    }
+}
+
+priv fn mkdir_err(path: str) -> Result<(), str> needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.make_dir_all(path)?
+        .Ok(())
+    } catch {
+        std.sys.IoError { kind, .. } => .Err("mkdir $path: ${kind.message()}")
+    }
+}
+
+priv fn read_text_err(path: str) -> Result<str, str> needs { std.sys.Fs } {
+    try {
+        .Ok(std.sys.Fs.read_text(path)?)
+    } catch {
+        std.sys.IoError { kind, .. } => .Err("read $path: ${kind.message()}")
+        std.Malformed { .. } => .Err("read $path: malformed utf-8")
+    }
+}
+
+priv fn compile_cached(
+    root: str
+    cache_dir: str
+    entry: str
+    jobs: u64
+) -> Result<(light_cljs.compiler.CompiledProgram, light_cljs.compile_stats.CacheCounts), str> needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    let prov = match try light_cljs.source_provider.FileSourceProvider.from_roots([root.clone()]) {
+        .Ok(p) => move p
+        .Err(e) => return .Err(e.message())
+    }
+    let cc = light_cljs.compiler.CompileConfig.default_cfg()
+    cc.slots = light_cljs.scheduler.Slots { count: jobs }
+    let copts = light_cljs.compile_cache.CacheOptions.for_dir(cache_dir)
+    let res = match try light_cljs.compiler.analyze_entry_with_backend_cached_config(
+        entry, .None, .Files(move prov), cc, copts, light_cljs.build_config.BuildConfiguration.new()
+    ) {
+        .Ok(r) => move r
+        .Err(e) => return .Err(e.format())
+    }
+    .Ok((move res.compiled, move res.cache_counts))
+}
+
+priv fn find_miss_kind(counts: light_cljs.compile_stats.CacheCounts, ns_name: str) -> Option<str> {
+    for i in 0..counts.misses.len() {
+        let m = counts.misses[i]
+        if m.ns_name == ns_name {
+            return .Some(m.kind.clone())
+        }
+    }
+    .None
+}
+
+priv fn run_view_declarations_case(base: str, jobs: u64) -> Result<(), str> needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    let flavor = std.path.host_flavor()
+    let root = std.path.join_in(flavor, base, "src")
+    let cache_dir = std.path.join_in(flavor, base, "cache")
+    mkdir_err(std.path.join_in(flavor, root, "app"))?
+    write_text_err(
+        std.path.join_in(flavor, root, "app/early.cljs"),
+        "(ns app.early)\n(defn helper [x] (+ x 1))\n"
+    )?
+    write_text_err(
+        std.path.join_in(flavor, root, "app/macros.cljs"),
+        "(ns app.macros (:require [light.build :as build]))\n(defmacro watch-decls [] (build/depend-on! :declarations) \"watched\")\n"
+    )?
+    write_text_err(
+        std.path.join_in(flavor, root, "app/consumer.cljs"),
+        "(ns app.consumer (:require [app.macros :as m]))\n(def tag (m/watch-decls))\n"
+    )?
+    write_text_err(
+        std.path.join_in(flavor, root, "app/main.cljs"),
+        "(ns app.main (:require [app.early] [app.consumer :as c]))\n(def out c/tag)\n"
+    )?
+
+    let (_, c1) = match compile_cached(root, cache_dir, "app.main", jobs) {
+        .Ok(r) => move r
+        .Err(e) => return .Err("j=$jobs cold: $e")
+    }
+    if c1.hits != 0 { return .Err("j=$jobs cold expected 0 hits, got ${c1.hits}") }
+    if c1.published < 4 { return .Err("j=$jobs cold expected >=4 published, got ${c1.published}") }
+
+    let (_, c2) = match compile_cached(root, cache_dir, "app.main", jobs) {
+        .Ok(r) => move r
+        .Err(e) => return .Err("j=$jobs warm: $e")
+    }
+    if !c2.misses.is_empty() { return .Err("j=$jobs warm expected 0 misses, got ${c2.misses.len()}") }
+    if c2.hits < 4 { return .Err("j=$jobs warm expected >=4 hits, got ${c2.hits}") }
+
+    write_text_err(
+        std.path.join_in(flavor, root, "app/early.cljs"),
+        "(ns app.early)\n(defn helper [x] (+ x 2))\n"
+    )?
+    let (_, c3) = match compile_cached(root, cache_dir, "app.main", jobs) {
+        .Ok(r) => move r
+        .Err(e) => return .Err("j=$jobs edit: $e")
+    }
+    match find_miss_kind(c3, "app.consumer") {
+        .Some(k) => {
+            if k != "view" {
+                return .Err("j=$jobs expected app.consumer miss kind 'view', got '$k'")
+            }
+        }
+        .None => return .Err("j=$jobs expected app.consumer to miss with 'view' after editing app.early")
+    }
+    .Ok(())
+}
+
+test "persistent cache depend-on! :declarations triggers view miss (j=1 and j=4)" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp1 = std.r#test.TempDir.with_prefix("blood-cljs-s10-vd1")?
+        let r1 = run_view_declarations_case(tmp1.path(), 1)
+        tmp1.close()?
+        match r1 {
+            .Ok(()) => ()
+            .Err(m) => { dbg(m); assert false }
+        }
+        let tmp4 = std.r#test.TempDir.with_prefix("blood-cljs-s10-vd4")?
+        let r4 = run_view_declarations_case(tmp4.path(), 4)
+        tmp4.close()?
+        match r4 {
+            .Ok(()) => ()
+            .Err(m) => { dbg(m); assert false }
+        }
+    }
+}
+
+priv fn run_coarse_declaring_case(base: str) -> Result<(), str> needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    let flavor = std.path.host_flavor()
+    let root = std.path.join_in(flavor, base, "src")
+    let cache_dir = std.path.join_in(flavor, base, "cache")
+    mkdir_err(std.path.join_in(flavor, root, "app"))?
+    write_text_err(
+        std.path.join_in(flavor, root, "app/proto.cljs"),
+        "(ns app.proto)\n(defprotocol Greet (greet [this]))\n(defrecord Person [name] Greet (greet [_] name))\n"
+    )?
+    write_text_err(
+        std.path.join_in(flavor, root, "app/macros.cljs"),
+        "(ns app.macros)\n(defmacro const-val [x] x)\n"
+    )?
+    write_text_err(
+        std.path.join_in(flavor, root, "app/consumer.cljs"),
+        "(ns app.consumer (:require [app.macros :as m]))\n(def v (m/const-val 1))\n"
+    )?
+    write_text_err(
+        std.path.join_in(flavor, root, "app/main.cljs"),
+        "(ns app.main (:require [app.proto] [app.consumer :as c]))\n(def out c/v)\n"
+    )?
+
+    let (_, c1) = compile_cached(root, cache_dir, "app.main", 1)?
+    if c1.view_earlier == 0 { return .Err("cold expected view_earlier > 0, got 0") }
+    if c1.view_declaring == 0 { return .Err("cold expected view_declaring > 0, got 0") }
+
+    let (_, c2) = compile_cached(root, cache_dir, "app.main", 1)?
+    if !c2.misses.is_empty() { return .Err("warm expected 0 misses, got ${c2.misses.len()}") }
+    if c2.view_earlier == 0 { return .Err("warm expected view_earlier > 0, got 0") }
+    if c2.view_declaring == 0 { return .Err("warm expected view_declaring > 0, got 0") }
+
+    // Editing the declaring namespace's protocol must trigger a `view` miss on the coarse consumer.
+    write_text_err(
+        std.path.join_in(flavor, root, "app/proto.cljs"),
+        "(ns app.proto)\n(defprotocol Greet (greet [this]) (wave [this]))\n(defrecord Person [name] Greet (greet [_] name) (wave [_] name))\n"
+    )?
+    let (_, c3) = compile_cached(root, cache_dir, "app.main", 1)?
+    match find_miss_kind(c3, "app.consumer") {
+        .Some(k) => {
+            if k != "view" {
+                return .Err("expected app.consumer miss kind 'view' after protocol edit, got '$k'")
+            }
+        }
+        .None => return .Err("expected app.consumer to miss with 'view' after protocol edit")
+    }
+    .Ok(())
+}
+
+test "coarse source-macro consumer tracks declaring namespace view counts and misses" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("blood-cljs-s10-cd")?
+        let r = run_coarse_declaring_case(tmp.path())
+        tmp.close()?
+        match r {
+            .Ok(()) => ()
+            .Err(m) => { dbg(m); assert false }
+        }
+    }
+}
+
+priv fn run_coarse_plain_case(base: str) -> Result<(), str> needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    let flavor = std.path.host_flavor()
+    let root = std.path.join_in(flavor, base, "src")
+    let cache_dir = std.path.join_in(flavor, base, "cache")
+    mkdir_err(std.path.join_in(flavor, root, "app"))?
+    write_text_err(
+        std.path.join_in(flavor, root, "app/plain.cljs"),
+        "(ns app.plain)\n(defn helper [x] (+ x 1))\n"
+    )?
+    write_text_err(
+        std.path.join_in(flavor, root, "app/macros.cljs"),
+        "(ns app.macros)\n(defmacro const-val [x] x)\n"
+    )?
+    write_text_err(
+        std.path.join_in(flavor, root, "app/consumer.cljs"),
+        "(ns app.consumer (:require [app.macros :as m]))\n(def v (m/const-val 7))\n"
+    )?
+    write_text_err(
+        std.path.join_in(flavor, root, "app/main.cljs"),
+        "(ns app.main (:require [app.plain] [app.consumer :as c]))\n(def out c/v)\n"
+    )?
+
+    let (_, c1) = compile_cached(root, cache_dir, "app.main", 1)?
+    if c1.view_earlier == 0 { return .Err("cold expected view_earlier > 0") }
+
+    // Editing a plain defn body leaves DeclarationView.iface unchanged and prefix is None -> consumer stays a HIT.
+    write_text_err(
+        std.path.join_in(flavor, root, "app/plain.cljs"),
+        "(ns app.plain)\n(defn helper [x] (+ x 99))\n"
+    )?
+    let (_, c2) = compile_cached(root, cache_dir, "app.main", 1)?
+    if find_miss_kind(c2, "app.plain").is_none() {
+        return .Err("expected app.plain to miss after body edit")
+    }
+    if find_miss_kind(c2, "app.consumer") is .Some(mk) {
+        return .Err("expected app.consumer to stay cache HIT on plain body edit, got miss '$mk'")
+    }
+
+    // Adding a core-shadowing def changes DeclarationView.iface -> consumer MUST miss with `view`.
+    write_text_err(
+        std.path.join_in(flavor, root, "app/plain.cljs"),
+        "(ns app.plain)\n(defn helper [x] (+ x 99))\n(def map 123)\n"
+    )?
+    let (_, c3) = compile_cached(root, cache_dir, "app.main", 1)?
+    match find_miss_kind(c3, "app.consumer") {
+        .Some(k) => {
+            if k != "view" {
+                return .Err("expected app.consumer miss kind 'view' after core-shadowing def, got '$k'")
+            }
+        }
+        .None => return .Err("expected app.consumer to miss with 'view' after core-shadowing def")
+    }
+    .Ok(())
+}
+
+test "coarse source-macro consumer hits on plain body edit and misses on shadowing def" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("blood-cljs-s10-cp")?
+        let r = run_coarse_plain_case(tmp.path())
+        tmp.close()?
+        match r {
+            .Ok(()) => ()
+            .Err(m) => { dbg(m); assert false }
+        }
+    }
+}
+
+priv fn list_dir_sorted(dir: str) -> Result<Vec<str>, str> needs { std.sys.Fs } {
+    let entries = std.sys.Fs.list(dir) catch {
+        std.sys.IoError { kind, .. } => return .Err("list $dir: ${kind.message()}")
+    }
+    let names: Vec<str> = []
+    for i in 0..entries.len() {
+        names.push(entries[i].name.clone())
+    }
+    names.sort_by({ a, b => light_cljs.build_config.cmp_str_bytes(a, b) })
+    .Ok(move names)
+}
+
+priv fn run_streaming_dev_build_case(base: str) -> Result<(), str> needs { std.sys.Fs, std.tasks.Tasks } {
+    let flavor = std.path.host_flavor()
+    let root = std.path.join_in(flavor, base, "src")
+    let out1 = std.path.join_in(flavor, base, "out1")
+    let out4 = std.path.join_in(flavor, base, "out4")
+    mkdir_err(std.path.join_in(flavor, root, "app"))?
+    write_text_err(std.path.join_in(flavor, root, "app/a.cljs"), "(ns app.a)\n(defn f [x] (+ x 1))\n")?
+    write_text_err(std.path.join_in(flavor, root, "app/b.cljs"), "(ns app.b (:require [app.a :as a]))\n(defn g [x] (a/f (* x 2)))\n")?
+    write_text_err(std.path.join_in(flavor, root, "app/c.cljs"), "(ns app.c (:require [app.b :as b]))\n(defn h [x] (b/g (+ x 3)))\n")?
+    write_text_err(std.path.join_in(flavor, root, "app/main.cljs"), "(ns app.main (:require [app.c :as c]))\n(defn run [] (c/h 10))\n")?
+
+    let prov = match try light_cljs.source_provider.FileSourceProvider.from_roots([root.clone()]) {
+        .Ok(p) => move p
+        .Err(e) => return .Err(e.message())
+    }
+    let cc = light_cljs.compiler.CompileConfig.default_cfg()
+    let compiled = match try light_cljs.compiler.analyze_entry_with_backend_config(
+        "app.main", .None, .Files(move prov), cc, light_cljs.build_config.BuildConfiguration.new()
+    ) {
+        .Ok(c) => move c
+        .Err(e) => return .Err(e.format())
+    }
+    let rt_m = light_cljs.runtime_manifest.RuntimeManifest.empty()
+    let tr = light_cljs.terse.TerseRuntime.empty()
+    let w1 = try light_cljs.dev_build.write_dev_build_on(
+        compiled.program, rt_m, tr, [], .None, out1, light_cljs.scheduler.SLOTS_ONE
+    )
+    if w1 is .Err(e) { return .Err("write j=1: ${e.msg}") }
+    let w4 = try light_cljs.dev_build.write_dev_build_on(
+        compiled.program, rt_m, tr, [], .None, out4, light_cljs.scheduler.Slots { count: 4 }
+    )
+    if w4 is .Err(e) { return .Err("write j=4: ${e.msg}") }
+
+    let names1 = list_dir_sorted(out1)?
+    let names4 = list_dir_sorted(out4)?
+    if names1.len() != names4.len() || names1.is_empty() {
+        return .Err("file count mismatch j1=${names1.len()} j4=${names4.len()}")
+    }
+    for i in 0..names1.len() {
+        if names1[i] != names4[i] {
+            return .Err("file name mismatch at $i: ${names1[i]} vs ${names4[i]}")
+        }
+        let t1 = read_text_err(std.path.join_in(flavor, out1, names1[i]))?
+        let t4 = read_text_err(std.path.join_in(flavor, out4, names4[i]))?
+        if t1 != t4 {
+            return .Err("content mismatch in ${names1[i]}")
+        }
+    }
+
+    // Stale generated facade `index.mjs` should be removed when no facade is emitted.
+    let stale_facade = std.path.join_in(flavor, out4, "index.mjs")
+    write_text_err(stale_facade, "${light_cljs.dev_build.FACADE_HEADER}\n// stale\n")?
+    let w4b = try light_cljs.dev_build.write_dev_build_on(
+        compiled.program, rt_m, tr, [], .None, out4, light_cljs.scheduler.Slots { count: 4 }
+    )
+    if w4b is .Err(e) { return .Err("write j=4 stale cleanup: ${e.msg}") }
+    let names4b = list_dir_sorted(out4)?
+    if names4b.contains("index.mjs") {
+        return .Err("stale generated index.mjs was not removed")
+    }
+
+    // Write-error propagation when target directory path is an existing regular file.
+    let blocker = std.path.join_in(flavor, base, "blocker")
+    write_text_err(blocker, "not a directory")?
+    let werr = try light_cljs.dev_build.write_dev_build_on(
+        compiled.program, rt_m, tr, [], .None, blocker, light_cljs.scheduler.Slots { count: 4 }
+    )
+    if werr.is_ok() {
+        return .Err("expected write_dev_build_on to fail when out_dir is a regular file")
+    }
+    .Ok(())
+}
+
+test "streaming write_dev_build_on is byte-exact across j=1 and j=4, cleans stale facade, propagates errors" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("blood-cljs-s10-dev")?
+        let r = run_streaming_dev_build_case(tmp.path())
+        tmp.close()?
+        match r {
+            .Ok(()) => ()
+            .Err(m) => { dbg(m); assert false }
+        }
+    }
+}
+
+priv fn emit_js(move prog: light_cljs.ir.Program) -> str {
+    let ctx = light_cljs.application.PrepareContext.embedded()
+    let prep = light_cljs.application.prepare_owned_application_ctx(
+        move prog,
+        light_cljs.application.ApplicationOptions.new(.None),
+        ctx
+    )
+    prep.emit_js_ctx(ctx)
+}
+
+priv fn run_leaf_admission_case(base: str) -> Result<(), str> needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    let flavor = std.path.host_flavor()
+    let root = std.path.join_in(flavor, base, "src")
+    let cache_dir = std.path.join_in(flavor, base, "cache")
+    mkdir_err(std.path.join_in(flavor, root, "app"))?
+    let leaf = std.path.join_in(flavor, root, "app/leaf.cljs")
+    write_text_err(leaf, "(ns app.leaf)\n(defn helper [x] (+ x 1))\n")?
+    write_text_err(std.path.join_in(flavor, root, "app/macros.cljs"), "(ns app.macros)\n(defmacro value [x] x)\n")?
+    let main = "(ns app.main (:require [app.leaf]"
+    for i in 0..8 {
+        main.push(" [app.c$i]")
+        write_text_err(
+            std.path.join_in(flavor, root, "app/c$i.cljs"),
+            "(ns app.c$i (:require [app.macros :as m]))\n(def v (m/value $i))\n(defn f [x] (m/value x))\n"
+        )?
+    }
+    main.push("))\n(app.leaf/helper (app.c7/f app.c0/v))\n")
+    write_text_err(std.path.join_in(flavor, root, "app/main.cljs"), main)?
+    let _ = compile_cached(root, cache_dir, "app.main", 4)?
+
+    let edited = "(ns app.leaf)\n(defn helper [x] (+ x 2))\n"
+    write_text_err(leaf, edited)?
+    let (body, single) = compile_cached(root, cache_dir, "app.main", 4)?
+    if single.misses.len() != 1 || body.stats.deferred_units.pool_engine_workers != 1
+        || body.stats.deferred_units.worker_isolates > 1 {
+        return .Err("body edit: ${single.misses.len()} misses, ${body.stats.deferred_units.pool_engine_workers} engines")
+    }
+
+    edited.push("(defn extra [x] (* x 2))\n")
+    write_text_err(leaf, edited)?
+    let (cascade, counts) = compile_cached(root, cache_dir, "app.main", 4)?
+    if find_miss_kind(counts, "app.c0") != .Some("view") || cascade.stats.deferred_units.pool_engine_workers <= 1 {
+        return .Err("declaration edit: ${counts.misses.len()} misses, ${cascade.stats.deferred_units.pool_engine_workers} engines")
+    }
+    let prov = match try light_cljs.source_provider.FileSourceProvider.from_roots([root.clone()]) {
+        .Ok(p) => move p
+        .Err(e) => return .Err(e.message())
+    }
+    let serial = match try light_cljs.compiler.analyze_entry_with_backend(
+        "app.main", .None, .Files(move prov), light_cljs.compiler.CompileConfig.default_cfg()
+    ) {
+        .Ok(c) => move c
+        .Err(e) => return .Err(e.format())
+    }
+    if emit_js(move cascade.program) != emit_js(move serial.program) {
+        return .Err("declaration edit differs from uncached serial output")
+    }
+    .Ok(())
+}
+
+test "refreshing a header replaces barrier waits and preserves running work" {
+    let files: Vec<light_cljs.parallel_top_level.TopLevelFileDesc> = []
+    for name in ["base", "provider", "consumer", "independent"] {
+        files.push(light_cljs.parallel_top_level.TopLevelFileDesc.from_syntax(
+            name, "", light_cljs.parser.SyntaxTree { nodes: [], roots: [] }, [], [], [], [], []
+        ))
+    }
+    files[1].has_coordinator_form = true
+    files[2].r#requires.push("provider")
+    let pt = light_cljs.parallel_top_level.ParallelTopLevel.new(4, 0)
+    pt.extend_graph(files.view_of())
+    let empty: Set<str> = Set.new()
+    let initial = pt.select_dispatch_indices(0, 4, files.view_of(), empty, 0, 0, false, empty)
+    assert initial.len() == 1 && initial[0].0 == 3
+
+    files[1].has_coordinator_form = false
+    files[1].top_level_hard_deps.push("base")
+    files[1].top_level_hard_deps.push("base")
+    files[1].top_level_hard_deps.push("consumer")
+    pt.refresh_unstarted_descs([1, 1], files.view_of(), 0)
+    assert pt.max_dep_for(1) == 1 && pt.max_dep_for(2) == 0
+    let next = pt.select_dispatch_indices(0, 4, files.view_of(), empty, 0, 0, false, empty)
+    assert next.len() == 1 && next[0].0 == 2
+    pt.note_published(0, "base", false)
+    let ready = pt.select_dispatch_indices(0, 4, files.view_of(), empty, 0, 0, false, empty)
+    assert ready.len() == 1 && ready[0].0 == 1
+    assert pt.in_flight == 3
+}
+
+test "cached leaf edit admits more engines only after a declaration cascade" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("blood-cljs-s10-leaf")?
+        let result = run_leaf_admission_case(tmp.path())
+        tmp.close()?
+        if result is .Err(m) { dbg(m); assert false }
+    }
+}
+
+priv fn run_bodies_parallel_cache_case(base: str) -> Result<(), str> needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    let flavor = std.path.host_flavor()
+    let root = std.path.join_in(flavor, base, "src")
+    let cache_dir = std.path.join_in(flavor, base, "cache")
+    mkdir_err(std.path.join_in(flavor, root, "app"))?
+    // 10 chained namespaces (> DRAIN_LAG = 6) with defn bodies & a protocol/record so Bodies are exercised.
+    write_text_err(
+        std.path.join_in(flavor, root, "app/n0.cljs"),
+        "(ns app.n0)\n(defprotocol Label (label [this]))\n(defrecord Item [v] Label (label [_] (str \"i\" v)))\n(defn f0 [x] (+ x 1))\n"
+    )?
+    for i in 1..10 {
+        let prev = i - 1
+        let src = "(ns app.n$i (:require [app.n$prev :as p]))\n(defn f$i [x] (+ (p/f$prev x) $i))\n(def v$i (f$i 10))\n"
+        write_text_err(std.path.join_in(flavor, root, "app/n$i.cljs"), src)?
+    }
+    write_text_err(
+        std.path.join_in(flavor, root, "app/main.cljs"),
+        "(ns app.main (:require [app.n0 :as z] [app.n9 :as last]))\n(defn run [] [(z/label (z/->Item 3)) last/v9])\n(run)\n"
+    )?
+
+    let prov_nc = match try light_cljs.source_provider.FileSourceProvider.from_roots([root.clone()]) {
+        .Ok(p) => move p
+        .Err(e) => return .Err(e.message())
+    }
+    let cc_nc = light_cljs.compiler.CompileConfig.default_cfg()
+    cc_nc.slots = light_cljs.scheduler.Slots { count: 4 }
+    let nc = match try light_cljs.compiler.analyze_entry_with_backend_config(
+        "app.main", .None, .Files(move prov_nc), cc_nc, light_cljs.build_config.BuildConfiguration.new()
+    ) {
+        .Ok(c) => move c
+        .Err(e) => return .Err("nc: ${e.format()}")
+    }
+    let js_nc = emit_js(move nc.program)
+
+    let (cold, c_cold) = compile_cached(root, cache_dir, "app.main", 4)?
+    if c_cold.hits != 0 || c_cold.published < 11 || !c_cold.unpublished.is_empty() {
+        return .Err("cold unexpected counts: hits=${c_cold.hits} pub=${c_cold.published} unpub=${c_cold.unpublished.len()}")
+    }
+    let js_cold = emit_js(move cold.program)
+    if js_cold != js_nc {
+        return .Err("cold cached parallel JS differs from --no-cache JS")
+    }
+
+    let (warm, c_warm) = compile_cached(root, cache_dir, "app.main", 4)?
+    if !c_warm.misses.is_empty() || c_warm.hits < 11 {
+        return .Err("warm unexpected counts: hits=${c_warm.hits} misses=${c_warm.misses.len()}")
+    }
+    let js_warm = emit_js(move warm.program)
+    if js_warm != js_nc {
+        return .Err("warm cached parallel JS differs from --no-cache JS")
+    }
+    .Ok(())
+}
+
+test "pipelined Bodies cached parallel build matches --no-cache and warm-hits 100%" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("blood-cljs-s10-bodies")?
+        let r = run_bodies_parallel_cache_case(tmp.path())
+        tmp.close()?
+        match r {
+            .Ok(()) => ()
+            .Err(m) => { dbg(m); assert false }
+        }
+    }
+}

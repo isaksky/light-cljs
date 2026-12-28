@@ -1,0 +1,836 @@
+namespace light_cljs.compile_trace
+
+// Port of `src/compile_trace.rs`: exclusive-stage trace model, `--stats` lines,
+// and exact `light-cljs-trace` v2 TSV serializer.
+
+pub const TRACE_VERSION: u32 = 2
+pub const STAGE_COUNT: u64 = 12
+
+@derive(Copy, Eq, Hash, Show)
+pub enum Stage {
+    Other
+    Load
+    PrepareSource
+    TopLevel
+    Drain
+    Append
+    Index
+    Release
+    Warnings
+    Unit
+    Finish
+    Wait
+}
+
+pub fn Stage.index(s: Stage) -> u64 {
+    match s {
+        .Other => 0
+        .Load => 1
+        .PrepareSource => 2
+        .TopLevel => 3
+        .Drain => 4
+        .Append => 5
+        .Index => 6
+        .Release => 7
+        .Warnings => 8
+        .Unit => 9
+        .Finish => 10
+        .Wait => 11
+    }
+}
+
+pub fn Stage.at(idx: u64) -> Stage {
+    match idx {
+        0 => .Other
+        1 => .Load
+        2 => .PrepareSource
+        3 => .TopLevel
+        4 => .Drain
+        5 => .Append
+        6 => .Index
+        7 => .Release
+        8 => .Warnings
+        9 => .Unit
+        10 => .Finish
+        _ => .Wait
+    }
+}
+
+pub fn Stage.name(s: Stage) -> str {
+    match s {
+        .Other => "other"
+        .Load => "load"
+        .PrepareSource => "prepare-source"
+        .TopLevel => "top-level"
+        .Drain => "drain"
+        .Append => "append"
+        .Index => "index"
+        .Release => "release"
+        .Warnings => "warnings"
+        .Unit => "unit"
+        .Finish => "finish"
+        .Wait => "wait"
+    }
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct StageTotals {
+    pub time_ns: u64
+    pub engine_ns: u64
+    pub engine_calls: u64
+}
+
+pub fn StageTotals.zero() -> StageTotals {
+    StageTotals { time_ns: 0, engine_ns: 0, engine_calls: 0 }
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct RegistrationCounts {
+    pub registrations: u64
+    pub empty: u64
+    pub restarts: u64
+    pub full: u64
+    pub added: u64
+}
+
+pub fn RegistrationCounts.zero() -> RegistrationCounts {
+    RegistrationCounts { registrations: 0, empty: 0, restarts: 0, full: 0, added: 0 }
+}
+
+@derive(Eq, Show)
+pub struct NamespaceTrace {
+    pub name: str
+    pub bytes: u64
+    pub reqs: Vec<str>
+    pub load_ns: u64
+    pub prepare_source_ns: u64
+    pub top_level_ns: u64
+    pub top_level_engine_ns: u64
+    pub top_level_wait_ns: u64
+    pub drain_ns: u64
+    pub drain_engine_ns: u64
+    pub warnings_ns: u64
+    pub top_level_expansions: u64
+    pub installed: bool
+}
+
+pub fn NamespaceTrace.empty() -> NamespaceTrace {
+    NamespaceTrace {
+        name: ""
+        bytes: 0
+        reqs: []
+        load_ns: 0
+        prepare_source_ns: 0
+        top_level_ns: 0
+        top_level_engine_ns: 0
+        top_level_wait_ns: 0
+        drain_ns: 0
+        drain_engine_ns: 0
+        warnings_ns: 0
+        top_level_expansions: 0
+        installed: false
+    }
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum Demander {
+    Drain(u32)
+    TopLevel(u32)
+    Unit(u32)
+    Other(Stage)
+}
+
+pub fn Demander.of(stage: Stage, owner: u32) -> Demander {
+    match stage {
+        .Drain => .Drain(owner)
+        .TopLevel => .TopLevel(owner)
+        .Unit => .Unit(owner)
+        _ => .Other(stage)
+    }
+}
+
+pub fn Demander.columns(d: Demander) -> (str, u32) {
+    match d {
+        .Drain(idx) => ("drain", idx)
+        .TopLevel(idx) => ("top-level", idx)
+        .Unit(id) => ("unit", id)
+        .Other(st) => (st.name(), 0)
+    }
+}
+
+@derive(Eq, Show)
+pub struct UnitTrace {
+    pub id: u32
+    pub source: u32
+    pub name: str
+    pub line: u32
+    pub column: u32
+    pub time_ns: u64
+    pub engine_ns: u64
+    pub engine_calls: u64
+    pub wait_ns: u64
+    pub expansions: u64
+    pub nodes: u64
+    pub host: bool
+    pub demander: Demander
+    pub depth: u32
+    pub thread: u32
+}
+
+pub fn UnitTrace.inclusive_ns(u: UnitTrace) -> u64 {
+    u.time_ns + u.wait_ns
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct Execution {
+    pub unit: u32
+    pub demander: Demander
+    pub prepared: bool
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct Read {
+    pub unit: u32
+    pub demander: Demander
+}
+
+@derive(Eq, Show)
+pub struct Trace {
+    pub stages: Vec<StageTotals>
+    pub engine_outer_ns: u64
+    pub engine_entries: u64
+    pub registrations: RegistrationCounts
+    pub namespaces: Vec<NamespaceTrace>
+    pub units: Vec<UnitTrace>
+    pub executions: Vec<Execution>
+    pub reads: Vec<Read>
+    pub wall_ns: u64
+}
+
+pub fn Trace.new() -> Trace {
+    let stages: Vec<StageTotals> = Vec.with_capacity(STAGE_COUNT)
+    for _ in 0..STAGE_COUNT {
+        stages.push(StageTotals.zero())
+    }
+    Trace {
+        stages
+        engine_outer_ns: 0
+        engine_entries: 0
+        registrations: RegistrationCounts.zero()
+        namespaces: []
+        units: []
+        executions: []
+        reads: []
+        wall_ns: 0
+    }
+}
+
+pub fn Trace.stage(t: Trace, s: Stage) -> StageTotals {
+    t.stages[s.index()]
+}
+
+pub fn Trace.exclusive_total_ns(t: Trace) -> u64 {
+    let sum: u64 = 0
+    for st in t.stages { sum += st.time_ns }
+    sum
+}
+
+@derive(Copy, Eq, Show)
+pub struct DrainWidth {
+    pub free: u64
+    pub host: u64
+}
+
+pub fn Trace.drain_widths(t: Trace) -> Vec<DrainWidth> {
+    let widths: Vec<DrainWidth> = Vec.with_capacity(t.namespaces.len())
+    for _ in 0..t.namespaces.len() {
+        widths.push(DrainWidth { free: 0, host: 0 })
+    }
+    for u in t.units {
+        if u.demander is .Drain(idx) {
+            let i = idx.to_u64()
+            if i < widths.len() {
+                if u.host {
+                    widths[i].host += 1
+                } else {
+                    widths[i].free += 1
+                }
+            }
+        }
+    }
+    widths
+}
+
+pub fn Trace.cross_namespace_reads(t: Trace) -> u64 {
+    let need: u64 = 0
+    for u in t.units {
+        let next = u.id.to_u64() + 1
+        if next > need { need = next }
+    }
+    let sources: Vec<Option<u32>> = Vec.filled(need, .None)
+    for u in t.units {
+        sources[u.id.to_u64()] = .Some(u.source)
+    }
+    let count: u64 = 0
+    for r in t.reads {
+        let unit_src: Option<u32> = if r.unit.to_u64() < sources.len() {
+            sources[r.unit.to_u64()]
+        } else {
+            .None
+        }
+        let dem_src: Option<u32> = match r.demander {
+            .Drain(idx) | .TopLevel(idx) => .Some(idx)
+            .Unit(id) => {
+                if id.to_u64() < sources.len() { sources[id.to_u64()] } else { .None }
+            }
+            .Other(_) => .None
+        }
+        match (dem_src, unit_src) {
+            (.Some(a), .Some(b)) => {
+                if a != b { count += 1 }
+            }
+            _ => count += 1
+        }
+    }
+    count
+}
+
+priv fn push_ms1(mut out: std.bytes.Bytes, ns: u64) {
+    // Round half-to-even to tenths of a millisecond matching Rust `{:.1}`.
+    let q = ns / 100000
+    let rem = ns % 100000
+    let tenths = if rem > 50000 || (rem == 50000 && (q & 1) == 1) {
+        q + 1
+    } else {
+        q
+    }
+    out.push_u64(tenths / 10)
+    out.push_byte('.')
+    out.push_u64(tenths % 10)
+}
+
+priv fn fmt_ms1(ns: u64) -> str {
+    let b = std.bytes.Bytes.new()
+    push_ms1(mut b, ns)
+    b.to_str() ?? ""
+}
+
+priv fn push_clean(mut out: std.bytes.Bytes, s: str) {
+    let bs: [u8] = s
+    for b in bs {
+        if b == '\t' || b == '\n' || b == '\r' {
+            out.push_byte(' ')
+        } else {
+            out.push_byte(b)
+        }
+    }
+}
+
+priv fn push_clean_joined(mut out: std.bytes.Bytes, items: [str]) {
+    for i in 0..items.len() {
+        if i > 0 { out.push_byte(',') }
+        push_clean(mut out, items[i])
+    }
+}
+
+pub fn Trace.report_lines(t: Trace) -> Vec<(str, str)> {
+    let lines: Vec<(str, str)> = []
+    lines.push(("trace.wall-ms", fmt_ms1(t.wall_ns)))
+    for i in 0..STAGE_COUNT {
+        let s = Stage.at(i)
+        lines.push(("trace.${s.name()}-ms", fmt_ms1(t.stage(s).time_ns)))
+    }
+    let eng_sum: u64 = 0
+    for st in t.stages { eng_sum += st.engine_ns }
+    lines.push(("trace.engine-ms", fmt_ms1(eng_sum)))
+    lines.push(("trace.top-level.engine-ms", fmt_ms1(t.stage(.TopLevel).engine_ns)))
+    lines.push(("trace.unit.engine-ms", fmt_ms1(t.stage(.Unit).engine_ns)))
+    lines.push(("trace.engine.outer-ms", fmt_ms1(t.engine_outer_ns)))
+    lines.push(("trace.engine.entries", "${t.engine_entries}"))
+    let r = t.registrations
+    lines.push(("trace.registrations", "${r.registrations}"))
+    lines.push(("trace.registrations.empty", "${r.empty}"))
+    lines.push(("trace.registrations.restarts", "${r.restarts}"))
+    lines.push(("trace.registrations.full-namespaces", "${r.full}"))
+    lines.push(("trace.registrations.added-namespaces", "${r.added}"))
+    let wait_sum: u64 = 0
+    for ns in t.namespaces { wait_sum += ns.top_level_wait_ns }
+    lines.push(("trace.top-level.wait-ms", fmt_ms1(wait_sum)))
+    let bk = t.stage(.Drain).time_ns + t.stage(.Append).time_ns + t.stage(.Index).time_ns + t.stage(.Release).time_ns
+    lines.push(("trace.drain.bookkeeping-ms", fmt_ms1(bk)))
+    lines.push(("trace.units", "${t.units.len()}"))
+    let drained: u64 = 0
+    let by_tl: u64 = 0
+    let by_u: u64 = 0
+    let hosts: u64 = 0
+    let no_mac: u64 = 0
+    let host_ns: u64 = 0
+    let longest_ns: u64 = 0
+    for u in t.units {
+        match u.demander {
+            .Drain(_) => drained += 1
+            .TopLevel(_) => by_tl += 1
+            .Unit(_) => by_u += 1
+            .Other(_) => ()
+        }
+        if u.host {
+            hosts += 1
+            host_ns += u.time_ns
+        } else if u.expansions == 0 {
+            no_mac += 1
+        }
+        let inc = u.inclusive_ns()
+        if inc > longest_ns { longest_ns = inc }
+    }
+    lines.push(("trace.units.drained", "$drained"))
+    lines.push(("trace.units.demanded-by-top-level", "$by_tl"))
+    lines.push(("trace.units.demanded-by-unit", "$by_u"))
+    lines.push(("trace.units.host", "$hosts"))
+    lines.push(("trace.units.without-macro-calls", "$no_mac"))
+    lines.push(("trace.executions", "${t.executions.len()}"))
+    let unprep: u64 = 0
+    for e in t.executions {
+        if !e.prepared { unprep += 1 }
+    }
+    lines.push(("trace.executions.unprepared", "$unprep"))
+    lines.push(("trace.reads", "${t.reads.len()}"))
+    lines.push(("trace.reads.cross-namespace", "${t.cross_namespace_reads()}"))
+    lines.push(("trace.units.host-ms", fmt_ms1(host_ns)))
+    lines.push(("trace.unit.longest-ms", fmt_ms1(longest_ns)))
+    let widths = t.drain_widths()
+    let drains: u64 = 0
+    let max_w: u64 = 0
+    let max_free: u64 = 0
+    for w in widths {
+        let tot = w.free + w.host
+        if tot > 0 {
+            drains += 1
+            if tot > max_w { max_w = tot }
+            if w.free > max_free { max_free = w.free }
+        }
+    }
+    lines.push(("trace.drains", "$drains"))
+    lines.push(("trace.drain.width.max", "$max_w"))
+    lines.push(("trace.drain.macro-free.max", "$max_free"))
+    lines
+}
+
+pub struct ExtraStage {
+    pub name: str
+    pub time_ns: u64
+}
+
+pub fn Trace.tsv(t: Trace, extra_stages: [ExtraStage]) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("light-cljs-trace\t$TRACE_VERSION\n")
+    out.push_str("#stage\tname\tus\tengine-us\tengine-calls\n")
+    for i in 0..STAGE_COUNT {
+        let s = Stage.at(i)
+        let tot = t.stage(s)
+        out.push_str("stage\t${s.name()}\t${tot.time_ns / 1000}\t${tot.engine_ns / 1000}\t${tot.engine_calls}\n")
+    }
+    out.push_str("stage\tengine-outer\t${t.engine_outer_ns / 1000}\t0\t${t.engine_entries}\n")
+    out.push_str("stage\ttrace-wall\t${t.wall_ns / 1000}\t0\t0\n")
+    for es in extra_stages {
+        out.push_str("stage\t${es.name}\t${es.time_ns / 1000}\t0\t0\n")
+    }
+    out.push_str("#namespace\tindex\tname\tbytes\tload-us\tprepare-us\ttop-level-us\ttop-level-engine-us\ttop-level-wait-us\tdrain-us\tdrain-engine-us\twarnings-us\texpansions\tinstalled\trequires\n")
+    for i in 0..t.namespaces.len() {
+        let ns = t.namespaces[i]
+        let inst: u64 = if ns.installed { 1 } else { 0 }
+        out.push_str("namespace\t$i\t")
+        push_clean(mut out, ns.name)
+        out.push_str("\t${ns.bytes}\t${ns.load_ns / 1000}\t${ns.prepare_source_ns / 1000}\t${ns.top_level_ns / 1000}\t${ns.top_level_engine_ns / 1000}\t${ns.top_level_wait_ns / 1000}\t${ns.drain_ns / 1000}\t${ns.drain_engine_ns / 1000}\t${ns.warnings_ns / 1000}\t${ns.top_level_expansions}\t$inst\t")
+        push_clean_joined(mut out, ns.reqs)
+        out.push_byte('\n')
+    }
+    out.push_str("#unit\tid\tnamespace\tname\tline\tcolumn\tus\tengine-us\tengine-calls\twait-us\texpansions\tnodes\thost\tdemander-kind\tdemander\tdepth\tthread\n")
+    for u in t.units {
+        let (kind, dem) = u.demander.columns()
+        let host_i: u64 = if u.host { 1 } else { 0 }
+        out.push_str("unit\t${u.id}\t${u.source}\t")
+        push_clean(mut out, u.name)
+        out.push_str("\t${u.line}\t${u.column}\t${u.time_ns / 1000}\t${u.engine_ns / 1000}\t${u.engine_calls}\t${u.wait_ns / 1000}\t${u.expansions}\t${u.nodes}\t$host_i\t$kind\t$dem\t${u.depth}\t${u.thread}\n")
+    }
+    out.push_str("#execute\tunit\tdemander-kind\tdemander\tprepared\n")
+    for ex in t.executions {
+        let (kind, dem) = ex.demander.columns()
+        let prep_i: u64 = if ex.prepared { 1 } else { 0 }
+        out.push_str("execute\t${ex.unit}\t$kind\t$dem\t$prep_i\n")
+    }
+    out.push_str("#read\tunit\tdemander-kind\tdemander\n")
+    for r in t.reads {
+        let (kind, dem) = r.demander.columns()
+        out.push_str("read\t${r.unit}\t$kind\t$dem\n")
+    }
+    out.to_str() ?? ""
+}
+
+// ---------------------------------------------------------------------------
+// Explicit deterministic recorder (no hidden thread-local global)
+
+@derive(Copy)
+struct Frame {
+    stage: Stage
+    owner: u32
+    started_ns: u64
+    children_ns: u64
+    engine_ns: u64
+    engine_calls: u64
+    saved_depth: u32
+    host: bool
+    demanded_ns: u64
+    serial: u32
+}
+
+pub struct Recorder {
+    started_ns: u64
+    frames: Vec<Frame>
+    depth: u32
+    engine_started_ns: Option<u64>
+    outer_depth: u32
+    outer_started_ns: Option<u64>
+    trace: Trace
+    loads_ns: Vec<u64>
+    demanders: Vec<Demander>
+    read_edges: Set<Read>
+    thread: u32
+}
+
+pub fn Recorder.new(now_ns: u64, thread: u32) -> Recorder {
+    Recorder {
+        started_ns: now_ns
+        frames: [Frame {
+            stage: .Other, owner: 0, started_ns: now_ns, children_ns: 0,
+            engine_ns: 0, engine_calls: 0, saved_depth: 0, host: false,
+            demanded_ns: 0, serial: 0
+        }]
+        depth: 0
+        engine_started_ns: .None
+        outer_depth: 0
+        outer_started_ns: .None
+        trace: Trace.new()
+        loads_ns: []
+        demanders: [.Other(.Other)]
+        read_edges: Set.new()
+        thread
+    }
+}
+
+priv fn ensure_ns(mut rec: Recorder, idx: u64) {
+    while rec.trace.namespaces.len() <= idx {
+        rec.trace.namespaces.push(NamespaceTrace.empty())
+    }
+}
+
+pub fn Recorder.push_frame(mut rec: Recorder, stage: Stage, owner: u32, now_ns: u64) -> u32 {
+    if rec.depth > 0 {
+        if rec.engine_started_ns is .Some(st) {
+            let last = rec.frames.len() - 1
+            rec.frames[last].engine_ns += if now_ns >= st { now_ns - st } else { 0 }
+            rec.engine_started_ns = .None
+        }
+    }
+    let serial = rec.demanders.len().to_u32()
+    rec.demanders.push(Demander.of(stage, owner))
+    let saved_depth = rec.depth
+    rec.depth = 0
+    rec.frames.push(Frame {
+        stage, owner, started_ns: now_ns, children_ns: 0,
+        engine_ns: 0, engine_calls: 0, saved_depth, host: false,
+        demanded_ns: 0, serial
+    })
+    serial
+}
+
+pub fn Recorder.pop_frame(mut rec: Recorder, now_ns: u64) {
+    if rec.frames.len() <= 1 { return }
+    let frame = rec.frames.pop() catch { std.NotFound { .. } => return }
+    if rec.depth > 0 {
+        if rec.engine_started_ns is .Some(st) {
+            frame.engine_ns += if now_ns >= st { now_ns - st } else { 0 }
+            rec.engine_started_ns = .None
+        }
+    }
+    rec.depth = frame.saved_depth
+    if rec.depth > 0 {
+        rec.engine_started_ns = .Some(now_ns)
+    }
+    let inclusive = if now_ns >= frame.started_ns { now_ns - frame.started_ns } else { 0 }
+    let own_time = if inclusive >= frame.children_ns { inclusive - frame.children_ns } else { 0 }
+    let pidx = rec.frames.len() - 1
+    rec.frames[pidx].children_ns += inclusive
+    let parent_stage = rec.frames[pidx].stage
+    if frame.stage is .Unit {
+        rec.frames[pidx].host = rec.frames[pidx].host || frame.host
+        if parent_stage is .TopLevel || parent_stage is .Unit {
+            rec.frames[pidx].demanded_ns += inclusive
+        }
+    }
+    let sidx = frame.stage.index()
+    rec.trace.stages[sidx].time_ns += own_time
+    rec.trace.stages[sidx].engine_ns += frame.engine_ns
+    rec.trace.stages[sidx].engine_calls += frame.engine_calls
+    let owner_idx = frame.owner.to_u64()
+    match frame.stage {
+        .Load => rec.loads_ns.push(own_time)
+        .PrepareSource => {
+            ensure_ns(mut rec, owner_idx)
+            rec.trace.namespaces[owner_idx].prepare_source_ns += own_time
+        }
+        .TopLevel => {
+            ensure_ns(mut rec, owner_idx)
+            rec.trace.namespaces[owner_idx].top_level_ns += own_time
+            rec.trace.namespaces[owner_idx].top_level_engine_ns += frame.engine_ns
+            rec.trace.namespaces[owner_idx].top_level_wait_ns += frame.demanded_ns
+        }
+        .Drain | .Append | .Index | .Release => {
+            ensure_ns(mut rec, owner_idx)
+            rec.trace.namespaces[owner_idx].drain_ns += own_time
+            rec.trace.namespaces[owner_idx].drain_engine_ns += frame.engine_ns
+        }
+        .Warnings => {
+            ensure_ns(mut rec, owner_idx)
+            rec.trace.namespaces[owner_idx].warnings_ns += own_time
+        }
+        .Other | .Unit | .Finish | .Wait => ()
+    }
+}
+
+pub fn Recorder.engine_enter(mut rec: Recorder, now_ns: u64) {
+    if rec.depth == 0 {
+        rec.engine_started_ns = .Some(now_ns)
+    }
+    if rec.outer_depth == 0 {
+        rec.outer_started_ns = .Some(now_ns)
+        rec.trace.engine_entries += 1
+    }
+    rec.depth += 1
+    rec.outer_depth += 1
+}
+
+pub fn Recorder.engine_exit(mut rec: Recorder, now_ns: u64, service: str) {
+    let is_host = service != "compilerFrontier" && service != "checkBridge"
+    if rec.depth > 0 { rec.depth -= 1 }
+    if rec.outer_depth > 0 { rec.outer_depth -= 1 }
+    let idx = rec.frames.len() - 1
+    if is_host {
+        rec.frames[idx].engine_calls += 1
+        rec.frames[idx].host = true
+    }
+    if rec.depth == 0 {
+        if rec.engine_started_ns is .Some(st) {
+            rec.frames[idx].engine_ns += if now_ns >= st { now_ns - st } else { 0 }
+            rec.engine_started_ns = .None
+        }
+    }
+    if rec.outer_depth == 0 {
+        if rec.outer_started_ns is .Some(st) {
+            rec.trace.engine_outer_ns += if now_ns >= st { now_ns - st } else { 0 }
+            rec.outer_started_ns = .None
+        }
+    }
+}
+
+pub fn Recorder.finish(move rec: Recorder, now_ns: u64) -> Trace {
+    let wall = if now_ns >= rec.started_ns { now_ns - rec.started_ns } else { 0 }
+    let staged: u64 = 0
+    for st in rec.trace.stages { staged += st.time_ns }
+    let other_ns = if wall >= staged { wall - staged } else { 0 }
+    let root = rec.frames[0]
+    rec.trace.stages[0].time_ns = other_ns
+    rec.trace.stages[0].engine_ns += root.engine_ns
+    rec.trace.stages[0].engine_calls += root.engine_calls
+    for i in 0..rec.loads_ns.len() {
+        if i < rec.trace.namespaces.len() {
+            rec.trace.namespaces[i].load_ns = rec.loads_ns[i]
+        } else {
+            let ns = NamespaceTrace.empty()
+            ns.load_ns = rec.loads_ns[i]
+            rec.trace.namespaces.push(move ns)
+        }
+    }
+    rec.trace.wall_ns = wall
+    move rec.trace
+}
+
+pub fn Recorder.set_namespace(mut rec: Recorder, idx: u64, name: str, bytes: u64, reqs: [str]) {
+    ensure_ns(mut rec, idx)
+    rec.trace.namespaces[idx].name = name.clone()
+    rec.trace.namespaces[idx].bytes = bytes
+    let req_copy: Vec<str> = Vec.with_capacity(reqs.len())
+    for i in 0..reqs.len() { req_copy.push(reqs[i].clone()) }
+    rec.trace.namespaces[idx].reqs = move req_copy
+}
+
+pub fn Recorder.mark_installed(mut rec: Recorder, idx: u64) {
+    ensure_ns(mut rec, idx)
+    rec.trace.namespaces[idx].installed = true
+}
+
+pub fn Recorder.add_top_level_expansions(mut rec: Recorder, idx: u64, count: u64) {
+    ensure_ns(mut rec, idx)
+    rec.trace.namespaces[idx].top_level_expansions += count
+}
+
+pub fn Recorder.add_load_ns(mut rec: Recorder, idx: u64, ns: u64) {
+    ensure_ns(mut rec, idx)
+    rec.trace.namespaces[idx].load_ns += ns
+    rec.trace.stages[Stage.Load.index()].time_ns += ns
+}
+
+pub fn Recorder.current_demander(rec: Recorder) -> Demander {
+    if rec.frames.is_empty() { return .Other(.Other) }
+    let f = rec.frames[rec.frames.len() - 1]
+    Demander.of(f.stage, f.owner)
+}
+
+pub fn Recorder.pop_unit_frame(
+    mut rec: Recorder
+    id: u32
+    source: u32
+    name: str
+    line: u32
+    column: u32
+    expansions: u64
+    nodes: u64
+    thread: u32
+    now_ns: u64
+) {
+    if rec.frames.len() <= 1 { return }
+    let frame = rec.frames.pop() catch { std.NotFound { .. } => return }
+    if rec.depth > 0 {
+        if rec.engine_started_ns is .Some(st) {
+            frame.engine_ns += if now_ns >= st { now_ns - st } else { 0 }
+            rec.engine_started_ns = .None
+        }
+    }
+    rec.depth = frame.saved_depth
+    if rec.depth > 0 {
+        rec.engine_started_ns = .Some(now_ns)
+    }
+    let inclusive = if now_ns >= frame.started_ns { now_ns - frame.started_ns } else { 0 }
+    let own_time = if inclusive >= frame.children_ns { inclusive - frame.children_ns } else { 0 }
+    let pidx = rec.frames.len() - 1
+    rec.frames[pidx].children_ns += inclusive
+    let parent_stage = rec.frames[pidx].stage
+    let parent_owner = rec.frames[pidx].owner
+    rec.frames[pidx].host = rec.frames[pidx].host || frame.host
+    if parent_stage is .TopLevel || parent_stage is .Unit {
+        rec.frames[pidx].demanded_ns += inclusive
+    }
+    let depth: u32 = 0
+    for fi in 0..rec.frames.len() {
+        if rec.frames[fi].stage is .Unit {
+            depth += 1
+        }
+    }
+    let sidx = Stage.Unit.index()
+    rec.trace.stages[sidx].time_ns += own_time
+    rec.trace.stages[sidx].engine_ns += frame.engine_ns
+    rec.trace.stages[sidx].engine_calls += frame.engine_calls
+    rec.trace.units.push(UnitTrace {
+        id
+        source
+        name: name.clone()
+        line
+        column
+        time_ns: own_time
+        engine_ns: frame.engine_ns
+        engine_calls: frame.engine_calls
+        wait_ns: frame.demanded_ns
+        expansions
+        nodes
+        host: frame.host
+        demander: Demander.of(parent_stage, parent_owner)
+        depth
+        thread
+    })
+}
+
+pub fn Recorder.top_frame_stats(rec: Recorder, now_ns: u64) -> (u64, u64, u64, bool) {
+    if rec.frames.is_empty() {
+        return (0, 0, 0, false)
+    }
+    let frame = rec.frames[rec.frames.len() - 1]
+    let inclusive = if now_ns >= frame.started_ns { now_ns - frame.started_ns } else { 0 }
+    let own_time = if inclusive >= frame.children_ns { inclusive - frame.children_ns } else { 0 }
+    let eng_ns = frame.engine_ns
+    if rec.depth > 0 {
+        if rec.engine_started_ns is .Some(st) {
+            eng_ns += if now_ns >= st { now_ns - st } else { 0 }
+        }
+    }
+    (own_time, eng_ns, frame.engine_calls, frame.host)
+}
+
+pub fn Recorder.record_worker_unit(
+    mut rec: Recorder
+    id: u32
+    source: u32
+    name: str
+    line: u32
+    column: u32
+    time_ns: u64
+    engine_ns: u64
+    engine_calls: u64
+    expansions: u64
+    nodes: u64
+    host: bool
+    thread: u32
+) {
+    let dem = rec.current_demander()
+    let depth: u32 = 0
+    for fi in 0..rec.frames.len() {
+        if rec.frames[fi].stage is .Unit {
+            depth += 1
+        }
+    }
+    // Do NOT add worker wall time_ns to stages[Stage.Unit].time_ns because worker
+    // execution overlaps coordinator wall time; only engine counters accumulate.
+    if engine_calls > 0 || engine_ns > 0 {
+        let sidx = Stage.Unit.index()
+        rec.trace.stages[sidx].engine_ns += engine_ns
+        rec.trace.stages[sidx].engine_calls += engine_calls
+        rec.trace.engine_outer_ns += engine_ns
+        rec.trace.engine_entries += engine_calls
+    }
+    rec.trace.units.push(UnitTrace {
+        id
+        source
+        name: name.clone()
+        line
+        column
+        time_ns
+        engine_ns
+        engine_calls
+        wait_ns: 0
+        expansions
+        nodes
+        host
+        demander: dem
+        depth
+        thread
+    })
+}
+
+pub fn Recorder.record_execution_with(mut rec: Recorder, unit_id: u32, demander: Demander, prepared: bool) {
+    rec.trace.executions.push(Execution { unit: unit_id, demander, prepared })
+}
+
+pub fn Recorder.record_execution(mut rec: Recorder, unit_id: u32, prepared: bool) {
+    let dem = rec.current_demander()
+    rec.record_execution_with(unit_id, dem, prepared)
+}
+
+pub fn Recorder.record_read_with(mut rec: Recorder, unit_id: u32, demander: Demander) {
+    let r = Read { unit: unit_id, demander }
+    if rec.read_edges.insert(r) {
+        rec.trace.reads.push(r)
+    }
+}
+
+pub fn Recorder.record_read(mut rec: Recorder, unit_id: u32) {
+    let dem = rec.current_demander()
+    rec.record_read_with(unit_id, dem)
+}

@@ -1,0 +1,48 @@
+namespace light_cljs.opt_level
+
+/// How much whole-program work application preparation does before emission.
+/// Mirrors `crate::application::OptimizationLevel`.
+@derive(Copy, Eq, Hash, Show)
+pub enum OptimizationLevel {
+    /// Emit every definition and call as analyzed.
+    None
+    /// Conservative preparation (the default).
+    Prepare
+    /// Release mode with runtime slicing, inference, folding, inlining, and tersing.
+    Advanced
+}
+
+pub fn OptimizationLevel.name(level: OptimizationLevel) -> str {
+    match level {
+        .None => "none"
+        .Prepare => "prepare"
+        .Advanced => "advanced"
+    }
+}
+
+pub fn OptimizationLevel.rank(level: OptimizationLevel) -> u8 {
+    match level {
+        .None => 0
+        .Prepare => 1
+        .Advanced => 2
+    }
+}
+
+pub fn OptimizationLevel.is_prepared(level: OptimizationLevel) -> bool {
+    level.rank() >= 1
+}
+
+pub fn OptimizationLevel.is_advanced(level: OptimizationLevel) -> bool {
+    level == .Advanced
+}
+
+test "opt level basics" {
+    assert OptimizationLevel.None.name() == "none"
+    assert OptimizationLevel.Prepare.name() == "prepare"
+    assert OptimizationLevel.Advanced.name() == "advanced"
+    assert !OptimizationLevel.None.is_prepared()
+    assert OptimizationLevel.Prepare.is_prepared()
+    assert OptimizationLevel.Advanced.is_prepared()
+    assert !OptimizationLevel.Prepare.is_advanced()
+    assert OptimizationLevel.Advanced.is_advanced()
+}

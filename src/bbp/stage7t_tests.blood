@@ -1,0 +1,45 @@
+namespace light_cljs.bbp_stage7t_tests
+
+priv fn run_js_out(src: str) -> Result<str, str> {
+    let vm = bbp.vm.eval_core.SessionVm.new()
+    let r = vm.eval_script("(() => { $src })()", 20000000)
+    let j = vm.run_jobs(20000000)
+    let out_b = vm.take_stdout()
+    let b = std.bytes.Bytes.with_capacity(out_b.len())
+    b.push_bytes(out_b.view_of())
+    let out = b.to_str() ?? ""
+    if r.status != .Returned { return .Err("script failed: ${r.fault}") }
+    if j.status != .Returned { return .Err("jobs failed: ${j.fault}") }
+    .Ok(move out)
+}
+
+test "stage7t direct and indirect eval" {
+    let r1 = run_js_out("let x = 10; const v = eval('x + 5'); eval('x = 42'); console.log(v, x);")
+    assert r1 == .Ok("15 42\n")
+
+    let r2 = run_js_out("function f(a) { const b = 3; return eval('a * b + eval(\"a + b\")'); } console.log(f(4));")
+    assert r2 == .Ok("19\n")
+
+    let r3 = run_js_out("globalThis.gx = 100; function f() { const gx = 7; return [eval('gx'), (0, eval)('gx'), globalThis.eval('gx')]; } console.log(f().join(','));")
+    assert r3 == .Ok("7,100,100\n")
+
+    let r4 = run_js_out("console.log(eval(42), eval(null), eval(), eval(...['2 + 3']));")
+    assert r4 == .Ok("42 null undefined 5\n")
+
+    let r5 = run_js_out("let name = ''; try { eval('function ('); } catch (e) { name = e.name; } console.log(name);")
+    assert r5 == .Ok("SyntaxError\n")
+
+    let r6 = run_js_out("const eval = s => 'shadow:' + s; console.log(eval('hi'));")
+    assert r6 == .Ok("shadow:hi\n")
+}
+
+test "stage7t new Function, URIError, and EvalError" {
+    let r1 = run_js_out("const f = new Function('a', 'b', 'return a + b * 2'); const g = Function('x, y', 'return x - y'); const z = new Function(); console.log(f(3, 4), g(10, 3), z(), f.name);")
+    assert r1 == .Ok("11 7 undefined anonymous\n")
+
+    let r2 = run_js_out("let e1 = '', e2 = ''; try { new Function('a) {', 'return 1'); } catch (e) { e1 = e.name; } try { new Function(Symbol('x')); } catch (e) { e2 = e.name; } console.log(e1, e2);")
+    assert r2 == .Ok("SyntaxError TypeError\n")
+
+    let r3 = run_js_out("let u = false; try { decodeURI('%'); } catch (e) { u = (e instanceof URIError) && Error.isError(e); } console.log(u, new URIError('m').name, new EvalError('e') instanceof EvalError, new EvalError('e') instanceof Error);")
+    assert r3 == .Ok("true URIError true true\n")
+}

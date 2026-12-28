@@ -1,0 +1,757 @@
+namespace bbp.vm.jit_plan
+
+// Port of `crates/bbp-vm/src/jit_plan.rs`: numeric-loop register allocator,
+// word-path range prover, and parallel-copy scheduler.
+
+pub const OUTPUT_BASE: i64 = 128
+pub const ONE_SLOT: i64 = 272
+pub const TABLE_BASE: i64 = 274
+pub const TABLE_LIMIT: i64 = 16384
+pub const SCRATCH: i64 = 21
+pub const MAX_CODE_BYTES: i64 = 4096
+pub const BATCH_STEPS: i64 = 131072
+pub const ENTRY_BOUND: i64 = 4294967296
+pub const LOOP_BOUND: i64 = 8589934592
+pub const SUM_ENTRY: i64 = 562949953421312
+pub const SUM_BOUND: i64 = 1688849860263936
+pub const SAFE_LIMIT: i64 = 9007199254740992
+
+@derive(Copy, Eq, Hash, Show)
+pub enum Use {
+    Value
+    Require
+    Reject
+}
+
+@derive(Copy, Eq, Show)
+pub struct WordInput {
+    pub slot: i64
+    pub limit: i64
+}
+
+@derive(Copy, Eq, Show)
+pub struct Operation {
+    pub op: bbp.vm.numeric_loop_types.LoopOp
+    pub a: i64
+    pub b: i64
+    pub result: i64
+    pub selector: i64
+    pub use_: Use
+    pub offset: i64
+    pub masked: bool
+}
+
+@derive(Copy, Eq, Show)
+pub struct Access {
+    pub reg: i64
+    pub slot: i64
+}
+
+@derive(Copy, Eq, Show)
+pub struct Reload {
+    pub at: i64
+    pub reg: i64
+    pub slot: i64
+}
+
+@derive(Copy, Eq, Show)
+pub struct RegCopy {
+    pub dst: i64
+    pub src: i64
+}
+
+@derive(Copy, Eq, Show)
+pub struct Table {
+    pub op: bbp.vm.numeric_loop_types.LoopOp
+    pub start: i64
+    pub count: i64
+    pub offset: i64
+}
+
+pub struct Body {
+    pub counter: i64
+    pub descending: bool
+    pub tables: Vec<Table>
+    pub width: i64
+    pub loads: Vec<Access>
+    pub saves: Vec<Access>
+    pub reloads: Vec<Reload>
+    pub outputs: Vec<Access>
+    pub ops: Vec<Operation>
+    pub moves: Vec<RegCopy>
+}
+
+pub fn Body.new() -> Body {
+    Body {
+        counter: -1
+        descending: false
+        tables: []
+        width: TABLE_BASE
+        loads: []
+        saves: []
+        reloads: []
+        outputs: []
+        ops: []
+        moves: []
+    }
+}
+
+pub struct Allocation {
+    pub last: Vec<i64>
+    pub defined: Vec<bool>
+    pub regs: Vec<i64>
+    pub available: i64
+}
+
+pub fn Allocation.new(avail: i64) -> Allocation {
+    Allocation {
+        last: Vec.filled(128, -1)
+        defined: Vec.filled(128, false)
+        regs: Vec.filled(128, -1)
+        available: avail
+    }
+}
+
+@overflow(wrap)
+priv fn wadd(a: i64, b: i64) -> i64 { a + b }
+
+@overflow(wrap)
+priv fn wsub(a: i64, b: i64) -> i64 { a - b }
+
+@overflow(wrap)
+priv fn wneg(a: i64) -> i64 { -a }
+
+@overflow(wrap)
+priv fn wshl(a: i64, s: i64) -> i64 { a << (s & 63) }
+
+pub fn fits_integer(n: f64, limit: i64) -> bool {
+    let lo = wneg(limit).to_f64()
+    let hi = limit.to_f64()
+    n >= lo && n <= hi && n == bbp.vm.gs_std_math.trunc_f64(n) && (n != 0.0f64 || (1.0f64 / n) > 0.0f64)
+}
+
+pub fn integer_inputs(t: bbp.vm.numeric_loop_types.NumericTrace, inputs: [WordInput]) -> bool {
+    for i in 0..inputs.len() {
+        let inp = inputs[i]
+        if !fits_integer(t.regs[inp.slot.to_u64()], inp.limit) {
+            return false
+        }
+    }
+    true
+}
+
+pub fn is_guard(op: bbp.vm.numeric_loop_types.LoopOp) -> bool {
+    op is .GuardTrue || op is .GuardFalse
+}
+
+pub fn binary_op(op: bbp.vm.numeric_loop_types.LoopOp) -> bool {
+    match op {
+        .Add | .Sub | .Mul | .Div | .Rem | .Bitwise | .Eq | .Lt | .Le | .Gt | .Ge | .Select => true
+        _ => false
+    }
+}
+
+pub fn table_read(op: bbp.vm.numeric_loop_types.LoopOp) -> bool {
+    op is .Element || op is .Index || op is .ViewRead
+}
+
+pub fn comparison(op: bbp.vm.numeric_loop_types.LoopOp) -> bool {
+    match op {
+        .Eq | .Lt | .Le | .Gt | .Ge => true
+        _ => false
+    }
+}
+
+pub fn word_path(t: bbp.vm.numeric_loop_types.NumericTrace) -> bool {
+    let candidate = false
+    for i in 0..t.code.len() {
+        let ins = t.code[i]
+        match ins.op {
+            .Bitwise | .Add | .Sub | .Element | .Index | .ViewRead => {
+                candidate = true
+            }
+            .Inc | .Dec | .Not | .Eq | .Lt | .Le | .Gt | .Ge | .GuardTrue | .GuardFalse => ()
+            _ => return false
+        }
+    }
+    candidate
+}
+
+pub fn record_use(mut a: Allocation, reg: i64, count: i64, at: i64) -> bool {
+    if reg < 0 || reg >= count {
+        return false
+    }
+    a.last[reg.to_u64()] = at
+    true
+}
+
+pub fn lifetimes(t: bbp.vm.numeric_loop_types.NumericTrace, mut a: Allocation) -> bool {
+    let n_code = t.code.len().to_i64()
+    let n_regs = t.regs.len().to_i64()
+    if t.output >= 0 || n_code == 0 || t.steps <= 0 {
+        return false
+    }
+    for idx in 0..t.code.len() {
+        let i = idx.to_i64()
+        let ins = t.code[idx]
+        if !record_use(mut a, ins.a, n_regs, i) {
+            return false
+        }
+        if is_guard(ins.op) {
+            continue
+        }
+        if binary_op(ins.op) {
+            if !record_use(mut a, ins.b, n_regs, i) {
+                return false
+            }
+            if ins.op is .Select && !record_use(mut a, ins.bound, n_regs, i) {
+                return false
+            }
+        } else {
+            match ins.op {
+                .Inc | .Dec | .Neg | .Not | .Index | .Element | .ViewRead => ()
+                _ => return false
+            }
+        }
+        if ins.out < 0 || ins.out >= n_regs || a.defined[ins.out.to_u64()] || a.last[ins.out.to_u64()] >= 0 {
+            return false
+        }
+        a.defined[ins.out.to_u64()] = true
+    }
+    for i in 0..t.writes.len() {
+        if !record_use(mut a, t.writes[i].reg, n_regs, n_code) {
+            return false
+        }
+    }
+    for i in 0..t.members.len() {
+        if !record_use(mut a, t.members[i].reg, n_regs, n_code) {
+            return false
+        }
+    }
+    true
+}
+
+pub fn take(mut a: Allocation) -> i64 {
+    if a.available == 0 {
+        return -1
+    }
+    let reg = bbp.vm.numeric_loop_types.ctz(a.available.to_u64())
+    a.available = a.available & wsub(a.available, 1)
+    reg
+}
+
+pub fn pin(mut a: Allocation, mut body: Body, initial: i64, n: i64, output: i64) -> bool {
+    let reg = take(mut a)
+    if reg < 0 {
+        return false
+    }
+    if initial >= 0 {
+        let iu = initial.to_u64()
+        if initial >= n || a.defined[iu] || a.regs[iu] >= 0 {
+            return false
+        }
+        a.regs[iu] = reg
+        body.loads.push(Access { reg, slot: initial })
+    }
+    let target = Access { reg, slot: wadd(OUTPUT_BASE, output) }
+    if initial < 0 {
+        body.loads.push(target)
+    }
+    body.saves.push(target)
+    true
+}
+
+pub fn require_input(mut a: Allocation, mut body: Body, slot: i64) -> bool {
+    let su = slot.to_u64()
+    if a.regs[su] >= 0 {
+        return true
+    }
+    if a.defined[su] {
+        return false
+    }
+    let reg = take(mut a)
+    if reg < 0 {
+        return false
+    }
+    a.regs[su] = reg
+    a.defined[su] = true
+    body.reloads.push(Reload { at: body.ops.len().to_i64(), reg, slot })
+    true
+}
+
+pub fn expire(mut a: Allocation, reg: i64, at: i64) {
+    let ru = reg.to_u64()
+    if a.defined[ru] && a.last[ru] == at {
+        a.available = a.available | wshl(1, a.regs[ru])
+    }
+}
+
+pub fn locate_table(mut body: Body, ins: bbp.vm.numeric_loop_types.LoopIns) -> i64 {
+    if ins.b < 0 || ins.bound <= 0 {
+        return -1
+    }
+    for i in 0..body.tables.len() {
+        let tbl = body.tables[i]
+        if tbl.op == ins.op && tbl.start == ins.b && tbl.count == ins.bound {
+            return tbl.offset
+        }
+    }
+    let offset = body.width
+    if body.tables.len() == 16 || ins.bound > wsub(16658, offset) {
+        return -1
+    }
+    body.tables.push(Table { op: ins.op, start: ins.b, count: ins.bound, offset })
+    body.width = wadd(body.width, ins.bound)
+    offset
+}
+
+pub fn guard_length(t: bbp.vm.numeric_loop_types.NumericTrace, a: Allocation, next: i64, output: i64) -> i64 {
+    let n_code = t.code.len().to_i64()
+    if next >= n_code || a.last[output.to_u64()] != next || t.code[next.to_u64()].a != output {
+        return 0
+    }
+    let inst = t.code[next.to_u64()]
+    if is_guard(inst.op) {
+        return 1
+    }
+    let next1 = wadd(next, 1)
+    if inst.op is .Not && next1 < n_code && a.last[inst.out.to_u64()] == next1 && t.code[next1.to_u64()].a == inst.out && is_guard(t.code[next1.to_u64()].op) {
+        return 2
+    }
+    0
+}
+
+pub fn masked_read(t: bbp.vm.numeric_loop_types.NumericTrace, a: Allocation, at: i64) -> bool {
+    let n_code = t.code.len().to_i64()
+    let ins = t.code[at.to_u64()]
+    let next = wadd(at, 1)
+    if !(ins.op is .Bitwise) || ins.bound != 63 || next >= n_code || a.last[ins.out.to_u64()] != next || a.defined[ins.b.to_u64()] {
+        return false
+    }
+    let load = t.code[next.to_u64()]
+    if !table_read(load.op) || load.a != ins.out || load.bound < 2 || load.bound > TABLE_LIMIT || (load.bound & wsub(load.bound, 1)) != 0 || t.regs[ins.b.to_u64()] != wsub(load.bound, 1).to_f64() {
+        return false
+    }
+    for i in 0..t.cycles.len() {
+        if t.cycles[i].reg == ins.b {
+            return false
+        }
+    }
+    for i in 0..t.members.len() {
+        if t.members[i].initial == ins.b {
+            return false
+        }
+    }
+    true
+}
+
+pub fn select_ops(t: bbp.vm.numeric_loop_types.NumericTrace, mut a: Allocation, mut body: Body) -> bool {
+    let n_code = t.code.len().to_i64()
+    let i: i64 = 0
+    while i < n_code {
+        let ins = t.code[i.to_u64()]
+        let at = i
+        i = wadd(i, 1)
+        let masked = masked_read(t, a, at)
+        if !require_input(mut a, mut body, ins.a) {
+            return false
+        }
+        if !masked && binary_op(ins.op) && !require_input(mut a, mut body, ins.b) {
+            return false
+        }
+        if ins.op is .Select && !require_input(mut a, mut body, ins.bound) {
+            return false
+        }
+        let lhs = a.regs[ins.a.to_u64()]
+        expire(mut a, ins.a, at)
+        if masked {
+            ins = t.code[i.to_u64()]
+            i = wadd(i, 1)
+        }
+        let op = Operation {
+            op: ins.op
+            a: lhs
+            b: 0
+            result: 0
+            selector: 0
+            use_: .Value
+            offset: 0
+            masked
+        }
+        if is_guard(ins.op) {
+            body.ops.push(op)
+            continue
+        }
+        if binary_op(ins.op) {
+            op.b = a.regs[ins.b.to_u64()]
+            expire(mut a, ins.b, at)
+            if ins.op is .Bitwise {
+                op.selector = ins.bound
+            }
+            if ins.op is .Select {
+                op.selector = a.regs[ins.bound.to_u64()]
+                expire(mut a, ins.bound, at)
+            }
+        }
+        if table_read(ins.op) {
+            if ins.op is .ViewRead {
+                op.op = .Element
+            }
+            op.offset = locate_table(mut body, ins)
+            if op.offset < 0 {
+                return false
+            }
+            op.selector = ins.bound
+        }
+        if a.last[ins.out.to_u64()] < 0 {
+            if table_read(ins.op) {
+                op.result = SCRATCH
+                body.ops.push(op)
+            }
+            continue
+        }
+        let consumed: i64 = if comparison(ins.op) {
+            guard_length(t, a, i, ins.out)
+        } else {
+            0
+        }
+        if consumed > 0 {
+            i = wadd(i, consumed)
+            let positive = t.code[wsub(i, 1).to_u64()].op is .GuardTrue
+            op.use_ = if positive == (consumed == 1) { .Require } else { .Reject }
+        } else {
+            op.result = take(mut a)
+            if op.result < 0 {
+                return false
+            }
+            a.regs[ins.out.to_u64()] = op.result
+        }
+        body.ops.push(op)
+    }
+    true
+}
+
+pub fn index_counter(t: bbp.vm.numeric_loop_types.NumericTrace, a: Allocation, mut body: Body) {
+    for idx in 0..t.code.len() {
+        let ins = t.code[idx]
+        if !(ins.op is .Inc) && !(ins.op is .Dec) {
+            continue
+        }
+        let advances = false
+        for ci in 0..t.cycles.len() {
+            let cycle = t.cycles[ci]
+            if cycle.reg != ins.a {
+                continue
+            }
+            for wi in 0..t.writes.len() {
+                let w = t.writes[wi]
+                if w.slot == cycle.slot && w.reg == ins.out {
+                    advances = true
+                }
+            }
+        }
+        for mi in 0..t.members.len() {
+            let m = t.members[mi]
+            if m.initial == ins.a && m.reg == ins.out {
+                advances = true
+            }
+        }
+        if !advances {
+            continue
+        }
+        let reg = a.regs[ins.a.to_u64()]
+        for oi in 0..body.ops.len() {
+            let op = body.ops[oi]
+            if table_read(op.op) && op.a == reg {
+                body.counter = reg
+                body.descending = ins.op is .Dec
+                return
+            }
+        }
+    }
+}
+
+pub fn parallel_copies(mut body: Body, mut copies: Vec<RegCopy>) {
+    while !copies.is_empty() {
+        let found = false
+        let i: u64 = 0
+        while i < copies.len() {
+            let mv = copies[i]
+            let needed = for j in 0..copies.len() {
+                if copies[j].src == mv.dst {
+                    break true
+                }
+            } else {
+                false
+            }
+            if needed {
+                i += 1
+                continue
+            }
+            body.moves.push(mv)
+            let last_idx = copies.len() - 1
+            copies[i] = copies[last_idx]
+            let _ = copies.pop() catch { std.NotFound { .. } => break }
+            found = true
+            break
+        }
+        if !found {
+            let reg = copies[0].dst
+            body.moves.push(RegCopy { dst: SCRATCH, src: reg })
+            for k in 0..copies.len() {
+                if copies[k].src == reg {
+                    copies[k].src = SCRATCH
+                }
+            }
+        }
+    }
+}
+
+priv fn allocate(t: bbp.vm.numeric_loop_types.NumericTrace, count: i64, mut body: Body, delayed: bool, separate: bool) -> bool {
+    let a = Allocation.new(wsub(wshl(1, count), 1))
+    if !lifetimes(t, mut a) {
+        return false
+    }
+    let n_regs = t.regs.len().to_i64()
+    let n_code = t.code.len().to_i64()
+    let n_writes = t.writes.len().to_i64()
+    for wi in 0..t.writes.len() {
+        let w = t.writes[wi]
+        let i = wi.to_i64()
+        let initial: i64 = -1
+        for ci in 0..t.cycles.len() {
+            let cycle = t.cycles[ci]
+            if cycle.slot == w.slot {
+                initial = cycle.reg
+                break
+            }
+        }
+        if initial < 0 && separate {
+            if body.outputs.len() == 15 {
+                return false
+            }
+            body.outputs.push(Access { reg: w.reg, slot: wadd(OUTPUT_BASE, i) })
+        } else if !pin(mut a, mut body, initial, n_regs, i) {
+            return false
+        }
+    }
+    for mi in 0..t.members.len() {
+        let m = t.members[mi]
+        let i = mi.to_i64()
+        if !pin(mut a, mut body, m.initial, n_regs, wadd(n_writes, i)) {
+            return false
+        }
+    }
+    for idx in 0..t.regs.len() {
+        let i = idx.to_i64()
+        if a.last[idx] < 0 || a.defined[idx] || a.regs[idx] >= 0 {
+            continue
+        }
+        if delayed && a.last[idx] < n_code {
+            continue
+        }
+        let r = take(mut a)
+        if r < 0 {
+            return false
+        }
+        a.regs[idx] = r
+        body.loads.push(Access { reg: r, slot: i })
+    }
+    if !select_ops(t, mut a, mut body) {
+        return false
+    }
+    let copies: Vec<RegCopy> = []
+    for i in 0..body.outputs.len() {
+        let reg = a.regs[body.outputs[i].reg.to_u64()]
+        if reg < 0 {
+            return false
+        }
+        body.outputs[i].reg = reg
+    }
+    for si in 0..body.saves.len() {
+        let dest = body.saves[si]
+        let i = wsub(dest.slot, OUTPUT_BASE)
+        let value = if i < n_writes {
+            t.writes[i.to_u64()].reg
+        } else {
+            t.members[wsub(i, n_writes).to_u64()].reg
+        }
+        let src = a.regs[value.to_u64()]
+        if src < 0 {
+            return false
+        }
+        if src != dest.reg {
+            copies.push(RegCopy { dst: dest.reg, src })
+        }
+    }
+    index_counter(t, a, mut body)
+    parallel_copies(mut body, mut copies)
+    true
+}
+
+pub fn plan(t: bbp.vm.numeric_loop_types.NumericTrace, count: i64, mut body: Body, separate: bool) -> bool {
+    if count < 1 || count > 21 || wadd(t.writes.len().to_i64(), t.members.len().to_i64()) > 21 {
+        return false
+    }
+    if allocate(t, count, mut body, false, separate) {
+        return true
+    }
+    body = Body.new()
+    allocate(t, count, mut body, true, separate)
+}
+
+pub fn feeds_back(t: bbp.vm.numeric_loop_types.NumericTrace, before: i64, after: i64) -> bool {
+    for mi in 0..t.members.len() {
+        let m = t.members[mi]
+        if m.initial == before && m.reg == after {
+            return true
+        }
+    }
+    for ci in 0..t.cycles.len() {
+        let cycle = t.cycles[ci]
+        if cycle.reg != before {
+            continue
+        }
+        for wi in 0..t.writes.len() {
+            let w = t.writes[wi]
+            if w.slot == cycle.slot && w.reg == after {
+                return true
+            }
+        }
+    }
+    false
+}
+
+pub fn word_ranges(t: bbp.vm.numeric_loop_types.NumericTrace, mut inputs: Vec<WordInput>) -> bool {
+    let bound: Vec<i64> = Vec.filled(128, LOOP_BOUND)
+    let step: Vec<i64> = Vec.filled(128, -1)
+    for i in 0..inputs.len() {
+        let slot = inputs[i].slot
+        if !fits_integer(t.regs[slot.to_u64()], 1) {
+            continue
+        }
+        let fixed = true
+        for ci in 0..t.cycles.len() {
+            if t.cycles[ci].reg == slot {
+                fixed = false
+            }
+        }
+        for mi in 0..t.members.len() {
+            if t.members[mi].initial == slot {
+                fixed = false
+            }
+        }
+        if fixed {
+            bound[slot.to_u64()] = 1
+            inputs[i].limit = 1
+        }
+    }
+    for ci in 0..t.code.len() {
+        let ins = t.code[ci]
+        if !(ins.op is .Add) && !(ins.op is .Sub) {
+            continue
+        }
+        if bound[ins.b.to_u64()] > 1 && feeds_back(t, ins.a, ins.out) {
+            bound[ins.a.to_u64()] = SUM_BOUND
+        }
+        if bound[ins.a.to_u64()] > 1 && feeds_back(t, ins.b, ins.out) {
+            bound[ins.b.to_u64()] = SUM_BOUND
+        }
+    }
+    for i in 0..inputs.len() {
+        if bound[inputs[i].slot.to_u64()] == SUM_BOUND {
+            inputs[i].limit = SUM_ENTRY
+        }
+    }
+    for ci in 0..t.code.len() {
+        let ins = t.code[ci]
+        if is_guard(ins.op) {
+            continue
+        }
+        let out_u = ins.out.to_u64()
+        let a_u = ins.a.to_u64()
+        match ins.op {
+            .Bitwise | .Element | .Index | .ViewRead => {
+                bound[out_u] = ENTRY_BOUND
+            }
+            .Add | .Sub => {
+                let b_u = ins.b.to_u64()
+                bound[out_u] = wadd(bound[a_u], bound[b_u])
+                if bound[b_u] <= 1 || (bound[a_u] == SUM_BOUND && bound[b_u] <= LOOP_BOUND) {
+                    step[out_u] = ins.a
+                }
+                if bound[a_u] <= 1 || (bound[b_u] == SUM_BOUND && bound[a_u] <= LOOP_BOUND) {
+                    step[out_u] = ins.b
+                }
+            }
+            .Inc | .Dec => {
+                bound[out_u] = wadd(bound[a_u], 1)
+                step[out_u] = ins.a
+            }
+            _ => {
+                bound[out_u] = 1
+            }
+        }
+        if bound[out_u] >= SAFE_LIMIT {
+            return false
+        }
+    }
+    for ci in 0..t.cycles.len() {
+        let cycle = t.cycles[ci]
+        for wi in 0..t.writes.len() {
+            let w = t.writes[wi]
+            let ru = w.reg.to_u64()
+            if w.slot == cycle.slot && bound[ru] > LOOP_BOUND && step[ru] != cycle.reg {
+                return false
+            }
+        }
+    }
+    for mi in 0..t.members.len() {
+        let m = t.members[mi]
+        let ru = m.reg.to_u64()
+        if bound[ru] > LOOP_BOUND && step[ru] != m.initial {
+            return false
+        }
+    }
+    true
+}
+
+pub fn word_plan_inputs(t: bbp.vm.numeric_loop_types.NumericTrace, count: i64, mut body: Body, spare_outputs: bool) -> (bool, Vec<WordInput>) {
+    let inputs: Vec<WordInput> = []
+    if !word_path(t) {
+        return (false, inputs)
+    }
+    if !plan(t, count, mut body, false) {
+        if !spare_outputs {
+            return (false, inputs)
+        }
+        body = Body.new()
+        if !plan(t, count, mut body, true) {
+            return (false, inputs)
+        }
+    }
+    for i in 0..body.ops.len() {
+        let op = body.ops[i]
+        if is_guard(op.op) || op.op is .Not || (comparison(op.op) && op.use_ is .Value) {
+            return (false, inputs)
+        }
+    }
+    for i in 0..body.loads.len() {
+        let load = body.loads[i]
+        if load.slot < OUTPUT_BASE {
+            inputs.push(WordInput { slot: load.slot, limit: ENTRY_BOUND })
+        }
+    }
+    for i in 0..body.reloads.len() {
+        let load = body.reloads[i]
+        inputs.push(WordInput { slot: load.slot, limit: ENTRY_BOUND })
+    }
+    body.counter = -1
+    if inputs.is_empty() {
+        return (false, move inputs)
+    }
+    if !word_ranges(t, mut inputs) || !integer_inputs(t, inputs) {
+        return (false, move inputs)
+    }
+    (true, move inputs)
+}

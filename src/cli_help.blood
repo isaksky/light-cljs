@@ -1,0 +1,129 @@
+namespace light_cljs.cli_help
+
+// Port of top-level/debug help text and shared CLI flag helpers from `src/main.rs`.
+
+pub const USAGE: str = light_cljs.cli_help_data.USAGE
+pub const DEBUG_USAGE: str = light_cljs.cli_help_data.DEBUG_USAGE
+pub const LOAD_TESTS_KEY: str = "light-cljs/load-tests"
+
+pub fn removed_flag_replacement(flag: str) -> Option<str> {
+    light_cljs.eval_cli.removed_flag_replacement(flag)
+}
+
+pub fn full_help() -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str(USAGE)
+    out.push_str("\n\nPass --warnings as an ordinary flag to -e/-m/FILE/-, repl, debug analyze, debug compile, compile, watch, and release for ClojureScript warning-compatible analysis (undeclared Vars and conflicting arities are warnings).\nPass --checked-arrays-warn or --checked-arrays-error as ordinary flags to debug analyze, debug compile, release, and flag-defined compile for array operand diagnostics and runtime warning/error checks.\n\nRunning code options:\n")
+    out.push_str(light_cljs.eval_cli.OPTIONS_HELP)
+    out.push_str("\n\nWatch options:\n")
+    out.push_str(light_cljs.cli_help_data.WATCH_OPTIONS_HELP)
+    out.push_byte('\n')
+    out.to_str() ?? ""
+}
+
+pub fn debug_help() -> str {
+    "$DEBUG_USAGE\n"
+}
+
+pub fn print_full_help() -> u8 needs { std.sys.Stdio } {
+    try {
+        std.sys.Stdio.write_out(full_help())?
+        0
+    } catch {
+        std.sys.IoError { .. } => 1
+    }
+}
+
+pub fn print_debug_help() -> u8 needs { std.sys.Stdio } {
+    try {
+        std.sys.Stdio.write_out(debug_help())?
+        0
+    } catch {
+        std.sys.IoError { .. } => 1
+    }
+}
+
+pub fn count_flag(flag: str, args: [str], mut idx: u64) -> Result<u64, str> {
+    if idx >= args.len() {
+        return .Err("$flag requires a number")
+    }
+    let val = args[idx]
+    idx += 1
+    let bs: [u8] = val
+    if bs.is_empty() {
+        return .Err("$flag requires a positive integer, got $val")
+    }
+    for b in bs {
+        if b < '0' || b > '9' {
+            return .Err("$flag requires a positive integer, got $val")
+        }
+    }
+    let opt: Option<u64> = try std.num.parse_u64(val)
+    match opt {
+        .Some(n) if n > 0 => .Ok(n)
+        _ => .Err("$flag requires a positive integer, got $val")
+    }
+}
+
+pub fn cache_retention(args: [str], mut idx: u64) -> Result<u64, str> {
+    count_flag("--cache-retention", args, mut idx)
+}
+
+@derive(Copy, Eq, Show)
+pub struct MacroLimitFlags {
+    pub memory_limit: Option<u64>
+}
+
+pub fn MacroLimitFlags.empty() -> MacroLimitFlags {
+    MacroLimitFlags { memory_limit: .None }
+}
+
+pub fn MacroLimitFlags.accept(mut m: MacroLimitFlags, flag: str, args: [str], mut idx: u64) -> Result<bool, str> {
+    if flag == "--macro-memory-limit" {
+        match count_flag(flag, args, mut idx) {
+            .Ok(n) => {
+                m.memory_limit = .Some(n)
+                return .Ok(true)
+            }
+            .Err(e) => return .Err(e)
+        }
+    }
+    .Ok(false)
+}
+
+pub fn apply_load_tests(mut cfg: light_cljs.build_config.BuildConfiguration, load: bool) {
+    if !load || cfg.get(LOAD_TESTS_KEY).is_some() {
+        let val = if load { "true" } else { "false" }
+        let _ok: Option<()> = try cfg.set(LOAD_TESTS_KEY, val)
+    }
+}
+
+pub fn module_flag(mut m: light_cljs.module.Module, flag: str, value: str) -> Result<(), str> {
+    if flag == "--entry" {
+        m.entries.push(value.clone())
+        return .Ok(())
+    }
+    if flag == "--init-fn" {
+        if m.has_init_fn {
+            return .Err("--init-fn may only be specified once")
+        }
+        m.has_init_fn = true
+        m.init_fn = value.clone()
+        return .Ok(())
+    }
+    if flag == "--export" {
+        let pos = try { value.find("=")? } catch {
+            std.NotFound { .. } => return .Err("--export requires NAME=NS/VAR")
+        }
+        let vb: [u8] = value
+        let name = std.text.from_utf8_slice(vb[0..pos]) catch {
+            std.Malformed { .. } => return .Err("--export requires NAME=NS/VAR")
+        }
+        let var = std.text.from_utf8_slice(vb[(pos + 1)..vb.len()]) catch {
+            std.Malformed { .. } => return .Err("--export requires NAME=NS/VAR")
+        }
+        m.exports.push((move name, move var))
+        return .Ok(())
+    }
+    .Err("unknown module flag: $flag")
+}

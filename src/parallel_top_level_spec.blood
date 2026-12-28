@@ -1,0 +1,401 @@
+namespace light_cljs.parallel_top_level_spec
+
+// Four namespaces in publication order. The first three have all eight possible
+// forward DAGs. "other" can run while we replace the provider's header or retry
+// the consumer. Each bit in a slot mask names a file. Completion order is free,
+// publication order is a caller precondition, and warning mode is off.
+priv const PROVIDER: u64 = 1
+priv const CONSUMER: u64 = 2
+priv const OTHER: u64 = 3
+priv const FILES: u64 = 4
+
+@derive(Copy, Show)
+priv struct Schedule {
+    provider_uses_base: bool
+    consumer_uses_base: bool
+    consumer_uses_provider: bool
+    workers: u64
+    engines: u64
+    tagged_provider: bool
+    pre_registered: bool
+    include_current: bool
+}
+
+@derive(Copy, Eq, Hash)
+priv struct State {
+    front: u64
+    resolved: bool
+    refreshed_while_running: bool
+    running: u8
+    engines: u8
+    done: u8
+    retries: u8
+    requested_engine: bool
+    fallbacks: u64
+}
+
+@derive(Copy, Eq, Show)
+priv enum Action {
+    Dispatch
+    Refresh
+    Return(u64)
+    NeedsEngine
+    Retry
+    Publish
+}
+
+priv fn slot(i: u64) -> u8 { (1u64 << i).to_u8() }
+
+priv fn count(bits: u8) -> u64 {
+    let n: u64 = 0
+    for i in 0..FILES {
+        if (bits & slot(i)) != 0 { n += 1 }
+    }
+    n
+}
+
+// Recompute prerequisites from scratch. A plain require of a header blocks
+// the consumer only until that header resolves. Hard dependencies wait for
+// publication, even after the corresponding worker has returned. A provider
+// whose macros were pre-registered already satisfies its consumers.
+priv fn prerequisites(m: Schedule, s: State, i: u64) -> bool {
+    if i == PROVIDER { return s.resolved && (!m.provider_uses_base || s.front > 0) }
+    if i == CONSUMER {
+        if m.consumer_uses_base && s.front == 0 { return false }
+        return m.pre_registered || (s.resolved && (!m.consumer_uses_provider || s.front > PROVIDER))
+    }
+    true
+}
+
+priv fn dispatch(m: Schedule, s: State) -> State {
+    let next = s
+    for i in s.front..FILES {
+        if count(next.running) >= 2 * m.workers { break }
+        if i == s.front && !m.include_current { continue }
+        if ((s.running | s.done) & slot(i)) != 0 || !prerequisites(m, s, i) { continue }
+        if (i == PROVIDER && m.tagged_provider) || (i == CONSUMER && s.requested_engine) {
+            if count(next.engines) >= m.engines { continue }
+            next.engines |= slot(i)
+        }
+        next.running |= slot(i)
+    }
+    next
+}
+
+impl verify.Model<State, Action> for Schedule {
+    fn init(_m: Self, mut out: Vec<State>) {
+        out.push(State {
+            front: 0, resolved: false, refreshed_while_running: false,
+            running: 0, engines: 0, done: 0, retries: 0, requested_engine: false, fallbacks: 0
+        })
+    }
+
+    fn actions(_m: Self, s: State, mut out: Vec<Action>) {
+        // Keep polling even when nothing is dispatchable. This observes early
+        // dispatch and makes a permanently stalled frontier a real cycle.
+        out.push(.Dispatch)
+        if !s.resolved { out.push(.Refresh) }
+        for i in s.front..FILES {
+            if (s.running & slot(i)) == 0 { continue }
+            out.push(.Return(i))
+            if i == CONSUMER {
+                if (s.engines & slot(i)) == 0 { out.push(.NeedsEngine) }
+                // Also exercise retry=true up to the protocol limit, even
+                // though the current pool normally sends retry=false.
+                out.push(.Retry)
+            }
+        }
+        // The caller publishes a contiguous prefix. It can handle an
+        // undispatched file itself or consume a returned result.
+        if s.front < FILES && (s.front != PROVIDER || s.resolved)
+            && (s.running & slot(s.front)) == 0 { out.push(.Publish) }
+    }
+
+    fn step(m: Self, s: State, a: Action) -> Option<State> {
+        let next = s
+        match a {
+            .Dispatch => return .Some(dispatch(m, s))
+            .Refresh => {
+                next.resolved = true
+                // Keep this history distinct when conformance replays the
+                // shortest prefix to a state with the same running jobs.
+                next.refreshed_while_running = (s.running & slot(OTHER)) != 0
+            }
+            .Publish => {
+                if (s.done & slot(s.front)) != 0 { next.fallbacks += 1 }
+                next.done |= slot(s.front)
+                next.front += 1
+            }
+            .Return(_) | .NeedsEngine | .Retry => {
+                let i = match a { .Return(j) => j, _ => CONSUMER }
+                next.running &= 255 ^ slot(i)
+                next.engines &= 255 ^ slot(i)
+                if a == .NeedsEngine && i > s.front && m.engines > 0 {
+                    next.requested_engine = true
+                } else if a == .Retry && i > s.front && s.retries < 2 {
+                    next.retries += 1
+                } else {
+                    next.done |= slot(i)
+                }
+            }
+        }
+        .Some(next)
+    }
+
+    fn check(m: Self, s: State, mut broken: Vec<verify.FailureId>) {
+        for i in s.front..FILES {
+            if ((s.running | s.done) & slot(i)) != 0 && !prerequisites(m, s, i) {
+                broken.push(verify.FailureId.invariant("dispatch", .Custom("unmet dependency for $i")))
+            }
+        }
+        if (s.running & s.done) != 0 || (s.running & s.engines) != s.engines
+            || count(s.running) > 2 * m.workers || count(s.engines) > m.engines {
+            broken.push(verify.FailureId.invariant("dispatch", .Custom("invalid flight")))
+        }
+        if s.front > FILES || (s.done & (slot(s.front) - 1)) != slot(s.front) - 1 {
+            broken.push(verify.FailureId.invariant("publish", .Custom("hole in prefix")))
+        }
+        if s.retries > 2 {
+            broken.push(verify.FailureId.invariant("retry", .Custom("retry limit")))
+        }
+    }
+}
+
+impl verify.Named<Action> for Schedule {
+    fn action_name(_m: Self, a: Action) -> str {
+        match a {
+            .Dispatch => "dispatch"
+            .Refresh => "refresh"
+            .Return(i) => "return $i"
+            .NeedsEngine => "request engine"
+            .Retry => "retry"
+            .Publish => "publish"
+        }
+    }
+}
+
+@derive(Copy, Eq)
+priv enum Progress { Published }
+@derive(Copy, Eq)
+priv enum Fair { Worker, Coordinator }
+
+impl verify.Temporal<State, Action, Progress, Fair> for Schedule {
+    fn holds(_m: Self, _pred: Progress, s: State) -> bool { s.front == FILES }
+    fn law(_m: Self, a: Action) -> Option<Fair> {
+        match a {
+            .Dispatch => .None
+            .Refresh | .Publish => .Some(.Coordinator)
+            .Return(_) | .Retry | .NeedsEngine => .Some(.Worker)
+        }
+    }
+    fn law_bit(_m: Self, fair: Fair) -> u8 { match fair { .Worker => 0, .Coordinator => 1 } }
+    // Polls can always stutter. If work remains continuously enabled, some
+    // worker must return and the coordinator must keep servicing its frontier.
+    fn properties(_m: Self, mut props: Vec<verify.Property<Progress>>, mut fair: Vec<verify.Fairness<Fair>>) {
+        props.push(.Eventually { pred: .Published })
+        fair.push(.Weak { law: .Worker })
+        fair.push(.Weak { law: .Coordinator })
+    }
+}
+
+priv struct Driver {
+    schedule: Schedule
+    files: Vec<light_cljs.parallel_top_level.TopLevelFileDesc>
+    actual: light_cljs.parallel_top_level.ParallelTopLevel
+    analysis: light_cljs.analyzer.NamespaceAnalysis
+    front: u64
+    refreshed_while_running: bool
+    requested_engine: bool
+}
+
+priv fn driver(m: Schedule) -> Driver {
+    let files: Vec<light_cljs.parallel_top_level.TopLevelFileDesc> = []
+    for name in ["base", "provider", "consumer", "other"] {
+        files.push(light_cljs.parallel_top_level.TopLevelFileDesc.from_syntax(
+            name, "", light_cljs.parser.SyntaxTree { nodes: [], roots: [] }, [], [], [], [], []
+        ))
+    }
+    // The forward reference and duplicate must never introduce extra waits.
+    files[PROVIDER].top_level_hard_deps.push("consumer")
+    if m.provider_uses_base {
+        files[PROVIDER].top_level_hard_deps.push("base")
+        files[PROVIDER].top_level_hard_deps.push("base")
+    }
+    files[PROVIDER].has_tagged = m.tagged_provider
+    files[CONSUMER].r#requires.push("provider")
+    if m.consumer_uses_provider { files[CONSUMER].top_level_hard_deps.push("provider") }
+    if m.consumer_uses_base { files[CONSUMER].top_level_hard_deps.push("base") }
+    Driver {
+        schedule: m
+        files: move files
+        actual: light_cljs.parallel_top_level.ParallelTopLevel.new(m.workers, m.engines)
+        analysis: light_cljs.analyzer.NamespaceAnalysis.new(light_cljs.analyzer.default_options(), .None, false)
+        front: 0, refreshed_while_running: false, requested_engine: false
+    }
+}
+
+impl verify.Sut<State, Action> for Driver {
+    fn reset(mut d: Self) {
+        d.front = 0
+        d.requested_engine = false
+        d.refreshed_while_running = false
+        d.files[PROVIDER].has_coordinator_form = true
+        d.actual = light_cljs.parallel_top_level.ParallelTopLevel.new(d.schedule.workers, d.schedule.engines)
+        if d.schedule.pre_registered { d.actual.set_pre_registered_barriers([PROVIDER]) }
+        d.actual.extend_graph(d.files.view_of())
+    }
+
+    fn apply(mut d: Self, a: Action) fails { verify.Refused } {
+        match a {
+            .Dispatch => {
+                let empty: Set<str> = Set.new()
+                let prior = d.actual.dispatched_count
+                let before: State = verify.Sut.observe(d)
+                let chosen = if d.schedule.include_current {
+                    d.actual.select_dispatch_indices_including_current(d.front, FILES, d.files.view_of(), empty, 0, 1, false, empty)
+                } else {
+                    d.actual.select_dispatch_indices(d.front, FILES, d.files.view_of(), empty, 0, 1, false, empty)
+                }
+                if d.actual.dispatched_count != prior + chosen.len()
+                    || d.actual.in_flight != count(before.running) + chosen.len() { fail verify.Refused {} }
+                for j in 0..chosen.len() {
+                    let (i, engine) = chosen[j]
+                    if i >= FILES || ((before.running | before.done) & slot(i)) != 0 { fail verify.Refused {} }
+                    if j > 0 && chosen[j - 1].0 >= i { fail verify.Refused {} }
+                    if !d.actual.is_running(i) || engine != (d.actual.states[i] == .RunningEngine) { fail verify.Refused {} }
+                }
+            }
+            .Refresh => {
+                d.refreshed_while_running = d.actual.is_running(OTHER)
+                d.files[PROVIDER].has_coordinator_form = false
+                d.actual.refresh_unstarted_descs([PROVIDER, PROVIDER], d.files.view_of(), d.front)
+            }
+            .Publish => {
+                let name = d.files[d.front].name
+                let _ = d.actual.take_ready(d.front, name, d.analysis, 0, 0, 1)
+                d.actual.note_published(d.front, name, false)
+                d.front += 1
+            }
+            .Return(_) | .Retry | .NeedsEngine => {
+                let i = match a { .Return(j) => j, _ => CONSUMER }
+                // All terminal responses ask the coordinator to do the work.
+                // This exercises take_ready without building an analyzer result.
+                let outcome: light_cljs.parallel_top_level.TopLevelOutcome = match a {
+                    .NeedsEngine => .NeedsEngine
+                    _ => .NeedCoordinator { retry: a == .Retry }
+                }
+                d.actual.reap_one(d.front, light_cljs.parallel_top_level.TopLevelResultMsg { source_index: i, outcome: move outcome })
+                if a == .NeedsEngine && d.actual.states[i] == .Pending { d.requested_engine = true }
+            }
+        }
+        let after: State = verify.Sut.observe(d)
+        if d.actual.in_flight != count(after.running) || d.actual.in_flight_engine != count(after.engines) {
+            fail verify.Refused {}
+        }
+    }
+
+    fn observe(d: Self) -> State {
+        let running: u8 = 0
+        let engines: u8 = 0
+        let done: u8 = 0
+        for i in 0..FILES {
+            match d.actual.states[i] {
+                .RunningPlain => running |= slot(i)
+                .RunningEngine => { running |= slot(i); engines |= slot(i) }
+                .Done => done |= slot(i)
+                .Pending | .Coordinator => ()
+            }
+        }
+        State {
+            front: d.front, resolved: !d.files[PROVIDER].has_coordinator_form,
+            refreshed_while_running: d.refreshed_while_running, running, engines, done,
+            retries: d.actual.retry_count_for(CONSUMER), requested_engine: d.requested_engine,
+            fallbacks: d.actual.fallback_count
+        }
+    }
+}
+
+priv fn scenario(dag: u64, workers: u64, engines: u64) -> Schedule {
+    Schedule {
+        provider_uses_base: (dag & 1) != 0
+        consumer_uses_base: (dag & 2) != 0
+        consumer_uses_provider: (dag & 4) != 0
+        workers, engines, tagged_provider: false, pre_registered: false, include_current: false
+    }
+}
+
+priv fn check_schedule(m: Schedule) needs { std.r#test.Asserts } {
+    let spec = verify.spec<Schedule, State, Action>(m)
+    let graph = spec.explore(.{ name: "namespace scheduler $m" })
+    let sut = driver(m)
+    let proof = spec.try_conform(graph, mut sut, .{ name: "dispatch $m" })
+    if proof is .Violated { detail, witness: .Edge { steps, .. }, .. } {
+        std.r#test.fail_msg("$detail via $steps")
+    }
+    proof.assert_proved()
+    spec.liveness(graph, .{ name: "publish $m" })
+}
+
+test "parallel namespace dispatch matches forward DAGs and eventually publishes" {
+    for dag in 0..8 {
+        for workers in 1..=2 {
+            for engines in 0..=1 {
+                check_schedule(scenario(dag, workers, engines))
+            }
+        }
+    }
+    let m = scenario(0, 1, 1)
+    m.tagged_provider = true
+    m.include_current = true
+    check_schedule(m)
+    let registered = scenario(4, 2, 1)
+    registered.pre_registered = true
+    check_schedule(registered)
+}
+
+test "scheduler reaches retries and detects a missing dependency and starvation" {
+    let m = scenario(2, 2, 1)
+    let spec = verify.spec<Schedule, State, Action>(m)
+    let graph = spec.explore(.{})
+    let retried = false
+    let out_of_order = false
+    let complete = false
+    for i in 0..graph.states_len() {
+        let .Some(s) = graph.get_cloned(i) else { assert false; return }
+        if s.retries == 2 && (s.engines & slot(CONSUMER)) != 0 { retried = true }
+        if s.refreshed_while_running && (s.done & slot(OTHER)) != 0 && (s.running & slot(PROVIDER)) != 0 {
+            out_of_order = true
+        }
+        if s.front == FILES && s.fallbacks == 3 { complete = true }
+    }
+    assert retried
+    assert out_of_order
+    assert complete
+
+    let missing = driver(scenario(0, 2, 1))
+    let drift = spec.try_conform(graph, mut missing, .{})
+    verify.breaks("ignored base dependency", drift, op: .Some("dispatch"), kind: .Some(.ConformDrift)).assert_caught()
+
+    let props: Vec<verify.Property<Progress>> = [.Eventually { pred: .Published }]
+    let fair: Vec<verify.Fairness<Fair>> = []
+    let unfair = spec.try_liveness_of(graph, props, fair, .{})
+    verify.breaks("poll forever", unfair, kind: .Some(.Liveness)).assert_caught()
+    fair.push(.Weak { law: .Worker })
+    let ignored = spec.try_liveness_of(graph, props, fair, .{})
+    verify.breaks("stalled coordinator", ignored, kind: .Some(.Liveness)).assert_caught()
+    fair[0] = .Weak { law: .Coordinator }
+    let stalled = spec.try_liveness_of(graph, props, fair, .{})
+    verify.breaks("stalled workers", stalled, kind: .Some(.Liveness)).assert_caught()
+
+    // Replay the starvation witness against the implementation. Polling
+    // leaves a running frontier job in place forever if no worker returns.
+    let .Violated { witness: .Lasso { stem, cycle, .. }, .. } = stalled else { assert false; return }
+    let sut = driver(m)
+    verify.Sut.reset(mut sut)
+    for a in stem { assert (try verify.Sut.apply(mut sut, a)).is_ok() }
+    let waiting: State = verify.Sut.observe(sut)
+    assert waiting.front < FILES && (waiting.running & slot(waiting.front)) != 0
+    assert !cycle.is_empty()
+    for a in cycle { assert (try verify.Sut.apply(mut sut, a)).is_ok() }
+    assert verify.Sut.observe(sut) == waiting
+}

@@ -1,0 +1,288 @@
+namespace bbp.vm.date_strings
+
+// Pure-Blood port of `crates/bbp-vm/src/date_strings.rs` and
+// `date::{append_padded, iso_string}` (`crates/bbp-vm/src/date.rs`).
+
+@overflow(wrap)
+priv fn i64_add(a: i64, b: i64) -> i64 { a + b }
+@overflow(wrap)
+priv fn i64_sub(a: i64, b: i64) -> i64 { a - b }
+@overflow(wrap)
+priv fn i64_mul(a: i64, b: i64) -> i64 { a * b }
+@overflow(wrap)
+priv fn i64_neg(a: i64) -> i64 { 0 - a }
+
+@derive(Copy, Eq, Show)
+pub enum DateFormat {
+    Full
+    DateOnly
+    TimeOnly
+    Utc
+}
+
+pub fn str_white_space(u: u16) -> bool {
+    (u >= 9 && u <= 13) || u == 32 || u == 160 || u == 5760
+        || (u >= 8192 && u <= 8202) || u == 8232 || u == 8233
+        || u == 8239 || u == 8287 || u == 12288 || u == 65279
+}
+
+pub fn append_padded(mut out: Vec<u8>, n: i64, width: i64) {
+    let digits: Vec<u8> = []
+    let x = n
+    while x > 0 || digits.is_empty() {
+        let r = x % 10
+        let er = if r < 0 { r + 10 } else { r }
+        digits.push((48 + er).to_u8())
+        x = x / 10
+    }
+    let missing = i64_sub(width, digits.len().to_i64())
+    while missing > 0 {
+        out.push(48)
+        missing = i64_sub(missing, 1)
+    }
+    let i = i64_sub(digits.len().to_i64(), 1)
+    while i >= 0 {
+        out.push(digits[i.to_u64()])
+        i = i64_sub(i, 1)
+    }
+}
+
+pub fn format_iso_string(time: f64) -> Result<str, ()> {
+    let (valid, f) = bbp.vm.date_core.date_fields(time)
+    if !valid {
+        return .Err(())
+    }
+    let out: Vec<u8> = []
+    if f.year >= 0 && f.year <= 9999 {
+        append_padded(mut out, f.year, 4)
+    } else {
+        out.push(if f.year < 0 { 45 } else { 43 })
+        let abs_y = if f.year < 0 { i64_neg(f.year) } else { f.year }
+        append_padded(mut out, abs_y, 6)
+    }
+    out.push(45)
+    append_padded(mut out, i64_add(f.month, 1), 2)
+    out.push(45)
+    append_padded(mut out, f.date, 2)
+    out.push(84)
+    append_padded(mut out, f.hours, 2)
+    out.push(58)
+    append_padded(mut out, f.minutes, 2)
+    out.push(58)
+    append_padded(mut out, f.seconds, 2)
+    out.push(46)
+    append_padded(mut out, f.ms, 3)
+    out.push(90)
+    .Ok((try std.text.from_utf8_slice(out)).ok() ?? "")
+}
+
+pub fn format_date_text(fmt: DateFormat, time: f64) -> str {
+    let (valid, f) = bbp.vm.date_core.date_fields(time)
+    if !valid {
+        return "Invalid Date"
+    }
+    let utc = fmt == .Utc
+    let days: [u8] = "SunMonTueWedThuFriSat"
+    let months: [u8] = "JanFebMarAprMayJunJulAugSepOctNovDec"
+    let out: Vec<u8> = []
+    if fmt != .TimeOnly {
+        let wd = i64_mul(3, f.weekday).to_u64()
+        for k in 0..3u64 { out.push(days[wd + k]) }
+        if utc { out.push(44) }
+        out.push(32)
+        if utc {
+            append_padded(mut out, f.date, 2)
+            out.push(32)
+        }
+        let mo = i64_mul(3, f.month).to_u64()
+        for k in 0..3u64 { out.push(months[mo + k]) }
+        out.push(32)
+        if !utc {
+            append_padded(mut out, f.date, 2)
+            out.push(32)
+        }
+        if f.year < 0 { out.push(45) }
+        let ay = if f.year < 0 { i64_neg(f.year) } else { f.year }
+        append_padded(mut out, ay, 4)
+    }
+    if fmt != .DateOnly {
+        if !out.is_empty() { out.push(32) }
+        append_padded(mut out, f.hours, 2)
+        out.push(58)
+        append_padded(mut out, f.minutes, 2)
+        out.push(58)
+        append_padded(mut out, f.seconds, 2)
+        let gmt: [u8] = " GMT"
+        for b in gmt { out.push(b) }
+        if !utc {
+            let tz: [u8] = "+0000 (Coordinated Universal Time)"
+            for b in tz { out.push(b) }
+        }
+    }
+    (try std.text.from_utf8_slice(out)).ok() ?? ""
+}
+
+@derive(Copy, Eq)
+priv struct DateCursor {
+    i: i64
+    end: i64
+}
+
+priv fn date_peek(units: [u16], s: DateCursor) -> i64 {
+    if s.i < s.end { units[s.i.to_u64()].to_i64() } else { -1 }
+}
+
+priv fn date_digit(c: i64) -> bool {
+    c >= 48 && c <= 57
+}
+
+priv fn date_take(units: [u16], mut s: DateCursor, c: i64) -> bool {
+    if date_peek(units, s) != c { return false }
+    s.i = i64_add(s.i, 1)
+    true
+}
+
+priv fn date_word(units: [u16], mut s: DateCursor, word: [u8]) -> bool {
+    let wlen = word.len().to_i64()
+    if i64_sub(s.end, s.i) < wlen { return false }
+    for j in 0..word.len() {
+        let c = word[j]
+        let code = units[i64_add(s.i, j.to_i64()).to_u64()]
+        let same_exact = code == c.to_u16()
+        let same_lower = c >= 65 && c <= 90 && code == (c + 32).to_u16()
+        let same_upper = c >= 97 && c <= 122 && code == (c - 32).to_u16()
+        if !same_exact && !same_lower && !same_upper {
+            return false
+        }
+    }
+    s.i = i64_add(s.i, wlen)
+    true
+}
+
+priv fn date_weekday(units: [u16], mut s: DateCursor) -> bool {
+    let names: [u8] = "SunMonTueWedThuFriSat"
+    for i in 0..7u64 {
+        if date_word(units, mut s, names[(i * 3)..(i * 3 + 3)]) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn date_month(units: [u16], mut s: DateCursor) -> i64 {
+    let months: [u8] = "JanFebMarAprMayJunJulAugSepOctNovDec"
+    for i in 0..12u64 {
+        if date_word(units, mut s, months[(i * 3)..(i * 3 + 3)]) {
+            return i64_add(i.to_i64(), 1)
+        }
+    }
+    -1
+}
+
+priv fn date_number(units: [u16], mut s: DateCursor, min_digits: i64, max_digits: i64) -> i64 {
+    let result: i64 = 0
+    for i in 0..max_digits {
+        let c = date_peek(units, s)
+        if !date_digit(c) {
+            return if i >= min_digits { result } else { -1 }
+        }
+        result = i64_sub(i64_add(i64_mul(result, 10), c), 48)
+        s.i = i64_add(s.i, 1)
+    }
+    result
+}
+
+pub fn parse_date_u16(units: [u16]) -> f64 {
+    let nan = bbp.vm.date_core.date_nan()
+    let s = DateCursor { i: 0, end: units.len().to_i64() }
+    while s.i < s.end && str_white_space(units[s.i.to_u64()]) {
+        s.i = i64_add(s.i, 1)
+    }
+    while s.i < s.end && str_white_space(units[i64_sub(s.end, 1).to_u64()]) {
+        s.end = i64_sub(s.end, 1)
+    }
+    let year: i64 = 0
+    let month: i64 = 1
+    let day: i64 = 1
+    let spelled = date_weekday(units, mut s)
+    if spelled {
+        let utc = date_take(units, mut s, 44)
+        if !date_take(units, mut s, 32) { return nan }
+        if utc {
+            day = date_number(units, mut s, 1, 2)
+            if !date_take(units, mut s, 32) { return nan }
+            month = date_month(units, mut s)
+        } else {
+            month = date_month(units, mut s)
+            if !date_take(units, mut s, 32) { return nan }
+            day = date_number(units, mut s, 1, 2)
+        }
+        if !date_take(units, mut s, 32) { return nan }
+        let negative = date_take(units, mut s, 45)
+        year = date_number(units, mut s, 4, 6)
+        if year < 0 { return nan }
+        if negative { year = i64_neg(year) }
+    } else {
+        let negative = date_take(units, mut s, 45)
+        let width: i64 = if negative || date_take(units, mut s, 43) { 6 } else { 4 }
+        year = date_number(units, mut s, width, width)
+        if year < 0 || (negative && year == 0) { return nan }
+        if negative { year = i64_neg(year) }
+        if date_take(units, mut s, 45) {
+            month = date_number(units, mut s, 2, 2)
+            if date_take(units, mut s, 45) {
+                day = date_number(units, mut s, 2, 2)
+            }
+        }
+    }
+    if month < 1 || month > 12 || day < 1 || day > 31 { return nan }
+    let hour: i64 = 0
+    let minute: i64 = 0
+    let second: i64 = 0
+    let ms: i64 = 0
+    let zone: i64 = 0
+    if date_take(units, mut s, 32) || (!spelled && date_word(units, mut s, "T")) {
+        hour = date_number(units, mut s, 2, 2)
+        if hour < 0 || hour > 24 || !date_take(units, mut s, 58) { return nan }
+        minute = date_number(units, mut s, 2, 2)
+        if minute < 0 || minute > 59 { return nan }
+        if date_take(units, mut s, 58) {
+            second = date_number(units, mut s, 2, 2)
+            if second < 0 || second > 59 { return nan }
+            if date_take(units, mut s, 46) {
+                if !date_digit(date_peek(units, s)) { return nan }
+                let scale: i64 = 100
+                while date_digit(date_peek(units, s)) {
+                    let digit = i64_sub(date_peek(units, s), 48)
+                    if hour == 24 && digit != 0 { return nan }
+                    ms = i64_add(ms, i64_mul(digit, scale))
+                    scale = scale / 10
+                    s.i = i64_add(s.i, 1)
+                }
+            }
+        }
+        if hour == 24 && (minute != 0 || second != 0) { return nan }
+        if spelled && !date_word(units, mut s, " GMT") { return nan }
+        let west = date_take(units, mut s, 45)
+        if west || date_take(units, mut s, 43) {
+            let zh = date_number(units, mut s, 2, 2)
+            let _ = date_take(units, mut s, 58)
+            let zm = date_number(units, mut s, 2, 2)
+            if zh < 0 || zh > 23 || zm < 0 || zm > 59 { return nan }
+            let total = i64_add(i64_mul(zh, 60), zm)
+            zone = if west { i64_neg(total) } else { total }
+        } else if !spelled {
+            let _ = date_word(units, mut s, "Z")
+        }
+        if spelled {
+            let _ = date_word(units, mut s, " (Coordinated Universal Time)")
+        }
+    } else if !spelled {
+        let _ = date_word(units, mut s, "Z")
+    }
+    if s.i != s.end { return nan }
+    let (days, exact) = bbp.vm.date_core.make_day(year.to_f64(), i64_sub(month, 1).to_f64(), day.to_f64())
+    if !exact { return nan }
+    let t = bbp.vm.date_core.make_time(hour.to_f64(), i64_sub(minute, zone).to_f64(), second.to_f64(), ms.to_f64())
+    bbp.vm.date_core.time_clip(bbp.vm.date_core.make_date(days, t))
+}

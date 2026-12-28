@@ -1,0 +1,555 @@
+namespace light_cljs.build_config
+
+// Port of `BuildConfiguration` from `src/build_services.rs:464-735`.
+
+pub struct BuildConfigError {
+    pub msg: str
+}
+
+pub fn BuildConfigError.new(msg: str) -> BuildConfigError {
+    BuildConfigError { msg: msg.clone() }
+}
+
+pub struct BuildConfiguration {
+    pub entries: Vec<(str, str)>
+    pub bbps_cache_dir: Option<str>
+}
+
+pub fn BuildConfiguration.new() -> BuildConfiguration {
+    BuildConfiguration { entries: [], bbps_cache_dir: .None }
+}
+
+pub fn BuildConfiguration.is_empty(c: BuildConfiguration) -> bool {
+    c.entries.is_empty()
+}
+
+pub fn BuildConfiguration.get(c: BuildConfiguration, key: str) -> Option<str> {
+    for i in 0..c.entries.len() {
+        if c.entries[i].0 == key {
+            return .Some(c.entries[i].1.clone())
+        }
+    }
+    .None
+}
+
+pub fn BuildConfiguration.entries_view(c: BuildConfiguration) -> [(str, str)] {
+    c.entries.view_of()
+}
+
+pub fn cmp_str_bytes(a: str, b: str) -> Ordering {
+    let ab: [u8] = a
+    let bb: [u8] = b
+    let min_n = if ab.len() < bb.len() { ab.len() } else { bb.len() }
+    for i in 0..min_n {
+        if ab[i] < bb[i] { return .Less }
+        if ab[i] > bb[i] { return .Greater }
+    }
+    if ab.len() < bb.len() { .Less } else if ab.len() > bb.len() { .Greater } else { .Equal }
+}
+
+priv fn find_entry(entries: [(str, str)], key: str) -> Option<u64> {
+    let lo: u64 = 0
+    let hi = entries.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let ord = cmp_str_bytes(entries[mid].0, key)
+        if ord == .Equal {
+            return .Some(mid)
+        } else if ord == .Less {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    .None
+}
+
+priv fn upsert_entry(mut entries: Vec<(str, str)>, move key: str, move value: str) {
+    let lo: u64 = 0
+    let hi = entries.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let ord = cmp_str_bytes(entries[mid].0, key)
+        if ord == .Equal {
+            entries[mid] = (move key, move value)
+            return
+        } else if ord == .Less {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    entries.push((move key, move value))
+    let i = entries.len() - 1
+    while i > lo {
+        let tmp = std.mem.replace(mut entries[i], ("", ""))
+        entries[i] = std.mem.replace(mut entries[i - 1], ("", ""))
+        entries[i - 1] = move tmp
+        i -= 1
+    }
+}
+
+pub fn BuildConfiguration.insert(mut c: BuildConfiguration, key: str, value: str) fails { BuildConfigError } {
+    let k = configuration_key(key)?
+    if find_entry(c.entries.view_of(), k).is_some() {
+        fail BuildConfigError { msg: "the key $k is given twice" }
+    }
+    let v = configuration_value(value)?
+    upsert_entry(mut c.entries, move k, move v)
+}
+
+pub fn BuildConfiguration.set(mut c: BuildConfiguration, key: str, value: str) fails { BuildConfigError } {
+    let k = configuration_key(key)?
+    let v = configuration_value(value)?
+    upsert_entry(mut c.entries, move k, move v)
+}
+
+pub fn BuildConfiguration.insert_text(mut c: BuildConfiguration, text: str) fails { BuildConfigError } {
+    let tb: [u8] = text
+    let eq_pos: Option<u64> = for i in 0..tb.len() {
+        if tb[i] == '=' { break .Some(i) }
+    } else { .None }
+    let .Some(pos) = eq_pos else {
+        fail BuildConfigError { msg: "expected KEY=EDN, such as app/flavor=:dev" }
+    }
+    let k = std.text.from_utf8_slice(tb[0..pos]) catch { std.Malformed { .. } => fail BuildConfigError { msg: "invalid UTF-8" } }
+    let v = std.text.from_utf8_slice(tb[(pos + 1)..tb.len()]) catch { std.Malformed { .. } => fail BuildConfigError { msg: "invalid UTF-8" } }
+    c.insert(k, v)?
+}
+
+pub fn BuildConfiguration.text(c: BuildConfiguration) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_byte('{')
+    for i in 0..c.entries.len() {
+        if i > 0 { out.push_byte(' ') }
+        out.push_byte(':')
+        out.push_str(c.entries[i].0)
+        out.push_byte(' ')
+        out.push_str(c.entries[i].1)
+    }
+    out.push_byte('}')
+    out.to_str() ?? "{}"
+}
+
+pub fn BuildConfiguration.fingerprint(c: BuildConfiguration) -> light_cljs.sha256.Digest {
+    light_cljs.sha256.digest_str(c.text())
+}
+
+priv fn hex_lower_digit(n: u32) -> u8 {
+    let d = (n & 0x0f).to_u8()
+    if d < 10 { '0' + d } else { 'a' + (d - 10) }
+}
+
+priv fn push_unicode_escape_lower(mut out: std.bytes.Bytes, cp: u32) {
+    out.push_str("\\u")
+    out.push_byte(hex_lower_digit(cp >> 12))
+    out.push_byte(hex_lower_digit(cp >> 8))
+    out.push_byte(hex_lower_digit(cp >> 4))
+    out.push_byte(hex_lower_digit(cp))
+}
+
+priv fn push_utf8_cp(mut out: std.bytes.Bytes, cp: u32) {
+    if cp < 0x80 {
+        out.push_byte(cp.to_u8())
+    } else if cp < 0x800 {
+        out.push_byte((0xc0 | (cp >> 6)).to_u8())
+        out.push_byte((0x80 | (cp & 0x3f)).to_u8())
+    } else if cp < 0x10000 {
+        out.push_byte((0xe0 | (cp >> 12)).to_u8())
+        out.push_byte((0x80 | ((cp >> 6) & 0x3f)).to_u8())
+        out.push_byte((0x80 | (cp & 0x3f)).to_u8())
+    } else {
+        out.push_byte((0xf0 | (cp >> 18)).to_u8())
+        out.push_byte((0x80 | ((cp >> 12) & 0x3f)).to_u8())
+        out.push_byte((0x80 | ((cp >> 6) & 0x3f)).to_u8())
+        out.push_byte((0x80 | (cp & 0x3f)).to_u8())
+    }
+}
+
+priv fn is_unicode_control(cp: u32) -> bool {
+    cp <= 0x1f || (cp >= 0x7f && cp <= 0x9f)
+}
+
+pub fn push_edn_char(mut out: std.bytes.Bytes, cp: u32) {
+    if cp == 0x22 {
+        out.push_str("\\\"")
+    } else if cp == 0x5c {
+        out.push_str("\\\\")
+    } else if cp == 0x0a {
+        out.push_str("\\n")
+    } else if cp == 0x09 {
+        out.push_str("\\t")
+    } else if cp == 0x0d {
+        out.push_str("\\r")
+    } else if is_unicode_control(cp) {
+        push_unicode_escape_lower(mut out, cp)
+    } else {
+        push_utf8_cp(mut out, cp)
+    }
+}
+
+pub fn canonical_string_into(units: [u16], mut out: std.bytes.Bytes) {
+    out.push_byte('"')
+    let i: u64 = 0
+    while i < units.len() {
+        let u = units[i].to_u32()
+        if u >= 0xd800 && u <= 0xdbff && i + 1 < units.len() {
+            let lo = units[i + 1].to_u32()
+            if lo >= 0xdc00 && lo <= 0xdfff {
+                let cp = 0x10000 + ((u - 0xd800) << 10) + (lo - 0xdc00)
+                push_edn_char(mut out, cp)
+                i += 2
+                continue
+            }
+        }
+        if u >= 0xd800 && u <= 0xdfff {
+            push_unicode_escape_lower(mut out, u)
+        } else {
+            push_edn_char(mut out, u)
+        }
+        i += 1
+    }
+    out.push_byte('"')
+}
+
+priv fn push_hex_min(mut out: std.bytes.Bytes, cp: u32) {
+    if cp == 0 {
+        out.push_byte('0')
+        return
+    }
+    let buf: Vec<u8> = []
+    let v = cp
+    while v > 0 {
+        buf.push(hex_lower_digit(v & 0x0f))
+        v = v >> 4
+    }
+    let j = buf.len()
+    while j > 0 {
+        j -= 1
+        out.push_byte(buf[j])
+    }
+}
+
+pub fn debug_quote(s: str) -> str {
+    let sb: [u8] = s
+    let out = std.bytes.Bytes.with_capacity(sb.len() + 2)
+    out.push_byte('"')
+    let i: u64 = 0
+    while i < sb.len() {
+        let (cp, step) = light_cljs.tokenizer.decode_utf8(sb, i)
+        i += step
+        if cp == 0x09 { out.push_str("\\t") }
+        else if cp == 0x0d { out.push_str("\\r") }
+        else if cp == 0x0a { out.push_str("\\n") }
+        else if cp == 0x5c { out.push_str("\\\\") }
+        else if cp == 0x22 { out.push_str("\\\"") }
+        else if is_unicode_control(cp) {
+            out.push_str("\\u{")
+            push_hex_min(mut out, cp)
+            out.push_byte('}')
+        } else {
+            push_utf8_cp(mut out, cp)
+        }
+    }
+    out.push_byte('"')
+    out.to_str() ?? "\"\""
+}
+
+/// Format a finite f64 identically to Rust's `Display` (`format!("{number}")`),
+/// which always emits decimal notation without scientific exponents or trailing `.0`.
+pub fn rust_format_f64(value: f64) -> str {
+    if value == 0.0 {
+        return "0"
+    }
+    let neg = (value.to_bits() >> 63) != 0
+    let abs_v = if neg { -value } else { value }
+    let raw: str = ""
+    std.text.push_f64_shortest_compact(mut raw, abs_v)
+    let bs: [u8] = raw
+    let exp_pos = bs.len()
+    for i in 0..bs.len() {
+        if bs[i] == 'e' || bs[i] == 'E' {
+            exp_pos = i
+            break
+        }
+    }
+    let digits: Vec<u8> = []
+    let seen_dot = false
+    let frac_digits: i64 = 0
+    for i in 0..exp_pos {
+        let b = bs[i]
+        if b == '.' {
+            seen_dot = true
+        } else {
+            digits.push(b)
+            if seen_dot { frac_digits += 1 }
+        }
+    }
+    let exp_part: i64 = 0
+    if exp_pos < bs.len() {
+        let ei = exp_pos + 1
+        let exp_neg = false
+        if ei < bs.len() && bs[ei] == '-' {
+            exp_neg = true
+            ei += 1
+        } else if ei < bs.len() && bs[ei] == '+' {
+            ei += 1
+        }
+        while ei < bs.len() {
+            exp_part = exp_part * 10 + (bs[ei] - '0').to_i64()
+            ei += 1
+        }
+        if exp_neg { exp_part = -exp_part }
+    }
+    // Strip leading/trailing zeros from mantissa
+    let dlen = digits.len()
+    let dec_pos = (dlen.to_i64() - frac_digits) + exp_part
+    let first: u64 = 0
+    while first < dlen && digits[first] == '0' {
+        first += 1
+        dec_pos -= 1
+    }
+    let last = dlen
+    while last > first && digits[last - 1] == '0' {
+        last -= 1
+    }
+    if first >= last {
+        return "0"
+    }
+    let out = std.bytes.Bytes.new()
+    if neg { out.push_byte('-') }
+    let sig_len = (last - first).to_i64()
+    if dec_pos <= 0 {
+        out.push_str("0.")
+        let zeros = -dec_pos
+        for _ in 0..zeros { out.push_byte('0') }
+        for i in first..last { out.push_byte(digits[i]) }
+    } else if dec_pos >= sig_len {
+        for i in first..last { out.push_byte(digits[i]) }
+        let zeros = dec_pos - sig_len
+        for _ in 0..zeros { out.push_byte('0') }
+    } else {
+        let split = first + dec_pos.cast_unsigned()
+        for i in first..split { out.push_byte(digits[i]) }
+        out.push_byte('.')
+        for i in split..last { out.push_byte(digits[i]) }
+    }
+    out.to_str() ?? "0"
+}
+
+priv fn configuration_key(key: str) -> str fails { BuildConfigError } {
+    if key.starts_with(":") {
+        let kb: [u8] = key
+        let start: u64 = 0
+        while start < kb.len() && kb[start] == ':' { start += 1 }
+        let sr = try std.text.from_utf8_slice(kb[start..kb.len()])
+        let stripped = if sr is .Ok(v) { move v } else { "" }
+        fail BuildConfigError { msg: "the key $key is written without its colon, as $stripped" }
+    }
+    let text = ":$key"
+    let tree_opt: Option<light_cljs.parser.SyntaxTree> = try light_cljs.parser.parse(text)
+    if tree_opt is .Some(tree) {
+        if tree.roots.len() == 1 {
+            let root = tree.nodes[tree.roots[0].index]
+            if root.kind is .Keyword { auto_resolve } {
+                if !auto_resolve && root.span.start == 0 && root.span.end == text.len() {
+                    return key.clone()
+                }
+            }
+        }
+    }
+    fail BuildConfigError { msg: "invalid key ${debug_quote(key)}: expected a keyword name without its colon, such as app/flavor" }
+}
+
+priv fn is_ascii_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+priv fn skip_digits(bs: [u8], from: u64) -> u64 {
+    let i = from
+    while i < bs.len() && is_ascii_digit(bs[i]) { i += 1 }
+    i
+}
+
+priv fn canonical_number(spelled: str) -> str fails { BuildConfigError } {
+    let bs: [u8] = spelled
+    let at: u64 = if !bs.is_empty() && (bs[0] == '+' || bs[0] == '-') { 1 } else { 0 }
+    let integer_end = skip_digits(bs, at)
+    let valid_int = integer_end > at && (bs[at] != '0' || integer_end == at + 1)
+    at = integer_end
+    if at < bs.len() && bs[at] == '.' {
+        at = skip_digits(bs, at + 1)
+    }
+    if at < bs.len() && (bs[at] == 'e' || bs[at] == 'E') {
+        let sign: u64 = if at + 1 < bs.len() && (bs[at + 1] == '+' || bs[at + 1] == '-') { 1 } else { 0 }
+        let end = skip_digits(bs, at + 1 + sign)
+        at = if end > at + 1 + sign { end } else { 0 }
+    }
+    let bad_msg = "${debug_quote(spelled)} is not a configuration number: write a decimal integer or floating-point number, such as 3, -2.5 or 1e3"
+    if !valid_int || at != bs.len() {
+        fail BuildConfigError { msg: bad_msg }
+    }
+    let num = std.num.parse_f64(spelled) catch {
+        std.Malformed { .. } => fail BuildConfigError { msg: bad_msg }
+    }
+    if !num.is_finite() {
+        fail BuildConfigError { msg: bad_msg }
+    }
+    if num == 0.0 {
+        let floating = spelled.contains(".") || spelled.contains("e") || spelled.contains("E")
+        let neg_zero = (num.to_bits() >> 63) != 0
+        return if floating && neg_zero { "-0.0" } else { "0" }
+    }
+    rust_format_f64(num)
+}
+
+priv fn repeated(source: str, what: str, ident: str) -> str {
+    "the value ${debug_quote(source.trim())} repeats the $what $ident"
+}
+
+priv fn canonical_value(
+    tree: light_cljs.parser.SyntaxTree,
+    source: str,
+    id: light_cljs.parser.NodeId,
+    mut out: std.bytes.Bytes
+) -> str fails { BuildConfigError } {
+    let sb: [u8] = source
+    let node = tree.nodes[id.index]
+    let sr = try std.text.from_utf8_slice(sb[node.span.start..node.span.end])
+    let spelled = if sr is .Ok(v) { move v } else { "" }
+    let start = out.len()
+    match node.kind {
+        .Nil | .Boolean(_) => out.push_str(spelled)
+        .Keyword { auto_resolve } => {
+            if auto_resolve {
+                fail BuildConfigError { msg: "${debug_quote(spelled)} is not a configuration value: use keywords, numbers, strings, booleans, nil and lists, vectors, maps and sets of them" }
+            }
+            out.push_str(spelled)
+        }
+        .Number(_) => {
+            let text = canonical_number(spelled)?
+            out.push_str(text)
+            if text == "-0.0" {
+                return "0"
+            }
+        }
+        .String(sv) => {
+            let units = sv.to_utf16(sb)
+            canonical_string_into(units.view_of(), mut out)
+        }
+        .Collection { kind, children } => {
+            if kind == .AnonymousFn {
+                fail BuildConfigError { msg: "${debug_quote(spelled)} is not a configuration value: use keywords, numbers, strings, booleans, nil and lists, vectors, maps and sets of them" }
+            }
+            let (open, close): (str, str) = match kind {
+                .List => ("(", ")")
+                .Vector => ("[", "]")
+                .Map => ("{", "}")
+                _ => ("#{", "}")
+            }
+            out.push_str(open)
+            let identities: Vec<str> = Vec.with_capacity(children.len())
+            for i in 0..children.len() {
+                if i > 0 { out.push_byte(' ') }
+                identities.push(canonical_value(tree, source, children[i], mut out)?)
+            }
+            out.push_str(close)
+            if kind == .Map {
+                let pairs: Vec<(str, str)> = Vec.with_capacity(identities.len() / 2)
+                let p = identities.len() / 2
+                for i in 0..p {
+                    pairs.push((identities[i * 2].clone(), identities[i * 2 + 1].clone()))
+                }
+                pairs.sort_by({ a, b =>
+                    let c = cmp_str_bytes(a.0, b.0)
+                    if c != .Equal { c } else { cmp_str_bytes(a.1, b.1) }
+                })
+                for i in 1..pairs.len() {
+                    if pairs[i].0 == pairs[i - 1].0 {
+                        fail BuildConfigError { msg: repeated(source, "key", pairs[i].0) }
+                    }
+                }
+                let mb = std.bytes.Bytes.new()
+                mb.push_byte('{')
+                for i in 0..pairs.len() {
+                    if i > 0 { mb.push_byte(' ') }
+                    mb.push_str(pairs[i].0)
+                    mb.push_byte(' ')
+                    mb.push_str(pairs[i].1)
+                }
+                mb.push_byte('}')
+                return mb.to_str() ?? "{}"
+            }
+            if kind == .Set {
+                identities.sort_by({ a, b => cmp_str_bytes(a, b) })
+                for i in 1..identities.len() {
+                    if identities[i] == identities[i - 1] {
+                        fail BuildConfigError { msg: repeated(source, "element", identities[i]) }
+                    }
+                }
+                let sb_out = std.bytes.Bytes.new()
+                sb_out.push_str("#{")
+                for i in 0..identities.len() {
+                    if i > 0 { sb_out.push_byte(' ') }
+                    sb_out.push_str(identities[i])
+                }
+                sb_out.push_byte('}')
+                return sb_out.to_str() ?? "#{}"
+            }
+            let lb = std.bytes.Bytes.new()
+            lb.push_byte('[')
+            for i in 0..identities.len() {
+                if i > 0 { lb.push_byte(' ') }
+                lb.push_str(identities[i])
+            }
+            lb.push_byte(']')
+            return lb.to_str() ?? "[]"
+        }
+        _ => {
+            fail BuildConfigError { msg: "${debug_quote(spelled)} is not a configuration value: use keywords, numbers, strings, booleans, nil and lists, vectors, maps and sets of them" }
+        }
+    }
+    let ob = out.view_of()
+    let sr = try std.text.from_utf8_slice(ob[start..ob.len()])
+    if sr is .Ok(v) { move v } else { "" }
+}
+
+priv fn configuration_value(value: str) -> str fails { BuildConfigError } {
+    let tree = light_cljs.parser.parse(value) catch {
+        err => fail BuildConfigError { msg: "cannot read the value ${debug_quote(value)}: ${err.message()}" }
+    }
+    if tree.roots.is_empty() {
+        fail BuildConfigError { msg: "the value is empty: write nil for no value" }
+    }
+    if tree.roots.len() > 1 {
+        fail BuildConfigError { msg: "the value ${debug_quote(value)} holds more than one form" }
+    }
+    let out = std.bytes.Bytes.new()
+    let _ = canonical_value(tree, value, tree.roots[0], mut out)?
+    out.to_str() ?? ""
+}
+
+test "build_config canonical values and ordering" {
+    let c = BuildConfiguration.new()
+    c.insert("b/two", "1.0")?
+    c.insert("a/one", "{:z -0.0 :a [1 2]}")?
+    assert c.text() == "{:a/one {:z -0.0 :a [1 2]} :b/two 1}"
+    assert c.get("a/one") == .Some("{:z -0.0 :a [1 2]}")
+    c.set("b/two", "1e21")?
+    assert c.get("b/two") == .Some("1000000000000000000000")
+    assert rust_format_f64(0.00001) == "0.00001"
+    assert rust_format_f64(0.0000001) == "0.0000001"
+}
+
+test "build_config rejects bad keys and duplicates" {
+    let c = BuildConfiguration.new()
+    let r1 = try c.insert(":a/b", "1")
+    assert r1.is_err()
+    let r2 = try c.insert("a/b", "{1 2 1.0 3}")
+    assert r2.is_err()
+    let r3 = try c.insert("a/b", "#{[1] (1)}")
+    assert r3.is_err()
+    c.insert("a/b", "true")?
+    let r4 = try c.insert("a/b", "false")
+    assert r4.is_err()
+}

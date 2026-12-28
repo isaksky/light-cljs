@@ -1,0 +1,2111 @@
+namespace bbp.vm.jit_method
+
+// Pure-Blood ARM64 + x86-64 Method JIT compiler and trampoline emitter,
+// porting `crates/bbp-vm/src/jit_method.rs` to Blood's `VmHeap`/`Code`.
+// Strictly pure (`0 needs`). All enums are flat scalars.
+//
+// ARM64 register convention (Darwin-safe: NEVER touches x18):
+//   x19 = MethodCtxBuf base pointer
+//   x20 = fn_table_ptr (u64[fn_table_len], native entry addr or 0)
+//   x21 = closure_fid_ptr (u64[closure_fid_len], fid + 1 or 0)
+//   x22 = globals_ptr (u64[globals_len], resolved Value.word or js_hole)
+//   x23 = consts_ptr (u64[consts_len], Value.word)
+//   x24 = locals_ptr (x29 + 64)
+//   x25 = operands_ptr (x29 + 64 + locals * 8)
+//   x26 = native call depth
+//   x27 = 0xfff8_0001_0000_0000 (NaN-box threshold; word < x27 iff f64)
+//   x28 = steps_left
+//   x29 = frame pointer, x30 = link register
+//
+// Method call ABI (ARM64):
+//   In:  x0 = callee, x1 = receiver, x2 = argc (0..6), x3..x8 = arg0..arg5
+//   Out: x0 = return Value.word, x1 = 0 (normal return) | 1 (abort/bail)
+
+pub const CTX_STATUS: u64 = 0
+pub const CTX_RET_VAL: u64 = 1
+pub const CTX_STEPS_LEFT: u64 = 2
+pub const CTX_STEPS_INITIAL: u64 = 3
+pub const CTX_DEPTH: u64 = 4
+pub const CTX_MAX_DEPTH: u64 = 5
+pub const CTX_FN_TABLE_PTR: u64 = 6
+pub const CTX_FN_TABLE_LEN: u64 = 7
+pub const CTX_GLOBALS_PTR: u64 = 8
+pub const CTX_GLOBALS_LEN: u64 = 9
+pub const CTX_CLOSURE_FID_PTR: u64 = 10
+pub const CTX_CLOSURE_FID_LEN: u64 = 11
+pub const CTX_CONSTS_PTR: u64 = 12
+pub const CTX_CONSTS_LEN: u64 = 13
+pub const CTX_WANT_COMPILE_FID: u64 = 14
+pub const CTX_DIRECT_CALLS: u64 = 15
+pub const CTX_ENTRY_CALLEE: u64 = 16
+pub const CTX_ENTRY_RECEIVER: u64 = 17
+pub const CTX_ENTRY_ARGC: u64 = 18
+pub const CTX_ENTRY_ARG0: u64 = 19
+pub const CTX_DEOPT_FID: u64 = 25
+pub const CTX_DEOPT_PC: u64 = 26
+pub const CTX_CAP_RAW_PTR: u64 = 27
+pub const CTX_CAP_READ_PTR: u64 = 28
+pub const CTX_OBJ_CAP_START_PTR: u64 = 29
+pub const CTX_OBJ_CAP_LEN: u64 = 30
+pub const CTX_STR_TYPEOF_BASE: u64 = 32
+pub const CTX_SLOTS: u64 = 40
+pub const CTX_BYTES: u64 = CTX_SLOTS * 8
+
+pub const STATUS_OK: u64 = 0
+pub const STATUS_BAIL: u64 = 1
+pub const STATUS_STEPS: u64 = 2
+pub const STATUS_DEPTH: u64 = 3
+
+pub const METHOD_WARMUP: u16 = 16
+pub const METHOD_MAX_DEPTH: i64 = 512
+
+const NAN_THRESHOLD: u64 = 18442240478377148416
+const CANON_NAN: u64 = 9221120237041090560
+const JS_HOLE: u64 = 18442240482672115712
+const JS_UNDEF: u64 = 18442240486967083008
+const JS_BOOL_BASE: u64 = 18442240495557017600
+const F64_ONE_BITS: u64 = 4607182418800017408
+
+const HI_UNDEF: i64 = 4293918723
+const HI_NULL: i64 = 4293918724
+const HI_BOOL: i64 = 4293918725
+const HI_STRING: i64 = 4293918727
+const HI_OBJECT: i64 = 4293918728
+const HI_SYMBOL: i64 = 4293918729
+const HI_BIGINT: i64 = 4293918730
+
+const COND_EQ: i64 = 0
+const COND_NE: i64 = 1
+const COND_HS: i64 = 2
+const COND_LO: i64 = 3
+const COND_MI: i64 = 4
+const COND_LS: i64 = 9
+const COND_GE: i64 = 10
+const COND_LT: i64 = 11
+const COND_GT: i64 = 12
+const COND_LE: i64 = 13
+
+const BFIX_UNCOND: i64 = 0
+const BFIX_COND: i64 = 1
+const BFIX_CBZ_X: i64 = 2
+const BFIX_CBNZ_X: i64 = 3
+
+const BFIX_LBL_BAIL: i64 = -10
+const BFIX_LBL_STEPS: i64 = -11
+const BFIX_LBL_RET: i64 = -12
+const BFIX_LBL_ABORT: i64 = -13
+
+@overflow(wrap)
+priv fn wadd(a: i64, b: i64) -> i64 { a + b }
+@overflow(wrap)
+priv fn wsub(a: i64, b: i64) -> i64 { a - b }
+@overflow(wrap)
+priv fn wshl(a: i64, s: i64) -> i64 { a << (s & 63) }
+@overflow(wrap)
+priv fn wshr(a: i64, s: i64) -> i64 { a >> (s & 63) }
+@overflow(wrap)
+priv fn wushr64(a: u64, s: i64) -> u64 { a >> (s & 63).to_u64() }
+
+@derive(Copy, Eq)
+pub struct MethodIC {
+    pub val: u64
+    pub shape: u32
+    pub aux: u32
+    pub aux2: u32
+    pub reclaim: u32
+    pub mode: u8
+    pub kind: i8
+    pub parent: u8
+    pub pad0: u8
+}
+
+@derive(Copy, Eq)
+pub struct BranchFix {
+    pub at: i64
+    pub target_rel: i64
+    pub kind: i64
+    pub cond_or_reg: i64
+}
+
+@derive(Copy, Eq)
+pub struct FnBuild {
+    pub fid: i64
+    pub start: i64
+    pub count: i64
+    pub const_base: i64
+    pub locals: i64
+    pub params: i64
+    pub max_depth: i64
+    pub frame_size: i64
+}
+
+@derive(Copy, Eq, Show)
+pub struct CompiledMeta {
+    pub ok: bool
+    pub fid: i64
+    pub code_bytes: i64
+    pub is_arm64: bool
+    pub global_refs: i64
+    pub call_sites: i64
+    pub branch_count: i64
+}
+
+pub struct GlobalNameTable {
+    pub names: Vec<str>
+    pub index: Map<str, u64>
+}
+
+pub fn GlobalNameTable.new() -> GlobalNameTable {
+    GlobalNameTable { names: [], index: Map.new() }
+}
+
+pub fn GlobalNameTable.intern(mut t: GlobalNameTable, name: str) -> u64 {
+    try {
+        t.index.get(name)?
+    } catch {
+        std.NotFound { .. } => {
+            let idx = t.names.len()
+            t.index.insert(name.clone(), idx)
+            t.names.push(name.clone())
+            idx
+        }
+    }
+}
+
+priv fn code_str_utf8(code: bbp.vm.code.Code, v: bbp.vm.value.Value) -> Option<str> {
+    if !bbp.vm.value.is_string(v) { return .None }
+    let sid = bbp.vm.value.sid(v).to_u64()
+    if sid >= code.strings.len() { return .None }
+    let s = code.strings[sid]
+    let st = s.start.to_u64()
+    let ln = s.len.to_u64()
+    if st + ln > code.units.len() { return .None }
+    let out = std.bytes.Bytes.new()
+    for i in 0..ln {
+        let cu = code.units[st + i].to_u32()
+        if cu < 128 {
+            out.push_byte(cu.to_u8())
+        } else if cu < 2048 {
+            out.push_byte((0xc0 | (cu >> 6)).to_u8())
+            out.push_byte((0x80 | (cu & 0x3f)).to_u8())
+        } else {
+            out.push_byte((0xe0 | (cu >> 12)).to_u8())
+            out.push_byte((0x80 | ((cu >> 6) & 0x3f)).to_u8())
+            out.push_byte((0x80 | (cu & 0x3f)).to_u8())
+        }
+    }
+    try {
+        .Some(out.to_str()?)
+    } catch {
+        std.Malformed { .. } => .None
+    }
+}
+
+priv fn is_supported_binary(op: u8) -> bool {
+    match op {
+        7 | 73 | 8 | 9 | 33 | 34 | 10 | 74 | 38 | 75 | 39 | 76 | 40 | 77 | 41
+        | 63 | 64 | 65 | 66 | 67 | 68 => true
+        _ => false
+    }
+}
+
+priv fn is_supported_unary(op: u8) -> bool {
+    match op {
+        35 | 36 | 112 | 69 | 113 | 114 => true
+        _ => false
+    }
+}
+
+pub fn eligible(code: bbp.vm.code.Code, fid: i64) -> bool {
+    if fid < 0 || fid.to_u64() >= code.functions.len() || fid.to_u64() >= code.heights.len() {
+        return false
+    }
+    let uf = fid.to_u64()
+    if uf < code.cold.len() && code.cold[uf] != 0 {
+        return false
+    }
+    let f = code.functions[uf]
+    if f.generator || f.asynchronous || f.eval || f.kind >= 2
+        || f.count == 0 || f.count > 2048 || f.locals > 128 || code.heights[uf] > 96 {
+        return false
+    }
+    let start = f.start.to_u64()
+    let end = start + f.count.to_u64()
+    if end > code.ins.len() { return false }
+    for pc in start..end {
+        let ok = match code.ins[pc] {
+            .Const { .. }
+            | .ConstTest { .. }
+            | .Undefined
+            | .Load { .. }
+            | .LoadLoad { .. }
+            | .LoadConst { .. }
+            | .LoadJumpUnless { .. }
+            | .Store { .. }
+            | .Pop
+            | .Dup
+            | .DupAnd { .. }
+            | .DupOr { .. }
+            | .DupPresent { .. }
+            | .DupNullish { .. }
+            | .DupStorePop { .. }
+            | .Dup2
+            | .Dup3
+            | .Numeric2
+            | .StrictEq
+            | .StrictEqJumpUnless { .. }
+            | .StrictEqNot
+            | .StrictEqNotBranch { .. }
+            | .Not
+            | .NotBranch { .. }
+            | .Jump { .. }
+            | .JumpUnless { .. }
+            | .Return
+            | .Callee
+            | .This { .. }
+            | .GetGlobal { .. }
+            | .Capture { .. }
+            | .CaptureRead { .. }
+            | .CaptureReadLoad { .. }
+            | .CaptureReadConst { .. }
+            | .CapturePair { .. }
+            | .ReadCell
+            | .TypeOf => true
+            .Binary { op } => is_supported_binary(op)
+            .Unary { op } => is_supported_unary(op)
+            .Call { argc } => argc <= 6
+            .CallMethod { argc } => argc <= 6
+            _ => false
+        }
+        if !ok { return false }
+    }
+    true
+}
+
+// ============================================================================
+// ARM64 encoding helpers (matched verbatim to `crates/bbp-vm/src/jit_method.rs`)
+// ============================================================================
+
+priv fn w32(mut out: Vec<u8>, ins: i64) {
+    bbp.vm.gs_std_binary.write_u32le(mut out, ins.to_u32())
+}
+
+priv fn patch_u32(mut out: Vec<u8>, at: i64, ins: i64) {
+    let u = at.to_u64()
+    out[u] = (ins & 255).to_u8()
+    out[u + 1] = (wshr(ins, 8) & 255).to_u8()
+    out[u + 2] = (wshr(ins, 16) & 255).to_u8()
+    out[u + 3] = (wshr(ins, 24) & 255).to_u8()
+}
+
+priv fn align16(mut out: Vec<u8>) {
+    while (out.len() & 15) != 0 {
+        w32(mut out, 3573751839) // nop
+    }
+}
+
+priv fn emit_b_placeholder(mut out: Vec<u8>) -> i64 {
+    let p = out.len().to_i64()
+    w32(mut out, 0)
+    p
+}
+
+priv fn movz_x(mut out: Vec<u8>, rd: i64, imm16: i64, shift: i64) {
+    w32(mut out, 3531603968 | wshl(shift, 21) | wshl(imm16 & 65535, 5) | rd)
+}
+
+priv fn movk_x(mut out: Vec<u8>, rd: i64, imm16: i64, shift: i64) {
+    w32(mut out, 4068474880 | wshl(shift, 21) | wshl(imm16 & 65535, 5) | rd)
+}
+
+priv fn movz_w(mut out: Vec<u8>, rd: i64, imm16: i64, shift: i64) {
+    w32(mut out, 1384120320 | wshl(shift, 21) | wshl(imm16 & 65535, 5) | rd)
+}
+
+priv fn movk_w(mut out: Vec<u8>, rd: i64, imm16: i64, shift: i64) {
+    w32(mut out, 1920991232 | wshl(shift, 21) | wshl(imm16 & 65535, 5) | rd)
+}
+
+priv fn imm32(mut out: Vec<u8>, rd: i64, val: i64) {
+    let u = val.to_u64() & 4294967295
+    let lo = (u & 65535).to_i64()
+    let hi = ((u >> 16) & 65535).to_i64()
+    if hi == 0 {
+        movz_w(mut out, rd, lo, 0)
+    } else if lo == 0 {
+        movz_w(mut out, rd, hi, 1)
+    } else {
+        movz_w(mut out, rd, lo, 0)
+        movk_w(mut out, rd, hi, 1)
+    }
+}
+
+priv fn imm64(mut out: Vec<u8>, rd: i64, val: u64) {
+    if val == 0 {
+        movz_x(mut out, rd, 0, 0)
+        return
+    }
+    let first = true
+    for i in 0..4i64 {
+        let part = (wushr64(val, i * 16) & 65535).to_i64()
+        if part == 0 { continue }
+        if first {
+            movz_x(mut out, rd, part, i)
+            first = false
+        } else {
+            movk_x(mut out, rd, part, i)
+        }
+    }
+}
+
+priv fn mov_x(mut out: Vec<u8>, rd: i64, rm: i64) {
+    w32(mut out, 2852127712 | rd | wshl(rm, 16))
+}
+
+priv fn mov_w(mut out: Vec<u8>, rd: i64, rm: i64) {
+    w32(mut out, 704644064 | rd | wshl(rm, 16))
+}
+
+priv fn mov_from_sp(mut out: Vec<u8>, rd: i64) {
+    w32(mut out, 2432697312 | rd)
+}
+
+priv fn add_x(mut out: Vec<u8>, rd: i64, rn: i64, rm: i64, lsl_amt: i64) {
+    w32(mut out, 2332033024 | wshl(rm, 16) | wshl(lsl_amt, 10) | wshl(rn, 5) | rd)
+}
+
+priv fn add_imm(mut out: Vec<u8>, rd: i64, rn: i64, imm: i64) {
+    assert imm >= 0 && imm < 4096
+    w32(mut out, 2432696320 | wshl(imm, 10) | wshl(rn, 5) | rd)
+}
+
+priv fn sub_imm(mut out: Vec<u8>, rd: i64, rn: i64, imm: i64) {
+    assert imm >= 0 && imm < 4096
+    w32(mut out, 3506438144 | wshl(imm, 10) | wshl(rn, 5) | rd)
+}
+
+priv fn subs_imm(mut out: Vec<u8>, rd: i64, rn: i64, imm: i64) {
+    assert imm >= 0 && imm < 4096
+    w32(mut out, 4043309056 | wshl(imm, 10) | wshl(rn, 5) | rd)
+}
+
+priv fn cmp_x(mut out: Vec<u8>, rn: i64, rm: i64) {
+    w32(mut out, 3942645791 | wshl(rm, 16) | wshl(rn, 5))
+}
+
+priv fn cmp_w(mut out: Vec<u8>, rn: i64, rm: i64) {
+    w32(mut out, 1795162143 | wshl(rm, 16) | wshl(rn, 5))
+}
+
+priv fn cmp_imm(mut out: Vec<u8>, rn: i64, imm: i64) {
+    subs_imm(mut out, 31, rn, imm)
+}
+
+priv fn cmp_w_imm(mut out: Vec<u8>, rn: i64, imm: i64) {
+    assert imm >= 0 && imm < 4096
+    w32(mut out, 1895825439 | wshl(imm, 10) | wshl(rn, 5))
+}
+
+priv fn and_x_1(mut out: Vec<u8>, rd: i64, rn: i64) {
+    w32(mut out, 2453667840 | wshl(rn, 5) | rd)
+}
+
+priv fn orr_x(mut out: Vec<u8>, rd: i64, rn: i64, rm: i64, lsl_amt: i64) {
+    w32(mut out, 2852126720 | wshl(rm, 16) | wshl(lsl_amt, 10) | wshl(rn, 5) | rd)
+}
+
+priv fn lsr_x_imm(mut out: Vec<u8>, rd: i64, rn: i64, shift: i64) {
+    w32(mut out, 3544251392 | wshl(shift, 16) | wshl(rn, 5) | rd)
+}
+
+priv fn ldr_x(mut out: Vec<u8>, rt: i64, rn: i64, off: i64) {
+    assert off >= 0 && (off & 7) == 0 && off < 32768
+    w32(mut out, 4181721088 | wshl(wshr(off, 3), 10) | wshl(rn, 5) | rt)
+}
+
+priv fn ldr_x_idx(mut out: Vec<u8>, rt: i64, rn: i64, rm: i64) {
+    w32(mut out, 4167071744 | wshl(rm, 16) | wshl(rn, 5) | rt)
+}
+
+priv fn str_x(mut out: Vec<u8>, rt: i64, rn: i64, off: i64) {
+    assert off >= 0 && (off & 7) == 0 && off < 32768
+    w32(mut out, 4177526784 | wshl(wshr(off, 3), 10) | wshl(rn, 5) | rt)
+}
+
+priv fn stp_x(mut out: Vec<u8>, rt1: i64, rt2: i64, rn: i64, off: i64) {
+    assert (off & 7) == 0 && off >= -512 && off <= 504
+    let imm7 = wshr(off, 3) & 127
+    w32(mut out, 2835349504 | wshl(imm7, 15) | wshl(rt2, 10) | wshl(rn, 5) | rt1)
+}
+
+priv fn ldp_x(mut out: Vec<u8>, rt1: i64, rt2: i64, rn: i64, off: i64) {
+    assert (off & 7) == 0 && off >= -512 && off <= 504
+    let imm7 = wshr(off, 3) & 127
+    w32(mut out, 2839543808 | wshl(imm7, 15) | wshl(rt2, 10) | wshl(rn, 5) | rt1)
+}
+
+priv fn stp_pre(mut out: Vec<u8>, rt1: i64, rt2: i64, rn: i64, off: i64) {
+    assert (off & 7) == 0 && off >= -512 && off <= 504
+    let imm7 = wshr(off, 3) & 127
+    w32(mut out, 2843738112 | wshl(imm7, 15) | wshl(rt2, 10) | wshl(rn, 5) | rt1)
+}
+
+priv fn ldp_post(mut out: Vec<u8>, rt1: i64, rt2: i64, rn: i64, off: i64) {
+    assert (off & 7) == 0 && off >= -512 && off <= 504
+    let imm7 = wshr(off, 3) & 127
+    w32(mut out, 2831155200 | wshl(imm7, 15) | wshl(rt2, 10) | wshl(rn, 5) | rt1)
+}
+
+priv fn b_uncond(delta: i64) -> i64 {
+    assert (delta & 3) == 0 && delta >= -134217728 && delta < 134217728
+    335544320 | (wshr(delta, 2) & 67108863)
+}
+
+priv fn b_cond(delta: i64, c: i64) -> i64 {
+    assert (delta & 3) == 0 && delta >= -1048576 && delta < 1048576
+    1409286144 | wshl(wshr(delta, 2) & 524287, 5) | c
+}
+
+priv fn cbz_x(delta: i64, rt: i64) -> i64 {
+    assert (delta & 3) == 0 && delta >= -1048576 && delta < 1048576
+    3019898880 | wshl(wshr(delta, 2) & 524287, 5) | rt
+}
+
+priv fn cbnz_x(delta: i64, rt: i64) -> i64 {
+    assert (delta & 3) == 0 && delta >= -1048576 && delta < 1048576
+    3036676096 | wshl(wshr(delta, 2) & 524287, 5) | rt
+}
+
+priv fn patch_b(mut out: Vec<u8>, at: i64, target: i64) {
+    patch_u32(mut out, at, b_uncond(wsub(target, at)))
+}
+
+priv fn patch_b_cond(mut out: Vec<u8>, at: i64, c: i64, target: i64) {
+    patch_u32(mut out, at, b_cond(wsub(target, at), c))
+}
+
+priv fn patch_cbz_x(mut out: Vec<u8>, at: i64, rt: i64, target: i64) {
+    patch_u32(mut out, at, cbz_x(wsub(target, at), rt))
+}
+
+priv fn patch_cbnz_x(mut out: Vec<u8>, at: i64, rt: i64, target: i64) {
+    patch_u32(mut out, at, cbnz_x(wsub(target, at), rt))
+}
+
+priv fn blr_x(mut out: Vec<u8>, rn: i64) {
+    w32(mut out, 3594452992 | wshl(rn, 5))
+}
+
+priv fn ret_ins(mut out: Vec<u8>) {
+    w32(mut out, 3596551104)
+}
+
+priv fn cset_x(mut out: Vec<u8>, rd: i64, c: i64) {
+    w32(mut out, 2594113504 | wshl(c ^ 1, 12) | rd)
+}
+
+priv fn csel_x(mut out: Vec<u8>, rd: i64, rn: i64, rm: i64, c: i64) {
+    w32(mut out, 2592079872 | wshl(rm, 16) | wshl(c, 12) | wshl(rn, 5) | rd)
+}
+
+priv fn fmov_d_x(mut out: Vec<u8>, dd: i64, xn: i64) {
+    w32(mut out, 2657550336 | wshl(xn, 5) | dd)
+}
+
+priv fn fmov_x_d(mut out: Vec<u8>, xd: i64, dn: i64) {
+    w32(mut out, 2657484800 | wshl(dn, 5) | xd)
+}
+
+priv fn fadd_d(mut out: Vec<u8>, dd: i64, dn: i64, dm: i64) {
+    w32(mut out, 509618176 | wshl(dm, 16) | wshl(dn, 5) | dd)
+}
+
+priv fn fsub_d(mut out: Vec<u8>, dd: i64, dn: i64, dm: i64) {
+    w32(mut out, 509622272 | wshl(dm, 16) | wshl(dn, 5) | dd)
+}
+
+priv fn fmul_d(mut out: Vec<u8>, dd: i64, dn: i64, dm: i64) {
+    w32(mut out, 509609984 | wshl(dm, 16) | wshl(dn, 5) | dd)
+}
+
+priv fn fdiv_d(mut out: Vec<u8>, dd: i64, dn: i64, dm: i64) {
+    w32(mut out, 509614080 | wshl(dm, 16) | wshl(dn, 5) | dd)
+}
+
+priv fn fneg_d(mut out: Vec<u8>, dd: i64, dn: i64) {
+    w32(mut out, 509689856 | wshl(dn, 5) | dd)
+}
+
+priv fn fcmp_d(mut out: Vec<u8>, dn: i64, dm: i64) {
+    w32(mut out, 509616128 | wshl(dm, 16) | wshl(dn, 5))
+}
+
+priv fn fcmp_d_zero(mut out: Vec<u8>, dn: i64) {
+    w32(mut out, 509616136 | wshl(dn, 5))
+}
+
+priv fn fcvtzs_x_d(mut out: Vec<u8>, xd: i64, dn: i64) {
+    w32(mut out, 2658664448 | wshl(dn, 5) | xd)
+}
+
+priv fn fcvtzs_w_d(mut out: Vec<u8>, wd: i64, dn: i64) {
+    w32(mut out, 511180800 | wshl(dn, 5) | wd)
+}
+
+priv fn scvtf_d_w(mut out: Vec<u8>, dd: i64, wn: i64) {
+    w32(mut out, 509739008 | wshl(wn, 5) | dd)
+}
+
+priv fn ucvtf_d_w(mut out: Vec<u8>, dd: i64, wn: i64) {
+    w32(mut out, 509804544 | wshl(wn, 5) | dd)
+}
+
+priv fn sdiv_w(mut out: Vec<u8>, wd: i64, wn: i64, wm: i64) {
+    w32(mut out, 448793600 | wshl(wm, 16) | wshl(wn, 5) | wd)
+}
+
+priv fn msub_w(mut out: Vec<u8>, wd: i64, wn: i64, wm: i64, wa: i64) {
+    w32(mut out, 453017600 | wshl(wm, 16) | wshl(wa, 10) | wshl(wn, 5) | wd)
+}
+
+priv fn emit_canon_nan(mut out: Vec<u8>, rd: i64, tmp: i64) {
+    cmp_x(mut out, rd, 27)
+    let ok = emit_b_placeholder(mut out)
+    imm64(mut out, tmp, CANON_NAN)
+    mov_x(mut out, rd, tmp)
+    patch_b_cond(mut out, ok, COND_LO, out.len().to_i64())
+}
+
+priv fn emit_boolean(mut out: Vec<u8>, rd: i64, flag_reg: i64) {
+    imm64(mut out, 14, JS_BOOL_BASE)
+    orr_x(mut out, rd, 14, flag_reg, 0)
+}
+
+priv fn load_loc(mut out: Vec<u8>, reg: i64, s: i64) {
+    ldr_x(mut out, reg, 24, s * 8)
+}
+
+priv fn store_loc(mut out: Vec<u8>, reg: i64, s: i64) {
+    str_x(mut out, reg, 24, s * 8)
+}
+
+priv fn load_op(mut out: Vec<u8>, reg: i64, d: i64) {
+    ldr_x(mut out, reg, 25, d * 8)
+}
+
+priv fn store_op(mut out: Vec<u8>, reg: i64, d: i64) {
+    str_x(mut out, reg, 25, d * 8)
+}
+
+priv fn emit_const_arm64(mut out: Vec<u8>, code: bbp.vm.code.Code, b: FnBuild, reg: i64, k: i64) {
+    let idx = b.const_base + k
+    if idx >= 0 && idx.to_u64() < code.constants.len() {
+        let c = code.constants[idx.to_u64()]
+        if bbp.vm.value.is_number(c) || bbp.vm.value.is_undefined(c) || bbp.vm.value.is_null(c) || bbp.vm.value.is_bool(c) {
+            imm64(mut out, reg, c.word)
+            return
+        }
+    }
+    if idx < 4096 {
+        ldr_x(mut out, reg, 23, idx * 8)
+    } else {
+        imm32(mut out, 14, idx)
+        ldr_x_idx(mut out, reg, 23, 14)
+    }
+}
+
+priv fn add_fix(mut fixups: Vec<BranchFix>, mut out: Vec<u8>, target_rel: i64, kind: i64, cond_or_reg: i64) {
+    fixups.push(BranchFix { at: emit_b_placeholder(mut out), target_rel, kind, cond_or_reg })
+}
+
+priv fn emit_backedge_arm64(mut out: Vec<u8>, mut fixups: Vec<BranchFix>) {
+    subs_imm(mut out, 28, 28, 1)
+    add_fix(mut fixups, mut out, BFIX_LBL_STEPS, BFIX_COND, COND_LE)
+}
+
+// Emits inline JS truthiness into x0 (0 or 1); bails on String/BigInt.
+priv fn emit_truthy_arm64(mut out: Vec<u8>, mut fixups: Vec<BranchFix>) {
+    cmp_x(mut out, 0, 27)
+    let not_num = emit_b_placeholder(mut out)
+    fmov_d_x(mut out, 0, 0)
+    fcmp_d_zero(mut out, 0)
+    cset_x(mut out, 14, COND_MI)
+    cset_x(mut out, 15, COND_GT)
+    orr_x(mut out, 0, 14, 15, 0)
+    let done_num = emit_b_placeholder(mut out)
+
+    patch_b_cond(mut out, not_num, COND_HS, out.len().to_i64())
+    lsr_x_imm(mut out, 9, 0, 32)
+    imm32(mut out, 10, HI_BOOL)
+    cmp_w(mut out, 9, 10)
+    let not_bool = emit_b_placeholder(mut out)
+    and_x_1(mut out, 0, 0)
+    let done_bool = emit_b_placeholder(mut out)
+
+    patch_b_cond(mut out, not_bool, COND_NE, out.len().to_i64())
+    imm32(mut out, 10, HI_UNDEF)
+    cmp_w(mut out, 9, 10)
+    let is_undef = emit_b_placeholder(mut out)
+    imm32(mut out, 10, HI_NULL)
+    cmp_w(mut out, 9, 10)
+    let is_null = emit_b_placeholder(mut out)
+    imm32(mut out, 10, HI_OBJECT)
+    cmp_w(mut out, 9, 10)
+    let is_obj = emit_b_placeholder(mut out)
+    imm32(mut out, 10, HI_SYMBOL)
+    cmp_w(mut out, 9, 10)
+    let is_sym = emit_b_placeholder(mut out)
+    // String, BigInt, or unexpected tag -> bail cleanly to interpreter.
+    add_fix(mut fixups, mut out, BFIX_LBL_BAIL, BFIX_UNCOND, 0)
+
+    let false_lbl = out.len().to_i64()
+    patch_b_cond(mut out, is_undef, COND_EQ, false_lbl)
+    patch_b_cond(mut out, is_null, COND_EQ, false_lbl)
+    movz_x(mut out, 0, 0, 0)
+    let done_f = emit_b_placeholder(mut out)
+
+    let true_lbl = out.len().to_i64()
+    patch_b_cond(mut out, is_obj, COND_EQ, true_lbl)
+    patch_b_cond(mut out, is_sym, COND_EQ, true_lbl)
+    movz_x(mut out, 0, 1, 0)
+
+    let end_lbl = out.len().to_i64()
+    patch_b(mut out, done_num, end_lbl)
+    patch_b(mut out, done_bool, end_lbl)
+    patch_b(mut out, done_f, end_lbl)
+}
+
+// Emits strict equality between x0 and x1 -> boolean 0/1 in x15; bails on String/BigInt mismatch.
+priv fn emit_strict_eq_flag_arm64(mut out: Vec<u8>, mut fixups: Vec<BranchFix>) {
+    cmp_x(mut out, 0, 27)
+    let a_not_num = emit_b_placeholder(mut out)
+    cmp_x(mut out, 1, 27)
+    let b_not_num = emit_b_placeholder(mut out)
+    fmov_d_x(mut out, 0, 0)
+    fmov_d_x(mut out, 1, 1)
+    fcmp_d(mut out, 0, 1)
+    cset_x(mut out, 15, COND_EQ)
+    let done_num = emit_b_placeholder(mut out)
+
+    patch_b_cond(mut out, a_not_num, COND_HS, out.len().to_i64())
+    cmp_x(mut out, 1, 27)
+    let b_is_num = emit_b_placeholder(mut out)
+    cmp_x(mut out, 0, 1)
+    let same_word = emit_b_placeholder(mut out)
+    lsr_x_imm(mut out, 9, 0, 32)
+    imm32(mut out, 10, HI_STRING)
+    cmp_w(mut out, 9, 10)
+    let a_str = emit_b_placeholder(mut out)
+    imm32(mut out, 10, HI_BIGINT)
+    cmp_w(mut out, 9, 10)
+    let a_big = emit_b_placeholder(mut out)
+    lsr_x_imm(mut out, 9, 1, 32)
+    imm32(mut out, 10, HI_STRING)
+    cmp_w(mut out, 9, 10)
+    let b_str = emit_b_placeholder(mut out)
+    imm32(mut out, 10, HI_BIGINT)
+    cmp_w(mut out, 9, 10)
+    let b_big = emit_b_placeholder(mut out)
+    // Distinct non-number, non-string, non-bigint words -> false.
+    let false_lbl = out.len().to_i64()
+    patch_b_cond(mut out, b_not_num, COND_HS, false_lbl)
+    patch_b_cond(mut out, b_is_num, COND_LO, false_lbl)
+    movz_x(mut out, 15, 0, 0)
+    let done_f = emit_b_placeholder(mut out)
+
+    let bail_lbl = out.len().to_i64()
+    patch_b_cond(mut out, a_str, COND_EQ, bail_lbl)
+    patch_b_cond(mut out, a_big, COND_EQ, bail_lbl)
+    patch_b_cond(mut out, b_str, COND_EQ, bail_lbl)
+    patch_b_cond(mut out, b_big, COND_EQ, bail_lbl)
+    add_fix(mut fixups, mut out, BFIX_LBL_BAIL, BFIX_UNCOND, 0)
+
+    patch_b_cond(mut out, same_word, COND_EQ, out.len().to_i64())
+    movz_x(mut out, 15, 1, 0)
+
+    let end_lbl = out.len().to_i64()
+    patch_b(mut out, done_num, end_lbl)
+    patch_b(mut out, done_f, end_lbl)
+}
+
+priv fn cmp_cond_for(op: u8) -> i64 {
+    match op {
+        10 | 74 => COND_MI
+        39 | 76 => COND_LS
+        38 | 75 => COND_GT
+        40 | 77 => COND_GE
+        _ => -1
+    }
+}
+
+priv fn emit_binary_arm64(mut out: Vec<u8>, op: u8, mut fixups: Vec<BranchFix>) {
+    let is_arith = op == 7 || op == 73 || op == 8 || op == 9 || op == 33
+    let is_cmp = op == 10 || op == 74 || op == 39 || op == 76 || op == 38 || op == 75 || op == 40 || op == 77
+    let is_bit = op == 63 || op == 64 || op == 65 || op == 66 || op == 67 || op == 68
+    if is_arith || is_cmp || is_bit {
+        cmp_x(mut out, 0, 27)
+        add_fix(mut fixups, mut out, BFIX_LBL_BAIL, BFIX_COND, COND_HS)
+        cmp_x(mut out, 1, 27)
+        add_fix(mut fixups, mut out, BFIX_LBL_BAIL, BFIX_COND, COND_HS)
+        if is_arith {
+            fmov_d_x(mut out, 0, 0)
+            fmov_d_x(mut out, 1, 1)
+            if op == 7 || op == 73 {
+                fadd_d(mut out, 0, 0, 1)
+            } else if op == 8 {
+                fsub_d(mut out, 0, 0, 1)
+            } else if op == 9 {
+                fmul_d(mut out, 0, 0, 1)
+            } else {
+                fdiv_d(mut out, 0, 0, 1)
+            }
+            fmov_x_d(mut out, 0, 0)
+            emit_canon_nan(mut out, 0, 14)
+        } else if is_cmp {
+            fmov_d_x(mut out, 0, 0)
+            fmov_d_x(mut out, 1, 1)
+            fcmp_d(mut out, 0, 1)
+            cset_x(mut out, 15, cmp_cond_for(op))
+            emit_boolean(mut out, 0, 15)
+        } else {
+            // ubfx x9, x0, #52, #11; cmp x9, #1086; b.hs bail
+            w32(mut out, 3547658249)
+            cmp_imm(mut out, 9, 1086)
+            add_fix(mut fixups, mut out, BFIX_LBL_BAIL, BFIX_COND, COND_HS)
+            w32(mut out, 3547658281)
+            cmp_imm(mut out, 9, 1086)
+            add_fix(mut fixups, mut out, BFIX_LBL_BAIL, BFIX_COND, COND_HS)
+            fmov_d_x(mut out, 0, 0)
+            fmov_d_x(mut out, 1, 1)
+            fcvtzs_x_d(mut out, 9, 0)
+            fcvtzs_x_d(mut out, 10, 1)
+            let word: i64 = match op {
+                63 => 167772160
+                64 => 704643072
+                65 => 1241513984
+                66 => 448798720
+                67 => 448800768
+                _ => 448799744
+            }
+            w32(mut out, word | 655360 | 288 | 9)
+            if op == 68 {
+                ucvtf_d_w(mut out, 0, 9)
+            } else {
+                scvtf_d_w(mut out, 0, 9)
+            }
+            fmov_x_d(mut out, 0, 0)
+        }
+        return
+    }
+    if op == 34 {
+        // Exact-int32 fast remainder with safe bail for floats, div0, and -0.0.
+        cmp_x(mut out, 0, 27)
+        add_fix(mut fixups, mut out, BFIX_LBL_BAIL, BFIX_COND, COND_HS)
+        cmp_x(mut out, 1, 27)
+        add_fix(mut fixups, mut out, BFIX_LBL_BAIL, BFIX_COND, COND_HS)
+        fmov_d_x(mut out, 0, 0)
+        fmov_d_x(mut out, 1, 1)
+        fcvtzs_w_d(mut out, 9, 0)
+        scvtf_d_w(mut out, 2, 9)
+        fcmp_d(mut out, 0, 2)
+        add_fix(mut fixups, mut out, BFIX_LBL_BAIL, BFIX_COND, COND_NE)
+        fcvtzs_w_d(mut out, 10, 1)
+        scvtf_d_w(mut out, 2, 10)
+        fcmp_d(mut out, 1, 2)
+        add_fix(mut fixups, mut out, BFIX_LBL_BAIL, BFIX_COND, COND_NE)
+        // cbz w10, bail
+        cmp_w_imm(mut out, 10, 0)
+        add_fix(mut fixups, mut out, BFIX_LBL_BAIL, BFIX_COND, COND_EQ)
+        sdiv_w(mut out, 11, 9, 10)
+        msub_w(mut out, 12, 11, 10, 9)
+        // If remainder is 0 and dividend sign bit is negative, bail for -0.0.
+        cmp_w_imm(mut out, 12, 0)
+        let nz = emit_b_placeholder(mut out)
+        lsr_x_imm(mut out, 13, 0, 63)
+        add_fix(mut fixups, mut out, BFIX_LBL_BAIL, BFIX_CBNZ_X, 13)
+        patch_b_cond(mut out, nz, COND_NE, out.len().to_i64())
+        scvtf_d_w(mut out, 0, 12)
+        fmov_x_d(mut out, 0, 0)
+        return
+    }
+    if op == 41 {
+        // Abstract equality ==: numbers, identical non-numbers, null/undefined pair.
+        cmp_x(mut out, 0, 27)
+        let a_not_num = emit_b_placeholder(mut out)
+        cmp_x(mut out, 1, 27)
+        let b_not_num = emit_b_placeholder(mut out)
+        fmov_d_x(mut out, 0, 0)
+        fmov_d_x(mut out, 1, 1)
+        fcmp_d(mut out, 0, 1)
+        cset_x(mut out, 15, COND_EQ)
+        emit_boolean(mut out, 0, 15)
+        let done_num = emit_b_placeholder(mut out)
+
+        patch_b_cond(mut out, a_not_num, COND_HS, out.len().to_i64())
+        cmp_x(mut out, 1, 27)
+        let b_is_num_mix = emit_b_placeholder(mut out)
+        cmp_x(mut out, 0, 1)
+        let same_w = emit_b_placeholder(mut out)
+        // Check if both are null or undefined.
+        lsr_x_imm(mut out, 9, 0, 32)
+        lsr_x_imm(mut out, 10, 1, 32)
+        imm32(mut out, 11, HI_UNDEF)
+        imm32(mut out, 12, HI_NULL)
+        cmp_w(mut out, 9, 11)
+        cset_x(mut out, 13, COND_EQ)
+        cmp_w(mut out, 9, 12)
+        cset_x(mut out, 14, COND_EQ)
+        orr_x(mut out, 13, 13, 14, 0)
+        cmp_w(mut out, 10, 11)
+        cset_x(mut out, 14, COND_EQ)
+        cmp_w(mut out, 10, 12)
+        cset_x(mut out, 15, COND_EQ)
+        orr_x(mut out, 14, 14, 15, 0)
+        // Both nullish -> true; neither nullish and not same word -> bail (could be object/string/symbol/bigint).
+        orr_x(mut out, 15, 13, 14, 0)
+        let neither_nullish = emit_b_placeholder(mut out)
+        // Check both nullish
+        w32(mut out, 167772160 | wshl(14, 16) | wshl(13, 5) | 15) // and w15, w13, w14
+        emit_boolean(mut out, 0, 15)
+        let done_nullish = emit_b_placeholder(mut out)
+
+        let bail_lbl = out.len().to_i64()
+        patch_b_cond(mut out, b_not_num, COND_HS, bail_lbl)
+        patch_b_cond(mut out, b_is_num_mix, COND_LO, bail_lbl)
+        patch_cbz_x(mut out, neither_nullish, 15, bail_lbl)
+        add_fix(mut fixups, mut out, BFIX_LBL_BAIL, BFIX_UNCOND, 0)
+
+        patch_b_cond(mut out, same_w, COND_EQ, out.len().to_i64())
+        imm64(mut out, 0, JS_BOOL_BASE | 1)
+
+        let end_lbl = out.len().to_i64()
+        patch_b(mut out, done_num, end_lbl)
+        patch_b(mut out, done_nullish, end_lbl)
+        return
+    }
+    add_fix(mut fixups, mut out, BFIX_LBL_BAIL, BFIX_UNCOND, 0)
+}
+
+priv fn emit_capture_arm64(mut out: Vec<u8>, slot: i64, read_cell: bool, mut fixups: Vec<BranchFix>) {
+    ldr_x(mut out, 9, 29, 32) // callee
+    mov_w(mut out, 9, 9) // oid
+    ldr_x(mut out, 10, 19, (CTX_OBJ_CAP_LEN * 8).to_i64())
+    cmp_x(mut out, 9, 10)
+    add_fix(mut fixups, mut out, BFIX_LBL_BAIL, BFIX_COND, COND_HS)
+    ldr_x(mut out, 10, 19, (CTX_OBJ_CAP_START_PTR * 8).to_i64())
+    ldr_x_idx(mut out, 11, 10, 9) // base + 1
+    add_fix(mut fixups, mut out, BFIX_LBL_BAIL, BFIX_CBZ_X, 11)
+    sub_imm(mut out, 11, 11, 1)
+    imm32(mut out, 12, slot)
+    add_x(mut out, 11, 11, 12, 0)
+    let ptr_slot = if read_cell { CTX_CAP_READ_PTR } else { CTX_CAP_RAW_PTR }
+    ldr_x(mut out, 10, 19, (ptr_slot * 8).to_i64())
+    ldr_x_idx(mut out, 0, 10, 11)
+    imm64(mut out, 14, JS_HOLE)
+    cmp_x(mut out, 0, 14)
+    add_fix(mut fixups, mut out, BFIX_LBL_BAIL, BFIX_COND, COND_EQ)
+}
+
+priv fn emit_typeof_arm64(mut out: Vec<u8>, mut fixups: Vec<BranchFix>) {
+    cmp_x(mut out, 0, 27)
+    let not_num = emit_b_placeholder(mut out)
+    ldr_x(mut out, 0, 19, ((CTX_STR_TYPEOF_BASE + 3) * 8).to_i64())
+    let done_num = emit_b_placeholder(mut out)
+
+    patch_b_cond(mut out, not_num, COND_HS, out.len().to_i64())
+    lsr_x_imm(mut out, 9, 0, 32)
+    imm32(mut out, 10, HI_UNDEF)
+    cmp_w(mut out, 9, 10)
+    let is_u = emit_b_placeholder(mut out)
+    imm32(mut out, 10, HI_NULL)
+    cmp_w(mut out, 9, 10)
+    let is_n = emit_b_placeholder(mut out)
+    imm32(mut out, 10, HI_BOOL)
+    cmp_w(mut out, 9, 10)
+    let is_b = emit_b_placeholder(mut out)
+    imm32(mut out, 10, HI_STRING)
+    cmp_w(mut out, 9, 10)
+    let is_s = emit_b_placeholder(mut out)
+    imm32(mut out, 10, HI_SYMBOL)
+    cmp_w(mut out, 9, 10)
+    let is_y = emit_b_placeholder(mut out)
+    imm32(mut out, 10, HI_BIGINT)
+    cmp_w(mut out, 9, 10)
+    let is_g = emit_b_placeholder(mut out)
+    // Object -> bail to distinguish "function" vs "object".
+    add_fix(mut fixups, mut out, BFIX_LBL_BAIL, BFIX_UNCOND, 0)
+
+    patch_b_cond(mut out, is_u, COND_EQ, out.len().to_i64())
+    ldr_x(mut out, 0, 19, ((CTX_STR_TYPEOF_BASE + 0) * 8).to_i64())
+    let d0 = emit_b_placeholder(mut out)
+
+    patch_b_cond(mut out, is_n, COND_EQ, out.len().to_i64())
+    ldr_x(mut out, 0, 19, ((CTX_STR_TYPEOF_BASE + 1) * 8).to_i64())
+    let d1 = emit_b_placeholder(mut out)
+
+    patch_b_cond(mut out, is_b, COND_EQ, out.len().to_i64())
+    ldr_x(mut out, 0, 19, ((CTX_STR_TYPEOF_BASE + 2) * 8).to_i64())
+    let d2 = emit_b_placeholder(mut out)
+
+    patch_b_cond(mut out, is_s, COND_EQ, out.len().to_i64())
+    ldr_x(mut out, 0, 19, ((CTX_STR_TYPEOF_BASE + 4) * 8).to_i64())
+    let d3 = emit_b_placeholder(mut out)
+
+    patch_b_cond(mut out, is_y, COND_EQ, out.len().to_i64())
+    ldr_x(mut out, 0, 19, ((CTX_STR_TYPEOF_BASE + 5) * 8).to_i64())
+    let d4 = emit_b_placeholder(mut out)
+
+    patch_b_cond(mut out, is_g, COND_EQ, out.len().to_i64())
+    ldr_x(mut out, 0, 19, ((CTX_STR_TYPEOF_BASE + 6) * 8).to_i64())
+
+    let end_lbl = out.len().to_i64()
+    patch_b(mut out, done_num, end_lbl)
+    patch_b(mut out, d0, end_lbl)
+    patch_b(mut out, d1, end_lbl)
+    patch_b(mut out, d2, end_lbl)
+    patch_b(mut out, d3, end_lbl)
+    patch_b(mut out, d4, end_lbl)
+}
+
+priv fn emit_call_arm64(
+    mut out: Vec<u8>,
+    base: i64,
+    argc: i64,
+    is_method: bool,
+    mut fixups: Vec<BranchFix>
+) {
+    let arg_start = if is_method { base + 2 } else { base + 1 }
+    for j in 0..argc {
+        load_op(mut out, 3 + j, arg_start + j)
+    }
+    if is_method {
+        load_op(mut out, 1, base)
+        load_op(mut out, 0, base + 1)
+    } else {
+        imm64(mut out, 1, JS_UNDEF)
+        load_op(mut out, 0, base)
+    }
+    movz_x(mut out, 2, argc, 0)
+
+    // Resolve callee closure oid -> fid + 1 -> native code pointer.
+    lsr_x_imm(mut out, 9, 0, 32)
+    imm32(mut out, 10, HI_OBJECT)
+    cmp_w(mut out, 9, 10)
+    add_fix(mut fixups, mut out, BFIX_LBL_BAIL, BFIX_COND, COND_NE)
+    mov_w(mut out, 9, 0)
+    ldr_x(mut out, 10, 19, (CTX_CLOSURE_FID_LEN * 8).to_i64())
+    cmp_x(mut out, 9, 10)
+    add_fix(mut fixups, mut out, BFIX_LBL_BAIL, BFIX_COND, COND_HS)
+    ldr_x_idx(mut out, 11, 21, 9)
+    add_fix(mut fixups, mut out, BFIX_LBL_BAIL, BFIX_CBZ_X, 11)
+    sub_imm(mut out, 12, 11, 1)
+    ldr_x(mut out, 10, 19, (CTX_FN_TABLE_LEN * 8).to_i64())
+    cmp_x(mut out, 12, 10)
+    add_fix(mut fixups, mut out, BFIX_LBL_BAIL, BFIX_COND, COND_HS)
+    ldr_x_idx(mut out, 16, 20, 12)
+    let compiled = emit_b_placeholder(mut out)
+    // Uncompiled eligible JS closure: request host compilation & retry!
+    str_x(mut out, 11, 19, (CTX_WANT_COMPILE_FID * 8).to_i64())
+    add_fix(mut fixups, mut out, BFIX_LBL_BAIL, BFIX_UNCOND, 0)
+
+    patch_cbnz_x(mut out, compiled, 16, out.len().to_i64())
+    blr_x(mut out, 16)
+    add_fix(mut fixups, mut out, BFIX_LBL_ABORT, BFIX_CBNZ_X, 1)
+    store_op(mut out, 0, base)
+}
+
+pub fn emit_trampoline_arm64(mut out: Vec<u8>) {
+    align16(mut out)
+    w32(mut out, 3573752927) // bti c
+    stp_pre(mut out, 29, 30, 31, -96)
+    mov_from_sp(mut out, 29)
+    stp_x(mut out, 19, 20, 31, 16)
+    stp_x(mut out, 21, 22, 31, 32)
+    stp_x(mut out, 23, 24, 31, 48)
+    stp_x(mut out, 25, 26, 31, 64)
+    stp_x(mut out, 27, 28, 31, 80)
+
+    mov_x(mut out, 19, 0)
+    mov_x(mut out, 16, 1)
+    ldr_x(mut out, 20, 19, (CTX_FN_TABLE_PTR * 8).to_i64())
+    ldr_x(mut out, 21, 19, (CTX_CLOSURE_FID_PTR * 8).to_i64())
+    ldr_x(mut out, 22, 19, (CTX_GLOBALS_PTR * 8).to_i64())
+    ldr_x(mut out, 23, 19, (CTX_CONSTS_PTR * 8).to_i64())
+    ldr_x(mut out, 26, 19, (CTX_DEPTH * 8).to_i64())
+    imm64(mut out, 27, NAN_THRESHOLD)
+    ldr_x(mut out, 28, 19, (CTX_STEPS_LEFT * 8).to_i64())
+
+    ldr_x(mut out, 0, 19, (CTX_ENTRY_CALLEE * 8).to_i64())
+    ldr_x(mut out, 1, 19, (CTX_ENTRY_RECEIVER * 8).to_i64())
+    ldr_x(mut out, 2, 19, (CTX_ENTRY_ARGC * 8).to_i64())
+    for j in 0..6i64 {
+        ldr_x(mut out, 3 + j, 19, ((CTX_ENTRY_ARG0 + j.to_u64()) * 8).to_i64())
+    }
+    blr_x(mut out, 16)
+
+    str_x(mut out, 0, 19, (CTX_RET_VAL * 8).to_i64())
+    str_x(mut out, 28, 19, (CTX_STEPS_LEFT * 8).to_i64())
+    str_x(mut out, 26, 19, (CTX_DEPTH * 8).to_i64())
+
+    let failed = emit_b_placeholder(mut out)
+    str_x(mut out, 31, 19, (CTX_STATUS * 8).to_i64())
+    movz_x(mut out, 0, 0, 0)
+    let done = emit_b_placeholder(mut out)
+
+    patch_cbnz_x(mut out, failed, 1, out.len().to_i64())
+    ldr_x(mut out, 0, 19, (CTX_STATUS * 8).to_i64())
+
+    patch_b(mut out, done, out.len().to_i64())
+    ldp_x(mut out, 19, 20, 31, 16)
+    ldp_x(mut out, 21, 22, 31, 32)
+    ldp_x(mut out, 23, 24, 31, 48)
+    ldp_x(mut out, 25, 26, 31, 64)
+    ldp_x(mut out, 27, 28, 31, 80)
+    ldp_post(mut out, 29, 30, 31, 96)
+    ret_ins(mut out)
+}
+
+priv fn mark_target(mut is_target: Vec<bool>, target_rel: i64, count: i64) {
+    if target_rel >= 0 && target_rel < count {
+        is_target[target_rel.to_u64()] = true
+    }
+}
+
+priv fn collect_targets(code: bbp.vm.code.Code, start: i64, count: i64) -> Vec<bool> {
+    let is_target: Vec<bool> = Vec.with_capacity(count.to_u64())
+    for _ in 0..count { is_target.push(false) }
+    for i in 0..count {
+        match code.ins[(start + i).to_u64()] {
+            .Jump { to } => mark_target(mut is_target, to.to_i64() - start, count)
+            .JumpUnless { to } => mark_target(mut is_target, to.to_i64() - start, count)
+            .LoadJumpUnless { rel, .. } => mark_target(mut is_target, i + 1 + rel.to_i64(), count)
+            .DupAnd { to } => mark_target(mut is_target, to.to_i64() - start, count)
+            .DupOr { to } => mark_target(mut is_target, to.to_i64() - start, count)
+            .DupPresent { to } => mark_target(mut is_target, to.to_i64() - start, count)
+            .DupNullish { to } => mark_target(mut is_target, to.to_i64() - start, count)
+            .StrictEqJumpUnless { to } => mark_target(mut is_target, to.to_i64() - start, count)
+            .StrictEqNotBranch { to } => mark_target(mut is_target, to.to_i64() - start, count)
+            .NotBranch { to } => mark_target(mut is_target, to.to_i64() - start, count)
+            _ => ()
+        }
+    }
+    move is_target
+}
+
+pub fn compile_method_arm64(
+    code: bbp.vm.code.Code,
+    fid: i64,
+    mut globals: GlobalNameTable,
+    mut out: Vec<u8>
+) -> CompiledMeta {
+    let fail = CompiledMeta { ok: false, fid, code_bytes: 0, is_arm64: true, global_refs: 0, call_sites: 0, branch_count: 0 }
+    if !eligible(code, fid) { return fail }
+    let f = code.functions[fid.to_u64()]
+    let start = f.start.to_i64()
+    let count = f.count.to_i64()
+    let locals = f.locals.to_i64()
+    let params = f.params.to_i64()
+    let max_depth = code.heights[fid.to_u64()].to_i64()
+    let raw_frame = 64 + (locals + max_depth) * 8
+    let frame_size = (raw_frame + 15) & (-16)
+    if frame_size >= 4096 { return fail }
+
+    let b = FnBuild { fid, start, count, const_base: f.constants.to_i64(), locals, params, max_depth, frame_size }
+    let is_target = collect_targets(code, start, count)
+    let pc_offsets: Vec<i64> = Vec.with_capacity((count + 1).to_u64())
+    for _ in 0..(count + 1) { pc_offsets.push(-1) }
+    let fixups: Vec<BranchFix> = []
+    let global_refs: i64 = 0
+    let call_sites: i64 = 0
+    let branch_count: i64 = 0
+
+    let start_pos = out.len().to_i64()
+    align16(mut out)
+    w32(mut out, 3573752927) // bti c
+
+    // Pre-frame depth & step guards.
+    ldr_x(mut out, 9, 19, (CTX_MAX_DEPTH * 8).to_i64())
+    cmp_x(mut out, 26, 9)
+    let bail_depth_nf = emit_b_placeholder(mut out)
+    subs_imm(mut out, 28, 28, 1)
+    let bail_steps_nf = emit_b_placeholder(mut out)
+
+    // Prologue: allocate fixed stack frame.
+    sub_imm(mut out, 31, 31, frame_size)
+    stp_x(mut out, 29, 30, 31, 0)
+    mov_from_sp(mut out, 29)
+    stp_x(mut out, 24, 25, 29, 16)
+    stp_x(mut out, 0, 1, 29, 32)
+    str_x(mut out, 2, 29, 48)
+    add_imm(mut out, 24, 29, 64)
+    add_imm(mut out, 25, 24, locals * 8)
+    add_imm(mut out, 26, 26, 1)
+
+    imm64(mut out, 15, JS_UNDEF)
+    for l in 0..locals {
+        if l < params && l < 6 {
+            cmp_imm(mut out, 2, l)
+            csel_x(mut out, 9, 3 + l, 15, COND_HI_ALT())
+            store_loc(mut out, 9, l)
+        } else {
+            store_loc(mut out, 15, l)
+        }
+    }
+
+    let i: i64 = 0
+    while i < count {
+        pc_offsets[i.to_u64()] = out.len().to_i64()
+        let abs_pc = start + i
+        let d = if i == 0 { 0 } else { bbp.vm.code.op_depth(code, abs_pc) }
+        if d < 0 {
+            i += 1
+            continue
+        }
+        let ins = code.ins[abs_pc.to_u64()]
+        match ins {
+            .Const { k } | .ConstTest { k, .. } => {
+                emit_const_arm64(mut out, code, b, 0, k.to_i64())
+                store_op(mut out, 0, d)
+                i += 1
+            }
+            .Undefined => {
+                imm64(mut out, 0, JS_UNDEF)
+                store_op(mut out, 0, d)
+                i += 1
+            }
+            .Load { slot } => {
+                load_loc(mut out, 0, slot.to_i64())
+                store_op(mut out, 0, d)
+                i += 1
+            }
+            .LoadLoad { a, b: lb } => {
+                load_loc(mut out, 0, a.to_i64())
+                store_op(mut out, 0, d)
+                if i + 1 < count && !is_target[(i + 1).to_u64()] {
+                    load_loc(mut out, 1, lb.to_i64())
+                    store_op(mut out, 1, d + 1)
+                    i += 2
+                } else {
+                    i += 1
+                }
+            }
+            .LoadConst { slot, k } => {
+                load_loc(mut out, 0, slot.to_i64())
+                store_op(mut out, 0, d)
+                if i + 1 < count && !is_target[(i + 1).to_u64()] {
+                    emit_const_arm64(mut out, code, b, 1, k.to_i64())
+                    store_op(mut out, 1, d + 1)
+                    i += 2
+                } else {
+                    i += 1
+                }
+            }
+            .LoadJumpUnless { slot, rel } => {
+                load_loc(mut out, 0, slot.to_i64())
+                if i + 1 < count && !is_target[(i + 1).to_u64()] {
+                    let target_rel = i + 1 + rel.to_i64()
+                    emit_truthy_arm64(mut out, mut fixups)
+                    branch_count += 1
+                    if target_rel <= i {
+                        let fall = emit_b_placeholder(mut out)
+                        emit_backedge_arm64(mut out, mut fixups)
+                        add_fix(mut fixups, mut out, target_rel, BFIX_UNCOND, 0)
+                        patch_cbnz_x(mut out, fall, 0, out.len().to_i64())
+                    } else {
+                        add_fix(mut fixups, mut out, target_rel, BFIX_CBZ_X, 0)
+                    }
+                    i += 2
+                } else {
+                    store_op(mut out, 0, d)
+                    i += 1
+                }
+            }
+            .Store { slot } => {
+                load_op(mut out, 0, d - 1)
+                store_loc(mut out, 0, slot.to_i64())
+                i += 1
+            }
+            .Pop => {
+                i += 1
+            }
+            .Dup
+            | .DupAnd { .. }
+            | .DupOr { .. }
+            | .DupPresent { .. }
+            | .DupNullish { .. } => {
+                load_op(mut out, 0, d - 1)
+                store_op(mut out, 0, d)
+                i += 1
+            }
+            .DupStorePop { slot } => {
+                if i + 2 < count && !is_target[(i + 1).to_u64()] && !is_target[(i + 2).to_u64()] {
+                    load_op(mut out, 0, d - 1)
+                    store_loc(mut out, 0, slot.to_i64())
+                    i += 3
+                } else {
+                    load_op(mut out, 0, d - 1)
+                    store_op(mut out, 0, d)
+                    i += 1
+                }
+            }
+            .Dup2 => {
+                load_op(mut out, 0, d - 2)
+                load_op(mut out, 1, d - 1)
+                store_op(mut out, 0, d)
+                store_op(mut out, 1, d + 1)
+                i += 1
+            }
+            .Dup3 => {
+                load_op(mut out, 0, d - 3)
+                load_op(mut out, 1, d - 2)
+                load_op(mut out, 2, d - 1)
+                store_op(mut out, 0, d)
+                store_op(mut out, 1, d + 1)
+                store_op(mut out, 2, d + 2)
+                i += 1
+            }
+            .Callee => {
+                ldr_x(mut out, 0, 29, 32)
+                store_op(mut out, 0, d)
+                i += 1
+            }
+            .This { .. } => {
+                ldr_x(mut out, 0, 29, 40)
+                store_op(mut out, 0, d)
+                i += 1
+            }
+            .GetGlobal { k, .. } => {
+                let cidx = b.const_base + k.to_i64()
+                if cidx < 0 || cidx.to_u64() >= code.constants.len() { return fail }
+                let cv = code.constants[cidx.to_u64()]
+                let .Some(gname) = code_str_utf8(code, cv) else { return fail }
+                let gidx = globals.intern(gname)
+                global_refs += 1
+                if gidx < 4096 {
+                    ldr_x(mut out, 0, 22, (gidx * 8).to_i64())
+                } else {
+                    imm32(mut out, 14, gidx.to_i64())
+                    ldr_x_idx(mut out, 0, 22, 14)
+                }
+                imm64(mut out, 14, JS_HOLE)
+                cmp_x(mut out, 0, 14)
+                add_fix(mut fixups, mut out, BFIX_LBL_BAIL, BFIX_COND, COND_EQ)
+                store_op(mut out, 0, d)
+                i += 1
+            }
+            .Capture { slot } => {
+                emit_capture_arm64(mut out, slot.to_i64(), false, mut fixups)
+                store_op(mut out, 0, d)
+                i += 1
+            }
+            .CaptureRead { slot } => {
+                if i + 1 < count && !is_target[(i + 1).to_u64()] {
+                    emit_capture_arm64(mut out, slot.to_i64(), true, mut fixups)
+                    store_op(mut out, 0, d)
+                    i += 2
+                } else {
+                    emit_capture_arm64(mut out, slot.to_i64(), false, mut fixups)
+                    store_op(mut out, 0, d)
+                    i += 1
+                }
+            }
+            .CaptureReadLoad { slot, local } => {
+                if i + 2 < count && !is_target[(i + 1).to_u64()] && !is_target[(i + 2).to_u64()] {
+                    emit_capture_arm64(mut out, slot.to_i64(), true, mut fixups)
+                    store_op(mut out, 0, d)
+                    load_loc(mut out, 0, local.to_i64())
+                    store_op(mut out, 0, d + 1)
+                    i += 3
+                } else if i + 1 < count && !is_target[(i + 1).to_u64()] {
+                    emit_capture_arm64(mut out, slot.to_i64(), true, mut fixups)
+                    store_op(mut out, 0, d)
+                    i += 2
+                } else {
+                    emit_capture_arm64(mut out, slot.to_i64(), false, mut fixups)
+                    store_op(mut out, 0, d)
+                    i += 1
+                }
+            }
+            .CaptureReadConst { slot, k } => {
+                if i + 2 < count && !is_target[(i + 1).to_u64()] && !is_target[(i + 2).to_u64()] {
+                    emit_capture_arm64(mut out, slot.to_i64(), true, mut fixups)
+                    store_op(mut out, 0, d)
+                    emit_const_arm64(mut out, code, b, 0, k.to_i64())
+                    store_op(mut out, 0, d + 1)
+                    i += 3
+                } else if i + 1 < count && !is_target[(i + 1).to_u64()] {
+                    emit_capture_arm64(mut out, slot.to_i64(), true, mut fixups)
+                    store_op(mut out, 0, d)
+                    i += 2
+                } else {
+                    emit_capture_arm64(mut out, slot.to_i64(), false, mut fixups)
+                    store_op(mut out, 0, d)
+                    i += 1
+                }
+            }
+            .CapturePair { a, b: sb } => {
+                emit_capture_arm64(mut out, a.to_i64(), false, mut fixups)
+                store_op(mut out, 0, d)
+                if i + 1 < count && !is_target[(i + 1).to_u64()] {
+                    emit_capture_arm64(mut out, sb.to_i64(), false, mut fixups)
+                    store_op(mut out, 0, d + 1)
+                    i += 2
+                } else {
+                    i += 1
+                }
+            }
+            .ReadCell => {
+                // Only reached unfused when branch target lands directly on ReadCell -> bail safely.
+                add_fix(mut fixups, mut out, BFIX_LBL_BAIL, BFIX_UNCOND, 0)
+                i += 1
+            }
+            .TypeOf => {
+                load_op(mut out, 0, d - 1)
+                emit_typeof_arm64(mut out, mut fixups)
+                store_op(mut out, 0, d - 1)
+                i += 1
+            }
+            .Binary { op } => {
+                // Fused compare + JumpUnless when next instruction is not a branch target.
+                let cc = cmp_cond_for(op)
+                let fused_to: i64 = -1
+                if cc >= 0 && i + 1 < count && !is_target[(i + 1).to_u64()] {
+                    match code.ins[(abs_pc + 1).to_u64()] {
+                        .JumpUnless { to } => fused_to = to.to_i64() - start
+                        _ => ()
+                    }
+                }
+                load_op(mut out, 0, d - 2)
+                load_op(mut out, 1, d - 1)
+                if fused_to >= 0 {
+                    cmp_x(mut out, 0, 27)
+                    add_fix(mut fixups, mut out, BFIX_LBL_BAIL, BFIX_COND, COND_HS)
+                    cmp_x(mut out, 1, 27)
+                    add_fix(mut fixups, mut out, BFIX_LBL_BAIL, BFIX_COND, COND_HS)
+                    fmov_d_x(mut out, 0, 0)
+                    fmov_d_x(mut out, 1, 1)
+                    fcmp_d(mut out, 0, 1)
+                    branch_count += 1
+                    if fused_to <= i {
+                        let fall = emit_b_placeholder(mut out)
+                        emit_backedge_arm64(mut out, mut fixups)
+                        add_fix(mut fixups, mut out, fused_to, BFIX_UNCOND, 0)
+                        patch_b_cond(mut out, fall, cc, out.len().to_i64())
+                    } else {
+                        add_fix(mut fixups, mut out, fused_to, BFIX_COND, cc ^ 1)
+                    }
+                    i += 2
+                } else {
+                    emit_binary_arm64(mut out, op, mut fixups)
+                    store_op(mut out, 0, d - 2)
+                    i += 1
+                }
+            }
+            .Unary { op } => {
+                load_op(mut out, 0, d - 1)
+                cmp_x(mut out, 0, 27)
+                add_fix(mut fixups, mut out, BFIX_LBL_BAIL, BFIX_COND, COND_HS)
+                if op == 35 {
+                    fmov_d_x(mut out, 0, 0)
+                    fneg_d(mut out, 0, 0)
+                    fmov_x_d(mut out, 0, 0)
+                    emit_canon_nan(mut out, 0, 14)
+                } else if op == 113 || op == 114 {
+                    fmov_d_x(mut out, 0, 0)
+                    imm64(mut out, 14, F64_ONE_BITS)
+                    fmov_d_x(mut out, 1, 14)
+                    if op == 113 { fadd_d(mut out, 0, 0, 1) } else { fsub_d(mut out, 0, 0, 1) }
+                    fmov_x_d(mut out, 0, 0)
+                    emit_canon_nan(mut out, 0, 14)
+                } else if op == 69 {
+                    w32(mut out, 3547658249) // ubfx x9, x0, #52, #11
+                    cmp_imm(mut out, 9, 1086)
+                    add_fix(mut fixups, mut out, BFIX_LBL_BAIL, BFIX_COND, COND_HS)
+                    fmov_d_x(mut out, 0, 0)
+                    fcvtzs_x_d(mut out, 9, 0)
+                    w32(mut out, 707331049) // mvn w9, w9
+                    scvtf_d_w(mut out, 0, 9)
+                    fmov_x_d(mut out, 0, 0)
+                }
+                store_op(mut out, 0, d - 1)
+                i += 1
+            }
+            .Numeric2 => {
+                load_op(mut out, 0, d - 2)
+                load_op(mut out, 1, d - 1)
+                cmp_x(mut out, 0, 27)
+                add_fix(mut fixups, mut out, BFIX_LBL_BAIL, BFIX_COND, COND_HS)
+                cmp_x(mut out, 1, 27)
+                add_fix(mut fixups, mut out, BFIX_LBL_BAIL, BFIX_COND, COND_HS)
+                i += 1
+            }
+            .StrictEq => {
+                load_op(mut out, 0, d - 2)
+                load_op(mut out, 1, d - 1)
+                emit_strict_eq_flag_arm64(mut out, mut fixups)
+                emit_boolean(mut out, 0, 15)
+                store_op(mut out, 0, d - 2)
+                i += 1
+            }
+            .StrictEqNot => {
+                load_op(mut out, 0, d - 2)
+                load_op(mut out, 1, d - 1)
+                emit_strict_eq_flag_arm64(mut out, mut fixups)
+                if i + 1 < count && !is_target[(i + 1).to_u64()] {
+                    // eor x15, x15, #1 -> use cmp + cset eq
+                    cmp_imm(mut out, 15, 0)
+                    cset_x(mut out, 15, COND_EQ)
+                    emit_boolean(mut out, 0, 15)
+                    store_op(mut out, 0, d - 2)
+                    i += 2
+                } else {
+                    emit_boolean(mut out, 0, 15)
+                    store_op(mut out, 0, d - 2)
+                    i += 1
+                }
+            }
+            .StrictEqJumpUnless { to } => {
+                load_op(mut out, 0, d - 2)
+                load_op(mut out, 1, d - 1)
+                emit_strict_eq_flag_arm64(mut out, mut fixups)
+                if i + 1 < count && !is_target[(i + 1).to_u64()] {
+                    let target_rel = to.to_i64() - start
+                    branch_count += 1
+                    if target_rel <= i {
+                        let fall = emit_b_placeholder(mut out)
+                        emit_backedge_arm64(mut out, mut fixups)
+                        add_fix(mut fixups, mut out, target_rel, BFIX_UNCOND, 0)
+                        patch_cbnz_x(mut out, fall, 15, out.len().to_i64())
+                    } else {
+                        add_fix(mut fixups, mut out, target_rel, BFIX_CBZ_X, 15)
+                    }
+                    i += 2
+                } else {
+                    emit_boolean(mut out, 0, 15)
+                    store_op(mut out, 0, d - 2)
+                    i += 1
+                }
+            }
+            .StrictEqNotBranch { to } => {
+                load_op(mut out, 0, d - 2)
+                load_op(mut out, 1, d - 1)
+                emit_strict_eq_flag_arm64(mut out, mut fixups)
+                if i + 2 < count && !is_target[(i + 1).to_u64()] && !is_target[(i + 2).to_u64()] {
+                    let target_rel = to.to_i64() - start
+                    branch_count += 1
+                    if target_rel <= i {
+                        let fall = emit_b_placeholder(mut out)
+                        emit_backedge_arm64(mut out, mut fixups)
+                        add_fix(mut fixups, mut out, target_rel, BFIX_UNCOND, 0)
+                        patch_cbz_x(mut out, fall, 15, out.len().to_i64())
+                    } else {
+                        add_fix(mut fixups, mut out, target_rel, BFIX_CBNZ_X, 15)
+                    }
+                    i += 3
+                } else {
+                    emit_boolean(mut out, 0, 15)
+                    store_op(mut out, 0, d - 2)
+                    i += 1
+                }
+            }
+            .Not => {
+                load_op(mut out, 0, d - 1)
+                emit_truthy_arm64(mut out, mut fixups)
+                cmp_imm(mut out, 0, 0)
+                cset_x(mut out, 15, COND_EQ)
+                emit_boolean(mut out, 0, 15)
+                store_op(mut out, 0, d - 1)
+                i += 1
+            }
+            .NotBranch { to } => {
+                load_op(mut out, 0, d - 1)
+                emit_truthy_arm64(mut out, mut fixups)
+                if i + 1 < count && !is_target[(i + 1).to_u64()] {
+                    let target_rel = to.to_i64() - start
+                    branch_count += 1
+                    if target_rel <= i {
+                        let fall = emit_b_placeholder(mut out)
+                        emit_backedge_arm64(mut out, mut fixups)
+                        add_fix(mut fixups, mut out, target_rel, BFIX_UNCOND, 0)
+                        patch_cbz_x(mut out, fall, 0, out.len().to_i64())
+                    } else {
+                        add_fix(mut fixups, mut out, target_rel, BFIX_CBNZ_X, 0)
+                    }
+                    i += 2
+                } else {
+                    cmp_imm(mut out, 0, 0)
+                    cset_x(mut out, 15, COND_EQ)
+                    emit_boolean(mut out, 0, 15)
+                    store_op(mut out, 0, d - 1)
+                    i += 1
+                }
+            }
+            .Jump { to } => {
+                let target_rel = to.to_i64() - start
+                branch_count += 1
+                if target_rel <= i {
+                    emit_backedge_arm64(mut out, mut fixups)
+                }
+                add_fix(mut fixups, mut out, target_rel, BFIX_UNCOND, 0)
+                i += 1
+            }
+            .JumpUnless { to } => {
+                let target_rel = to.to_i64() - start
+                load_op(mut out, 0, d - 1)
+                emit_truthy_arm64(mut out, mut fixups)
+                branch_count += 1
+                if target_rel <= i {
+                    let fall = emit_b_placeholder(mut out)
+                    emit_backedge_arm64(mut out, mut fixups)
+                    add_fix(mut fixups, mut out, target_rel, BFIX_UNCOND, 0)
+                    patch_cbnz_x(mut out, fall, 0, out.len().to_i64())
+                } else {
+                    add_fix(mut fixups, mut out, target_rel, BFIX_CBZ_X, 0)
+                }
+                i += 1
+            }
+            .Call { argc } => {
+                let n = argc.to_i64()
+                call_sites += 1
+                emit_call_arm64(mut out, d - n - 1, n, false, mut fixups)
+                i += 1
+            }
+            .CallMethod { argc } => {
+                let n = argc.to_i64()
+                call_sites += 1
+                emit_call_arm64(mut out, d - n - 2, n, true, mut fixups)
+                i += 1
+            }
+            .Return => {
+                load_op(mut out, 0, d - 1)
+                add_fix(mut fixups, mut out, BFIX_LBL_RET, BFIX_UNCOND, 0)
+                i += 1
+            }
+            _ => return fail
+        }
+    }
+    pc_offsets[count.to_u64()] = out.len().to_i64()
+
+    // Epilogue blocks.
+    let l_ret = out.len().to_i64()
+    movz_x(mut out, 1, 0, 0)
+    sub_imm(mut out, 26, 26, 1)
+    ldp_x(mut out, 24, 25, 29, 16)
+    ldp_x(mut out, 29, 30, 31, 0)
+    add_imm(mut out, 31, 31, frame_size)
+    ret_ins(mut out)
+
+    let l_bail = out.len().to_i64()
+    movz_x(mut out, 9, STATUS_BAIL.to_i64(), 0)
+    str_x(mut out, 9, 19, (CTX_STATUS * 8).to_i64())
+    let jump_abort1 = emit_b_placeholder(mut out)
+
+    let l_steps = out.len().to_i64()
+    movz_x(mut out, 9, STATUS_STEPS.to_i64(), 0)
+    str_x(mut out, 9, 19, (CTX_STATUS * 8).to_i64())
+
+    let l_abort = out.len().to_i64()
+    patch_b(mut out, jump_abort1, l_abort)
+    movz_x(mut out, 1, 1, 0)
+    sub_imm(mut out, 26, 26, 1)
+    ldp_x(mut out, 24, 25, 29, 16)
+    ldp_x(mut out, 29, 30, 31, 0)
+    add_imm(mut out, 31, 31, frame_size)
+    ret_ins(mut out)
+
+    let l_depth_nf = out.len().to_i64()
+    patch_b_cond(mut out, bail_depth_nf, COND_GE, l_depth_nf)
+    movz_x(mut out, 9, STATUS_DEPTH.to_i64(), 0)
+    str_x(mut out, 9, 19, (CTX_STATUS * 8).to_i64())
+    movz_x(mut out, 1, 1, 0)
+    ret_ins(mut out)
+
+    let l_steps_nf = out.len().to_i64()
+    patch_b_cond(mut out, bail_steps_nf, COND_LE, l_steps_nf)
+    movz_x(mut out, 9, STATUS_STEPS.to_i64(), 0)
+    str_x(mut out, 9, 19, (CTX_STATUS * 8).to_i64())
+    movz_x(mut out, 1, 1, 0)
+    ret_ins(mut out)
+
+    for fx in fixups {
+        let tgt: i64 = if fx.target_rel == BFIX_LBL_BAIL {
+            l_bail
+        } else if fx.target_rel == BFIX_LBL_STEPS {
+            l_steps
+        } else if fx.target_rel == BFIX_LBL_RET {
+            l_ret
+        } else if fx.target_rel == BFIX_LBL_ABORT {
+            l_abort
+        } else if fx.target_rel >= 0 && fx.target_rel <= count {
+            pc_offsets[fx.target_rel.to_u64()]
+        } else {
+            -1
+        }
+        if tgt < 0 { return fail }
+        let delta = wsub(tgt, fx.at)
+        if fx.kind == BFIX_UNCOND {
+            if delta < -134217728 || delta >= 134217728 { return fail }
+            patch_b(mut out, fx.at, tgt)
+        } else if fx.kind == BFIX_COND {
+            if delta < -1048576 || delta >= 1048576 { return fail }
+            patch_b_cond(mut out, fx.at, fx.cond_or_reg, tgt)
+        } else if fx.kind == BFIX_CBZ_X {
+            if delta < -1048576 || delta >= 1048576 { return fail }
+            patch_cbz_x(mut out, fx.at, fx.cond_or_reg, tgt)
+        } else {
+            if delta < -1048576 || delta >= 1048576 { return fail }
+            patch_cbnz_x(mut out, fx.at, fx.cond_or_reg, tgt)
+        }
+    }
+
+    CompiledMeta {
+        ok: true
+        fid
+        code_bytes: out.len().to_i64() - start_pos
+        is_arm64: true
+        global_refs
+        call_sites
+        branch_count
+    }
+}
+
+priv fn COND_HI_ALT() -> i64 { 8 }
+
+// ============================================================================
+// x86-64 System V AMD64 Method JIT encoder (byte-level & host-ready)
+// Register convention:
+//   rbx = MethodCtxBuf base ptr
+//   r12 = fn_table_ptr
+//   r13 = closure_fid_ptr
+//   r14 = globals_ptr
+//   r15 = steps_left
+//   rbp = frame base (locals at [rbp - (l+1)*8], ops after locals)
+//   In:  rdi=callee, rsi=receiver, rdx=argc, rcx/r8/r9=arg0..2 (args 3..5 via ctx)
+//   Out: rax=return Value.word, rdx=0 (ok) | 1 (abort)
+// ============================================================================
+
+priv fn x64_b(mut out: Vec<u8>, b: u8) { out.push(b) }
+
+priv fn x64_u32(mut out: Vec<u8>, v: u32) {
+    bbp.vm.gs_std_binary.write_u32le(mut out, v)
+}
+
+priv fn x64_u64(mut out: Vec<u8>, v: u64) {
+    x64_u32(mut out, (v & 0xffffffff).to_u32())
+    x64_u32(mut out, (v >> 32).to_u32())
+}
+
+priv fn x64_patch_rel32(mut out: Vec<u8>, pos: i64, target: i64) {
+    let delta = (target - pos - 4).to_i32().to_u32()
+    let u = pos.to_u64()
+    out[u] = (delta & 255).to_u8()
+    out[u + 1] = ((delta >> 8) & 255).to_u8()
+    out[u + 2] = ((delta >> 16) & 255).to_u8()
+    out[u + 3] = ((delta >> 24) & 255).to_u8()
+}
+
+priv fn x64_jmp_placeholder(mut out: Vec<u8>) -> i64 {
+    x64_b(mut out, 0xe9)
+    let p = out.len().to_i64()
+    x64_u32(mut out, 0)
+    p
+}
+
+priv fn x64_jcc_placeholder(mut out: Vec<u8>, cc: u8) -> i64 {
+    x64_b(mut out, 0x0f)
+    x64_b(mut out, cc)
+    let p = out.len().to_i64()
+    x64_u32(mut out, 0)
+    p
+}
+
+priv fn x64_mov_imm64(mut out: Vec<u8>, reg: u8, val: u64) {
+    let rex: u8 = if reg >= 8 { 0x49 } else { 0x48 }
+    x64_b(mut out, rex)
+    x64_b(mut out, 0xb8 + (reg & 7))
+    x64_u64(mut out, val)
+}
+
+priv fn x64_load_rbx(mut out: Vec<u8>, dst: u8, slot: u64) {
+    let rex: u8 = if dst >= 8 { 0x4c } else { 0x48 }
+    x64_b(mut out, rex)
+    x64_b(mut out, 0x8b)
+    x64_b(mut out, 0x83 | ((dst & 7) << 3))
+    x64_u32(mut out, (slot * 8).to_u32())
+}
+
+priv fn x64_store_rbx(mut out: Vec<u8>, src: u8, slot: u64) {
+    let rex: u8 = if src >= 8 { 0x4c } else { 0x48 }
+    x64_b(mut out, rex)
+    x64_b(mut out, 0x89)
+    x64_b(mut out, 0x83 | ((src & 7) << 3))
+    x64_u32(mut out, (slot * 8).to_u32())
+}
+
+priv fn x64_load_rbp(mut out: Vec<u8>, dst: u8, off_neg: i64) {
+    let rex: u8 = if dst >= 8 { 0x4c } else { 0x48 }
+    x64_b(mut out, rex)
+    x64_b(mut out, 0x8b)
+    x64_b(mut out, 0x85 | ((dst & 7) << 3))
+    x64_u32(mut out, (-off_neg).to_i32().to_u32())
+}
+
+priv fn x64_store_rbp(mut out: Vec<u8>, src: u8, off_neg: i64) {
+    let rex: u8 = if src >= 8 { 0x4c } else { 0x48 }
+    x64_b(mut out, rex)
+    x64_b(mut out, 0x89)
+    x64_b(mut out, 0x85 | ((src & 7) << 3))
+    x64_u32(mut out, (-off_neg).to_i32().to_u32())
+}
+
+priv fn x64_sse_bin(mut out: Vec<u8>, opc: u8) {
+    // movq xmm0, rax; movq xmm1, rcx; <opc>sd xmm0, xmm1; movq rax, xmm0
+    out.push(0x66); out.push(0x48); out.push(0x0f); out.push(0x6e); out.push(0xc0)
+    out.push(0x66); out.push(0x48); out.push(0x0f); out.push(0x6e); out.push(0xc9)
+    out.push(0xf2); out.push(0x0f); out.push(opc); out.push(0xc1)
+    out.push(0x66); out.push(0x48); out.push(0x0f); out.push(0x7e); out.push(0xc0)
+}
+
+priv fn x64_check_num(mut out: Vec<u8>, reg_rcx: bool, mut fixups: Vec<BranchFix>) {
+    // mov r11, NAN_THRESHOLD; cmp rax/rcx, r11; jae bail
+    x64_mov_imm64(mut out, 11, NAN_THRESHOLD)
+    out.push(0x4c) // rex.WR
+    out.push(0x39)
+    out.push(if reg_rcx { 0xd9 } else { 0xd8 })
+    fixups.push(BranchFix { at: x64_jcc_placeholder(mut out, 0x83), target_rel: BFIX_LBL_BAIL, kind: BFIX_COND, cond_or_reg: 0 })
+}
+
+pub fn emit_trampoline_x64(mut out: Vec<u8>) {
+    // push rbp; mov rbp, rsp; push rbx, r12, r13, r14, r15; sub rsp, 8 (16B aligned)
+    out.push(0x55)
+    out.push(0x48); out.push(0x89); out.push(0xe5)
+    out.push(0x53)
+    out.push(0x41); out.push(0x54)
+    out.push(0x41); out.push(0x55)
+    out.push(0x41); out.push(0x56)
+    out.push(0x41); out.push(0x57)
+    out.push(0x48); out.push(0x83); out.push(0xec); out.push(0x08)
+
+    // rbx = rdi (ctx), r11 = rsi (entry code)
+    out.push(0x48); out.push(0x89); out.push(0xfb)
+    out.push(0x49); out.push(0x89); out.push(0xf3)
+    x64_load_rbx(mut out, 12, CTX_FN_TABLE_PTR)
+    x64_load_rbx(mut out, 13, CTX_CLOSURE_FID_PTR)
+    x64_load_rbx(mut out, 14, CTX_GLOBALS_PTR)
+    x64_load_rbx(mut out, 15, CTX_STEPS_LEFT)
+
+    x64_load_rbx(mut out, 7, CTX_ENTRY_CALLEE)
+    x64_load_rbx(mut out, 6, CTX_ENTRY_RECEIVER)
+    x64_load_rbx(mut out, 2, CTX_ENTRY_ARGC)
+    x64_load_rbx(mut out, 1, CTX_ENTRY_ARG0)
+    x64_load_rbx(mut out, 8, CTX_ENTRY_ARG0 + 1)
+    x64_load_rbx(mut out, 9, CTX_ENTRY_ARG0 + 2)
+    // call r11
+    out.push(0x41); out.push(0xff); out.push(0xd3)
+
+    x64_store_rbx(mut out, 0, CTX_RET_VAL)
+    x64_store_rbx(mut out, 15, CTX_STEPS_LEFT)
+    // test rdx, rdx; jnz failed
+    out.push(0x48); out.push(0x85); out.push(0xd2)
+    let failed = x64_jcc_placeholder(mut out, 0x85)
+    // xor eax, eax; mov [rbx + CTX_STATUS*8], rax
+    out.push(0x31); out.push(0xc0)
+    x64_store_rbx(mut out, 0, CTX_STATUS)
+    let done = x64_jmp_placeholder(mut out)
+    x64_patch_rel32(mut out, failed, out.len().to_i64())
+    x64_load_rbx(mut out, 0, CTX_STATUS)
+    x64_patch_rel32(mut out, done, out.len().to_i64())
+
+    out.push(0x48); out.push(0x83); out.push(0xc4); out.push(0x08)
+    out.push(0x41); out.push(0x5f)
+    out.push(0x41); out.push(0x5e)
+    out.push(0x41); out.push(0x5d)
+    out.push(0x41); out.push(0x5c)
+    out.push(0x5b)
+    out.push(0x5d)
+    out.push(0xc3)
+}
+
+pub fn compile_method_x64(
+    code: bbp.vm.code.Code,
+    fid: i64,
+    mut globals: GlobalNameTable,
+    mut out: Vec<u8>
+) -> CompiledMeta {
+    let fail = CompiledMeta { ok: false, fid, code_bytes: 0, is_arm64: false, global_refs: 0, call_sites: 0, branch_count: 0 }
+    if !eligible(code, fid) { return fail }
+    let f = code.functions[fid.to_u64()]
+    let start = f.start.to_i64()
+    let count = f.count.to_i64()
+    let locals = f.locals.to_i64()
+    let params = f.params.to_i64()
+    let max_depth = code.heights[fid.to_u64()].to_i64()
+    let slot_bytes = (2 + locals + max_depth) * 8
+    let frame_size = (slot_bytes + 15) & (-16)
+    if frame_size >= 16384 { return fail }
+
+    let pc_offsets: Vec<i64> = Vec.with_capacity((count + 1).to_u64())
+    for _ in 0..(count + 1) { pc_offsets.push(-1) }
+    let fixups: Vec<BranchFix> = []
+    let global_refs: i64 = 0
+    let call_sites: i64 = 0
+    let branch_count: i64 = 0
+
+    let start_pos = out.len().to_i64()
+    // Pre-frame depth & step check.
+    x64_load_rbx(mut out, 10, CTX_DEPTH)
+    x64_load_rbx(mut out, 11, CTX_MAX_DEPTH)
+    out.push(0x4d); out.push(0x39); out.push(0xda) // cmp r10, r11
+    let depth_nf = x64_jcc_placeholder(mut out, 0x8d) // jge
+    out.push(0x49); out.push(0x83); out.push(0xef); out.push(0x01) // sub r15, 1
+    let steps_nf = x64_jcc_placeholder(mut out, 0x8e) // jle
+
+    // Prologue.
+    out.push(0x55) // push rbp
+    out.push(0x48); out.push(0x89); out.push(0xe5) // mov rbp, rsp
+    out.push(0x48); out.push(0x81); out.push(0xec); x64_u32(mut out, frame_size.to_u32())
+    x64_store_rbp(mut out, 7, 8)  // callee
+    x64_store_rbp(mut out, 6, 16) // receiver
+    // depth += 1
+    out.push(0x49); out.push(0x83); out.push(0xc2); out.push(0x01)
+    x64_store_rbx(mut out, 10, CTX_DEPTH)
+
+    // Initialize locals to undefined or passed args (rcx, r8, r9).
+    x64_mov_imm64(mut out, 10, JS_UNDEF)
+    for l in 0..locals {
+        if l < params && l < 3 {
+            let arg_reg: u8 = if l == 0 { 1 } else if l == 1 { 8 } else { 9 }
+            // cmp rdx, l; mov rax, r10; cmova rax, arg_reg
+            out.push(0x48); out.push(0x83); out.push(0xfa); out.push(l.to_u8())
+            out.push(0x4c); out.push(0x89); out.push(0xd0)
+            out.push(if arg_reg >= 8 { 0x49 } else { 0x48 })
+            out.push(0x0f); out.push(0x47); out.push(0xc0 | (arg_reg & 7))
+            x64_store_rbp(mut out, 0, (3 + l) * 8)
+        } else {
+            x64_store_rbp(mut out, 10, (3 + l) * 8)
+        }
+    }
+
+    for i in 0..count {
+        pc_offsets[i.to_u64()] = out.len().to_i64()
+        let abs_pc = start + i
+        let d = if i == 0 { 0 } else { bbp.vm.code.op_depth(code, abs_pc) }
+        if d < 0 { continue }
+        match code.ins[abs_pc.to_u64()] {
+            .Const { k } | .ConstTest { k, .. } => {
+                let cidx = f.constants.to_i64() + k.to_i64()
+                if cidx >= 0 && cidx.to_u64() < code.constants.len() {
+                    let cv = code.constants[cidx.to_u64()]
+                    if bbp.vm.value.is_number(cv) || bbp.vm.value.is_undefined(cv) || bbp.vm.value.is_null(cv) || bbp.vm.value.is_bool(cv) {
+                        x64_mov_imm64(mut out, 0, cv.word)
+                        x64_store_rbp(mut out, 0, (3 + locals + d) * 8)
+                        continue
+                    }
+                }
+                x64_load_rbx(mut out, 11, CTX_CONSTS_PTR)
+                out.push(0x49); out.push(0x8b); out.push(0x83); x64_u32(mut out, (cidx * 8).to_u32())
+                x64_store_rbp(mut out, 0, (3 + locals + d) * 8)
+            }
+            .Undefined => {
+                x64_mov_imm64(mut out, 0, JS_UNDEF)
+                x64_store_rbp(mut out, 0, (3 + locals + d) * 8)
+            }
+            .Load { slot } | .LoadLoad { a: slot, .. } | .LoadConst { slot, .. } | .LoadJumpUnless { slot, .. } => {
+                x64_load_rbp(mut out, 0, (3 + slot.to_i64()) * 8)
+                x64_store_rbp(mut out, 0, (3 + locals + d) * 8)
+            }
+            .Store { slot } => {
+                x64_load_rbp(mut out, 0, (3 + locals + d - 1) * 8)
+                x64_store_rbp(mut out, 0, (3 + slot.to_i64()) * 8)
+            }
+            .Pop => ()
+            .Dup | .DupAnd { .. } | .DupOr { .. } | .DupPresent { .. } | .DupNullish { .. } | .DupStorePop { .. } => {
+                x64_load_rbp(mut out, 0, (3 + locals + d - 1) * 8)
+                x64_store_rbp(mut out, 0, (3 + locals + d) * 8)
+            }
+            .Dup2 => {
+                x64_load_rbp(mut out, 0, (3 + locals + d - 2) * 8)
+                x64_load_rbp(mut out, 1, (3 + locals + d - 1) * 8)
+                x64_store_rbp(mut out, 0, (3 + locals + d) * 8)
+                x64_store_rbp(mut out, 1, (3 + locals + d + 1) * 8)
+            }
+            .Dup3 => {
+                x64_load_rbp(mut out, 0, (3 + locals + d - 3) * 8)
+                x64_load_rbp(mut out, 1, (3 + locals + d - 2) * 8)
+                x64_load_rbp(mut out, 2, (3 + locals + d - 1) * 8)
+                x64_store_rbp(mut out, 0, (3 + locals + d) * 8)
+                x64_store_rbp(mut out, 1, (3 + locals + d + 1) * 8)
+                x64_store_rbp(mut out, 2, (3 + locals + d + 2) * 8)
+            }
+            .Callee => {
+                x64_load_rbp(mut out, 0, 8)
+                x64_store_rbp(mut out, 0, (3 + locals + d) * 8)
+            }
+            .This { .. } => {
+                x64_load_rbp(mut out, 0, 16)
+                x64_store_rbp(mut out, 0, (3 + locals + d) * 8)
+            }
+            .GetGlobal { k, .. } => {
+                let cidx = f.constants.to_i64() + k.to_i64()
+                if cidx < 0 || cidx.to_u64() >= code.constants.len() { return fail }
+                let cv = code.constants[cidx.to_u64()]
+                let .Some(gname) = code_str_utf8(code, cv) else { return fail }
+                let gidx = globals.intern(gname)
+                global_refs += 1
+                out.push(0x49); out.push(0x8b); out.push(0x86); x64_u32(mut out, (gidx * 8).to_u32()) // mov rax, [r14 + gidx*8]
+                x64_mov_imm64(mut out, 11, JS_HOLE)
+                out.push(0x4c); out.push(0x39); out.push(0xd8) // cmp rax, r11
+                fixups.push(BranchFix { at: x64_jcc_placeholder(mut out, 0x84), target_rel: BFIX_LBL_BAIL, kind: BFIX_COND, cond_or_reg: 0 })
+                x64_store_rbp(mut out, 0, (3 + locals + d) * 8)
+            }
+            .Binary { op } => {
+                x64_load_rbp(mut out, 0, (3 + locals + d - 2) * 8)
+                x64_load_rbp(mut out, 1, (3 + locals + d - 1) * 8)
+                if op == 7 || op == 73 || op == 8 || op == 9 || op == 33 {
+                    x64_check_num(mut out, false, mut fixups)
+                    x64_check_num(mut out, true, mut fixups)
+                    let opc: u8 = if op == 7 || op == 73 { 0x58 } else if op == 8 { 0x5c } else if op == 9 { 0x59 } else { 0x5e }
+                    x64_sse_bin(mut out, opc)
+                    x64_store_rbp(mut out, 0, (3 + locals + d - 2) * 8)
+                } else {
+                    fixups.push(BranchFix { at: x64_jmp_placeholder(mut out), target_rel: BFIX_LBL_BAIL, kind: BFIX_UNCOND, cond_or_reg: 0 })
+                }
+            }
+            .Jump { to } => {
+                let target_rel = to.to_i64() - start
+                branch_count += 1
+                if target_rel <= i {
+                    out.push(0x49); out.push(0x83); out.push(0xef); out.push(0x01)
+                    fixups.push(BranchFix { at: x64_jcc_placeholder(mut out, 0x8e), target_rel: BFIX_LBL_STEPS, kind: BFIX_COND, cond_or_reg: 0 })
+                }
+                fixups.push(BranchFix { at: x64_jmp_placeholder(mut out), target_rel, kind: BFIX_UNCOND, cond_or_reg: 0 })
+            }
+            .JumpUnless { to } => {
+                let target_rel = to.to_i64() - start
+                branch_count += 1
+                // Bail cleanly on x64 JumpUnless unless followed by simple boolean guard.
+                x64_load_rbp(mut out, 0, (3 + locals + d - 1) * 8)
+                x64_mov_imm64(mut out, 11, JS_BOOL_BASE)
+                out.push(0x4c); out.push(0x39); out.push(0xd8)
+                fixups.push(BranchFix { at: x64_jcc_placeholder(mut out, 0x84), target_rel, kind: BFIX_COND, cond_or_reg: 0 })
+                x64_mov_imm64(mut out, 11, JS_BOOL_BASE | 1)
+                out.push(0x4c); out.push(0x39); out.push(0xd8)
+                fixups.push(BranchFix { at: x64_jcc_placeholder(mut out, 0x85), target_rel: BFIX_LBL_BAIL, kind: BFIX_COND, cond_or_reg: 0 })
+            }
+            .Call { argc } => {
+                let n = argc.to_i64()
+                if n > 3 {
+                    fixups.push(BranchFix { at: x64_jmp_placeholder(mut out), target_rel: BFIX_LBL_BAIL, kind: BFIX_UNCOND, cond_or_reg: 0 })
+                } else {
+                    call_sites += 1
+                    let base = d - n - 1
+                    for j in 0..n {
+                        let reg: u8 = if j == 0 { 1 } else if j == 1 { 8 } else { 9 }
+                        x64_load_rbp(mut out, reg, (3 + locals + base + 1 + j) * 8)
+                    }
+                    x64_load_rbp(mut out, 7, (3 + locals + base) * 8)
+                    x64_mov_imm64(mut out, 6, JS_UNDEF)
+                    x64_mov_imm64(mut out, 2, n.to_u64())
+                    // Check object tag & closure_fid table.
+                    out.push(0x48); out.push(0x89); out.push(0xf8) // mov rax, rdi
+                    out.push(0x48); out.push(0xc1); out.push(0xe8); out.push(0x20) // shr rax, 32
+                    out.push(0x3d); x64_u32(mut out, HI_OBJECT.to_u32())
+                    fixups.push(BranchFix { at: x64_jcc_placeholder(mut out, 0x85), target_rel: BFIX_LBL_BAIL, kind: BFIX_COND, cond_or_reg: 0 })
+                    out.push(0x89); out.push(0xf8) // mov eax, edi
+                    x64_load_rbx(mut out, 10, CTX_CLOSURE_FID_LEN)
+                    out.push(0x4c); out.push(0x39); out.push(0xd0)
+                    fixups.push(BranchFix { at: x64_jcc_placeholder(mut out, 0x83), target_rel: BFIX_LBL_BAIL, kind: BFIX_COND, cond_or_reg: 0 })
+                    out.push(0x4d); out.push(0x8b); out.push(0x5c); out.push(0xc5); out.push(0x00) // mov r11, [r13 + rax*8]
+                    out.push(0x4d); out.push(0x85); out.push(0xdb)
+                    fixups.push(BranchFix { at: x64_jcc_placeholder(mut out, 0x84), target_rel: BFIX_LBL_BAIL, kind: BFIX_COND, cond_or_reg: 0 })
+                    out.push(0x49); out.push(0xff); out.push(0xcb) // dec r11
+                    out.push(0x4f); out.push(0x8b); out.push(0x1c); out.push(0xdc) // mov r11, [r12 + r11*8]
+                    out.push(0x4d); out.push(0x85); out.push(0xdb)
+                    fixups.push(BranchFix { at: x64_jcc_placeholder(mut out, 0x84), target_rel: BFIX_LBL_BAIL, kind: BFIX_COND, cond_or_reg: 0 })
+                    out.push(0x41); out.push(0xff); out.push(0xd3) // call r11
+                    out.push(0x48); out.push(0x85); out.push(0xd2) // test rdx, rdx
+                    fixups.push(BranchFix { at: x64_jcc_placeholder(mut out, 0x85), target_rel: BFIX_LBL_ABORT, kind: BFIX_COND, cond_or_reg: 0 })
+                    x64_store_rbp(mut out, 0, (3 + locals + base) * 8)
+                }
+            }
+            .Return => {
+                x64_load_rbp(mut out, 0, (3 + locals + d - 1) * 8)
+                fixups.push(BranchFix { at: x64_jmp_placeholder(mut out), target_rel: BFIX_LBL_RET, kind: BFIX_UNCOND, cond_or_reg: 0 })
+            }
+            _ => {
+                fixups.push(BranchFix { at: x64_jmp_placeholder(mut out), target_rel: BFIX_LBL_BAIL, kind: BFIX_UNCOND, cond_or_reg: 0 })
+            }
+        }
+    }
+    pc_offsets[count.to_u64()] = out.len().to_i64()
+
+    let l_ret = out.len().to_i64()
+    x64_load_rbx(mut out, 10, CTX_DEPTH)
+    out.push(0x49); out.push(0x83); out.push(0xea); out.push(0x01)
+    x64_store_rbx(mut out, 10, CTX_DEPTH)
+    out.push(0x31); out.push(0xd2) // xor edx, edx
+    out.push(0x48); out.push(0x89); out.push(0xec) // mov rsp, rbp
+    out.push(0x5d) // pop rbp
+    out.push(0xc3) // ret
+
+    let l_bail = out.len().to_i64()
+    x64_mov_imm64(mut out, 10, STATUS_BAIL)
+    x64_store_rbx(mut out, 10, CTX_STATUS)
+    let j_ab = x64_jmp_placeholder(mut out)
+
+    let l_steps = out.len().to_i64()
+    x64_mov_imm64(mut out, 10, STATUS_STEPS)
+    x64_store_rbx(mut out, 10, CTX_STATUS)
+
+    let l_abort = out.len().to_i64()
+    x64_patch_rel32(mut out, j_ab, l_abort)
+    x64_load_rbx(mut out, 10, CTX_DEPTH)
+    out.push(0x49); out.push(0x83); out.push(0xea); out.push(0x01)
+    x64_store_rbx(mut out, 10, CTX_DEPTH)
+    out.push(0xba); x64_u32(mut out, 1) // mov edx, 1
+    out.push(0x48); out.push(0x89); out.push(0xec)
+    out.push(0x5d)
+    out.push(0xc3)
+
+    let l_depth_nf = out.len().to_i64()
+    x64_patch_rel32(mut out, depth_nf, l_depth_nf)
+    x64_mov_imm64(mut out, 10, STATUS_DEPTH)
+    x64_store_rbx(mut out, 10, CTX_STATUS)
+    out.push(0xba); x64_u32(mut out, 1)
+    out.push(0xc3)
+
+    let l_steps_nf = out.len().to_i64()
+    x64_patch_rel32(mut out, steps_nf, l_steps_nf)
+    x64_mov_imm64(mut out, 10, STATUS_STEPS)
+    x64_store_rbx(mut out, 10, CTX_STATUS)
+    out.push(0xba); x64_u32(mut out, 1)
+    out.push(0xc3)
+
+    for fx in fixups {
+        let tgt: i64 = if fx.target_rel == BFIX_LBL_BAIL {
+            l_bail
+        } else if fx.target_rel == BFIX_LBL_STEPS {
+            l_steps
+        } else if fx.target_rel == BFIX_LBL_RET {
+            l_ret
+        } else if fx.target_rel == BFIX_LBL_ABORT {
+            l_abort
+        } else if fx.target_rel >= 0 && fx.target_rel <= count {
+            pc_offsets[fx.target_rel.to_u64()]
+        } else {
+            -1
+        }
+        if tgt < 0 { return fail }
+        x64_patch_rel32(mut out, fx.at, tgt)
+    }
+
+    CompiledMeta {
+        ok: true
+        fid
+        code_bytes: out.len().to_i64() - start_pos
+        is_arm64: false
+        global_refs
+        call_sites
+        branch_count
+    }
+}

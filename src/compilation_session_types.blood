@@ -1,0 +1,664 @@
+namespace light_cljs.compilation_session
+
+// Stage 6PAR-3 core types, isolate sizing policy, registration journal,
+// RootIndex, overlay descriptors, and counters ported from `src/compilation_session.rs`.
+// All enums are flat (no nested enum payloads) to keep Blood lowering clean.
+
+pub const LOCAL_UNIT_BASE: u64 = 1u64 << 30
+pub const DEPTH_LIMIT_MAX: u64 = 64
+pub const MAX_POOL_WORKER_ISOLATES: u64 = 7
+
+@derive(Copy, Eq, Show)
+pub enum PoolEngines {
+    None
+    Capped(u64)
+    All
+}
+
+@derive(Copy, Eq, Show)
+pub struct PoolPolicy {
+    pub workers: u64
+    pub engines: PoolEngines
+    pub memory_limit_bytes: u64
+}
+
+pub fn PoolPolicy.plain_only(workers: u64) -> PoolPolicy {
+    PoolPolicy {
+        workers
+        engines: .None
+        memory_limit_bytes: 256u64 << 20
+    }
+}
+
+/// Matches `src/compilation_session.rs::isolate_count` / `pool_isolate_count`:
+/// reserves at least 128 MiB per additional isolate (64 MiB base + headroom)
+/// and caps worker isolates at `MAX_POOL_WORKER_ISOLATES` (8 total incl. coordinator).
+pub fn isolate_count(workers: u64, engines: PoolEngines, memory_limit_bytes: u64) -> u64 {
+    if workers == 0 || engines == .None {
+        return 1
+    }
+    let cap_by_mem = if memory_limit_bytes >= (128u64 << 20) {
+        let extra = (memory_limit_bytes - (64u64 << 20)) / (64u64 << 20)
+        if extra == 0 { 1 } else { 1 + extra }
+    } else {
+        1
+    }
+    let requested = match engines {
+        .None => 0
+        .Capped(n) => if n < workers { n } else { workers }
+        .All => workers
+    }
+    let capped_req = if requested > MAX_POOL_WORKER_ISOLATES { MAX_POOL_WORKER_ISOLATES } else { requested }
+    let desired = 1 + capped_req
+    if desired < cap_by_mem { desired } else { cap_by_mem }
+}
+
+pub fn pool_isolate_count(policy: PoolPolicy) -> u64 {
+    isolate_count(policy.workers, policy.engines, policy.memory_limit_bytes)
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct VarId {
+    pub index: u64
+}
+
+@derive(Copy, Eq, Show)
+pub enum UnitEvent {
+    Compiled
+    Waiting
+    Complete
+}
+
+@derive(Copy, Eq, Show)
+pub enum UnitDispatch {
+    Direct
+    Overlay
+}
+
+@derive(Eq, Show)
+pub enum UnitRequest {
+    Root { name: str, position: u64 }
+    Bundle { order: u64 }
+    Protocol { protocol: str, position: u64 }
+    Multifn { name: str }
+}
+
+@derive(Eq, Show)
+pub struct RegistrationName {
+    pub ns: str
+    pub name: str
+}
+
+@derive(Eq, Show)
+pub struct BundleExtension {
+    pub protocol: str
+    pub target: Option<str>
+    pub method: str
+}
+
+@derive(Eq, Show)
+pub struct BundleRecord {
+    pub unit: u64
+    pub products: Vec<str>
+    pub extensions: Vec<BundleExtension>
+    pub once: bool
+    pub group: bool
+    pub location: str
+    pub env_data: bool
+}
+
+priv fn clone_strs(src: [str]) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity(src.len())
+    for i in 0..src.len() { out.push(src[i].clone()) }
+    out
+}
+
+priv fn clone_extensions(src: [BundleExtension]) -> Vec<BundleExtension> {
+    let out: Vec<BundleExtension> = Vec.with_capacity(src.len())
+    for i in 0..src.len() {
+        out.push(BundleExtension {
+            protocol: src[i].protocol.clone()
+            target: src[i].target.clone()
+            method: src[i].method.clone()
+        })
+    }
+    out
+}
+
+priv fn clone_bundle_record(b: BundleRecord) -> BundleRecord {
+    BundleRecord {
+        unit: b.unit
+        products: clone_strs(b.products.view_of())
+        extensions: clone_extensions(b.extensions.view_of())
+        once: b.once
+        group: b.group
+        location: b.location.clone()
+        env_data: b.env_data
+    }
+}
+
+/// Transitive check for whether a bundle graph starting from `start` reaches
+/// any bundle marked `env_data` (either directly or via matching product->protocol target).
+priv fn reaches_environment_data(bundles: [BundleRecord], start: u64) -> bool {
+    if start >= bundles.len() { return false }
+    let visited: Set<u64> = Set.new()
+    let stack: Vec<u64> = [start]
+    while !stack.is_empty() {
+        let cur = stack.pop() catch { std.NotFound { .. } => break }
+        if !visited.insert(cur) { continue }
+        let b = bundles[cur]
+        if b.env_data { return true }
+        for ei in 0..b.extensions.len() {
+            let ext_proto = b.extensions[ei].protocol
+            for bi in 0..bundles.len() {
+                if !visited.contains(bi) {
+                    let hits = for pi in 0..bundles[bi].products.len() {
+                        if bundles[bi].products[pi] == ext_proto { break true }
+                    } else { false }
+                    if hits { stack.push(bi) }
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Flat compile-time registration entry matching `src/compilation_session.rs::Registration`.
+@derive(Eq, Show)
+pub enum Registration {
+    Root { name: str, unit: Option<u64>, r#test: Option<u64>, once: bool, location: str }
+    Bundle(BundleRecord)
+    Unbind { name: str }
+}
+
+priv fn clone_registration(r: Registration) -> Registration {
+    match r {
+        .Root { name, unit, r#test, once, location } => .Root {
+            name: name.clone()
+            unit
+            r#test
+            once
+            location: location.clone()
+        }
+        .Bundle(b) => .Bundle(clone_bundle_record(b))
+        .Unbind { name } => .Unbind { name: name.clone() }
+    }
+}
+
+// `Registration` is cloned via `clone_registration` (Blood reserves `clone` as a method name).
+
+pub struct RegistrationJournal {
+    registrations: light_cljs.arena.Arena<Registration>
+    active: Map<str, bool>
+    multifn_targets: Map<str, str>
+    pub bundle_count: u64
+    pub environment_bundles: u64
+    bundles_list: Vec<BundleRecord>
+}
+
+pub fn RegistrationJournal.new() -> RegistrationJournal {
+    RegistrationJournal {
+        registrations: light_cljs.arena.Arena.new()
+        active: Map.new()
+        multifn_targets: Map.new()
+        bundle_count: 0
+        environment_bundles: 0
+        bundles_list: []
+    }
+}
+
+priv fn journal_len(j: RegistrationJournal) -> u64 {
+    j.registrations.len()
+}
+
+priv fn journal_get_view(j: RegistrationJournal, pos: u64) -> Option<view Registration> from { j } {
+    j.registrations.get_view(pos)
+}
+
+priv fn journal_push(mut j: RegistrationJournal, move reg: Registration) -> u64 {
+    match reg {
+        .Root { name, unit, once, .. } => {
+            let has_active = j.active.contains(name)
+            let is_true = j.active.lookup(name) == .Some(true)
+            let skip = (unit.is_none() && has_active) || (once && is_true)
+            if !skip {
+                let _ = j.multifn_targets.remove(name)
+                j.active.insert(name.clone(), unit.is_some())
+            }
+        }
+        .Bundle(b) => {
+            let b_idx = j.bundles_list.len()
+            j.bundles_list.push(clone_bundle_record(b))
+            j.bundle_count += 1
+            if reaches_environment_data(j.bundles_list.view_of(), b_idx) {
+                j.environment_bundles += 1
+            }
+            for pi in 0..b.products.len() {
+                let nm = b.products[pi]
+                if b.once && j.active.lookup(nm) == .Some(true) {
+                    continue
+                }
+                if b.once {
+                    j.multifn_targets.insert(nm.clone(), nm.clone())
+                } else {
+                    let _ = j.multifn_targets.remove(nm)
+                }
+                j.active.insert(nm.clone(), true)
+            }
+        }
+        .Unbind { name } => {
+            let _ = j.multifn_targets.remove(name)
+            let _ = j.active.remove(name)
+        }
+    }
+    j.registrations.push(move reg)
+    j.registrations.len()
+}
+
+priv fn journal_multifn_target(j: RegistrationJournal, name: str) -> Option<str> {
+    j.multifn_targets.lookup(name)
+}
+
+priv fn journal_snapshot_len(j: RegistrationJournal) -> u64 {
+    j.registrations.len()
+}
+
+priv fn journal_truncate_to(mut j: RegistrationJournal, target_len: u64) {
+    if target_len >= j.registrations.len() { return }
+    let rebuilt = RegistrationJournal.new()
+    for i in 0..target_len {
+        if j.registrations.get_view(i) is .Some(rv) {
+            let _ = journal_push(mut rebuilt, clone_registration(rv))
+        }
+    }
+    j = move rebuilt
+}
+
+/// Flat compile-time root slot matching `src/compilation_session.rs::RootSlot`.
+@derive(Copy, Eq, Show)
+pub enum RootSlot {
+    Root { unit: Option<u64>, over_group: bool }
+    Bundle { unit: u64, group: bool }
+    Unbound
+}
+
+priv fn slot_defined(s: RootSlot) -> bool {
+    match s {
+        .Root { unit: .None, .. } | .Unbound => false
+        _ => true
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct RecordEffect {
+    pub redefined: bool
+    pub has_extensions: bool
+    pub journal_len: u64
+    pub bundle_count: u64
+    pub ext_protocol_count: u64
+}
+
+pub struct SavedRootStash {
+    previous: Vec<(str, Option<u64>)>
+    pub stashed_in_engine: bool
+}
+
+pub struct RootIndex {
+    slots: Map<str, Vec<(u64, RootSlot)>>
+    name_positions: Map<str, Vec<u64>>
+    unit_positions: Map<u64, u64>
+    bundles: Vec<(u64, BundleRecord)>
+    bundle_count_at: Vec<u64>
+    protocol_bundles: Map<str, Vec<u64>>
+    extended_protocols: Vec<(u64, str)>
+    stashed: Map<str, u64>
+}
+
+pub fn RootIndex.new() -> RootIndex {
+    RootIndex {
+        slots: Map.new()
+        name_positions: Map.new()
+        unit_positions: Map.new()
+        bundles: []
+        bundle_count_at: []
+        protocol_bundles: Map.new()
+        extended_protocols: []
+        stashed: Map.new()
+    }
+}
+
+priv fn RootIndex.current(idx: RootIndex, name: str) -> Option<RootSlot> {
+    let hist = idx.slots.get_view(name)?
+    if hist.is_empty() { return .None }
+    .Some(hist[hist.len() - 1].1)
+}
+
+priv fn RootIndex.set(mut idx: RootIndex, name: str, position: u64, slot: RootSlot) {
+    let hist: Vec<(u64, RootSlot)> = match idx.slots.remove(name) {
+        .Some(h) => move h
+        .None => []
+    }
+    if !hist.is_empty() && hist[hist.len() - 1].0 == position {
+        let last = hist.len() - 1
+        hist[last] = (position, slot)
+    } else {
+        hist.push((position, slot))
+    }
+    idx.slots.insert(name.clone(), move hist)
+}
+
+priv fn RootIndex.note_position(mut idx: RootIndex, name: str, position: u64) -> bool {
+    let pos_vec: Vec<u64> = match idx.name_positions.remove(name) {
+        .Some(v) => move v
+        .None => []
+    }
+    let existed = !pos_vec.is_empty()
+    if pos_vec.is_empty() || pos_vec[pos_vec.len() - 1] != position {
+        pos_vec.push(position)
+    }
+    idx.name_positions.insert(name.clone(), move pos_vec)
+    existed
+}
+
+priv fn root_index_record(mut idx: RootIndex, position: u64, reg: Registration) -> RecordEffect {
+    let b_before = idx.bundles.len()
+    assert(idx.bundle_count_at.len() == position)
+    idx.bundle_count_at.push(b_before)
+    let redefined = false
+    let has_extensions = false
+    match reg {
+        .Root { name, unit, once, .. } => {
+            if idx.note_position(name, position) { redefined = true }
+            if unit is .Some(uid) {
+                idx.unit_positions.insert(uid, position)
+            }
+            if once {
+                let _ = idx.stashed.remove(name)
+            }
+            let old_opt: Option<RootSlot> = match idx.current(name) {
+                .Some(.Unbound) | .None => .None
+                .Some(s) => .Some(s)
+            }
+            let old_defined_non_group = match old_opt {
+                .Some(old) => slot_defined(old) && !(old is .Bundle { group: true, .. })
+                .None => false
+            }
+            let keep_old = (unit.is_none() && old_opt.is_some()) || (once && old_defined_non_group)
+            if !keep_old {
+                let over_group = once && match old_opt {
+                    .Some(.Bundle { group: true, .. }) => true
+                    _ => false
+                }
+                idx.set(name, position, .Root { unit, over_group })
+            }
+        }
+        .Bundle(bundle) => {
+            let order = idx.bundles.len() + 1
+            idx.bundles.push((position, clone_bundle_record(bundle)))
+            for pi in 0..bundle.products.len() {
+                if idx.note_position(bundle.products[pi], position) { redefined = true }
+            }
+            if !bundle.extensions.is_empty() {
+                has_extensions = true
+                for ei in 0..bundle.extensions.len() {
+                    let proto = bundle.extensions[ei].protocol
+                    let orders: Vec<u64> = match idx.protocol_bundles.remove(proto) {
+                        .Some(o) => move o
+                        .None => []
+                    }
+                    if orders.is_empty() {
+                        idx.extended_protocols.push((position, proto.clone()))
+                    }
+                    if orders.is_empty() || orders[orders.len() - 1] != order {
+                        orders.push(order)
+                    }
+                    idx.protocol_bundles.insert(proto.clone(), move orders)
+                }
+            }
+            let all_defined = if bundle.once && !bundle.products.is_empty() {
+                for pi in 0..bundle.products.len() {
+                    let def = match idx.current(bundle.products[pi]) {
+                        .Some(s) => slot_defined(s)
+                        .None => false
+                    }
+                    if !def { break false }
+                } else { true }
+            } else {
+                false
+            }
+            if !all_defined {
+                for pi in 0..bundle.products.len() {
+                    idx.set(bundle.products[pi], position, .Bundle { unit: bundle.unit, group: bundle.group })
+                }
+            }
+        }
+        .Unbind { name } => {
+            if idx.note_position(name, position) { redefined = true }
+            idx.set(name, position, .Unbound)
+        }
+    }
+    RecordEffect {
+        redefined
+        has_extensions
+        journal_len: position + 1
+        bundle_count: idx.bundles.len()
+        ext_protocol_count: idx.extended_protocols.len()
+    }
+}
+
+priv fn root_index_resolve(idx: RootIndex, name: str, position: u64) -> Result<u64, str> {
+    let slot_opt: Option<RootSlot> = match idx.slots.get_view(name) {
+        .Some(hist) => {
+            // Find last entry with `at < position`.
+            let found: Option<RootSlot> = .None
+            for i in 0..hist.len() {
+                if hist[i].0 < position {
+                    found = .Some(hist[i].1)
+                } else {
+                    break
+                }
+            }
+            found
+        }
+        .None => .None
+    }
+    match slot_opt {
+        .None | .Some(.Unbound) => .Err("compiler root is not registered: $name")
+        .Some(.Root { unit: .None, .. }) => .Err("compiler root is not registered: $name (declared without a definition)")
+        .Some(.Root { unit: .Some(u), over_group: false }) => .Ok(u)
+        .Some(_) => .Err("$name is a declaration-bundle product; bundle products and protocol extensions require the JS bundle registry")
+    }
+}
+
+priv fn root_index_resolve_slot(idx: RootIndex, name: str, position: u64) -> Option<RootSlot> {
+    let hist = idx.slots.get_view(name)?
+    let found: Option<RootSlot> = .None
+    for i in 0..hist.len() {
+        if hist[i].0 < position {
+            found = .Some(hist[i].1)
+        } else {
+            break
+        }
+    }
+    found
+}
+
+priv fn root_index_bundles_before(idx: RootIndex, visible: u64) -> u64 {
+    if visible < idx.bundle_count_at.len() {
+        idx.bundle_count_at[visible]
+    } else {
+        idx.bundles.len()
+    }
+}
+
+priv fn root_index_extension_frontier(idx: RootIndex, visible: u64) -> u64 {
+    root_index_bundles_before(idx, visible)
+}
+
+priv fn root_index_new_extended_protocols(idx: RootIndex, synced: u64, visible: u64) -> (u64, Vec<str>) {
+    if synced >= idx.extended_protocols.len() {
+        return (synced, [])
+    }
+    let end = synced
+    while end < idx.extended_protocols.len() && idx.extended_protocols[end].0 < visible {
+        end += 1
+    }
+    if end <= synced {
+        return (synced, [])
+    }
+    let names: Vec<str> = Vec.with_capacity(end - synced)
+    for i in synced..end {
+        names.push(idx.extended_protocols[i].1.clone())
+    }
+    (end, move names)
+}
+
+priv fn root_index_stash_roots(mut idx: RootIndex, names: [str], cursor: u64) -> SavedRootStash {
+    let prev: Vec<(str, Option<u64>)> = Vec.with_capacity(names.len())
+    for i in 0..names.len() {
+        let nm = names[i]
+        let old = idx.stashed.lookup(nm)
+        prev.push((nm.clone(), old))
+        idx.stashed.insert(nm.clone(), cursor)
+    }
+    SavedRootStash { previous: move prev, stashed_in_engine: false }
+}
+
+priv fn root_index_commit_root_stash(mut idx: RootIndex, stash: SavedRootStash) {
+    for i in 0..stash.previous.len() {
+        let _ = idx.stashed.remove(stash.previous[i].0)
+    }
+}
+
+priv fn root_index_restore_root_stash(mut idx: RootIndex, stash: SavedRootStash) {
+    for i in 0..stash.previous.len() {
+        let (nm, old_opt) = stash.previous[i]
+        match old_opt {
+            .Some(v) => idx.stashed.insert(nm.clone(), v)
+            .None => { let _ = idx.stashed.remove(nm) }
+        }
+    }
+}
+
+priv fn root_index_is_stashed(idx: RootIndex, name: str) -> bool {
+    idx.stashed.contains(name)
+}
+
+priv fn root_index_is_isolated_suffix(idx: RootIndex, limit: u64, installed: u64, journal: RegistrationJournal) -> bool {
+    for pos in limit..installed {
+        let .Some(rv) = journal_get_view(journal, pos) else { continue }
+        match rv {
+            .Root { name, .. } | .Unbind { name } => {
+                if idx.name_positions.get_view(name) is .Some(positions) {
+                    if !positions.is_empty() && positions[0] < limit {
+                        return false
+                    }
+                }
+            }
+            .Bundle(b) => {
+                for pi in 0..b.products.len() {
+                    if idx.name_positions.get_view(b.products[pi]) is .Some(positions) {
+                        if !positions.is_empty() && positions[0] < limit {
+                            return false
+                        }
+                    }
+                }
+            }
+        }
+    }
+    true
+}
+
+priv fn root_index_bundle_count(idx: RootIndex) -> u64 {
+    idx.bundles.len()
+}
+
+priv fn root_index_get_bundle_view(idx: RootIndex, order: u64) -> Option<view BundleRecord> from { idx } {
+    if order == 0 || order > idx.bundles.len() { return .None }
+    .Some(idx.bundles[order - 1].1)
+}
+
+priv fn root_index_unit_position(idx: RootIndex, unit_id: u64) -> Option<u64> {
+    idx.unit_positions.lookup(unit_id)
+}
+
+@derive(Copy, Eq, Show)
+pub struct UnitCharges {
+    pub macro_depth: u64
+    pub analysis_depth: u64
+    pub unit_depth: u64
+    pub depth_limit: u64
+}
+
+pub fn UnitCharges.zero() -> UnitCharges {
+    UnitCharges { macro_depth: 0, analysis_depth: 0, unit_depth: 0, depth_limit: DEPTH_LIMIT_MAX }
+}
+
+@derive(Copy, Eq, Show)
+pub struct QueuedIr {
+    pub exprs: u64
+    pub globals: u64
+    pub units: u64
+}
+
+pub fn QueuedIr.zero() -> QueuedIr {
+    QueuedIr { exprs: 0, globals: 0, units: 0 }
+}
+
+@derive(Copy, Eq, Show)
+pub struct PoolCounters {
+    pub top_level_dispatched: u64
+    pub top_level_published: u64
+    pub deferred_dispatched: u64
+    pub deferred_merged: u64
+    pub deferred_fallbacks: u64
+    pub engine_fallbacks: u64
+    pub invalidations: u64
+}
+
+pub fn PoolCounters.zero() -> PoolCounters {
+    PoolCounters {
+        top_level_dispatched: 0
+        top_level_published: 0
+        deferred_dispatched: 0
+        deferred_merged: 0
+        deferred_fallbacks: 0
+        engine_fallbacks: 0
+        invalidations: 0
+    }
+}
+
+pub struct CapturedExpansion {
+    pub key: str
+    pub generation: u64
+    pub definition_source: str
+    pub def_start: u64
+    pub def_end: u64
+    pub call_start: u64
+    pub call_end: u64
+    pub source_index: u64
+}
+
+pub struct UnitCapture {
+    pub view_globals: u64
+    pub fragment_globals: u64
+    pub extension_frontier: u64
+    pub added: Vec<u64>
+}
+
+pub struct CapturedMacro {
+    pub key: str
+    pub code: str
+    pub view_globals: u64
+}
+
+pub struct SessionCapture {
+    pub units: Vec<UnitCapture>
+    pub first_unit: u64
+    pub macros: Vec<CapturedMacro>
+    pub expansions: Vec<CapturedExpansion>
+}
+
+pub fn SessionCapture.new(first_unit: u64) -> SessionCapture {
+    SessionCapture { units: [], first_unit, macros: [], expansions: [] }
+}

@@ -1,0 +1,1378 @@
+namespace light_cljs.config_file
+
+// Port of `src/config_file.rs` (Part 2: closed schema tables, validation,
+// suggestions, defaults, merging into `BuildSettings`, and `ConfigMerge`).
+
+@derive(Copy, Eq, Show)
+pub enum MapKind {
+    Top
+    Deps
+    Http
+    FsWatch
+    Nrepl
+    Build
+    CompilerOptions
+    BuildOptions
+    Devtools
+    Module
+}
+
+@derive(Copy, Eq, Show)
+pub enum Key {
+    Setting(Setting)
+    Map(MapKind)
+    Builds
+    Mode(BuildMode)
+    Field
+}
+
+priv fn map_kind_key(mk: MapKind) -> str {
+    match mk {
+        .Top | .Build => ""
+        .Deps => "deps"
+        .Http => "http"
+        .FsWatch => "fs-watch"
+        .Nrepl => "nrepl"
+        .CompilerOptions => "compiler-options"
+        .BuildOptions => "build-options"
+        .Devtools => "devtools"
+        .Module => "modules"
+    }
+}
+
+priv fn map_kind_table(mk: MapKind) -> Vec<(str, Key)> {
+    match mk {
+        .Top => [
+            ("builds", .Builds),
+            ("cache-blockers", .Setting(.CacheBlockers)),
+            ("cache-retention", .Setting(.CacheRetention)),
+            ("cache-root", .Setting(.CacheRoot)),
+            ("compile-threads", .Setting(.CompileThreads)),
+            ("deps", .Setting(.Deps)),
+            ("fs-watch", .Map(.FsWatch)),
+            ("http", .Map(.Http)),
+            ("nrepl", .Setting(.Nrepl)),
+            ("source-paths", .Setting(.SourcePaths))
+        ]
+        .Deps => [("aliases", .Field)]
+        .Http => [
+            ("host", .Setting(.HttpHost)),
+            ("port", .Setting(.HttpPort)),
+            ("strict", .Setting(.HttpStrict))
+        ]
+        .FsWatch => [
+            ("impl", .Setting(.FsWatchImpl)),
+            ("loop-wait", .Setting(.FsWatchLoopWait))
+        ]
+        .Nrepl => [("port", .Field)]
+        .Build => [
+            ("autorun", .Setting(.Autorun)),
+            ("build-options", .Map(.BuildOptions)),
+            ("bundler", .Setting(.Bundler)),
+            ("closure-defines", .Setting(.ClosureDefines)),
+            ("compiler-options", .Map(.CompilerOptions)),
+            ("config", .Setting(.Config)),
+            ("deps", .Setting(.Deps)),
+            ("dev", .Mode(.Dev)),
+            ("devtools", .Map(.Devtools)),
+            ("modules", .Setting(.Modules)),
+            ("ns-regexp", .Setting(.NsRegexp)),
+            ("output-dir", .Setting(.OutputDir)),
+            ("release", .Mode(.Release)),
+            ("target", .Setting(.Target))
+        ]
+        .CompilerOptions => [
+            ("checked-arrays", .Setting(.CheckedArrays)),
+            ("cljs-warnings", .Setting(.CljsWarnings)),
+            ("closure-defines", .Setting(.CompilerClosureDefines)),
+            ("elide-asserts", .Setting(.ElideAsserts)),
+            ("load-tests", .Setting(.LoadTests)),
+            ("macro-memory-limit", .Setting(.MacroMemoryLimit)),
+            ("optimizations", .Setting(.Optimizations)),
+            ("pseudo-names", .Setting(.PseudoNames)),
+            ("runtime-key", .Setting(.RuntimeKey))
+        ]
+        .BuildOptions => [
+            ("cache-blockers", .Setting(.BuildCacheBlockers)),
+            ("cache-level", .Setting(.CacheLevel))
+        ]
+        .Devtools => [("reload-strategy", .Setting(.ReloadStrategy))]
+        .Module => [
+            ("entries", .Field),
+            ("exports", .Field),
+            ("init-fn", .Field)
+        ]
+    }
+}
+
+priv fn map_kind_lookup(mk: MapKind, name: str) -> Option<Key> {
+    let tbl = map_kind_table(mk)
+    let lo: u64 = 0
+    let hi = tbl.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let ord = light_cljs.build_config.cmp_str_bytes(tbl[mid].0, name)
+        if ord == .Equal { return .Some(tbl[mid].1) }
+        else if ord == .Less { lo = mid + 1 }
+        else { hi = mid }
+    }
+    .None
+}
+
+priv const REMOVED_MACRO_LIMIT: str = "this limit was removed, so remove the key: a build has no deadline and no cap on macro expansions or the forms they generate, only :macro-memory-limit"
+
+priv fn no_equivalent_reason(name: str) -> Option<str> {
+    match name {
+        "after-load" => .Some("mark the function ^:dev/after-load instead, metadata shadow-cljs also reads")
+        "asset-path" => .Some("chunks import one another by relative URL, and the :http dev server serves each build's :output-dir; delete it")
+        "before-load" => .Some("mark the function ^:dev/before-load instead, metadata shadow-cljs also reads")
+        "before-load-async" => .Some("mark the function ^:dev/before-load instead, metadata shadow-cljs also reads")
+        "build-hooks" => .Some("no user code runs outside macros, whose inputs the cache contract governs; reload hooks are ^:dev/before-load and ^:dev/after-load metadata")
+        "dependencies" => .Some("light-cljs uses deps.edn with :deps true instead of Leiningen :dependencies; put library sources in deps.edn or :source-paths, and let the host or a bundler supply JavaScript packages")
+        "depends-on" => .Some("a build has one module; chunks are inferred from light.lazy/loadable sites (docs/code-splitting.md), and named chunks arrive with its Phase 4")
+        "dev-http" => .Some("the :http dev server serves each build's :output-dir; use :http {:port N}")
+        "externs" => .Some("light-cljs runs no Closure Compiler, so there are no externs")
+        "fn-invoke-direct" => .Some("light-cljs's optimizer chooses direct calls itself; use :optimizations")
+        "infer-externs" => .Some("light-cljs runs no Closure Compiler, so there are no externs to infer")
+        "js-options" => .Some("light-cljs resolves no JavaScript packages; let the host or a bundler supply them")
+        "jvm-opts" => .Some("light-cljs runs no JVM")
+        "macro-expansions" | "macro-nodes" | "macro-poll-budget" | "macro-timeout-ms" => .Some(REMOVED_MACRO_LIMIT)
+        "output-feature-set" => .Some("light-cljs writes one kind of output, ES modules, so there is no feature set to choose")
+        "output-wrapper" => .Some("ES modules have their own scope, so there is no wrapper")
+        "prepend" => .Some("light-cljs writes the startup chunk as compiled; put other scripts in the page")
+        "source-map" => .Some("chunked output has no source maps yet")
+        "warnings" => .Some("light-cljs has no per-warning switches; :cljs-warnings true makes undeclared Vars and conflicting arities warnings")
+        "warnings-as-errors" => .Some("undeclared Vars and conflicting arities are errors unless :cljs-warnings is true, and there are no other warnings to promote")
+        _ => .None
+    }
+}
+
+priv const CODE_SPLITTING: str = "chunks are inferred from light.lazy/loadable sites (docs/code-splitting.md), and named chunks arrive with its Phase 4"
+
+priv struct Place {
+    map: MapKind
+    build: Option<str>
+    mode: Option<BuildMode>
+    module: Option<str>
+    is_merge: bool
+}
+
+priv fn place_top(map: MapKind) -> Place {
+    Place { map, build: .None, mode: .None, module: .None, is_merge: false }
+}
+
+priv fn place_merge() -> Place {
+    Place { map: .Build, build: .None, mode: .None, module: .None, is_merge: true }
+}
+
+priv fn place_within(p: Place, map: MapKind) -> Place {
+    Place { map, build: p.build.clone(), mode: p.mode, module: p.module.clone(), is_merge: p.is_merge }
+}
+
+priv fn place_build_phrase(p: Place) -> str {
+    if p.is_merge { return "the merged build" }
+    let b = p.build.clone() ?? ""
+    match p.mode {
+        .Some(m) => "build :$b (${m.name()})"
+        .None => "build :$b"
+    }
+}
+
+priv fn place_in_phrase(p: Place) -> str {
+    match p.map {
+        .Top => "at the top level"
+        .Deps => if p.build.is_some() || p.is_merge { "in :deps of ${place_build_phrase(p)}" } else { "in :deps" }
+        .Http | .FsWatch | .Nrepl => "in :${map_kind_key(p.map)}"
+        .Build => "in ${place_build_phrase(p)}"
+        .Module => "in module :${p.module.clone() ?? ""} of ${place_build_phrase(p)}"
+        _ => "in :${map_kind_key(p.map)} of ${place_build_phrase(p)}"
+    }
+}
+
+priv fn place_owner_phrase(p: Place) -> str {
+    match p.map {
+        .Top => ""
+        .Deps => if p.build.is_some() || p.is_merge { " of :deps of ${place_build_phrase(p)}" } else { " of :deps" }
+        .Http | .FsWatch | .Nrepl => " of :${map_kind_key(p.map)}"
+        .Module => " of module :${p.module.clone() ?? ""} of ${place_build_phrase(p)}"
+        _ => " of ${place_build_phrase(p)}"
+    }
+}
+
+priv fn place_error(p: Place, span: light_cljs.tokenizer.Span, msg: str) -> LocatedError {
+    LocatedError { span, message: msg.clone(), build: p.build.clone(), mode: p.mode, source: .None }
+}
+
+priv fn place_bad_value(p: Place, key: str, v: Value, expected: str) -> LocatedError {
+    place_error(p, v.span, ":$key${place_owner_phrase(p)} must be $expected, got ${v.to_edn()}")
+}
+
+priv fn to_kebab(text: str) -> str {
+    let tb: [u8] = text
+    let out = std.bytes.Bytes.with_capacity(tb.len() + 4)
+    let i: u64 = 0
+    let idx: u64 = 0
+    let last_dash = false
+    while i < tb.len() {
+        let (cp, step) = light_cljs.tokenizer.decode_utf8(tb, i)
+        i += step
+        if cp == '_' {
+            out.push_byte('-')
+            last_dash = true
+        } else if cp >= 'A' && cp <= 'Z' {
+            if idx > 0 && !last_dash { out.push_byte('-') }
+            out.push_byte((cp + 32).to_u8())
+            last_dash = false
+        } else {
+            out.push_bytes(tb[(i - step)..i])
+            last_dash = cp == '-'
+        }
+        idx += 1
+    }
+    out.to_str() ?? text.clone()
+}
+
+priv fn edit_distance(a: str, b: str) -> u64 {
+    let ab: [u8] = a
+    let bb: [u8] = b
+    let blen = bb.len()
+    let prev: Vec<u64> = Vec.with_capacity(blen + 1)
+    let cur: Vec<u64> = Vec.with_capacity(blen + 1)
+    for j in 0..(blen + 1) {
+        prev.push(j)
+        cur.push(0)
+    }
+    for i in 0..ab.len() {
+        cur[0] = i + 1
+        for j in 0..blen {
+            let cost: u64 = if ab[i] != bb[j] { 1 } else { 0 }
+            let m1 = prev[j] + cost
+            let m2 = prev[j + 1] + 1
+            let m3 = cur[j] + 1
+            let best = if m1 < m2 { m1 } else { m2 }
+            cur[j + 1] = if best < m3 { best } else { m3 }
+        }
+        let tmp = std.mem.replace(mut prev, [])
+        prev = std.mem.replace(mut cur, move tmp)
+    }
+    prev[blen]
+}
+
+pub fn suggest_name(name: str, candidates: [str]) -> Option<str> {
+    let kn = to_kebab(name)
+    let best: Option<str> = .None
+    let best_dist: u64 = 0
+    for i in 0..candidates.len() {
+        let cand = candidates[i]
+        let d = edit_distance(kn, cand)
+        let max_len = if kn.len() > cand.len() { kn.len() } else { cand.len() }
+        if d * 2 <= max_len {
+            if best.is_none() || d < best_dist {
+                best = .Some(cand.clone())
+                best_dist = d
+            }
+        }
+    }
+    best
+}
+
+priv fn unknown_key_msg(name: str, place: Place) -> str {
+    let in_ph = place_in_phrase(place)
+    if no_equivalent_reason(name) is .Some(reason) {
+        return match place.map {
+            .Top => ":$name: $reason"
+            _ => ":$name $in_ph: $reason"
+        }
+    }
+    let in_build = place.build.is_some() || place.is_merge
+    let order: Vec<MapKind> = if in_build {
+        [.Build, .Deps, .CompilerOptions, .BuildOptions, .Devtools, .Module, .Top, .Http, .FsWatch]
+    } else {
+        [.Top, .Deps, .Http, .FsWatch, .Build, .CompilerOptions, .BuildOptions, .Devtools, .Module]
+    }
+    for i in 0..order.len() {
+        let kind = order[i]
+        if kind != place.map && map_kind_lookup(kind, name).is_some() {
+            let belongs = match kind {
+                .Top => "is a top-level key"
+                .Build => "is a build key"
+                .Deps | .Http | .FsWatch | .Nrepl => "belongs under :${map_kind_key(kind)}"
+                .Module => "belongs in a module under :modules"
+                _ => if in_build { "belongs under :${map_kind_key(kind)}" } else { "belongs under a build's :${map_kind_key(kind)}" }
+            }
+            return ":$name $in_ph $belongs, as in shadow-cljs"
+        }
+    }
+    let tbl = map_kind_table(place.map)
+    let cands: Vec<str> = Vec.with_capacity(tbl.len())
+    for i in 0..tbl.len() { cands.push(tbl[i].0.clone()) }
+    match suggest_name(name, cands.view_of()) {
+        .Some(close) => "unknown key :$name $in_ph; did you mean :$close?"
+        .None => {
+            let out = std.bytes.Bytes.new()
+            out.push_str("unknown key :$name $in_ph; the keys here are ")
+            for i in 0..tbl.len() {
+                if i > 0 { out.push_str(", ") }
+                out.push_byte(':')
+                out.push_str(tbl[i].0)
+            }
+            out.to_str() ?? ""
+        }
+    }
+}
+
+priv fn is_build_id(name: str) -> bool {
+    let nb: [u8] = name
+    if nb.is_empty() { return false }
+    let b0 = nb[0]
+    if !((b0 >= 'a' && b0 <= 'z') || (b0 >= 'A' && b0 <= 'Z')) { return false }
+    for i in 1..nb.len() {
+        let b = nb[i]
+        let ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '-'
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn digits_of(v: Value) -> Option<str> {
+    match v.kind {
+        .Number { kind, text } => {
+            if kind != .Integer || text.is_empty() { return .None }
+            let tb: [u8] = text
+            for i in 0..tb.len() {
+                if tb[i] < '0' || tb[i] > '9' { return .None }
+            }
+            .Some(text.clone())
+        }
+        _ => .None
+    }
+}
+
+priv fn is_positive_integer(v: Value) -> bool {
+    let .Some(d) = digits_of(v) else { return false }
+    let parsed: Option<u64> = try std.num.parse_u64(d)
+    match parsed {
+        .Some(n) => n > 0
+        .None => false
+    }
+}
+
+priv fn is_port(v: Value) -> bool {
+    let .Some(d) = digits_of(v) else { return false }
+    let parsed: Option<u64> = try std.num.parse_u64(d)
+    match parsed {
+        .Some(n) => n <= 65535
+        .None => false
+    }
+}
+
+priv fn is_nonempty_string(v: Value) -> bool {
+    match v.as_str() {
+        .Some(s) => !s.is_empty()
+        .None => false
+    }
+}
+
+priv fn is_namespace_symbol(v: Value) -> bool {
+    match v.kind {
+        .Symbol(s) => !s.contains("/")
+        _ => false
+    }
+}
+
+priv fn is_qualified_module_sym(v: Value) -> bool {
+    match v.kind {
+        .Symbol(s) => light_cljs.module.qualified(s)
+        _ => false
+    }
+}
+
+priv fn count_word(n: u64) -> str {
+    if n == 2 { "two" } else if n == 3 { "three" } else { "$n" }
+}
+
+pub struct ValidatedDoc {
+    pub top: Layer
+    pub builds: Vec<BuildDefinition>
+    pub has_builds_span: bool
+    pub builds_span: light_cljs.tokenizer.Span
+}
+
+priv struct KeyedVal {
+    key_span: light_cljs.tokenizer.Span
+    name: str
+    kind: Key
+    value: Value
+}
+
+priv fn validate_entries(map_v: Value, place: Place) -> Vec<KeyedVal> fails { LocatedError } {
+    let out: Vec<KeyedVal> = []
+    match map_v.kind {
+        .Map(es) => {
+            for i in 0..es.len() {
+                let k = es[i].0
+                let v = es[i].1
+                let .Some(nm) = k.as_keyword() else {
+                    fail place_error(place, k.span, "the key ${k.to_edn()} ${place_in_phrase(place)} must be a keyword")
+                }
+                let .Some(kind) = map_kind_lookup(place.map, nm) else {
+                    fail place_error(place, k.span, unknown_key_msg(nm, place))
+                }
+                out.push(KeyedVal { key_span: k.span, name: move nm, kind, value: clone_value(v) })
+            }
+        }
+        _ => assert false
+    }
+    out
+}
+
+priv fn release_only(name: str, reason: str, key_span: light_cljs.tokenizer.Span, place: Place) fails { LocatedError } {
+    if place.build.is_none() || place.mode == .Some(.Release) { return }
+    fail LocatedError {
+        span: key_span
+        message: ":$name of ${place_build_phrase(place)} applies in dev mode, whose dev build $reason; write it under :release"
+        build: place.build.clone()
+        mode: .Some(.Dev)
+        source: .None
+    }
+}
+
+priv fn validate_deps(v: Value, place: Place) fails { LocatedError } {
+    match v.kind {
+        .Boolean(_) => ()
+        .Map(_) => {
+            let inner = place_within(place, .Deps)
+            let kvs = validate_entries(v, inner)?
+            for i in 0..kvs.len() {
+                let fv = kvs[i].value
+                if fv.is_unset_environment() { continue }
+                match fv.kind {
+                    .Vector(items) => {
+                        for j in 0..items.len() {
+                            if !items[j].is_unset_environment() && items[j].as_keyword().is_none() {
+                                fail place_error(inner, items[j].span, "each of :aliases${place_owner_phrase(inner)} must be an alias keyword, such as :dev, got ${items[j].to_edn()}")
+                            }
+                        }
+                    }
+                    _ => fail place_bad_value(inner, kvs[i].name, fv, "a vector of alias keywords, such as [:dev]")
+                }
+            }
+        }
+        _ => fail place_bad_value(place, "deps", v, "true, false or a map such as {:aliases [:dev]}")
+    }
+}
+
+priv fn validate_nrepl(v: Value, place: Place) fails { LocatedError } {
+    match v.kind {
+        .Boolean(b) => {
+            if b { fail place_bad_value(place, "nrepl", v, "false or a map such as {:port 0}") }
+        }
+        .Map(_) => {
+            let inner = place_within(place, .Nrepl)
+            let kvs = validate_entries(v, inner)?
+            for i in 0..kvs.len() {
+                let pv = kvs[i].value
+                if !pv.is_unset_environment() && !is_port(pv) {
+                    fail place_bad_value(inner, kvs[i].name, pv, "a port number, 0 to 65535")
+                }
+            }
+        }
+        _ => fail place_bad_value(place, "nrepl", v, "false or a map such as {:port 0}")
+    }
+}
+
+priv fn validate_modules(v: Value, place: Place) fails { LocatedError } {
+    let expected = "a map of one module, such as {:main {:entries [app.main]}}"
+    let .Map(mods) = v.kind else { fail place_bad_value(place, "modules", v, expected) }
+    let build = place_build_phrase(place)
+    if mods.is_empty() {
+        fail place_bad_value(place, "modules", v, expected)
+    }
+    if mods.len() >= 2 {
+        fail place_error(place, mods[1].0.span, "$build has ${count_word(mods.len())} modules; $CODE_SPLITTING")
+    }
+    let id_v = mods[0].0
+    let mod_v = mods[0].1
+    let id_name = match id_v.as_keyword() {
+        .Some(nm) => if is_build_id(nm) { nm } else { fail place_error(place, id_v.span, "the module id ${id_v.to_edn()} of $build must be a keyword, such as :main") }
+        .None => fail place_error(place, id_v.span, "the module id ${id_v.to_edn()} of $build must be a keyword, such as :main")
+    }
+    let inner = Place { map: .Module, build: place.build.clone(), mode: place.mode, module: .Some(id_name.clone()), is_merge: place.is_merge }
+    if mod_v.is_unset_environment() { return }
+    if !(mod_v.kind is .Map(_)) {
+        fail place_error(place, mod_v.span, "module :$id_name of $build must be a map such as {:entries [app.main]}, got ${mod_v.to_edn()}")
+    }
+    let fields = validate_entries(mod_v, inner)?
+    if fields.is_empty() {
+        fail place_error(place, mod_v.span, "module :$id_name of $build has no :entries, :init-fn or :exports")
+    }
+    for i in 0..fields.len() {
+        let key = fields[i].name
+        let fv = fields[i].value
+        if fv.is_unset_environment() { continue }
+        if key == "entries" {
+            match fv.kind {
+                .Vector(names) => {
+                    if names.is_empty() {
+                        fail place_bad_value(inner, key, fv, "a nonempty vector of namespace symbols, such as [app.main]")
+                    }
+                    for j in 0..names.len() {
+                        if !is_namespace_symbol(names[j]) && !names[j].is_unset_environment() {
+                            fail place_bad_value(inner, key, names[j], "a namespace symbol")
+                        }
+                    }
+                }
+                _ => fail place_bad_value(inner, key, fv, "a nonempty vector of namespace symbols, such as [app.main]")
+            }
+        } else if key == "init-fn" {
+            if !is_qualified_module_sym(fv) {
+                fail place_bad_value(inner, key, fv, "a qualified symbol, such as app.main/init")
+            }
+        } else if key == "exports" {
+            match fv.kind {
+                .Map(exps) => {
+                    if exps.is_empty() {
+                        fail place_bad_value(inner, key, fv, "a nonempty map such as {default app.main/start}")
+                    }
+                    let seen: Set<str> = Set.new()
+                    for j in 0..exps.len() {
+                        let en = exps[j].0
+                        let ev = exps[j].1
+                        let ok_name = match en.kind {
+                            .Symbol(nm) | .Keyword(nm) => light_cljs.module.export_name(nm) && seen.insert(nm.clone())
+                            _ => false
+                        }
+                        if !ok_name {
+                            fail place_bad_value(inner, key, en, "a distinct JavaScript export name")
+                        }
+                        if !is_qualified_module_sym(ev) && !ev.is_unset_environment() {
+                            fail place_bad_value(inner, key, ev, "a qualified symbol")
+                        }
+                    }
+                }
+                _ => fail place_bad_value(inner, key, fv, "a nonempty map such as {default app.main/start}")
+            }
+        }
+    }
+}
+
+priv fn validate_config(v: Value, place: Place) fails { LocatedError } {
+    let .Map(es) = v.kind else {
+        fail place_bad_value(place, "config", v, "a map of keyword to EDN value")
+    }
+    let cfg = light_cljs.build_config.BuildConfiguration.new()
+    for i in 0..es.len() {
+        let k = es[i].0
+        let ev = es[i].1
+        let .Some(nm) = k.as_keyword() else {
+            fail place_error(place, k.span, "each key of :config${place_owner_phrase(place)} must be a keyword, such as :app/flavor, got ${k.to_edn()}")
+        }
+        cfg.insert(nm, ev.to_edn()) catch {
+            err => fail place_error(place, ev.span, ":config :$nm${place_owner_phrase(place)}: ${err.msg}")
+        }
+    }
+}
+
+priv fn validate_closure_defines(v: Value, place: Place) fails { LocatedError } {
+    let .Map(es) = v.kind else {
+        fail place_bad_value(place, "closure-defines", v, "a map of qualified symbol to boolean, number or string")
+    }
+    for i in 0..es.len() {
+        let k = es[i].0
+        let def_v = es[i].1
+        let qualified = match k.kind {
+            .Symbol(nm) => {
+                let nb: [u8] = nm
+                let slash: Option<u64> = for si in 0..nb.len() {
+                    if nb[si] == '/' { break .Some(si) }
+                } else { .None }
+                match slash {
+                    .Some(p) => p > 0 && p + 1 < nb.len()
+                    .None => false
+                }
+            }
+            _ => false
+        }
+        if !qualified {
+            fail place_error(place, k.span, "each key of :closure-defines${place_owner_phrase(place)} must be a qualified symbol such as app.config/DEBUG, got ${k.to_edn()}")
+        }
+        let valid = def_v.is_unset_environment() || match def_v.kind {
+            .Boolean(_) | .String(_) | .Symbolic(_) => true
+            .Number { kind, .. } => kind == .Integer || kind == .Float
+            _ => false
+        }
+        if !valid {
+            fail place_error(place, def_v.span, ":closure-defines ${k.to_edn()}${place_owner_phrase(place)} must be a boolean, number or string, got ${def_v.to_edn()}")
+        }
+    }
+}
+
+priv fn validate_setting(s: Setting, key_span: light_cljs.tokenizer.Span, v: Value, place: Place) fails { LocatedError } {
+    if v.is_unset_environment() { return }
+    let name = s.key()
+    match s {
+        .SourcePaths => {
+            let .Vector(paths) = v.kind else { fail place_bad_value(place, name, v, "a vector of directory strings") }
+            if paths.is_empty() { fail place_bad_value(place, name, v, "a vector of directory strings") }
+            for i in 0..paths.len() {
+                if !paths[i].is_unset_environment() && !is_nonempty_string(paths[i]) {
+                    fail place_error(place, paths[i].span, "each of :source-paths must be a directory string, got ${paths[i].to_edn()}")
+                }
+            }
+        }
+        .CacheRoot | .OutputDir => {
+            if !is_nonempty_string(v) { fail place_bad_value(place, name, v, "a directory string") }
+        }
+        .CacheBlockers | .BuildCacheBlockers => {
+            let .Set(bs) = v.kind else { fail place_bad_value(place, name, v, "a set of namespace symbols") }
+            for i in 0..bs.len() {
+                if !bs[i].is_unset_environment() && !is_namespace_symbol(bs[i]) {
+                    fail place_error(place, bs[i].span, "each of :cache-blockers${place_owner_phrase(place)} must be a namespace symbol, got ${bs[i].to_edn()}")
+                }
+            }
+        }
+        .CompileThreads | .CacheRetention | .FsWatchLoopWait | .MacroMemoryLimit => {
+            if !is_positive_integer(v) { fail place_bad_value(place, name, v, "a positive integer") }
+        }
+        .HttpPort => {
+            if !is_port(v) { fail place_bad_value(place, name, v, "a port number, 0 to 65535") }
+        }
+        .HttpHost => {
+            if !is_nonempty_string(v) { fail place_bad_value(place, name, v, "a host name string") }
+        }
+        .RuntimeKey => {
+            if !is_nonempty_string(v) { fail place_bad_value(place, name, v, "a nonempty string") }
+        }
+        .NsRegexp => {
+            if !is_nonempty_string(v) { fail place_bad_value(place, name, v, "a JavaScript regular expression string, such as \"-test$$\"") }
+        }
+        .Bundler => {
+            if v.as_keyword() != .Some("esbuild") { fail place_bad_value(place, name, v, ":esbuild") }
+        }
+        .Deps => validate_deps(v, place)?
+        .HttpStrict | .PseudoNames | .ElideAsserts | .LoadTests | .Autorun | .CljsWarnings => {
+            if !(v.kind is .Boolean(_)) { fail place_bad_value(place, name, v, "true or false") }
+        }
+        .Nrepl => validate_nrepl(v, place)?
+        .FsWatchImpl => {
+            if v.as_keyword() != .Some("polling") { fail place_bad_value(place, name, v, ":polling, the one watcher light-cljs has") }
+        }
+        .Target => {
+            let ok = match v.as_keyword() {
+                .Some(k) => k == "esm" || k == "node-test" || k == "browser-test"
+                .None => false
+            }
+            if !ok {
+                fail place_error(place, v.span, ":target${place_owner_phrase(place)} must be :esm, :node-test or :browser-test: light-cljs writes ES modules, which run in browsers, Node and bundlers")
+            }
+        }
+        .Modules => validate_modules(v, place)?
+        .Config => validate_config(v, place)?
+        .ClosureDefines | .CompilerClosureDefines => {
+            validate_closure_defines(v, place)?
+            release_only(name, "takes no defines", key_span, place)?
+        }
+        .CheckedArrays => {
+            let ok = match v.as_keyword() {
+                .Some(k) => k == "warn" || k == "error"
+                .None => false
+            }
+            if !ok { fail place_bad_value(place, name, v, ":warn or :error") }
+            release_only(name, "checks no array accesses", key_span, place)?
+        }
+        .Optimizations => {
+            let ok = match v.as_keyword() {
+                .Some(k) => k == "none" || k == "prepare" || k == "advanced"
+                .None => false
+            }
+            if !ok { fail place_bad_value(place, name, v, ":none, :prepare or :advanced") }
+        }
+        .CacheLevel => {
+            if v.as_keyword() == .Some("jars") {
+                fail place_error(place, v.span, ":cache-level${place_owner_phrase(place)} must be :all or :off; :jars caches only the namespaces of jars, and light-cljs reads no jars")
+            }
+            let ok = match v.as_keyword() {
+                .Some(k) => k == "all" || k == "off"
+                .None => false
+            }
+            if !ok { fail place_bad_value(place, name, v, ":all or :off") }
+        }
+        .ReloadStrategy => {
+            if v.as_keyword() != .Some("full") { fail place_bad_value(place, name, v, ":full") }
+        }
+    }
+}
+
+priv fn validate_key(kind: Key, key_span: light_cljs.tokenizer.Span, name: str, v: Value, place: Place, mut layer: Layer) fails { LocatedError } {
+    match kind {
+        .Setting(s) => {
+            validate_setting(s, key_span, v, place)?
+            layer.set(s, key_span, v)
+        }
+        .Map(mk) => {
+            if v.is_unset_environment() { return }
+            if !(v.kind is .Map(_)) { fail place_bad_value(place, name, v, "a map") }
+            let inner = place_within(place, mk)
+            let kvs = validate_entries(v, inner)?
+            for i in 0..kvs.len() {
+                validate_key(kvs[i].kind, kvs[i].key_span, kvs[i].name, kvs[i].value, inner, mut layer)?
+            }
+        }
+        .Mode(_) | .Builds | .Field => assert false
+    }
+}
+
+priv fn no_builds_err(span: light_cljs.tokenizer.Span) -> LocatedError {
+    located_at(span, ":builds must hold at least one build, such as {:app {:target :esm :output-dir \"out\" :modules {:main {:entries [app.main]}}}}")
+}
+
+priv fn validate_build(name: str, span: light_cljs.tokenizer.Span, v: Value, overlay: bool, origin: ConfigSource) -> BuildDefinition fails { LocatedError } {
+    let place = Place { map: .Build, build: .Some(name.clone()), mode: .None, module: .None, is_merge: false }
+    if !(v.kind is .Map(_)) {
+        fail place_error(place, v.span, "build :$name must be a map of build keys, got ${v.to_edn()}")
+    }
+    let layers: Vec<Layer> = [Layer.empty(), Layer.empty(), Layer.empty()]
+    let kvs = validate_entries(v, place)?
+    for i in 0..kvs.len() {
+        let kv = kvs[i]
+        match kv.kind {
+            .Mode(m) => {
+                let mp = Place { map: .Build, build: .Some(name.clone()), mode: .Some(m), module: .None, is_merge: false }
+                if !(kv.value.kind is .Map(_)) {
+                    fail place_error(mp, kv.value.span, ":${m.name()} of build :$name must be a map of build keys, got ${kv.value.to_edn()}")
+                }
+                let mkvs = validate_entries(kv.value, mp)?
+                for j in 0..mkvs.len() {
+                    let mkv = mkvs[j]
+                    if mkv.kind is .Mode(_) {
+                        fail place_error(mp, mkv.key_span, ":${mkv.name} ${place_in_phrase(mp)}: a mode map holds build keys; :dev and :release sit in the build itself")
+                    }
+                    validate_key(mkv.kind, mkv.key_span, mkv.name, mkv.value, mp, mut layers[m.layer()])?
+                }
+            }
+            _ => validate_key(kv.kind, kv.key_span, kv.name, kv.value, place, mut layers[0])?
+        }
+    }
+    let b = BuildDefinition { name: name.clone(), span, source: origin, layers: move layers }
+    if !overlay { check_required(b)? }
+    b
+}
+
+priv fn validate_builds(v: Value, overlay: bool, origin: ConfigSource) -> Vec<BuildDefinition> fails { LocatedError } {
+    let place = place_top(.Top)
+    let .Map(es) = v.kind else {
+        fail place_bad_value(place, "builds", v, "a map of build id to build configuration")
+    }
+    if es.is_empty() && !overlay {
+        fail no_builds_err(v.span)
+    }
+    let out: Vec<BuildDefinition> = Vec.with_capacity(es.len())
+    for i in 0..es.len() {
+        let k = es[i].0
+        let bv = es[i].1
+        let nm = match k.as_keyword() {
+            .Some(s) => if is_build_id(s) { s } else { fail located_at(k.span, "build id ${k.to_edn()} must be a keyword of a letter followed by letters, digits and hyphens, such as :app") }
+            .None => fail located_at(k.span, "build id ${k.to_edn()} must be a keyword of a letter followed by letters, digits and hyphens, such as :app")
+        }
+        out.push(validate_build(nm, k.span, bv, overlay, origin)?)
+    }
+    out.sort_by({ a, b => light_cljs.build_config.cmp_str_bytes(a.name, b.name) })
+    out
+}
+
+pub fn validate_document(doc: Value, overlay: bool, origin: ConfigSource) -> ValidatedDoc fails { LocatedError } {
+    let place = place_top(.Top)
+    if !(doc.kind is .Map(_)) {
+        let msg = if origin == .LightCljs {
+            "$ENVIRONMENT_VARIABLE holds one map of the configuration file's shape, such as {:builds {:app {:output-dir \"out\"}}}, got ${doc.to_edn()}"
+        } else {
+            "the configuration file holds one map of :source-paths and :builds, got ${doc.to_edn()}"
+        }
+        fail located_at(doc.span, msg)
+    }
+    let top = Layer.empty()
+    let builds: Vec<BuildDefinition> = []
+    let has_builds_span = false
+    let builds_span = empty_span()
+    let kvs = validate_entries(doc, place)?
+    for i in 0..kvs.len() {
+        let kv = kvs[i]
+        if kv.kind is .Builds {
+            has_builds_span = true
+            builds_span = kv.value.span
+            builds = validate_builds(kv.value, overlay, origin)?
+        } else {
+            validate_key(kv.kind, kv.key_span, kv.name, kv.value, place, mut top)?
+        }
+    }
+    let vd = ValidatedDoc { top: move top, builds: move builds, has_builds_span, builds_span }
+    if !overlay {
+        check_complete(vd, doc.span)?
+    }
+    vd
+}
+
+priv fn value_enables_deps(v: Value) -> bool {
+    match v.kind {
+        .Boolean(b) => b
+        .Map(_) => true
+        _ => false
+    }
+}
+
+priv fn build_enables_deps_in_mode(b: BuildDefinition, mode: BuildMode) -> bool {
+    if b.setting(.Some(mode), .Deps) is .Some(v) {
+        if !(v.kind is .Nil) { return value_enables_deps(v) }
+    }
+    match b.setting(.None, .Deps) {
+        .Some(v) => value_enables_deps(v)
+        .None => false
+    }
+}
+
+pub fn check_complete(doc: ValidatedDoc, span: light_cljs.tokenizer.Span) fails { LocatedError } {
+    let top_deps = match doc.top.get(.Deps) {
+        .Some(e) => value_enables_deps(e.value)
+        .None => false
+    }
+    let all_deps = !doc.builds.is_empty() && for i in 0..doc.builds.len() {
+        let b = doc.builds[i]
+        if !(build_enables_deps_in_mode(b, .Dev) && build_enables_deps_in_mode(b, .Release)) { break false }
+    } else { true }
+    if doc.top.get(.SourcePaths).is_none() && !top_deps && !all_deps {
+        fail located_at(span, "the configuration file has no :source-paths, the directories its builds read namespaces from; add one, such as :source-paths [\"src\"]")
+    }
+    if doc.builds.is_empty() {
+        if doc.has_builds_span {
+            fail no_builds_err(doc.builds_span)
+        } else {
+            fail located_at(span, "the configuration file has no :builds; add one, such as :builds {:app {:target :esm :output-dir \"out\" :modules {:main {:entries [app.main]}}}}")
+        }
+    }
+}
+
+pub fn check_required(b: BuildDefinition) fails { LocatedError } {
+    let reqs: [Setting; 3] = [.Target, .OutputDir, .Modules]
+    for ri in 0..3u64 {
+        let s = reqs[ri]
+        let missing: Vec<BuildMode> = []
+        for mi in 0..2u64 {
+            let m: BuildMode = if mi == 0 { .Dev } else { .Release }
+            let has = b.layers[0].get(s).is_some() || b.layers[m.layer()].get(s).is_some()
+            if !has && (s != .Modules || !b.test_target(m)) {
+                missing.push(m)
+            }
+        }
+        if missing.len() == 1 {
+            let m = missing[0]
+            fail LocatedError {
+                span: b.span
+                message: "build :${b.name} has no :${s.key()} in ${m.name()} mode, which every build needs; give it in the build or under :${m.name()}"
+                build: .Some(b.name.clone())
+                mode: .Some(m)
+                source: .Some(b.source)
+            }
+        } else if missing.len() == 2 {
+            fail LocatedError {
+                span: b.span
+                message: "build :${b.name} has no :${s.key()}, which every build needs"
+                build: .Some(b.name.clone())
+                mode: .None
+                source: .Some(b.source)
+            }
+        }
+    }
+}
+
+pub fn overlay_document(mut lower: ValidatedDoc, move upper: ValidatedDoc) {
+    lower.top.overlay(upper.top)
+    for ui in 0..upper.builds.len() {
+        let ub = upper.builds[ui]
+        let lo: u64 = 0
+        let hi = lower.builds.len()
+        let found: Option<u64> = .None
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2
+            let ord = light_cljs.build_config.cmp_str_bytes(lower.builds[mid].name, ub.name)
+            if ord == .Equal { found = .Some(mid); break }
+            else if ord == .Less { lo = mid + 1 }
+            else { hi = mid }
+        }
+        match found {
+            .Some(pos) => {
+                for li in 0..3u64 {
+                    lower.builds[pos].layers[li].overlay(ub.layers[li])
+                }
+            }
+            .None => {
+                let copy_layers: Vec<Layer> = Vec.with_capacity(3)
+                for li in 0..3u64 {
+                    let nl = Layer.empty()
+                    nl.overlay(ub.layers[li])
+                    copy_layers.push(move nl)
+                }
+                lower.builds.push(BuildDefinition { name: ub.name.clone(), span: ub.span, source: ub.source, layers: move copy_layers })
+                let idx = lower.builds.len() - 1
+                while idx > lo {
+                    let tmp = std.mem.replace(mut lower.builds[idx], BuildDefinition { name: "", span: empty_span(), source: .Default, layers: [] })
+                    lower.builds[idx] = std.mem.replace(mut lower.builds[idx - 1], BuildDefinition { name: "", span: empty_span(), source: .Default, layers: [] })
+                    lower.builds[idx - 1] = move tmp
+                    idx -= 1
+                }
+            }
+        }
+    }
+}
+
+pub fn check_modules_value(mv: Value, build: str, mode: BuildMode) fails { LocatedError } {
+    let .Map(mods) = mv.kind else { return }
+    if mods.len() >= 2 {
+        fail located_scoped(
+            located_at_value(mods[1].0, "build :$build (${mode.name()}) has ${count_word(mods.len())} modules; $CODE_SPLITTING"),
+            build, mode
+        )
+    }
+}
+
+priv struct Slot {
+    value: Value
+    mode: Option<BuildMode>
+}
+
+priv fn merge_slot(mut slots: Vec<Option<Slot>>, idx: u64, v: Value, mode: Option<BuildMode>) {
+    let cur = std.mem.replace(mut slots[idx], .None)
+    let next: Slot = match cur {
+        .Some(lo) => {
+            if (v.kind is .Nil) && !(lo.value.kind is .Nil) {
+                move lo
+            } else {
+                Slot { value: deep_merge(move lo.value, clone_value(v)), mode }
+            }
+        }
+        .None => Slot { value: clone_value(v), mode }
+    }
+    slots[idx] = .Some(move next)
+}
+
+priv fn merge_layer(mut slots: Vec<Option<Slot>>, l: Layer, mode: Option<BuildMode>) {
+    for i in 0..SETTING_COUNT {
+        if l.slots[i] is .Some(e) {
+            merge_slot(mut slots, i, e.value, mode)
+        }
+    }
+}
+
+priv fn clone_slot(s: Slot) -> Slot {
+    Slot { value: clone_value(s.value), mode: s.mode }
+}
+
+priv fn combine_slots(move lower: Option<Slot>, move upper: Option<Slot>) -> Option<Slot> {
+    match lower {
+        .None => move upper
+        .Some(lo) => match upper {
+            .None => .Some(move lo)
+            .Some(up) => {
+                if up.value.source == .Default {
+                    .Some(move lo)
+                } else if (up.value.kind is .Nil) && !(lo.value.kind is .Nil) {
+                    .Some(move lo)
+                } else {
+                    .Some(Slot { value: deep_merge(move lo.value, move up.value), mode: up.mode })
+                }
+            }
+        }
+    }
+}
+
+priv fn set_default(mut slots: Vec<Option<Slot>>, s: Setting, move k: ValueKind) {
+    slots[s.index()] = .Some(Slot { value: Value.default_of(move k), mode: .None })
+}
+
+priv fn default_slots(mode: BuildMode) -> Vec<Option<Slot>> {
+    let slots: Vec<Option<Slot>> = Vec.with_capacity(SETTING_COUNT)
+    for _ in 0..SETTING_COUNT { slots.push(.None) }
+    let release = mode == .Release
+    set_default(mut slots, .Deps, .Boolean(false))
+    set_default(mut slots, .CacheRoot, .String(DEFAULT_CACHE_ROOT))
+    set_default(mut slots, .CacheBlockers, .Set([]))
+    set_default(mut slots, .CompileThreads, .Number { kind: .Integer, text: "1" })
+    set_default(mut slots, .CacheRetention, .Number { kind: .Integer, text: "$DEFAULT_CACHE_RETENTION" })
+    set_default(mut slots, .HttpPort, .Number { kind: .Integer, text: "9630" })
+    set_default(mut slots, .HttpHost, .String("127.0.0.1"))
+    set_default(mut slots, .FsWatchLoopWait, .Number { kind: .Integer, text: "100" })
+    set_default(mut slots, .Optimizations, .Keyword(if release { "advanced" } else { "none" }))
+    set_default(mut slots, .PseudoNames, .Boolean(false))
+    set_default(mut slots, .ElideAsserts, .Boolean(release))
+    set_default(mut slots, .LoadTests, .Boolean(!release))
+    set_default(mut slots, .CljsWarnings, .Boolean(!release))
+    set_default(mut slots, .MacroMemoryLimit, .Number { kind: .Integer, text: "$DEFAULT_MEMORY_LIMIT" })
+    set_default(mut slots, .CacheLevel, .Keyword("all"))
+    set_default(mut slots, .BuildCacheBlockers, .Set([]))
+    slots
+}
+
+priv fn setting_applies(s: Setting, mode: BuildMode) -> bool {
+    match s {
+        .HttpPort | .HttpHost | .HttpStrict | .Nrepl | .FsWatchImpl | .FsWatchLoopWait | .ReloadStrategy => mode == .Dev
+        _ => true
+    }
+}
+
+priv fn unset_err(v: Value, subject: str, build: str, mode: BuildMode) -> LocatedError {
+    let var_name = match v.environment {
+        .Some(ev) => ev.variable.clone()
+        .None => ""
+    }
+    located_scoped(
+        located_at_value(v, "$subject of build :$build (${mode.name()}) is nil: $var_name is unset and the form gives no default"),
+        build, mode
+    )
+}
+
+priv fn first_unset(items: [Value]) -> Option<view Value> {
+    for i in 0..items.len() {
+        if items[i].is_unset_environment() { return .Some(items[i]) }
+    }
+    .None
+}
+
+priv fn check_unset(mut slots: Vec<Option<Slot>>, build: str, mode: BuildMode) fails { LocatedError } {
+    for i in 0..SETTING_COUNT {
+        let s = setting_at(i)
+        if !setting_applies(s, mode) { continue }
+        let .Some(sl) = slots[i] else { continue }
+        let v = sl.value
+        if v.is_unset_environment() {
+            if s == .SourcePaths || s == .Target || s == .OutputDir || s == .Modules {
+                fail unset_err(v, ":${s.key()}", build, mode)
+            }
+            continue
+        }
+        match s {
+            .SourcePaths => {
+                if v.kind is .Vector(paths) {
+                    if first_unset(paths.view_of()) is .Some(p) {
+                        fail unset_err(p, "a source path", build, mode)
+                    }
+                }
+            }
+            .CacheBlockers | .BuildCacheBlockers => {
+                if v.kind is .Set(bs) {
+                    if first_unset(bs.view_of()) is .Some(b) {
+                        fail unset_err(b, "a cache blocker", build, mode)
+                    }
+                }
+            }
+            .Modules => {
+                if v.kind is .Map(mods) {
+                    for mi in 0..mods.len() {
+                        let id_s = mods[mi].0.to_edn()
+                        let mv = mods[mi].1
+                        if mv.is_unset_environment() {
+                            fail unset_err(mv, "module $id_s", build, mode)
+                        }
+                        if mv.get_key("init-fn") is .Some(f) {
+                            if f.is_unset_environment() { fail unset_err(f, ":init-fn of module $id_s", build, mode) }
+                        }
+                        if mv.get_key("exports") is .Some(ex) {
+                            if ex.is_unset_environment() { fail unset_err(ex, ":exports of module $id_s", build, mode) }
+                            if ex.kind is .Map(es) {
+                                for ei in 0..es.len() {
+                                    if es[ei].1.is_unset_environment() {
+                                        fail unset_err(es[ei].1, "an export of module $id_s", build, mode)
+                                    }
+                                }
+                            }
+                        }
+                        if mv.get_key("entries") is .Some(ent) {
+                            if ent.is_unset_environment() { fail unset_err(ent, ":entries of module $id_s", build, mode) }
+                            if ent.kind is .Vector(ns) {
+                                if first_unset(ns.view_of()) is .Some(n) {
+                                    fail unset_err(n, "the entry of module $id_s", build, mode)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            .ClosureDefines => {
+                if v.kind is .Map(ds) {
+                    for di in 0..ds.len() {
+                        if ds[di].1.is_unset_environment() {
+                            fail unset_err(ds[di].1, ":closure-defines ${ds[di].0.to_edn()}", build, mode)
+                        }
+                    }
+                }
+            }
+            .Deps => {
+                if v.get_key("aliases") is .Some(al) {
+                    if al.is_unset_environment() { fail unset_err(al, ":deps :aliases", build, mode) }
+                    if al.kind is .Vector(items) {
+                        if first_unset(items.view_of()) is .Some(it) {
+                            fail unset_err(it, "a :deps alias", build, mode)
+                        }
+                    }
+                }
+            }
+            .Nrepl => {
+                if v.get_key("port") is .Some(pv) {
+                    if pv.is_unset_environment() { fail unset_err(pv, ":nrepl :port", build, mode) }
+                }
+            }
+            _ => ()
+        }
+    }
+    for i in 0..SETTING_COUNT {
+        let drop = match slots[i] {
+            .Some(sl) => sl.value.is_unset_environment()
+            .None => false
+        }
+        if drop { slots[i] = .None }
+    }
+}
+
+priv fn check_output_dir(cf: ConfigFile, slots: [Option<Slot>], build: BuildId, mode: BuildMode) fails { LocatedError } {
+    let .Some(out_sl) = slots[Setting.OutputDir.index()] else { return }
+    let .Some(text) = out_sl.value.as_str() else { return }
+    let target = lexical_join(cf.project, text)
+    let name = cf.build(build).name.clone()
+    let mode_name = mode.name()
+    for i in 0..cf.builds.len() {
+        if i == build.index.to_u64() { continue }
+        let other = cf.builds[i]
+        if other.output_dir(mode) is .Some(ot) {
+            if lexical_join(cf.project, ot) == target {
+                let (a, b) = if light_cljs.build_config.cmp_str_bytes(name, other.name) != .Greater { (name.clone(), other.name.clone()) } else { (other.name.clone(), name.clone()) }
+                fail located_scoped(located_at_value(out_sl.value, "builds :$a and :$b both write $text in $mode_name mode"), name, mode)
+            }
+        }
+    }
+    if slots[Setting.CacheRoot.index()] is .Some(rsl) {
+        if rsl.value.as_str() is .Some(root) {
+            let cache_store = std.path.join_in(std.path.host_flavor(), lexical_join(cf.project, root), "cache")
+            if cache_store == target {
+                let qb = std.bytes.Bytes.new()
+                print_string_into(root, mut qb)
+                fail located_scoped(located_at_value(out_sl.value, "build :$name writes $text in $mode_name mode, the cache store of :cache-root ${qb.to_str() ?? "\"\""}; give it a directory of its own"), name, mode)
+            }
+        }
+    }
+    if slots[Setting.SourcePaths.index()] is .Some(spsl) {
+        if spsl.value.kind is .Vector(paths) {
+            for i in 0..paths.len() {
+                if paths[i].as_str() is .Some(pt) {
+                    if lexical_join(cf.project, pt) == target {
+                        fail located_scoped(located_at_value(out_sl.value, "build :$name writes $text in $mode_name mode, the source path ${paths[i].to_edn()}; give it a directory of its own"), name, mode)
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub fn merged_settings_inner(
+    cf: ConfigFile,
+    build: BuildId,
+    mode: BuildMode,
+    merges: [ConfigMerge],
+    outputs: bool
+) -> BuildSettings fails { ConfigFileError } {
+    let defn = cf.build(build)
+    let name = defn.name.clone()
+    let slots = default_slots(mode)
+    merge_layer(mut slots, cf.top, .None)
+    merge_layer(mut slots, defn.layer(.None), .None)
+    merge_layer(mut slots, defn.layer(.Some(mode)), .Some(mode))
+    for i in 0..merges.len() {
+        if mode == .Dev {
+            merges[i].dev_rule(name) catch {
+                err => fail locate_error(cf.path, cf.lines, cf.has_light, cf.light_lines, merges, err, .File)
+            }
+        }
+        merge_layer(mut slots, merges[i].layer, .None)
+    }
+    let compiler_cd = std.mem.replace(mut slots[Setting.CompilerClosureDefines.index()], .None)
+    let own_cd = std.mem.replace(mut slots[Setting.ClosureDefines.index()], .None)
+    slots[Setting.ClosureDefines.index()] = combine_slots(move compiler_cd, move own_cd)
+    let is_test = match slots[Setting.Target.index()] {
+        .Some(sl) => match sl.value.as_keyword() {
+            .Some(k) => k == "node-test" || k == "browser-test"
+            .None => false
+        }
+        .None => false
+    }
+    if is_test {
+        if slots[Setting.LoadTests.index()] is .Some(lsl) {
+            if lsl.value.source == .Default {
+                slots[Setting.LoadTests.index()] = .Some(Slot { value: Value.default_of(.Boolean(true)), mode: lsl.mode })
+            }
+        }
+    }
+    let top_bl: Option<Slot> = match slots[Setting.CacheBlockers.index()] {
+        .Some(sl) => .Some(clone_slot(sl))
+        .None => .None
+    }
+    let own_bl = std.mem.replace(mut slots[Setting.BuildCacheBlockers.index()], .None)
+    slots[Setting.BuildCacheBlockers.index()] = combine_slots(move top_bl, move own_bl)
+    if slots[Setting.Modules.index()] is .Some(msl) {
+        check_modules_value(msl.value, name, mode) catch {
+            err => fail locate_error(cf.path, cf.lines, cf.has_light, cf.light_lines, merges, err, .File)
+        }
+    }
+    check_unset(mut slots, name, mode) catch {
+        err => fail locate_error(cf.path, cf.lines, cf.has_light, cf.light_lines, merges, err, .File)
+    }
+    if outputs {
+        check_output_dir(cf, slots.view_of(), build, mode) catch {
+            err => fail locate_error(cf.path, cf.lines, cf.has_light, cf.light_lines, merges, err, .File)
+        }
+    }
+    let out_slots: Vec<Option<SettingValue>> = Vec.with_capacity(SETTING_COUNT)
+    for i in 0..SETTING_COUNT {
+        let cur = std.mem.replace(mut slots[i], .None)
+        match cur {
+            .Some(sl) => {
+                let orig = origin_of(cf.lines, cf.has_light, cf.light_lines, merges, sl.value, sl.mode)
+                out_slots.push(.Some(SettingValue { value: move sl.value, origin: move orig }))
+            }
+            .None => out_slots.push(.None)
+        }
+    }
+    BuildSettings { build, name: name.clone(), mode, slots: move out_slots, flags: [] }
+}
+
+priv fn validate_merge_value(v: Value, origin: ConfigSource) -> Layer fails { LocatedError } {
+    let place = place_merge()
+    if !(v.kind is .Map(_)) {
+        fail located_at(v.span, "--config-merge must be a map of build keys, such as {:output-dir \"out/x\"}, got ${v.to_edn()}")
+    }
+    let layer = Layer.empty()
+    let kvs = validate_entries(v, place)?
+    for i in 0..kvs.len() {
+        let kv = kvs[i]
+        if kv.kind is .Mode(_) {
+            fail located_at(kv.key_span, ":${kv.name} in --config-merge: the command chooses the mode (compile and watch run :dev, release runs :release), so --config-merge holds the build keys themselves")
+        }
+        let _ = origin
+        validate_key(kv.kind, kv.key_span, kv.name, kv.value, place, mut layer)?
+    }
+    layer
+}
+
+pub fn ConfigMerge.parse(
+    index: u64,
+    data: str,
+    project_dir: str,
+    env: (str) -> Option<str>
+) -> ConfigMerge needs { std.sys.Fs } fails { ConfigFileError } {
+    let mname = merge_name(index)
+    if data.starts_with("classpath:") {
+        fail ConfigFileError {
+            path: mname, has_location: false, line: 0, column: 0, build: .None, mode: .None,
+            message: "$data: light-cljs has no classpath; give EDN text starting with { or a file path relative to the project directory"
+        }
+    }
+    let text = if data.starts_with("{") {
+        data.clone()
+    } else {
+        let path = std.path.join_in(std.path.host_flavor(), project_dir, data)
+        std.sys.Fs.read_text(path) catch {
+            std.sys.IoError { kind, .. } => fail ConfigFileError {
+                path: mname, has_location: false, line: 0, column: 0, build: .None, mode: .None,
+                message: "cannot read $path: ${format_io_kind(kind)}"
+            }
+            std.Malformed { .. } => fail ConfigFileError {
+                path: mname, has_location: false, line: 0, column: 0, build: .None, mode: .None,
+                message: "cannot read $path: stream did not contain valid UTF-8"
+            }
+        }
+    }
+    let lines = light_cljs.parser.LineIndex.new(text)
+    let origin: ConfigSource = .ConfigMerge(index)
+    let val_opt = read_document(text, lines, env, origin) catch {
+        err => {
+            let (ln, col) = lines.line_column(err.span.start) ?? (1, 1)
+            fail ConfigFileError { path: mname, has_location: true, line: ln, column: col, build: err.build, mode: err.mode, message: err.message }
+        }
+    }
+    let .Some(val) = val_opt else {
+        fail ConfigFileError {
+            path: mname, has_location: true, line: 1, column: 1, build: .None, mode: .None,
+            message: "--config-merge must be a map of build keys, such as {:output-dir \"out/x\"}, got nothing"
+        }
+    }
+    let layer = validate_merge_value(val, origin) catch {
+        err => {
+            let (ln, col) = lines.line_column(err.span.start) ?? (1, 1)
+            fail ConfigFileError { path: mname, has_location: true, line: ln, column: col, build: err.build, mode: err.mode, message: err.message }
+        }
+    }
+    ConfigMerge { index, text: move text, lines: move lines, layer: move layer }
+}
+
+pub fn ConfigMerge.dev_rule(m: ConfigMerge, build: str) fails { LocatedError } {
+    let found = false
+    let best_start: u64 = 0
+    let best_setting: Setting = .ClosureDefines
+    let best_reason: str = ""
+    let best_key = empty_span()
+    let best_src: ConfigSource = .Default
+    for i in 0..3u64 {
+        let s: Setting = if i == 0 {
+            .ClosureDefines
+        } else if i == 1 {
+            .CompilerClosureDefines
+        } else {
+            .CheckedArrays
+        }
+        let reason: str = if i == 0 || i == 1 {
+            "takes no defines"
+        } else {
+            "checks no array accesses"
+        }
+        if m.layer.get(s) is .Some(e) {
+            if !e.value.is_unset_environment() {
+                if !found || e.key.start < best_start {
+                    found = true
+                    best_start = e.key.start
+                    best_setting = s
+                    best_reason = reason
+                    best_key = e.key
+                    best_src = e.value.source
+                }
+            }
+        }
+    }
+    if found {
+        fail LocatedError {
+            span: best_key
+            message: ":${best_setting.key()} of build :$build applies in dev mode, whose dev build $best_reason; merge it into release builds only"
+            build: .Some(build.clone())
+            mode: .Some(.Dev)
+            source: .Some(best_src)
+        }
+    }
+}
+
+test "config_file setting indices and key tables sorted" {
+    for i in 0..SETTING_COUNT {
+        assert setting_at(i).index() == i
+    }
+    let kinds: [MapKind; 10] = [.Top, .Deps, .Http, .FsWatch, .Nrepl, .Build, .CompilerOptions, .BuildOptions, .Devtools, .Module]
+    for ki in 0..10u64 {
+        let tbl = map_kind_table(kinds[ki])
+        for i in 1..tbl.len() {
+            assert light_cljs.build_config.cmp_str_bytes(tbl[i - 1].0, tbl[i].0) == .Less
+        }
+    }
+}
+
+test "config_file suggestions spell keys in kebab case" {
+    let tbl = map_kind_table(.Build)
+    let keys: Vec<str> = Vec.with_capacity(tbl.len())
+    for i in 0..tbl.len() { keys.push(tbl[i].0.clone()) }
+    assert suggest_name("output-path", keys.view_of()) == .Some("output-dir")
+    assert suggest_name("output_dir", keys.view_of()) == .Some("output-dir")
+    assert suggest_name("outputDir", keys.view_of()) == .Some("output-dir")
+    assert suggest_name("zzz", keys.view_of()).is_none()
+}

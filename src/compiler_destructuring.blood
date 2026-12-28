@@ -1,0 +1,992 @@
+namespace light_cljs.compiler_destructuring
+
+// Pure compiler destructuring of source-ordered compiler forms.
+
+@derive(Eq, Show)
+pub struct DestructureError {
+    pub message: str
+}
+
+priv fn err(message: str) -> DestructureError {
+    DestructureError { message: message.clone() }
+}
+
+priv fn is_sym(arena: light_cljs.compiler_data.DatumArena, id: light_cljs.compiler_data.DatumId) -> bool {
+    match arena.entries[id.index].kind {
+        .Symbol(_) => true
+        _ => false
+    }
+}
+
+priv fn is_kw(arena: light_cljs.compiler_data.DatumArena, id: light_cljs.compiler_data.DatumId) -> bool {
+    match arena.entries[id.index].kind {
+        .Keyword(_) => true
+        _ => false
+    }
+}
+
+priv fn is_vec(arena: light_cljs.compiler_data.DatumArena, id: light_cljs.compiler_data.DatumId) -> bool {
+    match arena.entries[id.index].kind {
+        .Vector(_) => true
+        _ => false
+    }
+}
+
+priv fn is_list(arena: light_cljs.compiler_data.DatumArena, id: light_cljs.compiler_data.DatumId) -> bool {
+    match arena.entries[id.index].kind {
+        .List(_) => true
+        _ => false
+    }
+}
+
+priv fn is_map(arena: light_cljs.compiler_data.DatumArena, id: light_cljs.compiler_data.DatumId) -> bool {
+    match arena.entries[id.index].kind {
+        .Map(_) => true
+        _ => false
+    }
+}
+
+priv fn named(arena: light_cljs.compiler_data.DatumArena, id: light_cljs.compiler_data.DatumId, target: str) -> bool {
+    match arena.entries[id.index].kind {
+        .Symbol(n) => {
+            n.ns.is_none() && light_cljs.compiler_data.u16_eq_ascii(n.name, target)
+        }
+        _ => false
+    }
+}
+
+priv fn ident(arena: light_cljs.compiler_data.DatumArena, id: light_cljs.compiler_data.DatumId) -> bool {
+    match arena.entries[id.index].kind {
+        .Symbol(_) | .Keyword(_) => true
+        _ => false
+    }
+}
+
+priv fn truth(arena: light_cljs.compiler_data.DatumArena, id: light_cljs.compiler_data.DatumId) -> bool {
+    match arena.entries[id.index].kind {
+        .Nil | .Boolean(false) => false
+        _ => true
+    }
+}
+
+priv fn clone_u16s(xs: [u16]) -> Vec<u16> {
+    light_cljs.compiler_data.u16_slice_clone(xs)
+}
+
+priv fn sym(mut arena: light_cljs.compiler_data.DatumArena, name: str) -> light_cljs.compiler_data.DatumId {
+    arena.symbol(light_cljs.compiler_data.Name.new(.None, name))
+}
+
+priv fn kw(mut arena: light_cljs.compiler_data.DatumArena, name: str) -> light_cljs.compiler_data.DatumId {
+    arena.keyword(light_cljs.compiler_data.Name.new(.None, name))
+}
+
+priv fn fresh(
+    mut arena: light_cljs.compiler_data.DatumArena,
+    mut gen: light_cljs.compiler_reader.NameGen
+) -> light_cljs.compiler_data.DatumId {
+    let n = gen.next_destructure_id()
+    sym(mut arena, "compiler_destructure__${n}__auto__")
+}
+
+priv fn is_special(name: str) -> bool {
+    match name {
+        "let*" | "letfn*" | "loop*" | "fn*" | "if" | "do" | "quote" | "throw" | "new" => true
+        _ => false
+    }
+}
+
+priv fn call(
+    mut arena: light_cljs.compiler_data.DatumArena,
+    name: str,
+    args: [light_cljs.compiler_data.DatumId]
+) -> light_cljs.compiler_data.DatumId {
+    let op = if is_special(name) {
+        sym(mut arena, name)
+    } else {
+        arena.symbol(light_cljs.compiler_data.Name.new(.Some("cljs.core"), name))
+    }
+    let forms: Vec<light_cljs.compiler_data.DatumId> = Vec.with_capacity(args.len() + 1)
+    forms.push(op)
+    for i in 0..args.len() {
+        forms.push(args[i])
+    }
+    arena.list(move forms)
+}
+
+priv fn build_body(
+    mut arena: light_cljs.compiler_data.DatumArena,
+    op: str,
+    move bindings: Vec<light_cljs.compiler_data.DatumId>,
+    tail: [light_cljs.compiler_data.DatumId]
+) -> light_cljs.compiler_data.DatumId {
+    let vec_id = arena.vector(move bindings)
+    let args: Vec<light_cljs.compiler_data.DatumId> = Vec.with_capacity(tail.len() + 1)
+    args.push(vec_id)
+    for i in 0..tail.len() {
+        args.push(tail[i])
+    }
+    call(mut arena, op, args)
+}
+
+priv fn local(
+    mut arena: light_cljs.compiler_data.DatumArena,
+    binding: light_cljs.compiler_data.DatumId
+) -> light_cljs.compiler_data.DatumId fails { DestructureError } {
+    let name_u16: Vec<u16> = match arena.entries[binding.index].kind {
+        .Keyword(n) | .Symbol(n) => clone_u16s(n.name)
+        _ => fail err("binding must be named")
+    }
+    let loc = arena.symbol(light_cljs.compiler_data.Name.from_utf16(.None, move name_u16))
+    match arena.metadata(binding) {
+        .Some(m) => {
+            let .Some(wm) = arena.with_meta(loc, m) else {
+                fail err("failed to attach metadata")
+            }
+            wm
+        }
+        .None => loc
+    }
+}
+
+priv fn extended(
+    arena: light_cljs.compiler_data.DatumArena,
+    pattern: light_cljs.compiler_data.DatumId
+) -> bool fails { DestructureError } {
+    match arena.entries[pattern.index].kind {
+        .Map(cs) => {
+            let pc = cs.len() / 2
+            for i in 0..pc {
+                let binding = cs[i * 2]
+                let value = cs[i * 2 + 1]
+                match arena.entries[binding.index].kind {
+                    .Keyword(n) => {
+                        let name = light_cljs.compiler_data.utf16_to_utf8_lossy(n.name)
+                        match name {
+                            "keys!" | "syms!" | "strs!" | "select" | "defaults" | "all" | "excess" | "missing" => {
+                                return true
+                            }
+                            "keys" | "syms" | "strs" => {
+                                match arena.entries[value.index].kind {
+                                    .List(vs) | .Vector(vs) | .Set(vs) => {
+                                        for j in 0..vs.len() {
+                                            if named(arena, vs[j], "&") {
+                                                return true
+                                            }
+                                        }
+                                    }
+                                    _ => fail err("expected collection")
+                                }
+                            }
+                            _ => ()
+                        }
+                    }
+                    _ => {
+                        if extended(arena, binding)? {
+                            return true
+                        }
+                    }
+                }
+            }
+            false
+        }
+        .Vector(vs) => {
+            for i in 0..vs.len() {
+                if extended(arena, vs[i])? {
+                    return true
+                }
+            }
+            false
+        }
+        _ => false
+    }
+}
+
+priv fn push_all(mut out: Vec<light_cljs.compiler_data.DatumId>, items: [light_cljs.compiler_data.DatumId]) {
+    for i in 0..items.len() {
+        out.push(items[i])
+    }
+}
+
+priv fn push_pair_entry(
+    mut entries: Vec<light_cljs.compiler_data.DatumId>,
+    k: light_cljs.compiler_data.DatumId,
+    v: light_cljs.compiler_data.DatumId
+) {
+    entries.push(k)
+    entries.push(v)
+}
+
+priv fn some_vals(
+    mut arena: light_cljs.compiler_data.DatumArena,
+    move entries: Vec<light_cljs.compiler_data.DatumId>
+) -> light_cljs.compiler_data.DatumId {
+    let m = arena.map(move entries)
+    call(mut arena, "some-vals", [m])
+}
+
+priv fn directive(
+    mut arena: light_cljs.compiler_data.DatumArena,
+    pattern: light_cljs.compiler_data.DatumId,
+    name: str
+) -> Option<light_cljs.compiler_data.DatumId> {
+    let k = kw(mut arena, name)
+    match arena.get(pattern, k) {
+        .Some(v) => if truth(arena, v) { .Some(v) } else { .None }
+        .None => .None
+    }
+}
+
+priv fn eq_any(
+    arena: light_cljs.compiler_data.DatumArena,
+    items: [light_cljs.compiler_data.DatumId],
+    target: light_cljs.compiler_data.DatumId
+) -> bool {
+    for i in 0..items.len() {
+        if arena.value_eq(items[i], target) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn find_pair_val(
+    arena: light_cljs.compiler_data.DatumArena,
+    pairs: [light_cljs.compiler_data.DatumId],
+    target: light_cljs.compiler_data.DatumId
+) -> Option<light_cljs.compiler_data.DatumId> {
+    let pc = pairs.len() / 2
+    for i in 0..pc {
+        if arena.value_eq(pairs[i * 2], target) {
+            return .Some(pairs[i * 2 + 1])
+        }
+    }
+    .None
+}
+
+@derive(Copy)
+priv struct PendingBind {
+    binding: light_cljs.compiler_data.DatumId
+    key: light_cljs.compiler_data.DatumId
+    required: bool
+}
+
+priv fn map_destructure(
+    mut arena: light_cljs.compiler_data.DatumArena,
+    mut gen: light_cljs.compiler_reader.NameGen,
+    mut out: Vec<light_cljs.compiler_data.DatumId>,
+    pattern: light_cljs.compiler_data.DatumId,
+    value: light_cljs.compiler_data.DatumId,
+    depth: u64
+) fails { DestructureError } {
+    let defaults = directive(mut arena, pattern, "or")
+    let defaults_as = directive(mut arena, pattern, "defaults")
+    if defaults_as.is_some() && defaults.is_none() {
+        fail err("Can't specify :defaults without :or")
+    }
+    let default_vars: Vec<light_cljs.compiler_data.DatumId> = []
+    if defaults is .Some(defs) {
+        if !is_map(arena, defs) {
+            fail err(":or defaults must be a map")
+        }
+        let .Some(def_entries) = arena.map_children(defs) else {
+            fail err(":or defaults must be a map")
+        }
+        let pc = def_entries.len() / 2
+        for i in 0..pc {
+            let k = def_entries[i * 2]
+            let expr = def_entries[i * 2 + 1]
+            let temp = fresh(mut arena, mut gen)
+            out.push(temp)
+            out.push(expr)
+            push_pair_entry(mut default_vars, k, temp)
+        }
+    }
+    let whole = fresh(mut arena, mut gen)
+    let is_seq_call = call(mut arena, "seq?", [whole])
+    let s2m_call = call(mut arena, "seq-to-map-for-destructuring", [whole])
+    let whole_init = call(mut arena, "if", [is_seq_call, s2m_call, whole])
+    out.push(whole)
+    out.push(value)
+    out.push(whole)
+    out.push(whole_init)
+    if directive(mut arena, pattern, "as") is .Some(alias) {
+        out.push(alias)
+        out.push(whole)
+    }
+    let select = directive(mut arena, pattern, "select")
+    let all = directive(mut arena, pattern, "all")
+    let excess = directive(mut arena, pattern, "excess")
+    let missing = directive(mut arena, pattern, "missing")
+    let not_found: Option<light_cljs.compiler_data.DatumId> = match missing {
+        .Some(m) => {
+            let nf = fresh(mut arena, mut gen)
+            let js_obj_sym = arena.symbol(light_cljs.compiler_data.Name.new(.Some("js"), "Object"))
+            let new_obj = call(mut arena, "new", [js_obj_sym])
+            let nil_id = arena.nil()
+            out.push(m)
+            out.push(nil_id)
+            out.push(nf)
+            out.push(new_obj)
+            .Some(nf)
+        }
+        .None => .None
+    }
+    let selected: Vec<light_cljs.compiler_data.DatumId> = []
+    let binding_keys: Vec<light_cljs.compiler_data.DatumId> = []
+    let sub_select: Vec<light_cljs.compiler_data.DatumId> = []
+    let sub_all: Vec<light_cljs.compiler_data.DatumId> = []
+    let sub_excess: Vec<light_cljs.compiler_data.DatumId> = []
+    let sub_missing: Vec<light_cljs.compiler_data.DatumId> = []
+    let pending: Vec<PendingBind> = []
+
+    let .Some(pat_entries) = arena.map_children(pattern) else {
+        fail err("expected map pattern")
+    }
+    let pc = pat_entries.len() / 2
+    for pi in 0..pc {
+        let binding_orig = pat_entries[pi * 2]
+        let key_orig = pat_entries[pi * 2 + 1]
+        let is_dir_kw = is_kw(arena, binding_orig)
+        if is_dir_kw {
+            let (dir_ns, dir_name_u16): (Option<Vec<u16>>, Vec<u16>) = match arena.entries[binding_orig.index].kind {
+                .Keyword(n) => {
+                    let ns_copy: Option<Vec<u16>> = match n.ns {
+                        .Some(ns) => .Some(clone_u16s(ns))
+                        .None => .None
+                    }
+                    (ns_copy, clone_u16s(n.name))
+                }
+                _ => fail err("internal: expected keyword")
+            }
+            let which_raw = light_cljs.compiler_data.utf16_to_utf8_lossy(dir_name_u16)
+            if dir_ns.is_none() {
+                match which_raw {
+                    "as" | "or" | "defaults" | "select" | "all" | "excess" | "missing" => continue
+                    _ => ()
+                }
+            }
+            let required = which_raw.ends_with("!")
+            let which = if required { which_raw[..(which_raw.len() - 1)].clone() } else { which_raw }
+            if which != "keys" && which != "syms" && which != "strs" {
+                fail err("unsupported map destructuring directive")
+            }
+            if !is_vec(arena, key_orig) {
+                fail err("map directive requires a vector")
+            }
+            let .Some(elems) = arena.elements(key_orig) else {
+                fail err("map directive requires a vector")
+            }
+            let before_amp = true
+            for ei in 0..elems.len() {
+                let elem = elems[ei]
+                if named(arena, elem, "&") {
+                    if !before_amp {
+                        fail err("& can only appear once in map directive")
+                    }
+                    before_amp = false
+                    continue
+                }
+                let derived_key: light_cljs.compiler_data.DatumId = if before_amp {
+                    let (b_is_kw, b_ns, b_name): (bool, Option<Vec<u16>>, Vec<u16>) = match arena.entries[elem.index].kind {
+                        .Symbol(n) => {
+                            let ns_c: Option<Vec<u16>> = match n.ns {
+                                .Some(ns) => .Some(clone_u16s(ns))
+                                .None => .None
+                            }
+                            (false, ns_c, clone_u16s(n.name))
+                        }
+                        .Keyword(n) => {
+                            let ns_c: Option<Vec<u16>> = match n.ns {
+                                .Some(ns) => .Some(clone_u16s(ns))
+                                .None => .None
+                            }
+                            (true, ns_c, clone_u16s(n.name))
+                        }
+                        _ => fail err("map directive requires named bindings")
+                    }
+                    let eff_ns: Option<Vec<u16>> = match dir_ns {
+                        .Some(dns) => .Some(clone_u16s(dns))
+                        .None => match b_ns {
+                            .Some(bns) => .Some(clone_u16s(bns))
+                            .None => .None
+                        }
+                    }
+                    match which {
+                        "keys" => arena.keyword(light_cljs.compiler_data.Name.from_utf16(move eff_ns, move b_name))
+                        "syms" => {
+                            let s = arena.symbol(light_cljs.compiler_data.Name.from_utf16(move eff_ns, move b_name))
+                            call(mut arena, "quote", [s])
+                        }
+                        _ => {
+                            let text: Vec<u16> = []
+                            if b_is_kw { text.push(':') }
+                            if b_ns is .Some(bns) {
+                                for k in 0..bns.len() { text.push(bns[k]) }
+                                text.push('/')
+                            }
+                            for k in 0..b_name.len() { text.push(b_name[k]) }
+                            arena.string(move text)
+                        }
+                    }
+                } else {
+                    if is_sym(arena, elem) {
+                        fail err("binding symbols can only appear before &, use keys after")
+                    }
+                    elem
+                }
+                if !eq_any(arena, selected, derived_key) {
+                    selected.push(derived_key)
+                }
+                if before_amp {
+                    let loc = local(mut arena, elem)?
+                    push_pair_entry(mut binding_keys, loc, derived_key)
+                    pending.push(PendingBind { binding: elem, key: derived_key, required })
+                } else if required {
+                    let nf = fresh(mut arena, mut gen)
+                    pending.push(PendingBind { binding: nf, key: derived_key, required: true })
+                }
+            }
+        } else {
+            if !eq_any(arena, selected, key_orig) {
+                selected.push(key_orig)
+            }
+            let b = binding_orig
+            if is_map(arena, b) {
+                if select.is_some() {
+                    let sub = match directive(mut arena, b, "select") {
+                        .Some(s) => s
+                        .None => fresh(mut arena, mut gen)
+                    }
+                    let sk = kw(mut arena, "select")
+                    let .Some(nb) = arena.assoc(b, sk, sub) else { fail err("expected map") }
+                    b = nb
+                    push_pair_entry(mut sub_select, key_orig, sub)
+                }
+                if all.is_some() {
+                    let sub = match directive(mut arena, b, "all") {
+                        .Some(s) => s
+                        .None => fresh(mut arena, mut gen)
+                    }
+                    let sk = kw(mut arena, "all")
+                    let .Some(nb) = arena.assoc(b, sk, sub) else { fail err("expected map") }
+                    b = nb
+                    push_pair_entry(mut sub_all, key_orig, sub)
+                }
+                if excess.is_some() {
+                    let sub = match directive(mut arena, b, "excess") {
+                        .Some(s) => s
+                        .None => fresh(mut arena, mut gen)
+                    }
+                    let sk = kw(mut arena, "excess")
+                    let .Some(nb) = arena.assoc(b, sk, sub) else { fail err("expected map") }
+                    b = nb
+                    push_pair_entry(mut sub_excess, key_orig, sub)
+                }
+                if missing.is_some() {
+                    let sub = match directive(mut arena, b, "missing") {
+                        .Some(s) => s
+                        .None => fresh(mut arena, mut gen)
+                    }
+                    let sk = kw(mut arena, "missing")
+                    let .Some(nb) = arena.assoc(b, sk, sub) else { fail err("expected map") }
+                    b = nb
+                    push_pair_entry(mut sub_missing, key_orig, sub)
+                }
+            } else if is_sym(arena, b) {
+                push_pair_entry(mut binding_keys, b, key_orig)
+            }
+            pending.push(PendingBind { binding: b, key: key_orig, required: false })
+        }
+    }
+
+    for pi in 0..pending.len() {
+        let pb = pending[pi]
+        let loc = if ident(arena, pb.binding) { local(mut arena, pb.binding)? } else { pb.binding }
+        let local_default = find_pair_val(arena, default_vars, loc)
+        let key_default = find_pair_val(arena, default_vars, pb.key)
+        if local_default.is_some() && key_default.is_some() {
+            fail err("Multiple :or defaults for same key")
+        }
+        let default_val: Option<light_cljs.compiler_data.DatumId> = match local_default {
+            .Some(v) => .Some(v)
+            .None => key_default
+        }
+        if pb.required && default_val.is_some() {
+            fail err("Can't supply default value for required key")
+        }
+        let val_expr: light_cljs.compiler_data.DatumId = if pb.required {
+            match (missing, not_found) {
+                (.Some(m), .Some(sentinel)) => {
+                    let found = fresh(mut arena, mut gen)
+                    let absent = fresh(mut arena, mut gen)
+                    let gcall = call(mut arena, "get", [whole, pb.key, sentinel])
+                    let icall = call(mut arena, "identical?", [found, sentinel])
+                    let nil_a = arena.nil()
+                    let acall = call(mut arena, "assoc", [m, pb.key, nil_a])
+                    let m_if = call(mut arena, "if", [absent, acall, m])
+                    out.push(found)
+                    out.push(gcall)
+                    out.push(absent)
+                    out.push(icall)
+                    out.push(m)
+                    out.push(m_if)
+                    let nil_b = arena.nil()
+                    call(mut arena, "if", [absent, nil_b, found])
+                }
+                _ => call(mut arena, "req!", [whole, pb.key])
+            }
+        } else {
+            match default_val {
+                .Some(dv) => call(mut arena, "get", [whole, pb.key, dv])
+                .None => call(mut arena, "get", [whole, pb.key])
+            }
+        }
+        bind(mut arena, mut gen, mut out, loc, val_expr, depth)?
+    }
+
+    let new_defaults = defaults.is_some() && (defaults_as.is_some() || select.is_some() || all.is_some())
+    let default_map: Vec<light_cljs.compiler_data.DatumId> = []
+    let dpc = default_vars.len() / 2
+    for di in 0..dpc {
+        let dk = default_vars[di * 2]
+        let dv = default_vars[di * 2 + 1]
+        let eff_k: light_cljs.compiler_data.DatumId = if is_sym(arena, dk) {
+            match find_pair_val(arena, binding_keys, dk) {
+                .Some(k) => k
+                .None => {
+                    if new_defaults {
+                        fail err("symbol in :or does not refer to a binding")
+                    }
+                    arena.nil()
+                }
+            }
+        } else {
+            dk
+        }
+        if new_defaults && !eq_any(arena, selected, eff_k) {
+            fail err("keys appear only in :or")
+        }
+        push_pair_entry(mut default_map, eff_k, dv)
+    }
+    let dm = if default_map.len() == 0 {
+        arena.nil()
+    } else {
+        arena.map(move default_map)
+    }
+    let selected_vec = arena.vector(move selected)
+    if select is .Some(sel_bind) {
+        let merged = fresh(mut arena, mut gen)
+        let sv = some_vals(mut arena, move sub_select)
+        let mcall = call(mut arena, "merge", [dm, whole, sv])
+        let sk = call(mut arena, "select-keys", [merged, selected_vec])
+        let nil_id = arena.nil()
+        let if_body = call(mut arena, "if", [merged, sk, nil_id])
+        let let_binds: Vec<light_cljs.compiler_data.DatumId> = [merged, mcall]
+        let let_expr = build_body(mut arena, "let*", move let_binds, [if_body])
+        out.push(sel_bind)
+        out.push(let_expr)
+    }
+    if all is .Some(all_bind) {
+        let sv = some_vals(mut arena, move sub_all)
+        let mcall = call(mut arena, "merge", [dm, whole, sv])
+        out.push(all_bind)
+        out.push(mcall)
+    }
+    if excess is .Some(exc_bind) {
+        let dissoc_sym = arena.symbol(light_cljs.compiler_data.Name.new(.Some("cljs.core"), "dissoc"))
+        let ap = call(mut arena, "apply", [dissoc_sym, whole, selected_vec])
+        let ne = call(mut arena, "not-empty", [ap])
+        let sv = some_vals(mut arena, move sub_excess)
+        let mcall = call(mut arena, "merge", [ne, sv])
+        out.push(exc_bind)
+        out.push(mcall)
+    }
+    if missing is .Some(mis_bind) {
+        let sv = some_vals(mut arena, move sub_missing)
+        let mcall = call(mut arena, "merge", [mis_bind, sv])
+        out.push(mis_bind)
+        out.push(mcall)
+    }
+    if defaults_as is .Some(da_bind) {
+        out.push(da_bind)
+        out.push(dm)
+    }
+}
+
+priv fn bind(
+    mut arena: light_cljs.compiler_data.DatumArena,
+    mut gen: light_cljs.compiler_reader.NameGen,
+    mut out: Vec<light_cljs.compiler_data.DatumId>,
+    pattern: light_cljs.compiler_data.DatumId,
+    value: light_cljs.compiler_data.DatumId,
+    depth: u64
+) fails { DestructureError } {
+    if depth > 128 {
+        fail err("compiler destructuring nesting limit exceeded")
+    }
+    match arena.entries[pattern.index].kind {
+        .Symbol(_) | .Keyword(_) => {
+            let loc = local(mut arena, pattern)?
+            out.push(loc)
+            out.push(value)
+        }
+        .Vector(_) => {
+            let .Some(parts) = arena.elements(pattern) else {
+                fail err("expected vector pattern")
+            }
+            let whole = fresh(mut arena, mut gen)
+            out.push(whole)
+            out.push(value)
+            let has_rest = for i in 0..parts.len() {
+                if named(arena, parts[i], "&") { break true }
+            } else { false }
+            let seq_var = fresh(mut arena, mut gen)
+            if has_rest {
+                let sc = call(mut arena, "seq", [whole])
+                out.push(seq_var)
+                out.push(sc)
+            }
+            let index: u64 = 0
+            let rest = false
+            let as_kw = kw(mut arena, "as")
+            while index < parts.len() {
+                let part = parts[index]
+                if named(arena, part, "&") {
+                    if rest || index + 1 == parts.len() {
+                        fail err("& requires one rest binding")
+                    }
+                    bind(mut arena, mut gen, mut out, parts[index + 1], seq_var, depth + 1)?
+                    rest = true
+                    index += 2
+                } else if arena.value_eq(part, as_kw) {
+                    if index + 2 != parts.len() {
+                        fail err(":as requires one final binding")
+                    }
+                    bind(mut arena, mut gen, mut out, parts[index + 1], whole, depth + 1)?
+                    break
+                } else {
+                    if rest {
+                        fail err("only :as may follow a rest binding")
+                    }
+                    let item: light_cljs.compiler_data.DatumId = if has_rest {
+                        let first_v = fresh(mut arena, mut gen)
+                        let fc = call(mut arena, "first", [seq_var])
+                        let nc = call(mut arena, "next", [seq_var])
+                        out.push(first_v)
+                        out.push(fc)
+                        out.push(seq_var)
+                        out.push(nc)
+                        first_v
+                    } else {
+                        let idx_d = arena.integer(index.to_i64())
+                        let nil_d = arena.nil()
+                        call(mut arena, "nth", [whole, idx_d, nil_d])
+                    }
+                    bind(mut arena, mut gen, mut out, part, item, depth + 1)?
+                    index += 1
+                }
+            }
+        }
+        .Map(_) => map_destructure(mut arena, mut gen, mut out, pattern, value, depth + 1)?
+        _ => fail err("unsupported binding form")
+    }
+}
+
+priv fn expand_function(
+    mut arena: light_cljs.compiler_data.DatumArena,
+    mut gen: light_cljs.compiler_reader.NameGen,
+    name_args: [light_cljs.compiler_data.DatumId],
+    methods: Vec<Vec<light_cljs.compiler_data.DatumId>>
+) -> light_cljs.compiler_data.DatumId fails { DestructureError } {
+    let output: Vec<light_cljs.compiler_data.DatumId> = []
+    push_all(mut output, name_args)
+    for mi in 0..methods.len() {
+        let method = methods[mi]
+        if method.len() == 0 || !is_vec(arena, method[0]) {
+            fail err("function parameters must be a vector")
+        }
+        let params = method[0]
+        let body: Vec<light_cljs.compiler_data.DatumId> = []
+        for bi in 1..method.len() {
+            body.push(method[bi])
+        }
+        let conditions: Option<light_cljs.compiler_data.DatumId> = if body.len() > 1 && is_map(arena, body[0]) {
+            let cond_map = body[0]
+            let new_body: Vec<light_cljs.compiler_data.DatumId> = Vec.with_capacity(body.len() - 1)
+            for bi in 1..body.len() {
+                new_body.push(body[bi])
+            }
+            body = move new_body
+            .Some(cond_map)
+        } else {
+            arena.metadata(params)
+        }
+        if conditions is .Some(conds) {
+            if directive(mut arena, conds, "post") is .Some(post) {
+                let .Some(post_elems) = arena.elements(post) else {
+                    fail err(":post must be a collection")
+                }
+                let tail: Vec<light_cljs.compiler_data.DatumId> = []
+                for ci in 0..post_elems.len() {
+                    tail.push(call(mut arena, "assert", [post_elems[ci]]))
+                }
+                tail.push(sym(mut arena, "%"))
+                let pct = sym(mut arena, "%")
+                let do_body = call(mut arena, "do", body)
+                let binds: Vec<light_cljs.compiler_data.DatumId> = [pct, do_body]
+                body = [build_body(mut arena, "let*", move binds, tail)]
+            }
+            if directive(mut arena, conds, "pre") is .Some(pre) {
+                let .Some(pre_elems) = arena.elements(pre) else {
+                    fail err(":pre must be a collection")
+                }
+                let before: Vec<light_cljs.compiler_data.DatumId> = []
+                for ci in 0..pre_elems.len() {
+                    before.push(call(mut arena, "assert", [pre_elems[ci]]))
+                }
+                push_all(mut before, body)
+                body = move before
+            }
+        }
+        let parameters: Vec<light_cljs.compiler_data.DatumId> = []
+        let bindings: Vec<light_cljs.compiler_data.DatumId> = []
+        let .Some(parts) = arena.elements(params) else {
+            fail err("function parameters must be a vector")
+        }
+        let rest = false
+        for pi in 0..parts.len() {
+            let param = parts[pi]
+            if named(arena, param, "&") {
+                if rest || pi + 2 != parts.len() {
+                    fail err("& requires one final function parameter")
+                }
+                rest = true
+                parameters.push(param)
+            } else if is_sym(arena, param) {
+                parameters.push(param)
+            } else {
+                if is_kw(arena, param) {
+                    fail err("unsupported function binding key")
+                }
+                let temp = fresh(mut arena, mut gen)
+                parameters.push(temp)
+                bind(mut arena, mut gen, mut bindings, param, temp, 0)?
+            }
+        }
+        let m_items: Vec<light_cljs.compiler_data.DatumId> = []
+        m_items.push(arena.vector(move parameters))
+        m_items.push(build_body(mut arena, "let*", move bindings, body))
+        output.push(arena.list(move m_items))
+    }
+    call(mut arena, "fn*", output)
+}
+
+priv fn collect_methods(
+    arena: light_cljs.compiler_data.DatumArena,
+    declarations: [light_cljs.compiler_data.DatumId]
+) -> Option<Vec<Vec<light_cljs.compiler_data.DatumId>>> {
+    if declarations.len() == 0 {
+        return .None
+    }
+    let first = declarations[0]
+    if is_vec(arena, first) {
+        let single: Vec<light_cljs.compiler_data.DatumId> = Vec.with_capacity(declarations.len())
+        for i in 0..declarations.len() {
+            single.push(declarations[i])
+        }
+        return .Some([move single])
+    }
+    let methods: Vec<Vec<light_cljs.compiler_data.DatumId>> = Vec.with_capacity(declarations.len())
+    for i in 0..declarations.len() {
+        if !is_list(arena, declarations[i]) {
+            return .None
+        }
+        let .Some(elems) = arena.elements(declarations[i]) else {
+            return .None
+        }
+        methods.push(move elems)
+    }
+    .Some(move methods)
+}
+
+pub fn expand(
+    form: light_cljs.compiler_data.Form,
+    name: light_cljs.compiler_data.Name,
+    mut gen: light_cljs.compiler_reader.NameGen
+) -> Option<light_cljs.compiler_data.Form> fails { DestructureError } {
+    let cljs_core_u16 = light_cljs.compiler_data.utf8_to_utf16("cljs.core")
+    match name.ns {
+        .Some(ns) => {
+            if !light_cljs.compiler_data.u16_slice_eq(ns, cljs_core_u16) {
+                return .None
+            }
+        }
+        .None => return .None
+    }
+    let op_name = light_cljs.compiler_data.utf16_to_utf8_lossy(name.name)
+    if op_name != "let" && op_name != "fn" && op_name != "loop" && op_name != "letfn" {
+        return .None
+    }
+    let root_datum = form.data[form.root.index]
+    let .Some(parts) = form.arena.elements(root_datum) else {
+        return .None
+    }
+    if parts.len() < 1 {
+        return .None
+    }
+    let args: Vec<light_cljs.compiler_data.DatumId> = Vec.with_capacity(parts.len() - 1)
+    for i in 1..parts.len() {
+        args.push(parts[i])
+    }
+
+    if op_name == "letfn" {
+        if args.len() == 0 || !is_vec(form.arena, args[0]) {
+            return .None
+        }
+        let .Some(specs) = form.arena.elements(args[0]) else {
+            return .None
+        }
+        let found = false
+        for si in 0..specs.len() {
+            let spec = specs[si]
+            if !is_list(form.arena, spec) {
+                return .None
+            }
+            let .Some(sparts) = form.arena.elements(spec) else {
+                return .None
+            }
+            if sparts.len() < 2 || !is_sym(form.arena, sparts[0]) {
+                return .None
+            }
+            let decls: Vec<light_cljs.compiler_data.DatumId> = Vec.with_capacity(sparts.len() - 1)
+            for di in 1..sparts.len() { decls.push(sparts[di]) }
+            let .Some(methods) = collect_methods(form.arena, decls) else {
+                return .None
+            }
+            for mi in 0..methods.len() {
+                if methods[mi].len() > 0 && extended(form.arena, methods[mi][0])? {
+                    found = true
+                }
+            }
+        }
+        if !found {
+            return .None
+        }
+        let arena = form.arena.clone()
+        let bindings: Vec<light_cljs.compiler_data.DatumId> = []
+        for si in 0..specs.len() {
+            let .Some(sparts) = arena.elements(specs[si]) else {
+                fail err("expected letfn spec list")
+            }
+            let fn_name = sparts[0]
+            let fn_args: Vec<light_cljs.compiler_data.DatumId> = Vec.with_capacity(sparts.len())
+            fn_args.push(fn_name)
+            for di in 1..sparts.len() { fn_args.push(sparts[di]) }
+            let fn_call = call(mut arena, "fn", fn_args)
+            bindings.push(fn_name)
+            bindings.push(fn_call)
+        }
+        let tail: Vec<light_cljs.compiler_data.DatumId> = Vec.with_capacity(args.len() - 1)
+        for ti in 1..args.len() { tail.push(args[ti]) }
+        let output = build_body(mut arena, "letfn*", move bindings, tail)
+        return .Some(light_cljs.compiler_data.Form.from_expansion(
+            move arena,
+            output,
+            form,
+            light_cljs.compiler_data.Name.new(.Some("cljs.core"), op_name)
+        ))
+    }
+
+    if op_name == "fn" {
+        let start: u64 = if args.len() > 0 && is_sym(form.arena, args[0]) { 1 } else { 0 }
+        let decls: Vec<light_cljs.compiler_data.DatumId> = Vec.with_capacity(args.len() - start)
+        for di in start..args.len() { decls.push(args[di]) }
+        let .Some(methods) = collect_methods(form.arena, decls) else {
+            return .None
+        }
+        let found = false
+        for mi in 0..methods.len() {
+            if methods[mi].len() > 0 && extended(form.arena, methods[mi][0])? {
+                found = true
+            }
+        }
+        if !found {
+            return .None
+        }
+        let name_args: Vec<light_cljs.compiler_data.DatumId> = []
+        for ni in 0..start { name_args.push(args[ni]) }
+        let arena = form.arena.clone()
+        let output = expand_function(mut arena, mut gen, name_args, methods)?
+        return .Some(light_cljs.compiler_data.Form.from_expansion(
+            move arena,
+            output,
+            form,
+            light_cljs.compiler_data.Name.new(.Some("cljs.core"), op_name)
+        ))
+    }
+
+    // let or loop
+    if args.len() == 0 || !is_vec(form.arena, args[0]) {
+        return .None
+    }
+    let .Some(pairs) = form.arena.elements(args[0]) else {
+        return .None
+    }
+    let found = false
+    let pi: u64 = 0
+    while pi < pairs.len() {
+        if extended(form.arena, pairs[pi])? {
+            found = true
+            break
+        }
+        pi += 2
+    }
+    if !found {
+        return .None
+    }
+    if (pairs.len() % 2) != 0 {
+        fail err("binding vector requires binding/initializer pairs")
+    }
+    let arena = form.arena.clone()
+    let tail: Vec<light_cljs.compiler_data.DatumId> = Vec.with_capacity(args.len() - 1)
+    for ti in 1..args.len() { tail.push(args[ti]) }
+    let pair_count = pairs.len() / 2
+    let output: light_cljs.compiler_data.DatumId = if op_name == "let" {
+        let bindings: Vec<light_cljs.compiler_data.DatumId> = []
+        for i in 0..pair_count {
+            bind(mut arena, mut gen, mut bindings, pairs[i * 2], pairs[i * 2 + 1], 0)?
+        }
+        build_body(mut arena, "let*", move bindings, tail)
+    } else {
+        let outer: Vec<light_cljs.compiler_data.DatumId> = []
+        let targets: Vec<light_cljs.compiler_data.DatumId> = []
+        let inner: Vec<light_cljs.compiler_data.DatumId> = []
+        for i in 0..pair_count {
+            let pat = pairs[i * 2]
+            let init = pairs[i * 2 + 1]
+            if is_kw(arena, pat) {
+                fail err("unsupported binding key")
+            }
+            let simple = is_sym(arena, pat)
+            let temp = if simple { pat } else { fresh(mut arena, mut gen) }
+            outer.push(temp)
+            outer.push(init)
+            if !simple {
+                bind(mut arena, mut gen, mut outer, pat, temp, 0)?
+            }
+            targets.push(temp)
+            targets.push(temp)
+            bind(mut arena, mut gen, mut inner, pat, temp, 0)?
+        }
+        let body_let = build_body(mut arena, "let*", move inner, tail)
+        let loop_expr = build_body(mut arena, "loop*", move targets, [body_let])
+        build_body(mut arena, "let*", move outer, [loop_expr])
+    }
+    .Some(light_cljs.compiler_data.Form.from_expansion(
+        move arena,
+        output,
+        form,
+        light_cljs.compiler_data.Name.new(.Some("cljs.core"), op_name)
+    ))
+}

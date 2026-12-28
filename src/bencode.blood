@@ -1,0 +1,358 @@
+namespace light_cljs.bencode
+
+// Port of `Bencode` codec and constants (`OPS`, `MAX_MESSAGE_BYTES`, `MAX_DEPTH`)
+// from `src/dev_nrepl.rs`. Flat arena representation avoids recursive drop overhead.
+
+pub const OPS: [str; 9] = [
+    "clone", "close", "completions", "describe", "eval",
+    "interrupt", "load-file", "lookup", "ls-sessions"
+]
+
+pub const MAX_MESSAGE_BYTES: u64 = 16 * 1024 * 1024
+pub const MAX_DEPTH: u64 = 64
+
+@derive(Copy, Eq, Hash, Show)
+pub struct BencodeId {
+    pub index: u64
+}
+
+pub struct DictEntry {
+    pub key: Vec<u8>
+    pub value: BencodeId
+}
+
+pub enum BencodeKind {
+    Integer(i64)
+    Bytes(Vec<u8>)
+    List(Vec<BencodeId>)
+    Dict(Vec<DictEntry>)
+}
+
+pub struct BencodeDoc {
+    pub nodes: Vec<BencodeKind>
+}
+
+pub fn BencodeDoc.new() -> BencodeDoc {
+    BencodeDoc { nodes: [] }
+}
+
+priv fn push_node(mut doc: BencodeDoc, move kind: BencodeKind) -> BencodeId {
+    let id = BencodeId { index: doc.nodes.len() }
+    doc.nodes.push(move kind)
+    id
+}
+
+pub fn BencodeDoc.add_int(mut doc: BencodeDoc, n: i64) -> BencodeId {
+    push_node(mut doc, .Integer(n))
+}
+
+pub fn BencodeDoc.add_bytes(mut doc: BencodeDoc, bs: [u8]) -> BencodeId {
+    let v: Vec<u8> = Vec.with_capacity(bs.len())
+    for b in bs { v.push(b) }
+    push_node(mut doc, .Bytes(move v))
+}
+
+pub fn BencodeDoc.add_text(mut doc: BencodeDoc, text: str) -> BencodeId {
+    let bs: [u8] = text
+    doc.add_bytes(bs)
+}
+
+pub fn BencodeDoc.add_texts(mut doc: BencodeDoc, texts: [str]) -> BencodeId {
+    let items: Vec<BencodeId> = Vec.with_capacity(texts.len())
+    for t in texts { items.push(doc.add_text(t)) }
+    push_node(mut doc, .List(move items))
+}
+
+pub fn BencodeDoc.add_list(mut doc: BencodeDoc, move items: Vec<BencodeId>) -> BencodeId {
+    push_node(mut doc, .List(move items))
+}
+
+pub fn BencodeDoc.add_dict(mut doc: BencodeDoc, move entries: Vec<DictEntry>) -> BencodeId {
+    push_node(mut doc, .Dict(move entries))
+}
+
+priv fn bytes_eq(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+pub fn BencodeDoc.get(doc: BencodeDoc, id: BencodeId, key: str) -> Option<BencodeId> {
+    let kb: [u8] = key
+    match doc.nodes[id.index] {
+        .Dict(entries) => {
+            for i in 0..entries.len() {
+                if bytes_eq(entries[i].key, kb) {
+                    return .Some(entries[i].value)
+                }
+            }
+            .None
+        }
+        _ => .None
+    }
+}
+
+pub fn BencodeDoc.as_str(doc: BencodeDoc, id: BencodeId) -> Option<str> {
+    match doc.nodes[id.index] {
+        .Bytes(bs) => (try std.text.from_utf8_slice(bs)).ok()
+        _ => .None
+    }
+}
+
+pub fn BencodeDoc.eq_nodes(a_doc: BencodeDoc, a: BencodeId, b_doc: BencodeDoc, b: BencodeId) -> bool {
+    match (a_doc.nodes[a.index], b_doc.nodes[b.index]) {
+        (.Integer(av), .Integer(bv)) => av == bv
+        (.Bytes(av), .Bytes(bv)) => bytes_eq(av, bv)
+        (.List(ac), .List(bc)) => {
+            if ac.len() != bc.len() { return false }
+            for i in 0..ac.len() {
+                if !BencodeDoc.eq_nodes(a_doc, ac[i], b_doc, bc[i]) { return false }
+            }
+            true
+        }
+        (.Dict(ae), .Dict(be)) => {
+            if ae.len() != be.len() { return false }
+            for i in 0..ae.len() {
+                if !bytes_eq(ae[i].key, be[i].key) { return false }
+                if !BencodeDoc.eq_nodes(a_doc, ae[i].value, b_doc, be[i].value) { return false }
+            }
+            true
+        }
+        _ => false
+    }
+}
+
+priv fn push_bytes_node(mut out: std.bytes.Bytes, bs: [u8]) {
+    out.push_u64(bs.len())
+    out.push_byte(':')
+    out.push_bytes(bs)
+}
+
+pub fn BencodeDoc.write(doc: BencodeDoc, id: BencodeId, mut out: std.bytes.Bytes) {
+    match doc.nodes[id.index] {
+        .Integer(n) => {
+            out.push_byte('i')
+            out.push_i64(n)
+            out.push_byte('e')
+        }
+        .Bytes(bs) => push_bytes_node(mut out, bs)
+        .List(items) => {
+            out.push_byte('l')
+            for i in 0..items.len() {
+                doc.write(items[i], mut out)
+            }
+            out.push_byte('e')
+        }
+        .Dict(entries) => {
+            out.push_byte('d')
+            for i in 0..entries.len() {
+                push_bytes_node(mut out, entries[i].key)
+                doc.write(entries[i].value, mut out)
+            }
+            out.push_byte('e')
+        }
+    }
+}
+
+@derive(Copy)
+struct Reader {
+    data: [u8]
+    pos: u64
+    budget: u64
+}
+
+priv fn next_byte(mut r: Reader, end_ok: bool) -> Result<Option<u8>, str> {
+    if r.pos >= r.data.len() {
+        if end_ok { return .Ok(.None) }
+        return .Err("unexpected end of file")
+    }
+    if r.budget == 0 {
+        return .Err("an nREPL message is over 16 MiB")
+    }
+    let b = r.data[r.pos]
+    r.pos += 1
+    r.budget -= 1
+    .Ok(.Some(b))
+}
+
+priv fn require_byte(mut r: Reader) -> Result<u8, str> {
+    match next_byte(mut r, false) {
+        .Ok(.Some(b)) => .Ok(b)
+        .Ok(.None) => .Err("failed to fill whole buffer")
+        .Err(e) => .Err(e.clone())
+    }
+}
+
+priv fn parse_number(mut r: Reader, first: u8, end_b: u8) -> Result<i64, str> {
+    let text: Vec<u8> = [first]
+    loop {
+        let b = match require_byte(mut r) {
+            .Ok(v) => v
+            .Err(e) => return .Err(e.clone())
+        }
+        if b == end_b { break }
+        if text.len() > 19 {
+            return .Err("a bencoded number is too long")
+        }
+        text.push(b)
+    }
+    let s = match try std.text.from_utf8_slice(text) {
+        .Ok(v) => v
+        .Err(_) => return .Err("a malformed bencoded number")
+    }
+    let valid: [u8] = if text[0] == '-' { text[1..text.len()] } else { text.view_of() }
+    if valid.is_empty() {
+        return .Err("a malformed bencoded number")
+    }
+    for vb in valid {
+        if vb < '0' || vb > '9' {
+            return .Err("a malformed bencoded number")
+        }
+    }
+    if (valid.len() > 1 && valid[0] == '0') || s == "-0" {
+        return .Err("a malformed bencoded number")
+    }
+    let opt: Option<i64> = try std.num.parse_i64(s)
+    match opt {
+        .Some(v) => .Ok(v)
+        .None => .Err("a malformed bencoded number")
+    }
+}
+
+priv fn parse_value(mut doc: BencodeDoc, mut r: Reader, first: u8, depth: u64) -> Result<BencodeId, str> {
+    if depth > MAX_DEPTH {
+        return .Err("an nREPL message nests too deeply")
+    }
+    if first == 'i' {
+        let b = match require_byte(mut r) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        let n = match parse_number(mut r, b, 'e') { .Ok(v) => v, .Err(e) => return .Err(e) }
+        return .Ok(doc.add_int(n))
+    }
+    if first >= '0' && first <= '9' {
+        let raw_len = match parse_number(mut r, first, ':') { .Ok(v) => v, .Err(e) => return .Err(e) }
+        if raw_len < 0 {
+            return .Err("a malformed bencoded length")
+        }
+        let len = raw_len.to_u64()
+        if len > r.budget {
+            return .Err("an nREPL message is over 16 MiB")
+        }
+        r.budget -= len
+        if r.data.len() - r.pos < len {
+            return .Err("failed to fill whole buffer")
+        }
+        let bs = r.data[r.pos..(r.pos + len)]
+        r.pos += len
+        return .Ok(doc.add_bytes(bs))
+    }
+    if first == 'l' {
+        let items: Vec<BencodeId> = []
+        loop {
+            let b = match require_byte(mut r) { .Ok(v) => v, .Err(e) => return .Err(e) }
+            if b == 'e' {
+                return .Ok(doc.add_list(move items))
+            }
+            let item = match parse_value(mut doc, mut r, b, depth + 1) { .Ok(v) => v, .Err(e) => return .Err(e) }
+            items.push(item)
+        }
+    }
+    if first == 'd' {
+        let entries: Vec<DictEntry> = []
+        loop {
+            let b = match require_byte(mut r) { .Ok(v) => v, .Err(e) => return .Err(e) }
+            if b == 'e' {
+                return .Ok(doc.add_dict(move entries))
+            }
+            let kid = match parse_value(mut doc, mut r, b, depth + 1) { .Ok(v) => v, .Err(e) => return .Err(e) }
+            let key: Vec<u8> = match doc.nodes[kid.index] {
+                .Bytes(kbs) => {
+                    let cp: Vec<u8> = Vec.with_capacity(kbs.len())
+                    for kb in kbs { cp.push(kb) }
+                    cp
+                }
+                _ => return .Err("a bencoded dictionary key is not a byte string")
+            }
+            let vb = match require_byte(mut r) { .Ok(v) => v, .Err(e) => return .Err(e) }
+            let val = match parse_value(mut doc, mut r, vb, depth + 1) { .Ok(v) => v, .Err(e) => return .Err(e) }
+            entries.push(DictEntry { key: move key, value: val })
+        }
+    }
+    .Err("not bencode")
+}
+
+pub fn parse(mut doc: BencodeDoc, data: [u8]) -> Result<Option<BencodeId>, str> {
+    let r = Reader { data, pos: 0, budget: MAX_MESSAGE_BYTES }
+    let first = match next_byte(mut r, true) {
+        .Ok(.Some(b)) => b
+        .Ok(.None) => return .Ok(.None)
+        .Err(e) => return .Err(e.clone())
+    }
+    match parse_value(mut doc, mut r, first, 0) {
+        .Ok(id) => .Ok(.Some(id))
+        .Err(e) => .Err(e.clone())
+    }
+}
+
+pub struct PrefixResult {
+    /// 0 = Incomplete, 1 = Complete, 2 = Error
+    pub tag: u8
+    pub id: BencodeId
+    pub consumed: u64
+    pub error: str
+}
+
+pub fn parse_prefix(mut doc: BencodeDoc, data: [u8]) -> PrefixResult {
+    if data.is_empty() {
+        return PrefixResult { tag: 0, id: BencodeId { index: 0 }, consumed: 0, error: "" }
+    }
+    let r = Reader { data, pos: 0, budget: MAX_MESSAGE_BYTES }
+    let first = match next_byte(mut r, true) {
+        .Ok(.Some(b)) => b
+        .Ok(.None) => return PrefixResult { tag: 0, id: BencodeId { index: 0 }, consumed: 0, error: "" }
+        .Err(e) => return PrefixResult { tag: 2, id: BencodeId { index: 0 }, consumed: 0, error: e.clone() }
+    }
+    match parse_value(mut doc, mut r, first, 0) {
+        .Ok(id) => PrefixResult { tag: 1, id, consumed: r.pos, error: "" }
+        .Err(e) => {
+            if e == "unexpected end of file" || e == "failed to fill whole buffer" {
+                PrefixResult { tag: 0, id: BencodeId { index: 0 }, consumed: 0, error: "" }
+            } else {
+                PrefixResult { tag: 2, id: BencodeId { index: 0 }, consumed: 0, error: e }
+            }
+        }
+    }
+}
+
+pub fn BencodeDoc.get_int(doc: BencodeDoc, id: BencodeId, key: str) -> Option<i64> {
+    let .Some(vid) = doc.get(id, key) else { return .None }
+    match doc.nodes[vid.index] {
+        .Integer(n) => .Some(n)
+        _ => .None
+    }
+}
+
+pub fn BencodeDoc.clone_node(mut dst: BencodeDoc, src: BencodeDoc, id: BencodeId) -> BencodeId {
+    match src.nodes[id.index] {
+        .Integer(n) => dst.add_int(n)
+        .Bytes(bs) => dst.add_bytes(bs)
+        .List(items) => {
+            let out: Vec<BencodeId> = Vec.with_capacity(items.len())
+            for i in 0..items.len() {
+                out.push(BencodeDoc.clone_node(mut dst, src, items[i]))
+            }
+            dst.add_list(move out)
+        }
+        .Dict(entries) => {
+            let out: Vec<DictEntry> = Vec.with_capacity(entries.len())
+            for i in 0..entries.len() {
+                let kcp: Vec<u8> = Vec.with_capacity(entries[i].key.len())
+                for kb in entries[i].key { kcp.push(kb) }
+                let vcp = BencodeDoc.clone_node(mut dst, src, entries[i].value)
+                out.push(DictEntry { key: move kcp, value: vcp })
+            }
+            dst.add_dict(move out)
+        }
+    }
+}

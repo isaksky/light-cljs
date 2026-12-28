@@ -1,0 +1,425 @@
+namespace light_cljs.stage12_par24_inc_tests
+
+// Wave 4 Track 2 tests:
+// 1. `*ns*`-reading macro pools deferred units in parallel (j=1 == j=8), while genuine
+//    `light.build/classify` and `ns-publics` macros still confirm `uses_classify` soundness.
+// 2. Scoped JS `gensym` determinism across deferred units & namespaces (j=1 == j=4 == j=8).
+// 3. Interleaved `.cljc` macro files (local helper defn + external helper dep) across
+//    j=1 == j=4 == j=8 == j=16 == j=24 at both :advanced and :none, plus error precedence.
+// 4. `scan_header_only_eligible` unit assertions + header-only cached parse fallbacks
+//    (syntax error on miss, defmacro, loadable, warning_mode).
+// 5. Parallel batch cache-hit install (deferred bodies, patches, protocols, deftypes/records,
+//    macros, warnings, 1-file leaf edit) matching cold --no-cache byte-for-byte.
+
+priv fn write_text_err(path: str, text: str) -> Result<(), str> needs { std.sys.Fs } {
+    try {
+        std.sys.write_text(path, text)?
+        .Ok(())
+    } catch {
+        std.sys.IoError { kind, .. } => .Err("write $path: ${kind.message()}")
+    }
+}
+
+priv fn mkdir_err(path: str) -> Result<(), str> needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.make_dir_all(path)?
+        .Ok(())
+    } catch {
+        std.sys.IoError { kind, .. } => .Err("mkdir $path: ${kind.message()}")
+    }
+}
+
+priv fn emit_js_level(
+    move prog: light_cljs.ir.Program
+    level: light_cljs.opt_level.OptimizationLevel
+) -> str {
+    let ctx = light_cljs.application.PrepareContext.for_level(level, false)
+    let app_opts = light_cljs.application.ApplicationOptions.new(.None)
+    let prep = light_cljs.application.prepare_owned_application_ctx(move prog, app_opts, ctx)
+    prep.emit_js_ctx(ctx)
+}
+
+priv fn compile_mem(
+    entry: str
+    files: [(str, str)]
+    jobs: u64
+    warn_mode: bool
+) -> Result<(light_cljs.compiler.CompiledProgram, str), str> needs { std.sys.Fs, std.tasks.Tasks } {
+    let prov = light_cljs.source_provider.MemorySourceProvider.new(files)
+    let opts = light_cljs.analyzer.default_options()
+    opts.warning_mode = warn_mode
+    let cfg = light_cljs.compiler.CompileConfig {
+        options: opts
+        scope_override: .Some(1212)
+        assertions_enabled: true
+        slots: light_cljs.scheduler.Slots { count: jobs }
+    }
+    let compiled = match try light_cljs.compiler.analyze_entry_with_backend(entry, .None, .Memory(move prov), cfg) {
+        .Ok(c) => move c
+        .Err(e) => return .Err(e.format())
+    }
+    let js = emit_js_level(move compiled.program, .Advanced)
+    let compiled_meta = light_cljs.compiler.CompiledProgram {
+        program: light_cljs.ir.Program.new()
+        files: move compiled.files
+        warnings: move compiled.warnings
+        observations: move compiled.observations
+        macro_units: move compiled.macro_units
+        stats: move compiled.stats
+    }
+    .Ok((move compiled_meta, move js))
+}
+
+priv fn compile_mem_none(
+    entry: str
+    files: [(str, str)]
+    jobs: u64
+) -> Result<str, str> needs { std.sys.Fs, std.tasks.Tasks } {
+    let prov = light_cljs.source_provider.MemorySourceProvider.new(files)
+    let cfg = light_cljs.compiler.CompileConfig {
+        options: light_cljs.analyzer.default_options()
+        scope_override: .Some(1212)
+        assertions_enabled: true
+        slots: light_cljs.scheduler.Slots { count: jobs }
+    }
+    let compiled = match try light_cljs.compiler.analyze_entry_with_backend(entry, .None, .Memory(move prov), cfg) {
+        .Ok(c) => move c
+        .Err(e) => return .Err(e.format())
+    }
+    .Ok(emit_js_level(move compiled.program, .None))
+}
+
+priv fn compile_cached_dir(
+    root: str
+    cache_dir: str
+    entry: str
+    jobs: u64
+    warn_mode: bool
+) -> Result<(light_cljs.compiler.CompiledProgram, light_cljs.compile_stats.CacheCounts), str> needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    let prov = match try light_cljs.source_provider.FileSourceProvider.from_roots([root.clone()]) {
+        .Ok(p) => move p
+        .Err(e) => return .Err(e.message())
+    }
+    let opts = light_cljs.analyzer.default_options()
+    opts.warning_mode = warn_mode
+    let cc = light_cljs.compiler.CompileConfig {
+        options: opts
+        scope_override: .Some(1212)
+        assertions_enabled: true
+        slots: light_cljs.scheduler.Slots { count: jobs }
+    }
+    let copts = light_cljs.compile_cache.CacheOptions.for_dir(cache_dir)
+    let res = match try light_cljs.compiler.analyze_entry_with_backend_cached_config(
+        entry, .None, .Files(move prov), cc, copts, light_cljs.build_config.BuildConfiguration.new()
+    ) {
+        .Ok(r) => move r
+        .Err(e) => return .Err(e.format())
+    }
+    .Ok((move res.compiled, move res.cache_counts))
+}
+
+test "stage12 star-ns macro pools in parallel and classify macro stays sound" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        // Part A: macro touching *ns* (like macrovich) pools deferred units & matches j=1 == j=8.
+        let ns_files: Vec<(str, str)> = [
+            ("s12/nsmac.cljc", "(ns s12.nsmac)\n(defmacro tag-ns [x] (list 'vector (str *ns*) (str (:name (:ns &env))) x))\n")
+        ]
+        let reqs = std.bytes.Bytes.new()
+        let sum = std.bytes.Bytes.new()
+        for i in 0..8 {
+            let nm = "s12.u$i"
+            let src = "(ns $nm (:require [s12.nsmac :as nm]))\n(defn f$i [x] (nm/tag-ns (+ x $i)))\n(defn g$i [x] (nm/tag-ns (* x 2)))\n"
+            ns_files.push(("s12/u$i.cljs", move src))
+            reqs.push_str("[$nm :as u$i] ")
+            if i > 0 { sum.push_str(" ") }
+            sum.push_str("(u$i/f$i $i)")
+        }
+        ns_files.push(("s12/main.cljs", "(ns s12.main (:require ${reqs.to_str() ?? ""}))\n(js/console.log [${sum.to_str() ?? ""}])\n"))
+
+        let (c1, js1) = match compile_mem("s12.main", ns_files.view_of(), 1, false) {
+            .Ok(p) => move p
+            .Err(e) => { assert false; return }
+        }
+        let (c8, js8) = match compile_mem("s12.main", ns_files.view_of(), 8, false) {
+            .Ok(p) => move p
+            .Err(e) => { assert false; return }
+        }
+        assert js1 == js8
+        assert c8.stats.deferred_units.pooled >= 16
+        assert c8.stats.deferred_units.registered == c1.stats.deferred_units.registered
+
+        // Part B: genuine light.build/classify macro confirms classify & stays byte-exact j=1 == j=8.
+        let cls_files: Vec<(str, str)> = [
+            ("s12c/mac.cljc", "(ns s12c.mac (:require [light.build :as b]))\n(defmacro kind-of [sym] (str (b/classify &env sym)))\n"),
+            ("s12c/defs.cljs", "(ns s12c.defs)\n(defn alpha [x] (+ x 1))\n"),
+            ("s12c/main.cljs", "(ns s12c.main (:require [s12c.defs :as d] [s12c.mac :as m]))\n(def k1 (m/kind-of d/alpha))\n(js/console.log k1)\n")
+        ]
+        let (_, cj1) = match compile_mem("s12c.main", cls_files.view_of(), 1, false) {
+            .Ok(p) => move p
+            .Err(e) => { assert false; return }
+        }
+        let (_, cj8) = match compile_mem("s12c.main", cls_files.view_of(), 8, false) {
+            .Ok(p) => move p
+            .Err(e) => { assert false; return }
+        }
+        assert cj1.contains(":fn-var")
+        assert cj1 == cj8
+    }
+}
+
+test "stage12 scoped js gensym macro is byte-exact across jobs 1 4 8" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let files: Vec<(str, str)> = [
+            ("gs12/mac.cljc", "(ns gs12.mac)\n(defmacro with-tmp [v body]\n  (let [s (gensym \"wl\")]\n    (list 'let [s v] (list '+ s body))))\n")
+        ]
+        let reqs = std.bytes.Bytes.new()
+        let exprs = std.bytes.Bytes.new()
+        for i in 0..8 {
+            let nm = "gs12.m$i"
+            let src = "(ns $nm (:require [gs12.mac :as m]))\n(defn a$i [x] (m/with-tmp (+ x $i) (m/with-tmp 10 3)))\n(defn b$i [x] (m/with-tmp (* x 2) 5))\n"
+            files.push(("gs12/m$i.cljs", move src))
+            reqs.push_str("[$nm :as m$i] ")
+            if i > 0 { exprs.push_str(" ") }
+            exprs.push_str("(+ (m$i/a$i $i) (m$i/b$i $i))")
+        }
+        files.push(("gs12/main.cljs", "(ns gs12.main (:require ${reqs.to_str() ?? ""}))\n(js/console.log (+ ${exprs.to_str() ?? ""}))\n"))
+
+        let (_, js1) = match compile_mem("gs12.main", files.view_of(), 1, false) {
+            .Ok(p) => move p
+            .Err(_) => { assert false; return }
+        }
+        let (_, js4) = match compile_mem("gs12.main", files.view_of(), 4, false) {
+            .Ok(p) => move p
+            .Err(_) => { assert false; return }
+        }
+        let (_, js8) = match compile_mem("gs12.main", files.view_of(), 8, false) {
+            .Ok(p) => move p
+            .Err(_) => { assert false; return }
+        }
+        assert js1 == js4
+        assert js1 == js8
+    }
+}
+
+test "stage12 interleaved cljc macros match across jobs 1 4 8 16 24" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let files: Vec<(str, str)> = [
+            ("ic12/base.cljs", "(ns ic12.base)\n(defn norm [x] (+ x 1))\n"),
+            ("ic12/m0.cljc", "(ns ic12.m0)\n(defn h0 [form] (list 'ic12.base/norm form))\n(defmacro wrap0 [x] (h0 (list '+ x 2)))\n"),
+            ("ic12/m1.cljc", "(ns ic12.m1 (:require [ic12.base :as b]))\n(defn h1 [form] (list 'b/norm form))\n(defmacro wrap1 [x] (h1 (list '* x 3)))\n")
+        ]
+        let reqs = std.bytes.Bytes.new()
+        let sum = std.bytes.Bytes.new()
+        for i in 0..10 {
+            let nm = "ic12.n$i"
+            let mac_req = if i % 2 == 0 { "[ic12.m0 :as mm]" } else { "[ic12.m1 :as mm]" }
+            let mac_call = if i % 2 == 0 { "mm/wrap0" } else { "mm/wrap1" }
+            let src = "(ns $nm (:require [ic12.base :as b] $mac_req))\n(defn f$i [x] (let [y ($mac_call (+ x $i))] (loop [k 0 acc y] (if (< k 3) (recur (+ k 1) (b/norm acc)) acc))))\n(defn g$i [x] (f$i (+ x 1)))\n"
+            files.push(("ic12/n$i.cljs", move src))
+            reqs.push_str("[$nm :as n$i] ")
+            if i > 0 { sum.push_str(" ") }
+            sum.push_str("(n$i/g$i $i)")
+        }
+        files.push(("ic12/main.cljs", "(ns ic12.main (:require ${reqs.to_str() ?? ""}))\n(js/console.log (+ ${sum.to_str() ?? ""}))\n"))
+
+        let jlist: [u64; 5] = [1, 4, 8, 16, 24]
+        let adv0 = ""
+        let none0 = ""
+        let checked: u64 = 0
+        for ji in 0..jlist.len() {
+            let (_, js_a) = match compile_mem("ic12.main", files.view_of(), jlist[ji], false) {
+                .Ok(p) => move p
+                .Err(_) => { assert false; return }
+            }
+            let js_n = match compile_mem_none("ic12.main", files.view_of(), jlist[ji]) {
+                .Ok(s) => move s
+                .Err(_) => { assert false; return }
+            }
+            if ji == 0 {
+                adv0 = move js_a
+                none0 = move js_n
+            } else {
+                assert js_a == adv0
+                assert js_n == none0
+                checked += 1
+            }
+        }
+        assert checked == 4
+    }
+}
+
+test "stage12 error precedence with interleaved cljc macros" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        // Error precedence: earlier pending namespace error wins over later .cljc helper error.
+        let err_files: Vec<(str, str)> = [
+            ("ep12/bad_early.cljs", "(ns ep12.bad-early)\n(defn f [] missing-early-sym)\n"),
+            ("ep12/bad_mac.cljc", "(ns ep12.bad-mac)\n(defn h [] missing-mac-helper)\n(defmacro ok-m [] 1)\n"),
+            ("ep12/main.cljs", "(ns ep12.main (:require [ep12.bad-early] [ep12.bad-mac]))\n(js/console.log 0)\n")
+        ]
+        let e1 = match compile_mem("ep12.main", err_files.view_of(), 1, false) {
+            .Ok(_) => ""
+            .Err(m) => move m
+        }
+        let e4 = match compile_mem("ep12.main", err_files.view_of(), 4, false) {
+            .Ok(_) => ""
+            .Err(m) => move m
+        }
+        assert e1.contains("missing-early-sym")
+        assert e4.contains("missing-early-sym")
+
+        let err_mid_files: Vec<(str, str)> = [
+            ("ep12m/bad_early.cljs", "(ns ep12m.bad-early)\n(defn f [] missing-early-sym)\n"),
+            ("ep12m/mid.cljs", "(ns ep12m.mid)\n(defn m [] 1)\n"),
+            ("ep12m/bad_mac.cljc", "(ns ep12m.bad-mac)\n(defn h [] missing-mac-helper)\n(defmacro ok-m [] 1)\n"),
+            ("ep12m/main.cljs", "(ns ep12m.main (:require [ep12m.bad-early] [ep12m.mid] [ep12m.bad-mac]))\n(js/console.log 0)\n")
+        ]
+        let em1 = match compile_mem("ep12m.main", err_mid_files.view_of(), 1, false) {
+            .Ok(_) => ""
+            .Err(m) => move m
+        }
+        let em4 = match compile_mem("ep12m.main", err_mid_files.view_of(), 4, false) {
+            .Ok(_) => ""
+            .Err(m) => move m
+        }
+        assert em1.contains("missing-early-sym")
+        assert em4.contains("missing-early-sym")
+    }
+}
+
+priv fn run_nc_dir(r: str) -> Result<str, str> needs { std.sys.Fs, std.tasks.Tasks } {
+    let prov = match try light_cljs.source_provider.FileSourceProvider.from_roots([r.clone()]) {
+        .Ok(p) => move p
+        .Err(e) => return .Err(e.message())
+    }
+    let cc = light_cljs.compiler.CompileConfig {
+        options: light_cljs.analyzer.default_options()
+        scope_override: .Some(1212)
+        assertions_enabled: true
+        slots: light_cljs.scheduler.Slots { count: 4 }
+    }
+    let comp = match try light_cljs.compiler.analyze_entry_with_backend_config(
+        "bi.main", .None, .Files(move prov), cc, light_cljs.build_config.BuildConfiguration.new()
+    ) {
+        .Ok(c) => move c
+        .Err(e) => return .Err(e.format())
+    }
+    .Ok(emit_js_level(move comp.program, .Advanced))
+}
+
+priv fn run_ho_fallback_case(base: str) -> Result<(), str> needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    let flavor = std.path.host_flavor()
+    let root = std.path.join_in(flavor, base, "src")
+    let cache_dir = std.path.join_in(flavor, base, "cache")
+    mkdir_err(std.path.join_in(flavor, root, "ho"))?
+    write_text_err(std.path.join_in(flavor, root, "ho/a.cljs"), "(ns ho.a)\n(defn f [x] (+ x 1))\n")?
+    write_text_err(std.path.join_in(flavor, root, "ho/b.cljs"), "(ns ho.b (:require [ho.a :as a]))\n(defn g [x] (a/f x))\n")?
+    write_text_err(std.path.join_in(flavor, root, "ho/main.cljs"), "(ns ho.main (:require [ho.b :as b]))\n(js/console.log (b/g 41))\n")?
+    let (_, _) = compile_cached_dir(root, cache_dir, "ho.main", 4, false)?
+    let (_, cw) = compile_cached_dir(root, cache_dir, "ho.main", 4, true)?
+    let _ = cw
+    write_text_err(std.path.join_in(flavor, root, "ho/a.cljs"), "(ns ho.a)\n(defn broken [x] (+ x\n")?
+    let bad = compile_cached_dir(root, cache_dir, "ho.main", 4, false)
+    if bad.is_ok() {
+        return .Err("expected syntax error on header-only cache miss")
+    }
+    .Ok(())
+}
+
+priv fn run_batch_inc_case(base: str) -> Result<(), str> needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    let flavor = std.path.host_flavor()
+    let root = std.path.join_in(flavor, base, "src")
+    let cache_dir = std.path.join_in(flavor, base, "cache")
+    mkdir_err(std.path.join_in(flavor, root, "bi"))?
+    write_text_err(
+        std.path.join_in(flavor, root, "bi/mac.cljc"),
+        "(ns bi.mac)\n(defmacro bump [x] (list '+ x 7))\n"
+    )?
+    write_text_err(
+        std.path.join_in(flavor, root, "bi/n0.cljs"),
+        "(ns bi.n0)\n(defprotocol Score (score [this]))\n(defrecord Card [a b] Score (score [_] (+ a b)))\n(deftype Boxed [v] Score (score [_] (* v 2)))\n(defn f0 [x] (+ x 1))\n"
+    )?
+    for i in 1..12 {
+        let prev = i - 1
+        let src = "(ns bi.n$i (:require [bi.n$prev :as p] [bi.mac :as m]))\n(defn f$i [x] (m/bump (+ (p/f$prev x) $i)))\n(def v$i (f$i 5))\n"
+        write_text_err(std.path.join_in(flavor, root, "bi/n$i.cljs"), src)?
+    }
+    write_text_err(
+        std.path.join_in(flavor, root, "bi/main.cljs"),
+        "(ns bi.main (:require [bi.n0 :as z] [bi.n11 :as last]))\n(defn run [] (+ (z/score (z/->Card 3 4)) (z/score (z/Boxed. 5)) last/v11))\n(js/console.log (run))\n"
+    )?
+
+    let js_nc = run_nc_dir(root)?
+    let (cold, c_cold) = compile_cached_dir(root, cache_dir, "bi.main", 8, false)?
+    let js_cold = emit_js_level(move cold.program, .Advanced)
+    if c_cold.hits != 0 || c_cold.published < 14 {
+        return .Err("unexpected cold counts: hits=${c_cold.hits} pub=${c_cold.published}")
+    }
+    if js_cold != js_nc {
+        return .Err("cold cached JS differs from --no-cache")
+    }
+
+    let (warm, c_warm) = compile_cached_dir(root, cache_dir, "bi.main", 8, false)?
+    let js_warm = emit_js_level(move warm.program, .Advanced)
+    if !c_warm.misses.is_empty() || c_warm.hits < 14 {
+        return .Err("unexpected warm counts: hits=${c_warm.hits} misses=${c_warm.misses.len()}")
+    }
+    if js_warm != js_nc {
+        return .Err("warm cached JS differs from --no-cache")
+    }
+
+    write_text_err(
+        std.path.join_in(flavor, root, "bi/n6.cljs"),
+        "(ns bi.n6 (:require [bi.n5 :as p] [bi.mac :as m]))\n(defn f6 [x] (m/bump (+ (p/f5 x) 60)))\n(def v6 (f6 5))\n"
+    )?
+    let js_inc_nc = run_nc_dir(root)?
+    let (inc, c_inc) = compile_cached_dir(root, cache_dir, "bi.main", 8, false)?
+    let js_inc = emit_js_level(move inc.program, .Advanced)
+    if c_inc.hits != 13 || c_inc.misses.len() != 1 {
+        return .Err("unexpected inc counts: hits=${c_inc.hits} misses=${c_inc.misses.len()}")
+    }
+    if js_inc == js_nc {
+        return .Err("1-file incremental JS did not reflect edit")
+    }
+    if js_inc != js_inc_nc {
+        return .Err("1-file incremental JS differs from --no-cache")
+    }
+    .Ok(())
+}
+
+test "stage12 header-only eligibility scanner and cached fallbacks" {
+    // Direct unit checks on scan_header_only_eligible.
+    assert light_cljs.compiler.scan_header_only_eligible("(ns a.b (:require [c.d :as d]))\n(defn f [x] (d/g x))\n").is_some()
+    assert light_cljs.compiler.scan_header_only_eligible(";; leading comment\n(ns a.b)\n(def s \"defmacro (require [x]) loadable\")\n").is_none()
+    assert light_cljs.compiler.scan_header_only_eligible("(ns a.b)\n(def r #\"\\(\\s*foo\")\n(defn f [] r)\n").is_some()
+    assert light_cljs.compiler.scan_header_only_eligible("(ns #?(:cljs a.b))\n(def x 1)\n").is_none()
+    assert light_cljs.compiler.scan_header_only_eligible("(ns a.b #_(comment))\n(def x 1)\n").is_none()
+    assert light_cljs.compiler.scan_header_only_eligible("(ns a.b)\n(require '[c.d :as d])\n").is_none()
+    assert light_cljs.compiler.scan_header_only_eligible("(ns a.b)\n(defmacro m [x] x)\n").is_none()
+    assert light_cljs.compiler.scan_header_only_eligible("(ns a.b)\n(def ^:macro m (fn [x] x))\n").is_none()
+    assert light_cljs.compiler.scan_header_only_eligible("(ns a.b)\n(defn f [] (light.lazy/loadable c.d/x))\n").is_none()
+    assert light_cljs.compiler.scan_header_only_eligible("(ns a.b\n  (def x 1)\n").is_none()
+    assert light_cljs.compiler.scan_header_only_eligible("(ns a.b)\n(defn f [] (+ 1 2)\n").is_none()
+
+    // End-to-end cached fallback checks: syntax error on miss, warning_mode.
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("blood-cljs-s12-ho")?
+        let res = run_ho_fallback_case(tmp.path())
+        tmp.close()?
+        match res {
+            .Ok(()) => ()
+            .Err(m) => { dbg(m); assert false }
+        }
+    }
+}
+
+test "stage12 parallel batch cache install and 1-file edit match cold build byte-for-byte" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("blood-cljs-s12-bi")?
+        let res = run_batch_inc_case(tmp.path())
+        tmp.close()?
+        match res {
+            .Ok(()) => ()
+            .Err(m) => { dbg(m); assert false }
+        }
+    }
+}

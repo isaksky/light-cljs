@@ -1,0 +1,4586 @@
+namespace light_cljs.analyzer
+
+// Analyzer state, namespace resolution metadata, syntax/form import helpers,
+// reader-datum validation, JVM hash-trie ordering, and native macro Arguments
+// identity preservation matching `src/analyzer.rs`.
+
+@derive(Eq, Show)
+pub enum JsRefer {
+    Global(str)
+    Package { name: str, member: Option<str> }
+}
+
+@derive(Eq, Show)
+pub struct JsReferEntry {
+    pub local: str
+    pub target: JsRefer
+}
+
+@derive(Eq, Show)
+pub struct PackageRequire {
+    pub name: str
+    pub side_effect: bool
+}
+
+@derive(Eq, Show)
+pub struct ReferEntry {
+    pub local: str
+    pub ns: str
+    pub original: str
+}
+
+@derive(Eq, Show)
+pub struct AliasPair {
+    pub alias: str
+    pub target: str
+}
+
+@derive(Copy, Eq, Show)
+pub enum SourceHalf {
+    CompileTime
+    Runtime
+}
+
+@derive(Copy, Eq, Show)
+pub struct ReferOrigin {
+    pub half: SourceHalf
+    pub span: light_cljs.tokenizer.Span
+}
+
+@derive(Eq, Show)
+pub struct LocatedAnalysisError {
+    pub source_index: u64
+    pub half: SourceHalf
+    pub error: light_cljs.ir.AnalysisError
+}
+
+@derive(Eq, Show)
+pub struct LazySiteRef {
+    pub ns_name: str
+    pub span: light_cljs.tokenizer.Span
+    pub half: SourceHalf
+}
+
+pub struct CompileHalfInput {
+    pub path: str
+    pub source: str
+    pub syntax: light_cljs.parser.SyntaxTree
+}
+
+@derive(Eq, Show)
+pub struct NamespaceResolution {
+    pub packages: Vec<PackageRequire>
+    pub refers: Vec<ReferEntry>
+    pub refer_origins: Vec<ReferOrigin>
+    pub excludes: Vec<str>
+    pub js_refers: Vec<JsReferEntry>
+    pub namespace_imports: Vec<(str, str)>
+    pub reader_conditionals: bool
+    pub source_name: Option<str>
+    pub bundled: bool
+}
+
+pub fn NamespaceResolution.empty() -> NamespaceResolution {
+    NamespaceResolution {
+        packages: [],
+        refers: [],
+        refer_origins: [],
+        excludes: [],
+        js_refers: [],
+        namespace_imports: [],
+        reader_conditionals: false,
+        source_name: .None,
+        bundled: false
+    }
+}
+
+pub fn NamespaceResolution.duplicate(r: NamespaceResolution) -> NamespaceResolution {
+    let packages: Vec<PackageRequire> = Vec.with_capacity(r.packages.len())
+    for i in 0..r.packages.len() {
+        packages.push(PackageRequire { name: r.packages[i].name.clone(), side_effect: r.packages[i].side_effect })
+    }
+    let refers: Vec<ReferEntry> = Vec.with_capacity(r.refers.len())
+    for i in 0..r.refers.len() {
+        refers.push(ReferEntry {
+            local: r.refers[i].local.clone(),
+            ns: r.refers[i].ns.clone(),
+            original: r.refers[i].original.clone()
+        })
+    }
+    let refer_origins: Vec<ReferOrigin> = Vec.with_capacity(r.refer_origins.len())
+    for i in 0..r.refer_origins.len() {
+        refer_origins.push(r.refer_origins[i])
+    }
+    let excludes: Vec<str> = Vec.with_capacity(r.excludes.len())
+    for i in 0..r.excludes.len() {
+        excludes.push(r.excludes[i].clone())
+    }
+    let js_refers: Vec<JsReferEntry> = Vec.with_capacity(r.js_refers.len())
+    for i in 0..r.js_refers.len() {
+        let tgt: JsRefer = match r.js_refers[i].target {
+            .Global(s) => .Global(s.clone())
+            .Package { name, member } => .Package { name: name.clone(), member: member.clone() }
+        }
+        js_refers.push(JsReferEntry { local: r.js_refers[i].local.clone(), target: move tgt })
+    }
+    let ns_imps: Vec<(str, str)> = Vec.with_capacity(r.namespace_imports.len())
+    for i in 0..r.namespace_imports.len() {
+        ns_imps.push((r.namespace_imports[i].0.clone(), r.namespace_imports[i].1.clone()))
+    }
+    NamespaceResolution {
+        packages,
+        refers,
+        refer_origins,
+        excludes,
+        js_refers,
+        namespace_imports: ns_imps,
+        reader_conditionals: r.reader_conditionals,
+        source_name: r.source_name.clone(),
+        bundled: r.bundled
+    }
+}
+
+pub struct NamespaceInput {
+    pub name: str
+    pub source: str
+    pub syntax: light_cljs.parser.SyntaxTree
+    pub compile_half: Option<CompileHalfInput>
+    pub aliases: Vec<AliasPair>
+    pub r#requires: Vec<str>
+    pub resolution: NamespaceResolution
+    pub source_index: u64
+    pub drain_before: bool
+}
+
+@overflow(wrap)
+pub fn namespace_discriminator(name: str, text: str) -> u64 {
+    let hash: u64 = 14695981039346656037
+    let prime: u64 = 1099511628211
+    let nb: [u8] = name
+    for i in 0..nb.len() {
+        hash = (hash ^ nb[i].to_u64()) * prime
+    }
+    hash = (hash ^ 255) * prime
+    let tb: [u8] = text
+    for i in 0..tb.len() {
+        hash = (hash ^ tb[i].to_u64()) * prime
+    }
+    if hash == 0 { 1 } else { hash }
+}
+
+@derive(Copy, Eq, Show)
+priv enum MethodKind {
+    Function
+    Protocol
+    IFn
+}
+
+@derive(Copy, Eq, Show)
+priv enum LocalKindTag {
+    Let
+    Loop
+    LetFn
+    Fn
+    Arg
+    Field
+}
+
+@derive(Copy, Eq, Show)
+priv struct LocalKindInfo {
+    kind: LocalKindTag
+    argument: Option<u64>
+}
+
+priv struct TypeField {
+    name: str
+    mutable: bool
+}
+
+@derive(Copy, Eq, Show)
+priv struct GeneratedRef {
+    form_idx: u64
+    root: light_cljs.compiler_data.FormId
+}
+
+@derive(Copy, Eq, Show)
+priv struct GlobalMutation {
+    global_idx: u64
+    old_metadata: Option<light_cljs.ir.ExprId>
+    old_declared: bool
+    new_metadata: Option<light_cljs.ir.ExprId>
+    new_declared: bool
+}
+
+@derive(Copy, Eq, Show)
+pub struct GlobalFlags {
+    pub type_descriptor: bool
+    pub declared: bool
+    pub unbound: bool
+    pub constant: bool
+    pub define: bool
+    pub boolean_tag: bool
+    pub meta_private: bool
+    pub meta_const: bool
+    pub meta_declared: bool
+    pub has_metadata: bool
+}
+
+pub fn empty_global_flags() -> GlobalFlags {
+    GlobalFlags {
+        type_descriptor: false
+        declared: false
+        unbound: false
+        constant: false
+        define: false
+        boolean_tag: false
+        meta_private: false
+        meta_const: false
+        meta_declared: false
+        has_metadata: false
+    }
+}
+
+pub struct CompactGlobal {
+    pub ns: str
+    pub name: str
+    pub span: light_cljs.tokenizer.Span
+    pub source_index: u64
+    pub metadata: Option<light_cljs.ir.ExprId>
+    pub flags: GlobalFlags
+}
+
+pub struct CompactResolutionSnapshot {
+    pub globals: Vec<CompactGlobal>
+    pub global_lookup: Map<str, Map<str, u64>>
+    pub declared_arglists: Map<u64, str>
+    pub namespaces: Set<str>
+    pub js_globals: Vec<Vec<str>>
+    pub js_globals_index: Map<str, u64>
+    pub protocols: Map<u64, Vec<light_cljs.ir.ProtocolMethod>>
+    pub record_constructors: Set<u64>
+    pub record_field_counts: Map<u64, u64>
+    pub lazy_namespaces: Map<str, u64>
+    pub reader_refers: Map<str, Vec<(str, str, str)>>
+    pub namespace_imports: Map<str, Vec<(str, str)>>
+    pub known_macros: Set<str>
+    pub shared_exprs: u64
+    pub shared_locals: u64
+    pub shared_recurs: u64
+    pub shared_strings: u64
+    pub shared_named: u64
+    pub shared_globals: u64
+    pub shared_js: u64
+    pub shared_namespaces: u64
+    pub shared_lazy_ns: u64
+    pub base_mutation_len: u64
+}
+
+pub struct CompactResolutionDelta {
+    pub base_globals_len: u64
+    pub added_globals: Vec<CompactGlobal>
+    pub mutated_globals: Map<u64, CompactGlobal>
+    pub added_global_lookup: Map<str, Map<str, u64>>
+    pub added_declared_arglists: Map<u64, str>
+    pub added_namespaces: Set<str>
+    pub base_js_len: u64
+    pub added_js_globals: Vec<Vec<str>>
+    pub added_js_globals_index: Map<str, u64>
+    pub added_protocols: Map<u64, Vec<light_cljs.ir.ProtocolMethod>>
+    pub added_record_constructors: Set<u64>
+    pub removed_record_constructors: Set<u64>
+    pub added_record_field_counts: Map<u64, u64>
+    pub added_lazy_namespaces: Map<str, u64>
+    pub added_reader_refers: Map<str, Vec<(str, str, str)>>
+    pub added_namespace_imports: Map<str, Vec<(str, str)>>
+    pub known_macros: Set<str>
+    pub shared_exprs: u64
+    pub shared_locals: u64
+    pub shared_recurs: u64
+    pub shared_strings: u64
+    pub shared_named: u64
+    pub shared_globals: u64
+    pub shared_js: u64
+    pub shared_namespaces: u64
+    pub shared_lazy_ns: u64
+}
+
+pub fn CompactResolutionDelta.empty_for(base: CompactResolutionSnapshot) -> CompactResolutionDelta {
+    CompactResolutionDelta {
+        base_globals_len: base.shared_globals
+        added_globals: []
+        mutated_globals: Map.new()
+        added_global_lookup: Map.new()
+        added_declared_arglists: Map.new()
+        added_namespaces: Set.new()
+        base_js_len: base.shared_js
+        added_js_globals: []
+        added_js_globals_index: Map.new()
+        added_protocols: Map.new()
+        added_record_constructors: Set.new()
+        removed_record_constructors: Set.new()
+        added_record_field_counts: Map.new()
+        added_lazy_namespaces: Map.new()
+        added_reader_refers: Map.new()
+        added_namespace_imports: Map.new()
+        known_macros: Set.new()
+        shared_exprs: base.shared_exprs
+        shared_locals: base.shared_locals
+        shared_recurs: base.shared_recurs
+        shared_strings: base.shared_strings
+        shared_named: base.shared_named
+        shared_globals: base.shared_globals
+        shared_js: base.shared_js
+        shared_namespaces: base.shared_namespaces
+        shared_lazy_ns: base.shared_lazy_ns
+    }
+}
+
+priv fn clone_compact_global(cg: CompactGlobal) -> CompactGlobal {
+    CompactGlobal {
+        ns: cg.ns.clone()
+        name: cg.name.clone()
+        span: cg.span
+        source_index: cg.source_index
+        metadata: cg.metadata
+        flags: cg.flags
+    }
+}
+
+priv fn compact_global_to_binding(cg: CompactGlobal) -> light_cljs.ir.GlobalBinding {
+    light_cljs.ir.GlobalBinding {
+        type_descriptor: cg.flags.type_descriptor
+        declared: cg.flags.declared
+        unbound: cg.flags.unbound
+        constant: cg.flags.constant
+        define: cg.flags.define
+        boolean_tag: cg.flags.boolean_tag
+        metadata: cg.metadata
+        ns: cg.ns.clone()
+        name: cg.name.clone()
+        span: cg.span
+        source_index: cg.source_index
+    }
+}
+
+priv fn clone_pm(pm: light_cljs.ir.ProtocolMethod) -> light_cljs.ir.ProtocolMethod {
+    let ar: Vec<u64> = Vec.with_capacity(pm.arities.len())
+    for i in 0..pm.arities.len() { ar.push(pm.arities[i]) }
+    light_cljs.ir.ProtocolMethod {
+        global: pm.global
+        key: pm.key.clone()
+        arities: move ar
+        variadic: pm.variadic
+    }
+}
+
+priv fn clone_u64_vec(src: [u64]) -> Vec<u64> {
+    let out: Vec<u64> = Vec.with_capacity(src.len())
+    for i in 0..src.len() { out.push(src[i]) }
+    out
+}
+
+priv fn clone_str_vec(src: [str]) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity(src.len())
+    for i in 0..src.len() { out.push(src[i].clone()) }
+    out
+}
+
+priv fn clone_str_pair_vec(src: [(str, str)]) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = Vec.with_capacity(src.len())
+    for i in 0..src.len() { out.push((src[i].0.clone(), src[i].1.clone())) }
+    out
+}
+
+priv fn clone_str_triple_vec(src: [(str, str, str)]) -> Vec<(str, str, str)> {
+    let out: Vec<(str, str, str)> = Vec.with_capacity(src.len())
+    for i in 0..src.len() { out.push((src[i].0.clone(), src[i].1.clone(), src[i].2.clone())) }
+    out
+}
+
+priv fn clone_compact_snapshot(s: CompactResolutionSnapshot) -> CompactResolutionSnapshot {
+    let globals: Vec<CompactGlobal> = Vec.with_capacity(s.globals.len())
+    for i in 0..s.globals.len() { globals.push(clone_compact_global(s.globals[i])) }
+    let global_lookup: Map<str, Map<str, u64>> = Map.new()
+    let gl_ns = s.global_lookup.keys_view()
+    for i in 0..gl_ns.len() {
+        let ns_k = gl_ns[i]
+        if s.global_lookup.get_view(ns_k) is .Some(inner) {
+            let ic: Map<str, u64> = Map.new()
+            let iks = inner.keys_view()
+            for j in 0..iks.len() {
+                if inner.lookup(iks[j]) is .Some(gi) { ic.insert(iks[j].clone(), gi) }
+            }
+            global_lookup.insert(ns_k.clone(), move ic)
+        }
+    }
+    let declared_arglists: Map<u64, str> = Map.new()
+    let da_ks = s.declared_arglists.keys_view()
+    for i in 0..da_ks.len() {
+        if s.declared_arglists.get_view(da_ks[i]) is .Some(v) {
+            declared_arglists.insert(da_ks[i], v.to_owned())
+        }
+    }
+    let namespaces: Set<str> = Set.new()
+    let nsi = s.namespaces.items_view()
+    for i in 0..nsi.len() { let _ = namespaces.insert(nsi[i].clone()) }
+    let js_globals: Vec<Vec<str>> = Vec.with_capacity(s.js_globals.len())
+    for i in 0..s.js_globals.len() { js_globals.push(clone_str_vec(s.js_globals[i].view_of())) }
+    let js_globals_index: Map<str, u64> = Map.new()
+    let jgk = s.js_globals_index.keys_view()
+    for i in 0..jgk.len() {
+        if s.js_globals_index.lookup(jgk[i]) is .Some(idx) {
+            js_globals_index.insert(jgk[i].clone(), idx)
+        }
+    }
+    let protocols: Map<u64, Vec<light_cljs.ir.ProtocolMethod>> = Map.new()
+    let pk = s.protocols.keys_view()
+    for i in 0..pk.len() {
+        if s.protocols.get_view(pk[i]) is .Some(ms) {
+            let mc: Vec<light_cljs.ir.ProtocolMethod> = Vec.with_capacity(ms.len())
+            for j in 0..ms.len() { mc.push(clone_pm(ms[j])) }
+            protocols.insert(pk[i], move mc)
+        }
+    }
+    let record_constructors: Set<u64> = Set.new()
+    let rci = s.record_constructors.items_view()
+    for i in 0..rci.len() { let _ = record_constructors.insert(rci[i]) }
+    let record_field_counts: Map<u64, u64> = Map.new()
+    let rfck = s.record_field_counts.keys_view()
+    for i in 0..rfck.len() {
+        if s.record_field_counts.lookup(rfck[i]) is .Some(fc) {
+            record_field_counts.insert(rfck[i], fc)
+        }
+    }
+    let lazy_namespaces: Map<str, u64> = Map.new()
+    let lnk = s.lazy_namespaces.keys_view()
+    for i in 0..lnk.len() {
+        if s.lazy_namespaces.lookup(lnk[i]) is .Some(idx) {
+            lazy_namespaces.insert(lnk[i].clone(), idx)
+        }
+    }
+    let reader_refers: Map<str, Vec<(str, str, str)>> = Map.new()
+    let rrk = s.reader_refers.keys_view()
+    for i in 0..rrk.len() {
+        if s.reader_refers.get_view(rrk[i]) is .Some(rs) {
+            reader_refers.insert(rrk[i].clone(), clone_str_triple_vec(rs.view_of()))
+        }
+    }
+    let namespace_imports: Map<str, Vec<(str, str)>> = Map.new()
+    let nik = s.namespace_imports.keys_view()
+    for i in 0..nik.len() {
+        if s.namespace_imports.get_view(nik[i]) is .Some(imps) {
+            namespace_imports.insert(nik[i].clone(), clone_str_pair_vec(imps.view_of()))
+        }
+    }
+    let known_macros: Set<str> = Set.new()
+    let kmi = s.known_macros.items_view()
+    for i in 0..kmi.len() { let _ = known_macros.insert(kmi[i].clone()) }
+    CompactResolutionSnapshot {
+        globals, global_lookup, declared_arglists, namespaces,
+        js_globals, js_globals_index, protocols, record_constructors,
+        record_field_counts, lazy_namespaces, reader_refers, namespace_imports,
+        known_macros,
+        base_mutation_len: s.base_mutation_len,
+        shared_exprs: s.shared_exprs, shared_locals: s.shared_locals,
+        shared_recurs: s.shared_recurs, shared_strings: s.shared_strings,
+        shared_named: s.shared_named, shared_globals: s.shared_globals,
+        shared_js: s.shared_js, shared_namespaces: s.shared_namespaces,
+        shared_lazy_ns: s.shared_lazy_ns
+    }
+}
+
+pub fn release_compact_snap(move s: std.sync.Shared<CompactResolutionSnapshot>) {
+    std.sync.Shared.release(move s)
+}
+
+pub service ResolutionBase {
+    fn is_active() -> bool
+    fn get_global(idx: u64) -> Option<CompactGlobal>
+    fn get_global_flags(idx: u64) -> Option<GlobalFlags>
+    fn get_global_ns_name(idx: u64) -> Option<(str, str)>
+    fn get_global_name(idx: u64) -> Option<str>
+    fn get_declared_arglists(idx: u64) -> Option<str>
+    fn lookup_global(ns: str, name: str) -> Option<u64>
+    fn get_ns_globals(ns: str) -> Option<Vec<u64>>
+    fn has_namespace(ns: str) -> bool
+    fn get_js_global_path(idx: u64) -> Option<Vec<str>>
+    fn find_js_global(key: str) -> Option<u64>
+    fn has_protocol(global_idx: u64) -> bool
+    fn find_protocol_method(global_idx: u64, name: str) -> Option<light_cljs.ir.ProtocolMethod>
+    fn is_record_constructor(global_idx: u64) -> bool
+    fn get_record_field_count(global_idx: u64) -> Option<u64>
+    fn find_lazy_namespace(name: str) -> Option<u64>
+    fn get_reader_refers(ns: str) -> Option<Vec<(str, str, str)>>
+    fn get_ns_imports(ns: str) -> Option<Vec<(str, str)>>
+}
+
+pub layer ResolutionBase.Empty: ResolutionBase {
+    fn is_active() -> bool { false }
+    fn get_global(_idx: u64) -> Option<CompactGlobal> { .None }
+    fn get_global_flags(_idx: u64) -> Option<GlobalFlags> { .None }
+    fn get_global_ns_name(_idx: u64) -> Option<(str, str)> { .None }
+    fn get_global_name(_idx: u64) -> Option<str> { .None }
+    fn get_declared_arglists(_idx: u64) -> Option<str> { .None }
+    fn lookup_global(_ns: str, _name: str) -> Option<u64> { .None }
+    fn get_ns_globals(_ns: str) -> Option<Vec<u64>> { .None }
+    fn has_namespace(_ns: str) -> bool { false }
+    fn get_js_global_path(_idx: u64) -> Option<Vec<str>> { .None }
+    fn find_js_global(_key: str) -> Option<u64> { .None }
+    fn has_protocol(_global_idx: u64) -> bool { false }
+    fn find_protocol_method(_global_idx: u64, _name: str) -> Option<light_cljs.ir.ProtocolMethod> { .None }
+    fn is_record_constructor(_global_idx: u64) -> bool { false }
+    fn get_record_field_count(_global_idx: u64) -> Option<u64> { .None }
+    fn find_lazy_namespace(_name: str) -> Option<u64> { .None }
+    fn get_reader_refers(_ns: str) -> Option<Vec<(str, str, str)>> { .None }
+    fn get_ns_imports(_ns: str) -> Option<Vec<(str, str)>> { .None }
+}
+
+pub layer ResolutionBase.SharedOverlay(snap: view std.sync.Shared<CompactResolutionSnapshot>): ResolutionBase {
+    fn is_active() -> bool { true }
+    fn get_global(idx: u64) -> Option<CompactGlobal> {
+        std.sync.Shared.with(snap) { base =>
+            if idx < base.globals.len() {
+                .Some(clone_compact_global(base.globals[idx]))
+            } else {
+                .None
+            }
+        }
+    }
+    fn get_global_flags(idx: u64) -> Option<GlobalFlags> {
+        std.sync.Shared.with(snap) { base =>
+            if idx < base.globals.len() { .Some(base.globals[idx].flags) } else { .None }
+        }
+    }
+    fn get_global_ns_name(idx: u64) -> Option<(str, str)> {
+        std.sync.Shared.with(snap) { base =>
+            if idx < base.globals.len() {
+                .Some((base.globals[idx].ns.clone(), base.globals[idx].name.clone()))
+            } else {
+                .None
+            }
+        }
+    }
+    fn get_global_name(idx: u64) -> Option<str> {
+        std.sync.Shared.with(snap) { base =>
+            if idx < base.globals.len() { .Some(base.globals[idx].name.clone()) } else { .None }
+        }
+    }
+    fn get_declared_arglists(idx: u64) -> Option<str> {
+        std.sync.Shared.with(snap) { base =>
+            match base.declared_arglists.get_view(idx) {
+                .Some(s) => .Some(s.to_owned())
+                .None => .None
+            }
+        }
+    }
+    fn lookup_global(ns: str, name: str) -> Option<u64> {
+        std.sync.Shared.with(snap) { base =>
+            match base.global_lookup.get_view(ns) {
+                .Some(inner) => inner.lookup(name)
+                .None => .None
+            }
+        }
+    }
+    fn get_ns_globals(ns: str) -> Option<Vec<u64>> {
+        std.sync.Shared.with(snap) { base =>
+            match base.global_lookup.get_view(ns) {
+                .Some(inner) => {
+                    let ks = inner.keys_view()
+                    let out: Vec<u64> = Vec.with_capacity(ks.len())
+                    for i in 0..ks.len() {
+                        if inner.lookup(ks[i]) is .Some(gi) {
+                            out.push(gi)
+                        }
+                    }
+                    out.sort()
+                    .Some(move out)
+                }
+                .None => .None
+            }
+        }
+    }
+    fn has_namespace(ns: str) -> bool {
+        std.sync.Shared.with(snap) { base => base.namespaces.contains(ns) }
+    }
+    fn get_js_global_path(idx: u64) -> Option<Vec<str>> {
+        std.sync.Shared.with(snap) { base =>
+            if idx < base.js_globals.len() {
+                .Some(clone_str_vec(base.js_globals[idx].view_of()))
+            } else {
+                .None
+            }
+        }
+    }
+    fn find_js_global(key: str) -> Option<u64> {
+        std.sync.Shared.with(snap) { base => base.js_globals_index.lookup(key) }
+    }
+    fn has_protocol(global_idx: u64) -> bool {
+        std.sync.Shared.with(snap) { base => base.protocols.contains(global_idx) }
+    }
+    fn find_protocol_method(global_idx: u64, name: str) -> Option<light_cljs.ir.ProtocolMethod> {
+        std.sync.Shared.with(snap) { base =>
+            match base.protocols.get_view(global_idx) {
+                .Some(pms) => {
+                    for i in 0..pms.len() {
+                        let mg = pms[i].global.index
+                        if mg < base.globals.len() && base.globals[mg].name == name {
+                            return .Some(clone_pm(pms[i]))
+                        }
+                    }
+                    .None
+                }
+                .None => .None
+            }
+        }
+    }
+    fn is_record_constructor(global_idx: u64) -> bool {
+        std.sync.Shared.with(snap) { base => base.record_constructors.contains(global_idx) }
+    }
+    fn get_record_field_count(global_idx: u64) -> Option<u64> {
+        std.sync.Shared.with(snap) { base => base.record_field_counts.lookup(global_idx) }
+    }
+    fn find_lazy_namespace(name: str) -> Option<u64> {
+        std.sync.Shared.with(snap) { base => base.lazy_namespaces.lookup(name) }
+    }
+    fn get_reader_refers(ns: str) -> Option<Vec<(str, str, str)>> {
+        std.sync.Shared.with(snap) { base =>
+            match base.reader_refers.get_view(ns) {
+                .Some(rs) => .Some(clone_str_triple_vec(rs.view_of()))
+                .None => .None
+            }
+        }
+    }
+    fn get_ns_imports(ns: str) -> Option<Vec<(str, str)>> {
+        std.sync.Shared.with(snap) { base =>
+            match base.namespace_imports.get_view(ns) {
+                .Some(imps) => .Some(clone_str_pair_vec(imps.view_of()))
+                .None => .None
+            }
+        }
+    }
+}
+
+pub layer ResolutionBase.SharedOverlayDelta(
+    snap: view std.sync.Shared<CompactResolutionSnapshot>
+    delta: view std.sync.Shared<CompactResolutionDelta>
+): ResolutionBase {
+    fn is_active() -> bool { true }
+    fn get_global(idx: u64) -> Option<CompactGlobal> {
+        let dhit: Option<Option<CompactGlobal>> = std.sync.Shared.with(delta) { d =>
+            if idx >= d.base_globals_len {
+                let off = idx - d.base_globals_len
+                if off < d.added_globals.len() {
+                    .Some(.Some(clone_compact_global(d.added_globals[off])))
+                } else {
+                    .Some(.None)
+                }
+            } else {
+                match d.mutated_globals.get_view(idx) {
+                    .Some(cg) => .Some(.Some(clone_compact_global(cg)))
+                    .None => .None
+                }
+            }
+        }
+        if dhit is .Some(res) { return res }
+        std.sync.Shared.with(snap) { base =>
+            if idx < base.globals.len() {
+                .Some(clone_compact_global(base.globals[idx]))
+            } else {
+                .None
+            }
+        }
+    }
+    fn get_global_flags(idx: u64) -> Option<GlobalFlags> {
+        let dhit: Option<Option<GlobalFlags>> = std.sync.Shared.with(delta) { d =>
+            if idx >= d.base_globals_len {
+                let off = idx - d.base_globals_len
+                if off < d.added_globals.len() {
+                    .Some(.Some(d.added_globals[off].flags))
+                } else {
+                    .Some(.None)
+                }
+            } else {
+                match d.mutated_globals.get_view(idx) {
+                    .Some(cg) => .Some(.Some(cg.flags))
+                    .None => .None
+                }
+            }
+        }
+        if dhit is .Some(res) { return res }
+        std.sync.Shared.with(snap) { base =>
+            if idx < base.globals.len() { .Some(base.globals[idx].flags) } else { .None }
+        }
+    }
+    fn get_global_ns_name(idx: u64) -> Option<(str, str)> {
+        let dhit: Option<Option<(str, str)>> = std.sync.Shared.with(delta) { d =>
+            if idx >= d.base_globals_len {
+                let off = idx - d.base_globals_len
+                if off < d.added_globals.len() {
+                    .Some(.Some((d.added_globals[off].ns.clone(), d.added_globals[off].name.clone())))
+                } else {
+                    .Some(.None)
+                }
+            } else {
+                match d.mutated_globals.get_view(idx) {
+                    .Some(cg) => .Some(.Some((cg.ns.clone(), cg.name.clone())))
+                    .None => .None
+                }
+            }
+        }
+        if dhit is .Some(res) { return res }
+        std.sync.Shared.with(snap) { base =>
+            if idx < base.globals.len() {
+                .Some((base.globals[idx].ns.clone(), base.globals[idx].name.clone()))
+            } else {
+                .None
+            }
+        }
+    }
+    fn get_global_name(idx: u64) -> Option<str> {
+        let dhit: Option<Option<str>> = std.sync.Shared.with(delta) { d =>
+            if idx >= d.base_globals_len {
+                let off = idx - d.base_globals_len
+                if off < d.added_globals.len() {
+                    .Some(.Some(d.added_globals[off].name.clone()))
+                } else {
+                    .Some(.None)
+                }
+            } else {
+                match d.mutated_globals.get_view(idx) {
+                    .Some(cg) => .Some(.Some(cg.name.clone()))
+                    .None => .None
+                }
+            }
+        }
+        if dhit is .Some(res) { return res }
+        std.sync.Shared.with(snap) { base =>
+            if idx < base.globals.len() { .Some(base.globals[idx].name.clone()) } else { .None }
+        }
+    }
+    fn get_declared_arglists(idx: u64) -> Option<str> {
+        let dhit: Option<str> = std.sync.Shared.with(delta) { d =>
+            match d.added_declared_arglists.get_view(idx) {
+                .Some(s) => .Some(s.to_owned())
+                .None => .None
+            }
+        }
+        if dhit.is_some() { return dhit }
+        std.sync.Shared.with(snap) { base =>
+            match base.declared_arglists.get_view(idx) {
+                .Some(s) => .Some(s.to_owned())
+                .None => .None
+            }
+        }
+    }
+    fn lookup_global(ns: str, name: str) -> Option<u64> {
+        let bhit: Option<u64> = std.sync.Shared.with(snap) { base =>
+            match base.global_lookup.get_view(ns) {
+                .Some(inner) => inner.lookup(name)
+                .None => .None
+            }
+        }
+        if bhit.is_some() { return bhit }
+        std.sync.Shared.with(delta) { d =>
+            match d.added_global_lookup.get_view(ns) {
+                .Some(inner) => inner.lookup(name)
+                .None => .None
+            }
+        }
+    }
+    fn get_ns_globals(ns: str) -> Option<Vec<u64>> {
+        let out: Vec<u64> = []
+        let found = false
+        std.sync.Shared.with(snap) { base =>
+            if base.global_lookup.get_view(ns) is .Some(inner) {
+                found = true
+                let ks = inner.keys_view()
+                out.reserve(ks.len())
+                for i in 0..ks.len() {
+                    if inner.lookup(ks[i]) is .Some(gi) { out.push(gi) }
+                }
+            }
+        }
+        std.sync.Shared.with(delta) { d =>
+            if d.added_global_lookup.get_view(ns) is .Some(inner) {
+                found = true
+                let ks = inner.keys_view()
+                out.reserve(ks.len())
+                for i in 0..ks.len() {
+                    if inner.lookup(ks[i]) is .Some(gi) { out.push(gi) }
+                }
+            }
+        }
+        if !found { return .None }
+        out.sort()
+        .Some(move out)
+    }
+    fn has_namespace(ns: str) -> bool {
+        let in_delta = std.sync.Shared.with(delta) { d => d.added_namespaces.contains(ns) }
+        if in_delta {
+            return true
+        }
+        std.sync.Shared.with(snap) { base => base.namespaces.contains(ns) }
+    }
+    fn get_js_global_path(idx: u64) -> Option<Vec<str>> {
+        let dhit: Option<Option<Vec<str>>> = std.sync.Shared.with(delta) { d =>
+            if idx >= d.base_js_len {
+                let off = idx - d.base_js_len
+                if off < d.added_js_globals.len() {
+                    .Some(.Some(clone_str_vec(d.added_js_globals[off].view_of())))
+                } else {
+                    .Some(.None)
+                }
+            } else {
+                .None
+            }
+        }
+        if dhit is .Some(res) { return res }
+        std.sync.Shared.with(snap) { base =>
+            if idx < base.js_globals.len() {
+                .Some(clone_str_vec(base.js_globals[idx].view_of()))
+            } else {
+                .None
+            }
+        }
+    }
+    fn find_js_global(key: str) -> Option<u64> {
+        let bhit = std.sync.Shared.with(snap) { base => base.js_globals_index.lookup(key) }
+        if bhit.is_some() { return bhit }
+        std.sync.Shared.with(delta) { d => d.added_js_globals_index.lookup(key) }
+    }
+    fn has_protocol(global_idx: u64) -> bool {
+        let in_delta = std.sync.Shared.with(delta) { d => d.added_protocols.contains(global_idx) }
+        if in_delta {
+            return true
+        }
+        std.sync.Shared.with(snap) { base => base.protocols.contains(global_idx) }
+    }
+    fn find_protocol_method(global_idx: u64, name: str) -> Option<light_cljs.ir.ProtocolMethod> {
+        let dpms: Option<Vec<light_cljs.ir.ProtocolMethod>> = std.sync.Shared.with(delta) { d =>
+            match d.added_protocols.get_view(global_idx) {
+                .Some(pms) => {
+                    let c: Vec<light_cljs.ir.ProtocolMethod> = Vec.with_capacity(pms.len())
+                    for i in 0..pms.len() { c.push(clone_pm(pms[i])) }
+                    .Some(move c)
+                }
+                .None => .None
+            }
+        }
+        let pm_list: Option<Vec<light_cljs.ir.ProtocolMethod>> = match dpms {
+            .Some(v) => .Some(move v)
+            .None => std.sync.Shared.with(snap) { base =>
+                match base.protocols.get_view(global_idx) {
+                    .Some(pms) => {
+                        let c: Vec<light_cljs.ir.ProtocolMethod> = Vec.with_capacity(pms.len())
+                        for i in 0..pms.len() { c.push(clone_pm(pms[i])) }
+                        .Some(move c)
+                    }
+                    .None => .None
+                }
+            }
+        }
+        let .Some(pms) = pm_list else { return .None }
+        for i in 0..pms.len() {
+            let mg = pms[i].global.index
+            let nm_opt: Option<str> = std.sync.Shared.with(delta) { d =>
+                if mg >= d.base_globals_len {
+                    let off = mg - d.base_globals_len
+                    if off < d.added_globals.len() { .Some(d.added_globals[off].name.clone()) } else { .None }
+                } else {
+                    match d.mutated_globals.get_view(mg) {
+                        .Some(cg) => .Some(cg.name.clone())
+                        .None => .None
+                    }
+                }
+            }
+            let nm = match nm_opt {
+                .Some(s) => s
+                .None => std.sync.Shared.with(snap) { base =>
+                    if mg < base.globals.len() { base.globals[mg].name.clone() } else { "" }
+                }
+            }
+            if nm == name {
+                return .Some(clone_pm(pms[i]))
+            }
+        }
+        .None
+    }
+    fn is_record_constructor(global_idx: u64) -> bool {
+        let dstate: u8 = std.sync.Shared.with(delta) { d =>
+            if d.added_record_constructors.contains(global_idx) { 1u8 }
+            else if d.removed_record_constructors.contains(global_idx) { 2u8 }
+            else { 0u8 }
+        }
+        if dstate == 1u8 { return true }
+        if dstate == 2u8 { return false }
+        std.sync.Shared.with(snap) { base => base.record_constructors.contains(global_idx) }
+    }
+    fn get_record_field_count(global_idx: u64) -> Option<u64> {
+        let dhit = std.sync.Shared.with(delta) { d => d.added_record_field_counts.lookup(global_idx) }
+        if dhit.is_some() { return dhit }
+        std.sync.Shared.with(snap) { base => base.record_field_counts.lookup(global_idx) }
+    }
+    fn find_lazy_namespace(name: str) -> Option<u64> {
+        let bhit = std.sync.Shared.with(snap) { base => base.lazy_namespaces.lookup(name) }
+        if bhit.is_some() { return bhit }
+        std.sync.Shared.with(delta) { d => d.added_lazy_namespaces.lookup(name) }
+    }
+    fn get_reader_refers(ns: str) -> Option<Vec<(str, str, str)>> {
+        let dhit: Option<Vec<(str, str, str)>> = std.sync.Shared.with(delta) { d =>
+            match d.added_reader_refers.get_view(ns) {
+                .Some(rs) => .Some(clone_str_triple_vec(rs.view_of()))
+                .None => .None
+            }
+        }
+        if dhit.is_some() { return dhit }
+        std.sync.Shared.with(snap) { base =>
+            match base.reader_refers.get_view(ns) {
+                .Some(rs) => .Some(clone_str_triple_vec(rs.view_of()))
+                .None => .None
+            }
+        }
+    }
+    fn get_ns_imports(ns: str) -> Option<Vec<(str, str)>> {
+        let dhit: Option<Vec<(str, str)>> = std.sync.Shared.with(delta) { d =>
+            match d.added_namespace_imports.get_view(ns) {
+                .Some(imps) => .Some(clone_str_pair_vec(imps.view_of()))
+                .None => .None
+            }
+        }
+        if dhit.is_some() { return dhit }
+        std.sync.Shared.with(snap) { base =>
+            match base.namespace_imports.get_view(ns) {
+                .Some(imps) => .Some(clone_str_pair_vec(imps.view_of()))
+                .None => .None
+            }
+        }
+    }
+}
+
+priv fn metadata_value_in(
+    prog: light_cljs.ir.Program
+    expr_base: u64
+    named_base: u64
+    metadata: light_cljs.ir.ExprId
+    key: str
+) -> Option<light_cljs.ir.ExprId> {
+    if metadata.index < expr_base { return .None }
+    let midx = metadata.index - expr_base
+    if midx >= prog.exprs.len() { return .None }
+    match prog.exprs[midx].kind {
+        .Map(entries) => {
+            let es = prog.expr_slice(entries)
+            let pc = es.len() / 2
+            for i in 0..pc {
+                let k = es[i * 2]
+                let v = es[i * 2 + 1]
+                if k.index < expr_base { continue }
+                match prog.exprs[k.index - expr_base].kind {
+                    .Keyword(nid) => {
+                        if nid.index < named_base { continue }
+                        let lit = prog.named_literals[nid.index - named_base]
+                        if lit.ns.is_none() && light_cljs.compiler_data.utf16_to_utf8_lossy(lit.name) == key {
+                            return .Some(v)
+                        }
+                    }
+                    _ => ()
+                }
+            }
+            .None
+        }
+        _ => .None
+    }
+}
+
+priv fn datum_text_in(
+    prog: light_cljs.ir.Program
+    expr_base: u64
+    named_base: u64
+    value: light_cljs.ir.ExprId
+) -> str {
+    if value.index < expr_base { return "?" }
+    let vidx = value.index - expr_base
+    if vidx >= prog.exprs.len() { return "?" }
+    match prog.exprs[vidx].kind {
+        .Symbol(nid) | .Keyword(nid) => {
+            if nid.index < named_base { return "?" }
+            let is_kw = match prog.exprs[vidx].kind { .Keyword(_) => true, _ => false }
+            let lit = prog.named_literals[nid.index - named_base]
+            let b = std.bytes.Bytes.new()
+            if is_kw { b.push_byte(':') }
+            if lit.ns is .Some(ns) {
+                b.push_str(light_cljs.compiler_data.utf16_to_utf8_lossy(ns))
+                b.push_byte('/')
+            }
+            b.push_str(light_cljs.compiler_data.utf16_to_utf8_lossy(lit.name))
+            b.to_str() ?? "?"
+        }
+        .Vector(items) | .List(items) => {
+            let is_vec = match prog.exprs[vidx].kind { .Vector(_) => true, _ => false }
+            let is = prog.expr_slice(items)
+            let b = std.bytes.Bytes.new()
+            b.push_byte(if is_vec { '[' } else { '(' })
+            for i in 0..is.len() {
+                if i > 0 { b.push_byte(' ') }
+                b.push_str(datum_text_in(prog, expr_base, named_base, is[i]))
+            }
+            b.push_byte(if is_vec { ']' } else { ')' })
+            b.to_str() ?? "?"
+        }
+        .WithMeta { value: inner, .. } => datum_text_in(prog, expr_base, named_base, inner)
+        .Bool(b) => if b { "true" } else { "false" }
+        .Nil => "nil"
+        _ => "?"
+    }
+}
+
+/// Bit 0 = :private is Bool(true); Bit 1 = :const present & not Nil/Bool(false);
+/// Bit 2 = :declared key present; Bit 3 = has_metadata.
+priv fn compute_meta_flags_in(
+    prog: light_cljs.ir.Program
+    expr_base: u64
+    named_base: u64
+    meta_opt: Option<light_cljs.ir.ExprId>
+) -> (u8, Option<str>) {
+    let .Some(mid) = meta_opt else { return (0u8, .None) }
+    let bits: u8 = 8u8
+    if metadata_value_in(prog, expr_base, named_base, mid, "private") is .Some(pv) {
+        if pv.index >= expr_base {
+            if prog.exprs[pv.index - expr_base].kind is .Bool(true) {
+                bits = bits | 1u8
+            }
+        }
+    }
+    if metadata_value_in(prog, expr_base, named_base, mid, "const") is .Some(cv) {
+        if cv.index >= expr_base {
+            match prog.exprs[cv.index - expr_base].kind {
+                .Nil | .Bool(false) => ()
+                _ => { bits = bits | 2u8 }
+            }
+        }
+    }
+    let al_opt: Option<str> = .None
+    if metadata_value_in(prog, expr_base, named_base, mid, "declared").is_some() {
+        bits = bits | 4u8
+        if metadata_value_in(prog, expr_base, named_base, mid, "arglists") is .Some(al_id) {
+            al_opt = .Some(datum_text_in(prog, expr_base, named_base, al_id))
+        }
+    }
+    (bits, al_opt)
+}
+
+priv fn flags_from_binding_and_meta(b: light_cljs.ir.GlobalBinding, meta_bits: u8) -> GlobalFlags {
+    GlobalFlags {
+        type_descriptor: b.type_descriptor
+        declared: b.declared
+        unbound: b.unbound
+        constant: b.constant
+        define: b.define
+        boolean_tag: b.boolean_tag
+        meta_private: (meta_bits & 1u8) != 0
+        meta_const: (meta_bits & 2u8) != 0
+        meta_declared: (meta_bits & 4u8) != 0
+        has_metadata: (meta_bits & 8u8) != 0
+    }
+}
+
+priv struct DeferredUnit {
+    placeholder: light_cljs.ir.ExprId
+    form: light_cljs.compiler_data.Form
+    def_name: Option<str>
+    test_form: Option<GeneratedRef>
+    is_def_init: bool
+    is_macro: bool
+    compile_half: bool
+    sub: u64
+    warnings_at: Option<u64>
+    snap_globals_len: u64
+    snap_mutation_len: u64
+    extra_hidden_globals: Vec<u64>
+    trace_unit_id: u32 = 0
+    trace_has_id: bool = false
+    trace_name: str = ""
+    trace_line: u32 = 1
+    trace_col: u32 = 1
+}
+
+priv struct Analyzer {
+    source: str
+    source_id: light_cljs.compiler_data.SourceId
+    nodes: Vec<light_cljs.parser.Node>
+    generated: Vec<Option<GeneratedRef>>
+    generated_forms: Vec<light_cljs.compiler_data.Form>
+    reader_view: Option<light_cljs.compiler_reader.NamespaceView>
+    reader_view_globals: u64
+    deferred: Vec<DeferredUnit>
+    deferred_unit: bool
+    in_namespace_analysis: bool
+    discards: Vec<light_cljs.parser.NodeId>
+    next_discard: u64
+    spellings: Vec<Option<str>>
+    numbers: Vec<Option<Option<f64>>>
+    local_kinds: Map<light_cljs.ir.LocalId, LocalKindInfo>
+    type_fields: Option<Vec<TypeField>>
+    raw_type: bool
+    macro_depth: u64
+    analysis_depth: u64
+    program: light_cljs.ir.Program
+    scopes: Vec<Vec<light_cljs.ir.LocalId>>
+    recur_target: Option<light_cljs.ir.RecurTargetId>
+    globals_store: light_cljs.name_index.NameIndexStore
+    globals: light_cljs.name_index.NameIndex
+    ns: str
+    aliases: Vec<AliasPair>
+    r#requires: Vec<str>
+    source_index: u64
+    resolution: NamespaceResolution
+    options: light_cljs.ir.AnalysisOptions
+    unchecked_arrays: bool
+    checked_array_exprs: Set<light_cljs.ir.ExprId>
+    warnings: Vec<light_cljs.ir.AnalysisWarning>
+    resolving_var: bool
+    definition_name: Option<str>
+    top_level: bool
+    asynchronous: bool
+    first_expr: u64
+    record_fields: Map<light_cljs.ir.GlobalId, u64>
+    record_field_counts: Map<u64, u64>
+    global_mutations: Vec<GlobalMutation>
+    active_snapshot_watermark: u64
+    hidden_globals_start: u64
+    hidden_globals_end: u64
+    hidden_declared_overrides: Set<u64>
+    extra_hidden_set: Set<u64>
+    ns_globals: Map<str, Vec<u64>>
+    ns_globals_indexed: u64
+    loaded_namespaces: Set<str>
+    loaded_namespaces_indexed: u64
+    js_globals_index: Map<str, u64>
+    js_globals_indexed: u64
+    source_lines: Option<light_cljs.parser.LineIndex>
+    source_obj: Option<light_cljs.compiler_data.Source>
+    reader_gen: light_cljs.compiler_reader.NameGen
+    core_bindings: light_cljs.compiler_reader.CoreBindings
+    native_gs: light_cljs.native_core_macros.MacroGensym
+    assertions_enabled: bool
+    macro_names: Set<str>
+    source_values: Set<str>
+    macro_host: light_cljs.macro_host.MacroHost
+    env_static: Option<light_cljs.macro_host.MacroEnvStatic>
+    bootstrap_seed: bool
+    compile_half: bool
+    two_file_active: bool
+    two_file_in_runtime: bool
+    two_file_compile_path: str
+    two_file_compile_source: str
+    two_file_runtime_path: str
+    two_file_bindings: Map<str, (u8, light_cljs.tokenizer.Span)>
+    base_active: bool
+    base_exprs: u64
+    base_globals: u64
+    base_strings: u64
+    base_named: u64
+    base_locals: u64
+    base_recurs: u64
+    base_js: u64
+    base_lazy_ns: u64
+    base_namespaces: u64
+    base_global_overrides: Map<u64, light_cljs.ir.GlobalBinding>
+    base_global_override_flags: Map<u64, GlobalFlags>
+    base_declared_arglists: Map<u64, str>
+    base_mutated_globals: Set<u64>
+    base_unit_mutated_existing: bool
+    removed_record_constructors: Vec<light_cljs.ir.GlobalId>
+    dirty_meta_globals: Vec<u64>
+    local_defs_dirty: bool
+    needs_coordinator_bail: bool
+    entered_engine: bool
+    reflected_namespaces: Vec<str>
+    import_scratch: Vec<light_cljs.compiler_data.FormId>
+    remap_gen: Vec<u64>
+    remap_val: Vec<u64>
+    remap_epoch: u64
+    has_reader_syntax: bool
+    macro_calls: u64
+    macro_nodes: u64
+    drained_units_count: u64
+    drained_macro_free: u64
+    drained_macro_free_ns: u64
+    drained_executed: u64
+    trace_rec: Option<light_cljs.compile_trace.Recorder> = .None
+    trace_next_unit_id: u32 = 0
+    trace_decl_counter: u32 = 0
+    trace_unit_id_by_key: Map<str, u32> = Map.new()
+    trace_unit_meta: Vec<(u32, str, u32, u32)> = []
+    traced_unit_ids: Set<u32> = Set.new()
+    trace_nested_mc: u64 = 0
+    trace_nested_mn: u64 = 0
+    worker_trace_events: Vec<(u8, str, bool)> = []
+}
+
+priv fn an_drain_trace_events(mut a: Analyzer) {
+    if a.trace_rec.is_none() { return }
+    let evs = a.macro_host.take_trace_events()
+    if evs.is_empty() { return }
+    if a.base_active {
+        for i in 0..evs.len() {
+            let (kind, key, prepared) = evs[i]
+            a.worker_trace_events.push((kind, key.clone(), prepared))
+        }
+        return
+    }
+    if std.mem.replace(mut a.trace_rec, .None) is .Some(rec) {
+        for i in 0..evs.len() {
+            let (kind, key, prepared) = evs[i]
+            if a.trace_unit_id_by_key.lookup(key) is .Some(uid) {
+                if kind == 0 {
+                    rec.record_execution(uid, prepared)
+                } else {
+                    rec.record_read(uid)
+                }
+            }
+        }
+        a.trace_rec = .Some(move rec)
+    }
+}
+
+priv fn an_trace_line_col(mut a: Analyzer, span_start: u64) -> (u32, u32) {
+    let (ln, cl) = an_source_line_column(mut a, span_start) ?? (1, 1)
+    (ln.to_u32(), cl.to_u32())
+}
+
+priv fn an_assign_deferred_trace_id(
+    mut a: Analyzer
+    is_macro: bool
+    def_name: Option<str>
+    bundle_names: [str]
+    span_start: u64
+) -> (bool, u32, str, u32, u32) {
+    if a.trace_rec.is_none() || is_macro {
+        return (false, 0, "", 1, 1)
+    }
+    let uid = a.trace_next_unit_id
+    a.trace_next_unit_id += 1
+    let tname = match def_name {
+        .Some(gn) => "${a.ns}/$gn"
+        .None => {
+            let di = a.trace_decl_counter
+            a.trace_decl_counter += 1
+            "declaration#$di"
+        }
+    }
+    let (ln, col) = an_trace_line_col(mut a, span_start)
+    while a.trace_unit_meta.len() < uid.to_u64() {
+        a.trace_unit_meta.push((0, "", 1, 1))
+    }
+    a.trace_unit_meta.push((a.source_index.to_u32(), tname.clone(), ln, col))
+    match def_name {
+        .Some(gn) => a.trace_unit_id_by_key.insert("${a.ns}/$gn", uid)
+        .None => {
+            for bi in 0..bundle_names.len() {
+                a.trace_unit_id_by_key.insert(bundle_names[bi].clone(), uid)
+            }
+        }
+    }
+    (true, uid, move tname, ln, col)
+}
+
+priv struct CompilerSyntaxOut {
+    nodes: Vec<light_cljs.parser.Node>
+    roots: Vec<light_cljs.parser.NodeId>
+    discards: Vec<light_cljs.parser.NodeId>
+}
+
+priv fn clone_nodes(src: [light_cljs.parser.Node]) -> Vec<light_cljs.parser.Node> {
+    let out: Vec<light_cljs.parser.Node> = Vec.with_capacity(src.len())
+    for i in 0..src.len() { out.push(src[i].clone()) }
+    out
+}
+
+priv fn clone_node_ids(src: [light_cljs.parser.NodeId]) -> Vec<light_cljs.parser.NodeId> {
+    let out: Vec<light_cljs.parser.NodeId> = Vec.with_capacity(src.len())
+    for i in 0..src.len() { out.push(src[i]) }
+    out
+}
+
+priv fn compiler_syntax(source: str, syntax: light_cljs.parser.SyntaxTree) -> CompilerSyntaxOut {
+    if !source.contains("#_") {
+        return CompilerSyntaxOut {
+            nodes: clone_nodes(syntax.nodes),
+            roots: clone_node_ids(syntax.roots),
+            discards: []
+        }
+    }
+    let bytes: [u8] = source
+    let tok = light_cljs.tokenizer.Tokenizer.new()
+    let has_discard = false
+    while tok.next(bytes) is .Some(t) {
+        if t.kind == .Discard {
+            has_discard = true
+            break
+        }
+    }
+    if !has_discard {
+        return CompilerSyntaxOut {
+            nodes: clone_nodes(syntax.nodes),
+            roots: clone_node_ids(syntax.roots),
+            discards: []
+        }
+    }
+    let p = light_cljs.parser.Parser.new().retaining_discards()
+    let roots: Vec<light_cljs.parser.NodeId> = []
+    loop {
+        match try p.read_form(bytes) {
+            .Ok(.Some(id)) => roots.push(id)
+            _ => break
+        }
+    }
+    let discards = clone_node_ids(p.discarded)
+    let nodes = p.into_nodes()
+    discards.sort_by { a, b =>
+        let sa = nodes[a.index].span.start
+        let sb = nodes[b.index].span.start
+        if sa < sb { .Less } else if sa > sb { .Greater } else { .Equal }
+    }
+    let nil_spans: Set<light_cljs.tokenizer.Span> = Set.new()
+    for i in 0..syntax.nodes.len() {
+        match syntax.nodes[i].kind {
+            .Nil => { let _ = nil_spans.insert(syntax.nodes[i].span) }
+            _ => ()
+        }
+    }
+    for i in 0..nodes.len() {
+        if nil_spans.contains(nodes[i].span) {
+            nodes[i].kind = .Nil
+        }
+    }
+    CompilerSyntaxOut { nodes, roots, discards }
+}
+
+priv fn compiler_syntax_owned(source: str, move syntax: light_cljs.parser.SyntaxTree) -> CompilerSyntaxOut {
+    if !source.contains("#_") {
+        return CompilerSyntaxOut {
+            nodes: move syntax.nodes,
+            roots: move syntax.roots,
+            discards: []
+        }
+    }
+    let bytes: [u8] = source
+    let tok = light_cljs.tokenizer.Tokenizer.new()
+    let has_discard = false
+    while tok.next(bytes) is .Some(t) {
+        if t.kind == .Discard {
+            has_discard = true
+            break
+        }
+    }
+    if !has_discard {
+        return CompilerSyntaxOut {
+            nodes: move syntax.nodes,
+            roots: move syntax.roots,
+            discards: []
+        }
+    }
+    compiler_syntax(source, syntax)
+}
+
+priv fn new_analyzer(
+    source: str,
+    move syntax_nodes: Vec<light_cljs.parser.Node>,
+    move discards: Vec<light_cljs.parser.NodeId>,
+    ns: str,
+    move aliases: Vec<AliasPair>,
+    move r#requires: Vec<str>,
+    move resolution: NamespaceResolution,
+    source_index: u64,
+    options: light_cljs.ir.AnalysisOptions,
+    move program: light_cljs.ir.Program,
+    move globals_store: light_cljs.name_index.NameIndexStore,
+    globals: light_cljs.name_index.NameIndex,
+    move core_bindings: light_cljs.compiler_reader.CoreBindings,
+    scope: Option<u64>
+) -> Analyzer {
+    let reader_gen = match scope {
+        .Some(d) => light_cljs.compiler_reader.NameGen.scoped(d)
+        .None => light_cljs.compiler_reader.NameGen.new()
+    }
+    let native_gs = light_cljs.native_core_macros.MacroGensym.new(scope, 1)
+    let first_expr = program.exprs.len()
+    let has_reader_syntax = !discards.is_empty() || nodes_have_reader_syntax(syntax_nodes.view_of())
+    Analyzer {
+        source: source.clone(),
+        source_id: light_cljs.compiler_data.SourceId { id: source_index + 1 },
+        nodes: syntax_nodes,
+        generated: [],
+        generated_forms: [],
+        reader_view: .None,
+        reader_view_globals: 0,
+        deferred: [],
+        deferred_unit: false,
+        in_namespace_analysis: false,
+        discards,
+        next_discard: 0,
+        spellings: [],
+        numbers: [],
+        local_kinds: Map.new(),
+        type_fields: .None,
+        raw_type: false,
+        macro_depth: 0,
+        analysis_depth: 0,
+        program: move program,
+        scopes: [],
+        recur_target: .None,
+        globals_store: move globals_store,
+        globals,
+        ns: ns.clone(),
+        aliases,
+        r#requires,
+        source_index,
+        resolution,
+        options,
+        unchecked_arrays: false,
+        checked_array_exprs: Set.new(),
+        warnings: [],
+        resolving_var: false,
+        definition_name: .None,
+        top_level: true,
+        asynchronous: false,
+        first_expr,
+        record_fields: Map.new(),
+        record_field_counts: Map.new(),
+        global_mutations: [],
+        active_snapshot_watermark: 0,
+        hidden_globals_start: 0,
+        hidden_globals_end: 0,
+        hidden_declared_overrides: Set.new(),
+        extra_hidden_set: Set.new(),
+        ns_globals: Map.new(),
+        ns_globals_indexed: 0,
+        loaded_namespaces: Set.new(),
+        loaded_namespaces_indexed: 0,
+        js_globals_index: Map.new(),
+        js_globals_indexed: 0,
+        source_lines: .None,
+        source_obj: .None,
+        reader_gen,
+        core_bindings,
+        native_gs,
+        assertions_enabled: true,
+        macro_names: Set.new(),
+        source_values: Set.new(),
+        macro_host: light_cljs.macro_host.MacroHost.new(),
+        env_static: .None,
+        bootstrap_seed: false,
+        compile_half: false,
+        two_file_active: false,
+        two_file_in_runtime: false,
+        two_file_compile_path: "",
+        two_file_compile_source: "",
+        two_file_runtime_path: "",
+        two_file_bindings: Map.new(),
+        base_active: false,
+        base_exprs: 0,
+        base_globals: 0,
+        base_strings: 0,
+        base_named: 0,
+        base_locals: 0,
+        base_recurs: 0,
+        base_js: 0,
+        base_lazy_ns: 0,
+        base_namespaces: 0,
+        base_global_overrides: Map.new(),
+        base_global_override_flags: Map.new(),
+        base_declared_arglists: Map.new(),
+        base_mutated_globals: Set.new(),
+        base_unit_mutated_existing: false,
+        removed_record_constructors: [],
+        dirty_meta_globals: [],
+        local_defs_dirty: false,
+        needs_coordinator_bail: false,
+        entered_engine: false,
+        reflected_namespaces: [],
+        import_scratch: [],
+        remap_gen: [],
+        remap_val: [],
+        remap_epoch: 0,
+        has_reader_syntax,
+        macro_calls: 0,
+        macro_nodes: 0,
+        drained_units_count: 0,
+        drained_macro_free: 0,
+        drained_macro_free_ns: 0,
+        drained_executed: 0
+    }
+}
+
+priv fn node_kind_needs_reader(k: light_cljs.parser.NodeKind) -> bool {
+    match k {
+        .Regex | .Tagged { .. } | .Metadata { .. } | .NamespacedMap { .. } | .ReadEval { .. } => true
+        .Collection { kind: .AnonymousFn, .. } => true
+        .Prefix { kind: .SyntaxQuote | .Deref | .VarQuote | .Unquote | .UnquoteSplicing, .. } => true
+        _ => false
+    }
+}
+
+priv fn nodes_have_reader_syntax(nodes: [light_cljs.parser.Node]) -> bool {
+    for i in 0..nodes.len() {
+        if node_kind_needs_reader(nodes[i].kind) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn an_release_top_level_scratch(mut a: Analyzer) {
+    a.nodes = []
+    a.discards = []
+    a.generated = []
+    a.spellings = []
+    a.numbers = []
+    a.reader_view = .None
+    a.source_obj = .None
+    a.source_lines = .None
+    a.import_scratch = []
+    a.remap_gen = []
+    a.remap_val = []
+    a.remap_epoch = 0
+    a.base_global_overrides = Map.new()
+    a.base_global_override_flags = Map.new()
+    a.base_declared_arglists = Map.new()
+    a.base_mutated_globals = Set.new()
+    let has_tf = for ui in 0..a.deferred.len() {
+        if a.deferred[ui].test_form.is_some() { break true }
+    } else { false }
+    if !has_tf {
+        a.generated_forms = []
+    }
+}
+
+priv fn an_reset_ast_tables(mut a: Analyzer, keep_gen_forms_len: Option<u64>) {
+    a.nodes.clear()
+    a.generated.clear()
+    a.spellings.clear()
+    a.numbers.clear()
+    a.scopes.clear()
+    a.local_kinds.clear()
+    match keep_gen_forms_len {
+        .None => a.generated_forms.clear()
+        .Some(k) => {
+            while a.generated_forms.len() > k {
+                let _ = a.generated_forms.pop() catch { std.NotFound { .. } => break }
+            }
+        }
+    }
+}
+
+priv fn empty_placeholder_form() -> light_cljs.compiler_data.Form {
+    let arena = light_cljs.compiler_data.DatumArena.new()
+    let d = arena.nil()
+    light_cljs.compiler_data.Form.from_data(move arena, d, light_cljs.compiler_data.SpanRef { source_id: light_cljs.compiler_data.SourceId { id: 0 }, start: 0, end: 0 }, .Source)
+}
+
+// =============================================================================
+// Core primitives: spelling, error, warn, push, locals, globals
+// =============================================================================
+
+priv fn an_error(
+    a: Analyzer,
+    node: light_cljs.parser.NodeId,
+    move kind: light_cljs.ir.AnalysisErrorKind
+) -> light_cljs.ir.AnalysisError {
+    light_cljs.ir.AnalysisError { kind: move kind, span: a.nodes[node.index].span }
+}
+
+priv fn an_spelling(a: Analyzer, node: light_cljs.parser.NodeId) -> str {
+    if node.index < a.spellings.len() {
+        if a.spellings[node.index] is .Some(s) {
+            return s.clone()
+        }
+    }
+    let sp = a.nodes[node.index].span
+    a.source[sp.start..sp.end].clone()
+}
+
+priv fn an_warn(mut a: Analyzer, node: light_cljs.parser.NodeId, kind: str, message: str) {
+    a.warnings.push(light_cljs.ir.AnalysisWarning {
+        kind: kind.clone(),
+        message: message.clone(),
+        span: a.nodes[node.index].span,
+        source_index: a.source_index,
+        file: .None,
+        line: 0,
+        col: 0,
+        has_line_col: false,
+        compile_half: a.compile_half
+    })
+}
+
+priv fn an_expr_idx(a: Analyzer, id: light_cljs.ir.ExprId) -> u64 {
+    id.index - a.base_exprs
+}
+
+priv fn an_local_idx(a: Analyzer, id: light_cljs.ir.LocalId) -> u64 {
+    id.index - a.base_locals
+}
+
+priv fn an_recur_idx(a: Analyzer, id: light_cljs.ir.RecurTargetId) -> u64 {
+    id.index - a.base_recurs
+}
+
+priv fn an_string_idx(a: Analyzer, id: light_cljs.ir.StringId) -> u64 {
+    id.index - a.base_strings
+}
+
+priv fn an_named_idx(a: Analyzer, id: light_cljs.ir.NamedLiteralId) -> u64 {
+    id.index - a.base_named
+}
+
+priv fn an_globals_len(a: Analyzer) -> u64 {
+    a.base_globals + a.program.globals.len()
+}
+
+priv fn an_push_exprs(mut a: Analyzer, items: [light_cljs.ir.ExprId]) -> light_cljs.ir.ExprSpan {
+    a.program.push_expr_slice(items)
+}
+
+priv fn an_push_expr1(mut a: Analyzer, e0: light_cljs.ir.ExprId) -> light_cljs.ir.ExprSpan {
+    a.program.push_expr1(e0)
+}
+
+priv fn an_push_expr2(mut a: Analyzer, e0: light_cljs.ir.ExprId, e1: light_cljs.ir.ExprId) -> light_cljs.ir.ExprSpan {
+    a.program.push_expr2(e0, e1)
+}
+
+priv fn an_push_expr3(mut a: Analyzer, e0: light_cljs.ir.ExprId, e1: light_cljs.ir.ExprId, e2: light_cljs.ir.ExprId) -> light_cljs.ir.ExprSpan {
+    a.program.push_expr3(e0, e1, e2)
+}
+
+priv fn an_push_local_inits(mut a: Analyzer, items: [light_cljs.ir.LocalInit]) -> light_cljs.ir.LocalInitSpan {
+    a.program.push_local_inits(items)
+}
+
+priv fn an_push_local_init1(mut a: Analyzer, item: light_cljs.ir.LocalInit) -> light_cljs.ir.LocalInitSpan {
+    a.program.push_local_init1(item)
+}
+
+priv fn an_push_expr_pairs(mut a: Analyzer, items: [light_cljs.ir.ExprPair]) -> light_cljs.ir.ExprPairSpan {
+    a.program.push_expr_pairs(items)
+}
+
+priv fn an_expr_slice(a: Analyzer, sp: light_cljs.ir.ExprSpan) -> [light_cljs.ir.ExprId] {
+    a.program.expr_slice(sp)
+}
+
+priv fn an_unwrap_do(a: Analyzer, id_in: light_cljs.ir.ExprId) -> light_cljs.ir.ExprId {
+    let id = id_in
+    loop {
+        if id.index < a.base_exprs { break id }
+        match a.program.exprs[id.index - a.base_exprs].kind {
+            .Do(items) => {
+                if items.len != 1 { break id }
+                id = a.program.extra_exprs[items.start.to_u64()]
+            }
+            _ => break id
+        }
+    }
+}
+
+priv fn an_push(
+    mut a: Analyzer,
+    move kind: light_cljs.ir.ExprKind,
+    span: light_cljs.tokenizer.Span,
+    context: light_cljs.ir.ExprContext
+) -> light_cljs.ir.ExprId {
+    let id = light_cljs.ir.ExprId { index: a.base_exprs + a.program.exprs.len() }
+    if !a.unchecked_arrays && (a.options.checked_arrays || a.options.array_checks != .Off) {
+        let is_arr = match kind {
+            .JsIndex { .. } | .SetGlobal { .. } => true
+            _ => false
+        }
+        if is_arr {
+            let _ = a.checked_array_exprs.insert(id)
+        }
+    }
+    a.program.exprs.push(light_cljs.ir.Expr {
+        kind: move kind,
+        span,
+        context,
+        source_index: a.source_index,
+        compile_half: a.compile_half
+    })
+    id
+}
+
+priv fn an_record_or_check_two_file_binding(
+    mut a: Analyzer,
+    node: light_cljs.parser.NodeId,
+    name: str,
+    kind: u8
+) fails { light_cljs.ir.AnalysisError } {
+    if !a.two_file_active {
+        return
+    }
+    let span = a.nodes[node.index].span
+    if !a.two_file_in_runtime {
+        let keep_existing = match a.two_file_bindings.get_view(name) {
+            .Some(prev) => prev.0 != kind
+            .None => false
+        }
+        if !keep_existing && !a.two_file_bindings.contains(name) {
+            a.two_file_bindings.insert(name.clone(), (kind, span))
+        }
+        return
+    }
+    let .Some(prev) = a.two_file_bindings.get_view(name) else {
+        return
+    }
+    let prev_kind = prev.0
+    let prev_span = prev.1
+    let c_lines = light_cljs.parser.LineIndex.new(a.two_file_compile_source)
+    let (l1, c1) = c_lines.line_column(prev_span.start) ?? (1, 1)
+    let r_lines = light_cljs.parser.LineIndex.new(a.source)
+    let (l2, c2) = r_lines.line_column(span.start) ?? (1, 1)
+    if prev_kind == kind {
+        fail light_cljs.ir.AnalysisError {
+            kind: .DuplicateDefinition("${a.ns}/$name is defined in both halves: at ${a.two_file_compile_path}:$l1:$c1 and at ${a.two_file_runtime_path}:$l2:$c2"),
+            span
+        }
+    }
+    fail light_cljs.ir.AnalysisError {
+        kind: .MacroExpansion("binding ${a.ns}/$name cannot change between an ordinary Var and a compile-time macro; use distinct names for the two phases (at ${a.two_file_compile_path}:$l1:$c1 and at ${a.two_file_runtime_path}:$l2:$c2)"),
+        span
+    }
+}
+
+priv fn an_own_string(mut a: Analyzer, move units: Vec<u16>) -> light_cljs.ir.StringId {
+    let id = light_cljs.ir.StringId { index: a.base_strings + a.program.strings.len() }
+    a.program.strings.push(move units)
+    id
+}
+
+priv fn an_lookup(a: Analyzer, name: str) -> Option<light_cljs.ir.LocalId> {
+    let base = a.base_locals
+    let locals = a.program.locals.view_of()
+    let si = a.scopes.len()
+    while si > 0 {
+        si -= 1
+        let scope = a.scopes[si]
+        let li = scope.len()
+        while li > 0 {
+            li -= 1
+            let lid = scope[li]
+            if lid.index >= base && locals[lid.index - base].name == name {
+                return .Some(lid)
+            }
+        }
+    }
+    .None
+}
+
+priv fn an_binding_name(a: Analyzer, node: light_cljs.parser.NodeId) -> str fails { light_cljs.ir.AnalysisError } {
+    match a.nodes[node.index].kind {
+        .Symbol => ()
+        _ => fail an_error(a, node, .InvalidBinding)
+    }
+    let name = an_spelling(a, node)
+    if (name != "/" && name.contains("/")) || name.contains(".") || name == "&" || name.len() == 0 {
+        fail an_error(a, node, .InvalidBinding)
+    }
+    name
+}
+
+priv fn an_bind(mut a: Analyzer, node: light_cljs.parser.NodeId) -> light_cljs.ir.LocalId fails { light_cljs.ir.AnalysisError } {
+    let name = an_binding_name(a, node)?
+    let id = light_cljs.ir.LocalId { index: a.base_locals + a.program.locals.len() }
+    a.program.locals.push(light_cljs.ir.LocalBinding {
+        name,
+        span: a.nodes[node.index].span,
+        source_index: a.source_index
+    })
+    let si = a.scopes.len() - 1
+    a.scopes[si].push(id)
+    id
+}
+
+priv fn an_vector(
+    a: Analyzer,
+    id: light_cljs.parser.NodeId,
+    message: str
+) -> Vec<light_cljs.parser.NodeId> fails { light_cljs.ir.AnalysisError } {
+    match a.nodes[id.index].kind {
+        .Collection { kind: .Vector, children } => clone_node_ids(children)
+        _ => fail an_error(a, id, .InvalidForm(message.clone()))
+    }
+}
+
+priv fn an_new_recur_target(
+    mut a: Analyzer,
+    move params: Vec<light_cljs.ir.LocalId>,
+    protocol_impl: bool
+) -> light_cljs.ir.RecurTargetId {
+    let id = light_cljs.ir.RecurTargetId { index: a.base_recurs + a.program.recur_targets.len() }
+    a.program.recur_targets.push(light_cljs.ir.RecurTarget {
+        params: move params,
+        protocol_impl,
+        receiver_from_this: protocol_impl,
+        used: false,
+        argument_slots: []
+    })
+    id
+}
+
+priv fn an_globals_get(a: Analyzer, ns: str, name: str) -> Option<light_cljs.ir.GlobalId> needs { ResolutionBase } {
+    if a.globals_store.get_str(a.globals, ns, name) is .Some(g) {
+        return .Some(g)
+    }
+    if a.base_active {
+        if ResolutionBase.lookup_global(ns, name) is .Some(idx) {
+            return .Some(light_cljs.ir.GlobalId { index: idx })
+        }
+    }
+    .None
+}
+
+priv fn an_globals_insert(mut a: Analyzer, ns: str, name: str, gid: light_cljs.ir.GlobalId) {
+    let res = a.globals_store.insert(a.globals, ns, name, gid)
+    a.globals = res.index
+}
+
+priv fn an_global_flags(a: Analyzer, gi: u64) -> GlobalFlags needs { ResolutionBase } {
+    if a.base_active && gi < a.base_globals {
+        if a.base_global_override_flags.lookup(gi) is .Some(fl) {
+            return fl
+        }
+        return ResolutionBase.get_global_flags(gi) ?? empty_global_flags()
+    }
+    let li = gi - a.base_globals
+    let b = a.program.globals[li]
+    let (mbits, _) = compute_meta_flags_in(a.program, a.base_exprs, a.base_named, b.metadata)
+    flags_from_binding_and_meta(b, mbits)
+}
+
+priv fn an_global_ns_name(a: Analyzer, gi: u64) -> (str, str) needs { ResolutionBase } {
+    if a.base_active && gi < a.base_globals {
+        if a.base_global_overrides.get_view(gi) is .Some(b) {
+            return (b.ns.clone(), b.name.clone())
+        }
+        return ResolutionBase.get_global_ns_name(gi) ?? ("", "")
+    }
+    let b = a.program.globals[gi - a.base_globals]
+    (b.ns.clone(), b.name.clone())
+}
+
+priv fn an_global_name(a: Analyzer, gi: u64) -> str needs { ResolutionBase } {
+    if a.base_active && gi < a.base_globals {
+        if a.base_global_overrides.get_view(gi) is .Some(b) {
+            return b.name.clone()
+        }
+        return ResolutionBase.get_global_name(gi) ?? ""
+    }
+    a.program.globals[gi - a.base_globals].name.clone()
+}
+
+priv fn an_global_meta(a: Analyzer, gi: u64) -> Option<light_cljs.ir.ExprId> needs { ResolutionBase } {
+    if a.base_active && gi < a.base_globals {
+        if a.base_global_overrides.get_view(gi) is .Some(b) {
+            return b.metadata
+        }
+        return match ResolutionBase.get_global(gi) {
+            .Some(cg) => cg.metadata
+            .None => .None
+        }
+    }
+    a.program.globals[gi - a.base_globals].metadata
+}
+
+priv fn an_global_declared_arglists(a: Analyzer, gi: u64) -> Option<str> needs { ResolutionBase } {
+    if a.base_active && gi < a.base_globals {
+        if a.base_declared_arglists.get_view(gi) is .Some(s) {
+            return .Some(s.to_owned())
+        }
+        return ResolutionBase.get_declared_arglists(gi)
+    }
+    let b = a.program.globals[gi - a.base_globals]
+    let (_, al) = compute_meta_flags_in(a.program, a.base_exprs, a.base_named, b.metadata)
+    al
+}
+
+priv fn an_ensure_base_override(mut a: Analyzer, gi: u64) needs { ResolutionBase } {
+    if !a.base_active || gi >= a.base_globals { return }
+    let _ = a.base_mutated_globals.insert(gi)
+    if a.deferred_unit {
+        a.base_unit_mutated_existing = true
+    }
+    if a.base_global_overrides.contains(gi) { return }
+    if ResolutionBase.get_global(gi) is .Some(cg) {
+        let fl = cg.flags
+        a.base_global_overrides.insert(gi, compact_global_to_binding(cg))
+        a.base_global_override_flags.insert(gi, fl)
+    }
+}
+
+priv fn an_set_global_type_descriptor(mut a: Analyzer, gi: u64, val: bool) needs { ResolutionBase } {
+    if a.base_active && gi < a.base_globals {
+        an_ensure_base_override(mut a, gi)
+        if a.base_global_overrides.get_view(gi) is .Some(b) {
+            let nb = light_cljs.ir.GlobalBinding {
+                type_descriptor: val, declared: b.declared, unbound: b.unbound,
+                constant: b.constant, define: b.define, boolean_tag: b.boolean_tag,
+                metadata: b.metadata, ns: b.ns.clone(), name: b.name.clone(),
+                span: b.span, source_index: b.source_index
+            }
+            a.base_global_overrides.insert(gi, move nb)
+        }
+        if a.base_global_override_flags.lookup(gi) is .Some(fl) {
+            let nfl = fl
+            nfl.type_descriptor = val
+            a.base_global_override_flags.insert(gi, nfl)
+        }
+        return
+    }
+    a.program.globals[gi - a.base_globals].type_descriptor = val
+}
+
+priv fn an_set_global_unbound(mut a: Analyzer, gi: u64, val: bool) needs { ResolutionBase } {
+    if a.base_active && gi < a.base_globals {
+        an_ensure_base_override(mut a, gi)
+        if a.base_global_overrides.get_view(gi) is .Some(b) {
+            let nb = light_cljs.ir.GlobalBinding {
+                type_descriptor: b.type_descriptor, declared: b.declared, unbound: val,
+                constant: b.constant, define: b.define, boolean_tag: b.boolean_tag,
+                metadata: b.metadata, ns: b.ns.clone(), name: b.name.clone(),
+                span: b.span, source_index: b.source_index
+            }
+            a.base_global_overrides.insert(gi, move nb)
+        }
+        if a.base_global_override_flags.lookup(gi) is .Some(fl) {
+            let nfl = fl
+            nfl.unbound = val
+            a.base_global_override_flags.insert(gi, nfl)
+        }
+        return
+    }
+    a.program.globals[gi - a.base_globals].unbound = val
+}
+
+priv fn an_set_global_constant(mut a: Analyzer, gi: u64, val: bool) needs { ResolutionBase } {
+    if a.base_active && gi < a.base_globals {
+        an_ensure_base_override(mut a, gi)
+        if a.base_global_overrides.get_view(gi) is .Some(b) {
+            let nb = light_cljs.ir.GlobalBinding {
+                type_descriptor: b.type_descriptor, declared: b.declared, unbound: b.unbound,
+                constant: val, define: b.define, boolean_tag: b.boolean_tag,
+                metadata: b.metadata, ns: b.ns.clone(), name: b.name.clone(),
+                span: b.span, source_index: b.source_index
+            }
+            a.base_global_overrides.insert(gi, move nb)
+        }
+        if a.base_global_override_flags.lookup(gi) is .Some(fl) {
+            let nfl = fl
+            nfl.constant = val
+            a.base_global_override_flags.insert(gi, nfl)
+        }
+        return
+    }
+    a.program.globals[gi - a.base_globals].constant = val
+}
+
+priv fn an_set_global_define(mut a: Analyzer, gi: u64, val: bool) needs { ResolutionBase } {
+    if a.base_active && gi < a.base_globals {
+        an_ensure_base_override(mut a, gi)
+        if a.base_global_overrides.get_view(gi) is .Some(b) {
+            let nb = light_cljs.ir.GlobalBinding {
+                type_descriptor: b.type_descriptor, declared: b.declared, unbound: b.unbound,
+                constant: b.constant, define: val, boolean_tag: b.boolean_tag,
+                metadata: b.metadata, ns: b.ns.clone(), name: b.name.clone(),
+                span: b.span, source_index: b.source_index
+            }
+            a.base_global_overrides.insert(gi, move nb)
+        }
+        if a.base_global_override_flags.lookup(gi) is .Some(fl) {
+            let nfl = fl
+            nfl.define = val
+            a.base_global_override_flags.insert(gi, nfl)
+        }
+        return
+    }
+    a.program.globals[gi - a.base_globals].define = val
+}
+
+priv fn an_set_global_boolean_tag(mut a: Analyzer, gi: u64, val: bool) needs { ResolutionBase } {
+    if a.base_active && gi < a.base_globals {
+        an_ensure_base_override(mut a, gi)
+        if a.base_global_overrides.get_view(gi) is .Some(b) {
+            let nb = light_cljs.ir.GlobalBinding {
+                type_descriptor: b.type_descriptor, declared: b.declared, unbound: b.unbound,
+                constant: b.constant, define: b.define, boolean_tag: val,
+                metadata: b.metadata, ns: b.ns.clone(), name: b.name.clone(),
+                span: b.span, source_index: b.source_index
+            }
+            a.base_global_overrides.insert(gi, move nb)
+        }
+        if a.base_global_override_flags.lookup(gi) is .Some(fl) {
+            let nfl = fl
+            nfl.boolean_tag = val
+            a.base_global_override_flags.insert(gi, nfl)
+        }
+        return
+    }
+    a.program.globals[gi - a.base_globals].boolean_tag = val
+}
+
+priv fn an_mark_global_meta_declared(mut a: Analyzer, gi: u64) needs { ResolutionBase } {
+    a.dirty_meta_globals.push(gi)
+    if a.base_active && gi < a.base_globals {
+        an_ensure_base_override(mut a, gi)
+        if a.base_global_override_flags.lookup(gi) is .Some(fl) {
+            let nfl = fl
+            nfl.meta_declared = true
+            nfl.has_metadata = true
+            a.base_global_override_flags.insert(gi, nfl)
+        }
+    }
+}
+
+priv fn an_has_protocol(a: Analyzer, gi: u64) -> bool needs { ResolutionBase } {
+    let gid = light_cljs.ir.GlobalId { index: gi }
+    if a.program.protocols.contains(gid) { return true }
+    if a.base_active && gi < a.base_globals {
+        return ResolutionBase.has_protocol(gi)
+    }
+    false
+}
+
+priv fn an_find_protocol_method(a: Analyzer, gi: u64, method_name: str) -> Option<light_cljs.ir.ProtocolMethod> needs { ResolutionBase } {
+    let gid = light_cljs.ir.GlobalId { index: gi }
+    if a.program.protocols.get_view(gid) is .Some(pms) {
+        for pmi in 0..pms.len() {
+            if an_global_name(a, pms[pmi].global.index) == method_name {
+                return .Some(clone_pm(pms[pmi]))
+            }
+        }
+        return .None
+    }
+    if a.base_active && gi < a.base_globals {
+        return ResolutionBase.find_protocol_method(gi, method_name)
+    }
+    .None
+}
+
+priv fn an_is_record_constructor(a: Analyzer, g: light_cljs.ir.GlobalId) -> bool needs { ResolutionBase } {
+    if a.program.record_constructors.contains(g) { return true }
+    if a.base_active && g.index < a.base_globals {
+        for i in 0..a.removed_record_constructors.len() {
+            if a.removed_record_constructors[i] == g { return false }
+        }
+        return ResolutionBase.is_record_constructor(g.index)
+    }
+    false
+}
+
+priv fn an_insert_record_constructor(mut a: Analyzer, g: light_cljs.ir.GlobalId) {
+    let _ = a.program.record_constructors.insert(g)
+    if a.base_active && g.index < a.base_globals {
+        let i = a.removed_record_constructors.len()
+        while i > 0 {
+            i -= 1
+            if a.removed_record_constructors[i] == g {
+                let _ = a.removed_record_constructors.swap_remove(i) catch { std.NotFound { .. } => break }
+            }
+        }
+    }
+}
+
+priv fn an_remove_record_constructor(mut a: Analyzer, g: light_cljs.ir.GlobalId) needs { ResolutionBase } {
+    let _ = a.program.record_constructors.remove(g)
+    if a.base_active && g.index < a.base_globals && ResolutionBase.is_record_constructor(g.index) {
+        if !a.removed_record_constructors.contains(g) {
+            a.removed_record_constructors.push(g)
+        }
+    }
+}
+
+priv fn an_reserve_global(
+    mut a: Analyzer,
+    ns: str,
+    name: str,
+    node: light_cljs.parser.NodeId
+) -> light_cljs.ir.GlobalId needs { ResolutionBase } {
+    if an_globals_get(a, ns, name) is .Some(g) {
+        return g
+    }
+    let g = light_cljs.ir.GlobalId { index: a.base_globals + a.program.globals.len() }
+    a.program.globals.push(light_cljs.ir.GlobalBinding {
+        type_descriptor: false,
+        declared: false,
+        unbound: false,
+        constant: false,
+        define: false,
+        boolean_tag: false,
+        metadata: .None,
+        ns: ns.clone(),
+        name: name.clone(),
+        span: a.nodes[node.index].span,
+        source_index: a.source_index
+    })
+    an_globals_insert(mut a, ns, name, g)
+    g
+}
+
+priv fn an_record_field_count(a: Analyzer, g: light_cljs.ir.GlobalId) -> Option<u64> needs { ResolutionBase } {
+    if a.record_field_counts.lookup(g.index) is .Some(fc) {
+        return .Some(fc)
+    }
+    if a.base_active && g.index < a.base_globals {
+        return ResolutionBase.get_record_field_count(g.index)
+    }
+    .None
+}
+
+priv fn an_is_hidden_global(a: Analyzer, gi: u64) -> bool {
+    (gi >= a.hidden_globals_start && gi < a.hidden_globals_end)
+        || (!a.extra_hidden_set.is_empty() && a.extra_hidden_set.contains(gi))
+}
+
+priv fn an_is_global_declared(a: Analyzer, gi: u64) -> bool needs { ResolutionBase } {
+    if an_is_hidden_global(a, gi) {
+        return a.hidden_declared_overrides.contains(gi)
+    }
+    if a.base_active && gi < a.base_globals {
+        if a.base_global_override_flags.lookup(gi) is .Some(fl) {
+            return fl.declared
+        }
+        return match ResolutionBase.get_global_flags(gi) {
+            .Some(fl) => fl.declared
+            .None => false
+        }
+    }
+    a.program.globals[gi - a.base_globals].declared
+}
+
+priv fn an_set_global_declared(mut a: Analyzer, gi: u64, val: bool) needs { ResolutionBase } {
+    if an_is_hidden_global(a, gi) {
+        if val {
+            let _ = a.hidden_declared_overrides.insert(gi)
+        } else {
+            let _ = a.hidden_declared_overrides.remove(gi)
+        }
+        return
+    }
+    if a.base_active && gi < a.base_globals {
+        let cur_fl = an_global_flags(a, gi)
+        if cur_fl.declared == val { return }
+        an_ensure_base_override(mut a, gi)
+        let old_meta = an_global_meta(a, gi)
+        if gi < a.active_snapshot_watermark {
+            a.global_mutations.push(GlobalMutation {
+                global_idx: gi
+                old_metadata: old_meta
+                old_declared: cur_fl.declared
+                new_metadata: old_meta
+                new_declared: val
+            })
+        }
+        if a.base_global_overrides.get_view(gi) is .Some(b) {
+            let nb = light_cljs.ir.GlobalBinding {
+                type_descriptor: b.type_descriptor, declared: val, unbound: b.unbound,
+                constant: b.constant, define: b.define, boolean_tag: b.boolean_tag,
+                metadata: b.metadata, ns: b.ns.clone(), name: b.name.clone(),
+                span: b.span, source_index: b.source_index
+            }
+            a.base_global_overrides.insert(gi, move nb)
+        }
+        let nfl = cur_fl
+        nfl.declared = val
+        a.base_global_override_flags.insert(gi, nfl)
+        return
+    }
+    let li = gi - a.base_globals
+    let old_decl = a.program.globals[li].declared
+    if old_decl == val { return }
+    if gi < a.active_snapshot_watermark {
+        let old_meta = a.program.globals[li].metadata
+        a.global_mutations.push(GlobalMutation {
+            global_idx: gi
+            old_metadata: old_meta
+            old_declared: old_decl
+            new_metadata: old_meta
+            new_declared: val
+        })
+    }
+    a.program.globals[li].declared = val
+}
+
+priv fn an_set_global_metadata(mut a: Analyzer, gi: u64, val: Option<light_cljs.ir.ExprId>) needs { ResolutionBase } {
+    a.dirty_meta_globals.push(gi)
+    if a.base_active && gi < a.base_globals {
+        let old_meta = an_global_meta(a, gi)
+        if old_meta == val { return }
+        an_ensure_base_override(mut a, gi)
+        let cur_fl = an_global_flags(a, gi)
+        if gi < a.active_snapshot_watermark {
+            a.global_mutations.push(GlobalMutation {
+                global_idx: gi
+                old_metadata: old_meta
+                old_declared: cur_fl.declared
+                new_metadata: val
+                new_declared: cur_fl.declared
+            })
+        }
+        if a.base_global_overrides.get_view(gi) is .Some(b) {
+            let nb = light_cljs.ir.GlobalBinding {
+                type_descriptor: b.type_descriptor, declared: b.declared, unbound: b.unbound,
+                constant: b.constant, define: b.define, boolean_tag: b.boolean_tag,
+                metadata: val, ns: b.ns.clone(), name: b.name.clone(),
+                span: b.span, source_index: b.source_index
+            }
+            a.base_global_overrides.insert(gi, move nb)
+        }
+        let nfl = cur_fl
+        match val {
+            .Some(mid) => {
+                if mid.index >= a.base_exprs {
+                    let (mbits, al_opt) = compute_meta_flags_in(a.program, a.base_exprs, a.base_named, .Some(mid))
+                    nfl.meta_private = (mbits & 1u8) != 0
+                    nfl.meta_const = (mbits & 2u8) != 0
+                    nfl.meta_declared = (mbits & 4u8) != 0
+                    nfl.has_metadata = true
+                    if al_opt is .Some(als) {
+                        a.base_declared_arglists.insert(gi, move als)
+                    } else {
+                        let _ = a.base_declared_arglists.remove(gi)
+                    }
+                } else {
+                    if ResolutionBase.get_global_flags(gi) is .Some(bf) {
+                        nfl.meta_private = bf.meta_private
+                        nfl.meta_const = bf.meta_const
+                        nfl.meta_declared = bf.meta_declared
+                        nfl.has_metadata = bf.has_metadata
+                    }
+                }
+            }
+            .None => {
+                nfl.meta_private = false
+                nfl.meta_const = false
+                nfl.meta_declared = false
+                nfl.has_metadata = false
+                let _ = a.base_declared_arglists.remove(gi)
+            }
+        }
+        a.base_global_override_flags.insert(gi, nfl)
+        return
+    }
+    let li = gi - a.base_globals
+    let old_meta = a.program.globals[li].metadata
+    if old_meta == val { return }
+    if gi < a.active_snapshot_watermark {
+        let old_decl = a.program.globals[li].declared
+        a.global_mutations.push(GlobalMutation {
+            global_idx: gi
+            old_metadata: old_meta
+            old_declared: old_decl
+            new_metadata: val
+            new_declared: old_decl
+        })
+    }
+    a.program.globals[li].metadata = val
+}
+
+priv fn an_sync_ns_globals(mut a: Analyzer) {
+    let glen = a.program.globals.len()
+    let i = a.ns_globals_indexed
+    if i >= glen { return }
+    while i < glen {
+        let run_ns = a.program.globals[i].ns.clone()
+        let run_start = i
+        i += 1
+        while i < glen && a.program.globals[i].ns == run_ns {
+            i += 1
+        }
+        let vec: Vec<u64> = match a.ns_globals.remove(run_ns) {
+            .Some(v) => move v
+            .None => Vec.with_capacity(i - run_start)
+        }
+        for gi in run_start..i {
+            vec.push(a.base_globals + gi)
+        }
+        a.ns_globals.insert(move run_ns, move vec)
+    }
+    a.ns_globals_indexed = glen
+}
+
+priv fn an_sync_loaded_namespaces(mut a: Analyzer) {
+    let nlen = a.program.namespaces.len()
+    if a.loaded_namespaces_indexed >= nlen { return }
+    for i in a.loaded_namespaces_indexed..nlen {
+        let _ = a.loaded_namespaces.insert(a.program.namespaces[i].clone())
+    }
+    a.loaded_namespaces_indexed = nlen
+}
+
+priv fn an_has_loaded_namespace(mut a: Analyzer, ns: str) -> bool needs { ResolutionBase } {
+    if a.base_active && ResolutionBase.has_namespace(ns) {
+        return true
+    }
+    an_sync_loaded_namespaces(mut a)
+    a.loaded_namespaces.contains(ns)
+}
+
+priv fn an_js_path_key(path: [str]) -> str {
+    let b = std.bytes.Bytes.new()
+    for i in 0..path.len() {
+        b.push_u64(path[i].len())
+        b.push_byte(':')
+        b.push_str(path[i])
+        b.push_byte('|')
+    }
+    b.to_str() ?? ""
+}
+
+priv fn an_sync_js_globals(mut a: Analyzer) {
+    let jlen = a.program.js_globals.len()
+    if a.js_globals_indexed >= jlen { return }
+    for i in a.js_globals_indexed..jlen {
+        let k = an_js_path_key(a.program.js_globals[i].path.view_of())
+        if !a.js_globals_index.contains(k) {
+            a.js_globals_index.insert(move k, a.base_js + i)
+        }
+    }
+    a.js_globals_indexed = jlen
+}
+
+priv fn an_apply_mutation_pair(
+    mut a: Analyzer
+    gi: u64
+    meta: Option<light_cljs.ir.ExprId>
+    decl: bool
+) needs { ResolutionBase } {
+    if a.base_active && gi < a.base_globals {
+        if a.base_global_overrides.get_view(gi) is .Some(b) {
+            let nb = light_cljs.ir.GlobalBinding {
+                type_descriptor: b.type_descriptor, declared: decl, unbound: b.unbound,
+                constant: b.constant, define: b.define, boolean_tag: b.boolean_tag,
+                metadata: meta, ns: b.ns.clone(), name: b.name.clone(),
+                span: b.span, source_index: b.source_index
+            }
+            a.base_global_overrides.insert(gi, move nb)
+        }
+        if a.base_global_override_flags.lookup(gi) is .Some(fl) {
+            let nfl = fl
+            nfl.declared = decl
+            match meta {
+                .Some(mid) if mid.index >= a.base_exprs => {
+                    let (mbits, _) = compute_meta_flags_in(a.program, a.base_exprs, a.base_named, .Some(mid))
+                    nfl.meta_private = (mbits & 1u8) != 0
+                    nfl.meta_const = (mbits & 2u8) != 0
+                    nfl.meta_declared = (mbits & 4u8) != 0
+                    nfl.has_metadata = true
+                }
+                .Some(_) => {
+                    if ResolutionBase.get_global_flags(gi) is .Some(bf) {
+                        nfl.meta_private = bf.meta_private
+                        nfl.meta_const = bf.meta_const
+                        nfl.meta_declared = bf.meta_declared
+                        nfl.has_metadata = bf.has_metadata
+                    }
+                }
+                .None => {
+                    nfl.meta_private = false
+                    nfl.meta_const = false
+                    nfl.meta_declared = false
+                    nfl.has_metadata = false
+                }
+            }
+            a.base_global_override_flags.insert(gi, nfl)
+        }
+        return
+    }
+    let li = gi - a.base_globals
+    a.program.globals[li].metadata = meta
+    a.program.globals[li].declared = decl
+}
+
+priv fn an_rollback_globals_for_unit(
+    mut a: Analyzer
+    snap_globals_len: u64
+    snap_mutation_len: u64
+    extra_hidden: [u64]
+    g_pre: u64
+    m_pre: u64
+) needs { ResolutionBase } {
+    a.hidden_globals_start = snap_globals_len
+    a.hidden_globals_end = g_pre
+    a.hidden_declared_overrides.clear()
+    a.extra_hidden_set.clear()
+    for hi in 0..extra_hidden.len() {
+        let _ = a.extra_hidden_set.insert(extra_hidden[hi])
+    }
+    let mi = m_pre
+    while mi > snap_mutation_len {
+        mi -= 1
+        let m = a.global_mutations[mi]
+        if m.global_idx < snap_globals_len {
+            an_apply_mutation_pair(mut a, m.global_idx, m.old_metadata, m.old_declared)
+        }
+    }
+}
+
+priv fn an_restore_globals_after_unit(
+    mut a: Analyzer
+    is_def_init: bool
+    snap_globals_len: u64
+    snap_mutation_len: u64
+    m_pre: u64
+    prev_wm: u64
+) needs { ResolutionBase } {
+    let ui = a.global_mutations.len()
+    while ui > m_pre {
+        ui -= 1
+        let m = a.global_mutations[ui]
+        an_apply_mutation_pair(mut a, m.global_idx, m.old_metadata, m.old_declared)
+    }
+    while a.global_mutations.len() > m_pre {
+        let _ = a.global_mutations.pop() catch { std.NotFound { .. } => break }
+    }
+    a.hidden_globals_start = 0
+    a.hidden_globals_end = 0
+    a.hidden_declared_overrides.clear()
+    a.extra_hidden_set.clear()
+    a.active_snapshot_watermark = prev_wm
+    if is_def_init {
+        for mi in snap_mutation_len..m_pre {
+            let m = a.global_mutations[mi]
+            if m.global_idx < snap_globals_len {
+                an_apply_mutation_pair(mut a, m.global_idx, m.new_metadata, m.new_declared)
+            }
+        }
+    }
+}
+
+priv fn an_bind_declared_global(
+    mut a: Analyzer,
+    name: str,
+    node: light_cljs.parser.NodeId,
+    reject_constant: bool
+) -> light_cljs.ir.GlobalId needs { ResolutionBase } fails { light_cljs.ir.AnalysisError } {
+    if an_globals_get(a, a.ns, name) is .Some(g) {
+        if reject_constant && an_global_flags(a, g.index).constant {
+            fail an_error(a, node, .InvalidForm("Can't redefine a constant"))
+        }
+        an_set_global_declared(mut a, g.index, true)
+        an_set_global_unbound(mut a, g.index, false)
+        return g
+    }
+    let g = light_cljs.ir.GlobalId { index: a.base_globals + a.program.globals.len() }
+    a.program.globals.push(light_cljs.ir.GlobalBinding {
+        type_descriptor: false,
+        declared: true,
+        unbound: false,
+        constant: false,
+        define: false,
+        boolean_tag: false,
+        metadata: .None,
+        ns: a.ns.clone(),
+        name: name.clone(),
+        span: a.nodes[node.index].span,
+        source_index: a.source_index
+    })
+    an_globals_insert(mut a, a.ns, name, g)
+    g
+}
+
+priv fn an_declare_global(
+    mut a: Analyzer,
+    node: light_cljs.parser.NodeId,
+    _function: bool
+) -> light_cljs.ir.GlobalId needs { ResolutionBase } fails { light_cljs.ir.AnalysisError } {
+    let name = an_binding_name(a, node)?
+    an_bind_declared_global(mut a, name, node, false)?
+}
+
+priv fn an_alias_target(a: Analyzer, qualifier: str) -> str {
+    for i in 0..a.aliases.len() {
+        if a.aliases[i].alias == qualifier {
+            return a.aliases[i].target.clone()
+        }
+    }
+    qualifier.clone()
+}
+
+priv fn an_required(a: Analyzer, ns: str) -> bool {
+    for i in 0..a.r#requires.len() {
+        if a.r#requires[i] == ns { return true }
+    }
+    false
+}
+
+priv fn an_excluded(a: Analyzer, name: str) -> bool {
+    for i in 0..a.resolution.excludes.len() {
+        if a.resolution.excludes[i] == name { return true }
+    }
+    false
+}
+
+priv fn an_find_refer(a: Analyzer, local: str) -> Option<ReferEntry> {
+    for i in 0..a.resolution.refers.len() {
+        if a.resolution.refers[i].local == local {
+            return .Some(a.resolution.refers[i].clone())
+        }
+    }
+    .None
+}
+
+priv fn an_find_js_refer(a: Analyzer, local: str) -> Option<JsRefer> {
+    for i in 0..a.resolution.js_refers.len() {
+        if a.resolution.js_refers[i].local == local {
+            return .Some(a.resolution.js_refers[i].target.clone())
+        }
+    }
+    .None
+}
+
+priv fn an_has_alias(a: Analyzer, name: str) -> bool {
+    for i in 0..a.aliases.len() {
+        if a.aliases[i].alias == name || a.aliases[i].target == name {
+            return true
+        }
+    }
+    false
+}
+
+priv fn an_is_core_alias(a: Analyzer, qualifier: str) -> bool {
+    if qualifier == "cljs.core" || qualifier == "clojure.core" {
+        return true
+    }
+    for i in 0..a.aliases.len() {
+        if a.aliases[i].alias == qualifier && (a.aliases[i].target == "cljs.core" || a.aliases[i].target == "clojure.core") {
+            return true
+        }
+    }
+    false
+}
+
+priv fn an_global_declared(a: Analyzer, ns: str, name: str) -> bool needs { ResolutionBase } {
+    match an_globals_get(a, ns, name) {
+        .Some(g) => an_is_global_declared(a, g.index)
+        .None => false
+    }
+}
+
+priv fn an_generated_nesting_exceeded(a: Analyzer) -> bool {
+    if a.macro_depth == 0 { return false }
+    a.analysis_depth > 256
+}
+
+priv fn an_expansion_depth_exceeded(a: Analyzer, depth: u64) -> bool {
+    let _ = a
+    depth >= 64
+}
+
+priv fn an_split_once_byte(s: str, ch: u8) -> Option<(str, str)> {
+    let bytes: [u8] = s
+    for i in 0..bytes.len() {
+        if bytes[i] == ch {
+            return .Some((s[..i].clone(), s[(i + 1)..].clone()))
+        }
+    }
+    .None
+}
+
+priv fn an_rsplit_once_byte(s: str, ch: u8) -> Option<(str, str)> {
+    let bytes: [u8] = s
+    let i = bytes.len()
+    while i > 0 {
+        i -= 1
+        if bytes[i] == ch {
+            return .Some((s[..i].clone(), s[(i + 1)..].clone()))
+        }
+    }
+    .None
+}
+
+priv fn an_source_line_column(mut a: Analyzer, offset: u64) -> Option<(u64, u64)> {
+    if a.source_lines.is_none() {
+        a.source_lines = .Some(light_cljs.parser.LineIndex.new(a.source))
+    }
+    match a.source_lines {
+        .Some(li) => li.line_column(offset)
+        .None => .None
+    }
+}
+
+priv fn an_metadata_value(a: Analyzer, metadata: light_cljs.ir.ExprId, key: str) -> Option<light_cljs.ir.ExprId> {
+    metadata_value_in(a.program, a.base_exprs, a.base_named, metadata, key)
+}
+
+priv fn an_datum_text(a: Analyzer, value: light_cljs.ir.ExprId) -> str {
+    datum_text_in(a.program, a.base_exprs, a.base_named, value)
+}
+
+priv fn an_check_private_var(mut a: Analyzer, node: light_cljs.parser.NodeId, global: light_cljs.ir.GlobalId) needs { ResolutionBase } {
+    if a.resolving_var { return }
+    let (b_ns, b_name) = an_global_ns_name(a, global.index)
+    if b_ns == a.ns { return }
+    if an_global_flags(a, global.index).meta_private {
+        an_warn(mut a, node, "private-var-access", "var: $b_ns/$b_name is not public")
+    }
+}
+
+priv fn an_defers(a: Analyzer) -> bool {
+    !a.bootstrap_seed && !a.deferred_unit
+}
+
+priv fn an_has_generated(a: Analyzer, node: light_cljs.parser.NodeId) -> bool {
+    node.index < a.generated.len() && a.generated[node.index].is_some()
+}
+
+priv fn an_generated_ref(a: Analyzer, node: light_cljs.parser.NodeId) -> Option<GeneratedRef> {
+    if node.index < a.generated.len() {
+        a.generated[node.index]
+    } else {
+        .None
+    }
+}
+
+priv fn an_has_node_meta(a: Analyzer, nid: light_cljs.parser.NodeId) -> bool {
+    if an_generated_ref(a, nid) is .Some(gref) {
+        a.generated_forms[gref.form_idx].nodes[gref.root.index].metadata.is_some()
+    } else {
+        false
+    }
+}
+
+priv fn has_defmacro_origin(form: light_cljs.compiler_data.Form) -> bool {
+    let n = form.expansions.len()
+    for i in 0..n {
+        let em = form.expansions[i].macro_name
+        let en = light_cljs.compiler_data.utf16_to_utf8_lossy(em.name)
+        let ens = match em.ns {
+            .Some(u) => light_cljs.compiler_data.utf16_to_utf8_lossy(u)
+            .None => ""
+        }
+        if (ens == "cljs.core" || ens == "clojure.core") && en == "defmacro" {
+            return true
+        }
+    }
+    false
+}
+
+priv fn an_generated_form_at(mut a: Analyzer, node: light_cljs.parser.NodeId) -> Option<light_cljs.compiler_data.Form> {
+    let .Some(gref) = an_generated_ref(a, node) else { return .None }
+    let rgen = std.mem.take(mut a.remap_gen)
+    let rval = std.mem.take(mut a.remap_val)
+    let buf = DatumRemapBuf { gen: move rgen, val: move rval, epoch: a.remap_epoch }
+    let out = subform_clone_with_buf(a.generated_forms[gref.form_idx], gref.root, mut buf)
+    if gref.root == a.generated_forms[gref.form_idx].root && has_defmacro_origin(a.generated_forms[gref.form_idx]) {
+        let src_exps = a.generated_forms[gref.form_idx].expansions.view_of()
+        let exps: Vec<light_cljs.compiler_data.ExpansionOrigin> = Vec.with_capacity(src_exps.len())
+        for i in 0..src_exps.len() { exps.push(src_exps[i].clone()) }
+        out.expansions = move exps
+    }
+    a.remap_gen = move buf.gen
+    a.remap_val = move buf.val
+    a.remap_epoch = buf.epoch
+    .Some(move out)
+}
+
+priv fn an_metadata_ref(a: Analyzer, node: light_cljs.parser.NodeId, key: str) -> Option<GeneratedRef> {
+    let .Some(gref) = an_generated_ref(a, node) else { return .None }
+    let form = a.generated_forms[gref.form_idx]
+    let .Some(meta_id) = form.nodes[gref.root.index].metadata else { return .None }
+    match form.nodes[meta_id.index].kind {
+        .Map(cs) => {
+            let pc = cs.len() / 2
+            for i in 0..pc {
+                let kfid = cs[i * 2]
+                let vfid = cs[i * 2 + 1]
+                let kd = form.data[kfid.index]
+                match form.arena.entries[kd.index].kind {
+                    .Keyword(n) => {
+                        let kns = match n.ns {
+                            .Some(nsu) => "${light_cljs.compiler_data.utf16_to_utf8_lossy(nsu)}/${light_cljs.compiler_data.utf16_to_utf8_lossy(n.name)}"
+                            .None => light_cljs.compiler_data.utf16_to_utf8_lossy(n.name)
+                        }
+                        if kns == key {
+                            return .Some(GeneratedRef { form_idx: gref.form_idx, root: vfid })
+                        }
+                    }
+                    _ => ()
+                }
+            }
+            .None
+        }
+        _ => .None
+    }
+}
+
+priv struct DatumRemapBuf {
+    gen: Vec<u64>
+    val: Vec<u64>
+    epoch: u64
+}
+
+priv fn DatumRemapBuf.reset(mut r: DatumRemapBuf, arena_len: u64) {
+    let next_epoch = r.epoch + 1
+    if next_epoch == 0 {
+        r.epoch = 1
+        for g in mut r.gen { g = 0 }
+    } else {
+        r.epoch = next_epoch
+    }
+    if r.gen.len() < arena_len {
+        let need = arena_len - r.gen.len()
+        r.gen.reserve(need)
+        r.val.reserve(need)
+        while r.gen.len() < arena_len {
+            r.gen.push(0)
+            r.val.push(0)
+        }
+    }
+}
+
+priv fn remap_get(r: DatumRemapBuf, old_idx: u64) -> Option<u64> {
+    if old_idx < r.gen.len() && r.gen[old_idx] == r.epoch {
+        return .Some(r.val[old_idx])
+    }
+    .None
+}
+
+priv fn remap_set(mut r: DatumRemapBuf, old_idx: u64, new_idx: u64) {
+    if old_idx < r.gen.len() {
+        r.gen[old_idx] = r.epoch
+        r.val[old_idx] = new_idx
+    }
+}
+
+priv fn count_subform_nodes(form: light_cljs.compiler_data.Form, fid: light_cljs.compiler_data.FormId) -> u64 {
+    let count: u64 = 1
+    if form.nodes[fid.index].metadata is .Some(mfid) {
+        count += count_subform_nodes(form, mfid)
+    }
+    match form.nodes[fid.index].kind {
+        .List(cs) | .Vector(cs) | .Map(cs) | .Set(cs) => {
+            for i in 0..cs.len() {
+                count += count_subform_nodes(form, cs[i])
+            }
+        }
+        .Scalar => {
+            if form.nodes[fid.index].compiler_payload is .Some(pfid) {
+                count += count_subform_nodes(form, pfid)
+            }
+        }
+    }
+    count
+}
+
+priv fn copy_datum_only(
+    src: light_cljs.compiler_data.DatumArena,
+    did: light_cljs.compiler_data.DatumId,
+    mut dst: light_cljs.compiler_data.DatumArena,
+    mut remap: DatumRemapBuf
+) -> light_cljs.compiler_data.DatumId {
+    if remap_get(remap, did.index) is .Some(m) {
+        return light_cljs.compiler_data.DatumId { index: m }
+    }
+    let meta_opt: Option<light_cljs.compiler_data.DatumId> = match src.entries[did.index].metadata {
+        .Some(mdid) => .Some(copy_datum_only(src, mdid, mut dst, mut remap))
+        .None => .None
+    }
+    let kind: light_cljs.compiler_data.DatumKind = match src.entries[did.index].kind {
+        .Nil => .Nil
+        .Boolean(v) => .Boolean(v)
+        .Integer(v) => .Integer(v)
+        .Double(v) => .Double(v)
+        .Ratio { numerator, denominator } => .Ratio { numerator, denominator }
+        .Character(c) => .Character(c)
+        .String(u) => .String(light_cljs.compiler_data.u16_slice_clone(u))
+        .Symbol(n) => {
+            let ns_c: Option<Vec<u16>> = match n.ns {
+                .Some(u) => .Some(light_cljs.compiler_data.u16_slice_clone(u))
+                .None => .None
+            }
+            .Symbol(light_cljs.compiler_data.Name.from_utf16(move ns_c, light_cljs.compiler_data.u16_slice_clone(n.name)))
+        }
+        .Keyword(n) => {
+            let ns_c: Option<Vec<u16>> = match n.ns {
+                .Some(u) => .Some(light_cljs.compiler_data.u16_slice_clone(u))
+                .None => .None
+            }
+            .Keyword(light_cljs.compiler_data.Name.from_utf16(move ns_c, light_cljs.compiler_data.u16_slice_clone(n.name)))
+        }
+        .List(cs) => {
+            let out: Vec<light_cljs.compiler_data.DatumId> = Vec.with_capacity(cs.len())
+            for i in 0..cs.len() { out.push(copy_datum_only(src, cs[i], mut dst, mut remap)) }
+            .List(move out)
+        }
+        .Vector(cs) => {
+            let out: Vec<light_cljs.compiler_data.DatumId> = Vec.with_capacity(cs.len())
+            for i in 0..cs.len() { out.push(copy_datum_only(src, cs[i], mut dst, mut remap)) }
+            .Vector(move out)
+        }
+        .Map(cs) => {
+            let out: Vec<light_cljs.compiler_data.DatumId> = Vec.with_capacity(cs.len())
+            for i in 0..cs.len() { out.push(copy_datum_only(src, cs[i], mut dst, mut remap)) }
+            .Map(move out)
+        }
+        .Set(cs) => {
+            let out: Vec<light_cljs.compiler_data.DatumId> = Vec.with_capacity(cs.len())
+            for i in 0..cs.len() { out.push(copy_datum_only(src, cs[i], mut dst, mut remap)) }
+            .Set(move out)
+        }
+        .CompilerLiteral { kind, payload } => {
+            let np = copy_datum_only(src, payload, mut dst, mut remap)
+            .CompilerLiteral { kind, payload: np }
+        }
+    }
+    let out_id = light_cljs.compiler_data.DatumId { index: dst.entries.len() }
+    dst.entries.push(light_cljs.compiler_data.DatumEntry { kind: move kind, metadata: meta_opt })
+    remap_set(mut remap, did.index, out_id.index)
+    out_id
+}
+
+priv fn copy_subform_node(
+    form: light_cljs.compiler_data.Form,
+    fid: light_cljs.compiler_data.FormId,
+    mut arena: light_cljs.compiler_data.DatumArena,
+    mut nodes: Vec<light_cljs.compiler_data.FormNode>,
+    mut data: Vec<light_cljs.compiler_data.DatumId>,
+    mut spans: Vec<light_cljs.compiler_data.SpanRef>,
+    mut remap: DatumRemapBuf
+) -> (light_cljs.compiler_data.FormId, light_cljs.compiler_data.DatumId) {
+    let old_did = form.data[fid.index]
+    let (new_mfid, new_mdid): (Option<light_cljs.compiler_data.FormId>, Option<light_cljs.compiler_data.DatumId>) = match form.nodes[fid.index].metadata {
+        .Some(mfid) => {
+            let (nmf, nmd) = copy_subform_node(form, mfid, mut arena, mut nodes, mut data, mut spans, mut remap)
+            (.Some(nmf), .Some(nmd))
+        }
+        .None => match form.arena.entries[old_did.index].metadata {
+            .Some(mdid) => (.None, .Some(copy_datum_only(form.arena, mdid, mut arena, mut remap)))
+            .None => (.None, .None)
+        }
+    }
+    let new_pfid: Option<light_cljs.compiler_data.FormId> = .None
+    let (new_kind, new_did): (light_cljs.compiler_data.FormKind, light_cljs.compiler_data.DatumId) = match form.nodes[fid.index].kind {
+        .List(cs) => {
+            let fids: Vec<light_cljs.compiler_data.FormId> = Vec.with_capacity(cs.len())
+            let dids: Vec<light_cljs.compiler_data.DatumId> = Vec.with_capacity(cs.len())
+            for i in 0..cs.len() {
+                let (nf, nd) = copy_subform_node(form, cs[i], mut arena, mut nodes, mut data, mut spans, mut remap)
+                fids.push(nf)
+                dids.push(nd)
+            }
+            let nd = match remap_get(remap, old_did.index) {
+                .Some(m) => light_cljs.compiler_data.DatumId { index: m }
+                .None => {
+                    let id = light_cljs.compiler_data.DatumId { index: arena.entries.len() }
+                    arena.entries.push(light_cljs.compiler_data.DatumEntry { kind: .List(move dids), metadata: new_mdid })
+                    remap_set(mut remap, old_did.index, id.index)
+                    id
+                }
+            }
+            (.List(move fids), nd)
+        }
+        .Vector(cs) => {
+            let fids: Vec<light_cljs.compiler_data.FormId> = Vec.with_capacity(cs.len())
+            let dids: Vec<light_cljs.compiler_data.DatumId> = Vec.with_capacity(cs.len())
+            for i in 0..cs.len() {
+                let (nf, nd) = copy_subform_node(form, cs[i], mut arena, mut nodes, mut data, mut spans, mut remap)
+                fids.push(nf)
+                dids.push(nd)
+            }
+            let nd = match remap_get(remap, old_did.index) {
+                .Some(m) => light_cljs.compiler_data.DatumId { index: m }
+                .None => {
+                    let id = light_cljs.compiler_data.DatumId { index: arena.entries.len() }
+                    arena.entries.push(light_cljs.compiler_data.DatumEntry { kind: .Vector(move dids), metadata: new_mdid })
+                    remap_set(mut remap, old_did.index, id.index)
+                    id
+                }
+            }
+            (.Vector(move fids), nd)
+        }
+        .Map(cs) => {
+            let fids: Vec<light_cljs.compiler_data.FormId> = Vec.with_capacity(cs.len())
+            let dids: Vec<light_cljs.compiler_data.DatumId> = Vec.with_capacity(cs.len())
+            for i in 0..cs.len() {
+                let (nf, nd) = copy_subform_node(form, cs[i], mut arena, mut nodes, mut data, mut spans, mut remap)
+                fids.push(nf)
+                dids.push(nd)
+            }
+            let nd = match remap_get(remap, old_did.index) {
+                .Some(m) => light_cljs.compiler_data.DatumId { index: m }
+                .None => {
+                    let id = light_cljs.compiler_data.DatumId { index: arena.entries.len() }
+                    arena.entries.push(light_cljs.compiler_data.DatumEntry { kind: .Map(move dids), metadata: new_mdid })
+                    remap_set(mut remap, old_did.index, id.index)
+                    id
+                }
+            }
+            (.Map(move fids), nd)
+        }
+        .Set(cs) => {
+            let fids: Vec<light_cljs.compiler_data.FormId> = Vec.with_capacity(cs.len())
+            let dids: Vec<light_cljs.compiler_data.DatumId> = Vec.with_capacity(cs.len())
+            for i in 0..cs.len() {
+                let (nf, nd) = copy_subform_node(form, cs[i], mut arena, mut nodes, mut data, mut spans, mut remap)
+                fids.push(nf)
+                dids.push(nd)
+            }
+            let nd = match remap_get(remap, old_did.index) {
+                .Some(m) => light_cljs.compiler_data.DatumId { index: m }
+                .None => {
+                    let id = light_cljs.compiler_data.DatumId { index: arena.entries.len() }
+                    arena.entries.push(light_cljs.compiler_data.DatumEntry { kind: .Set(move dids), metadata: new_mdid })
+                    remap_set(mut remap, old_did.index, id.index)
+                    id
+                }
+            }
+            (.Set(move fids), nd)
+        }
+        .Scalar => {
+            let payload_opt = form.nodes[fid.index].compiler_payload
+            match (payload_opt, form.arena.entries[old_did.index].kind) {
+                (.Some(pfid), .CompilerLiteral { kind: lit_kind, .. }) => {
+                    let (npf, npd) = copy_subform_node(form, pfid, mut arena, mut nodes, mut data, mut spans, mut remap)
+                    new_pfid = .Some(npf)
+                    let nd = match remap_get(remap, old_did.index) {
+                        .Some(m) => light_cljs.compiler_data.DatumId { index: m }
+                        .None => {
+                            let id = light_cljs.compiler_data.DatumId { index: arena.entries.len() }
+                            arena.entries.push(light_cljs.compiler_data.DatumEntry { kind: .CompilerLiteral { kind: lit_kind, payload: npd }, metadata: new_mdid })
+                            remap_set(mut remap, old_did.index, id.index)
+                            id
+                        }
+                    }
+                    (.Scalar, nd)
+                }
+                _ => {
+                    if payload_opt is .Some(pfid) {
+                        let (npf, _) = copy_subform_node(form, pfid, mut arena, mut nodes, mut data, mut spans, mut remap)
+                        new_pfid = .Some(npf)
+                    }
+                    let nd = match remap_get(remap, old_did.index) {
+                        .Some(m) => light_cljs.compiler_data.DatumId { index: m }
+                        .None => {
+                            let id = copy_datum_only(form.arena, old_did, mut arena, mut remap)
+                            arena.entries[id.index].metadata = new_mdid
+                            id
+                        }
+                    }
+                    (.Scalar, nd)
+                }
+            }
+        }
+    }
+    let new_fid = light_cljs.compiler_data.FormId { index: nodes.len() }
+    nodes.push(light_cljs.compiler_data.FormNode {
+        kind: move new_kind,
+        metadata: new_mfid,
+        compiler_payload: new_pfid,
+        origin: form.nodes[fid.index].origin.clone()
+    })
+    data.push(new_did)
+    spans.push(form.spans[fid.index])
+    (new_fid, new_did)
+}
+
+priv fn subform_clone_with_buf(
+    form: light_cljs.compiler_data.Form,
+    root: light_cljs.compiler_data.FormId,
+    mut remap: DatumRemapBuf
+) -> light_cljs.compiler_data.Form {
+    let arena_len = form.arena.entries.len()
+    let node_cap = if root == form.root { form.nodes.len() } else { count_subform_nodes(form, root) }
+    let datum_cap = if root == form.root { arena_len } else { std.num.min(arena_len, node_cap) }
+    let arena = light_cljs.compiler_data.DatumArena { entries: Vec.with_capacity(datum_cap) }
+    let nodes: Vec<light_cljs.compiler_data.FormNode> = Vec.with_capacity(node_cap)
+    let data: Vec<light_cljs.compiler_data.DatumId> = Vec.with_capacity(node_cap)
+    let spans: Vec<light_cljs.compiler_data.SpanRef> = Vec.with_capacity(node_cap)
+    remap.reset(arena_len)
+    let (new_root, _) = copy_subform_node(form, root, mut arena, mut nodes, mut data, mut spans, mut remap)
+    light_cljs.compiler_data.Form {
+        arena: move arena,
+        nodes: move nodes,
+        data: move data,
+        spans: move spans,
+        expansions: [],
+        root: new_root
+    }
+}
+
+priv fn subform_clone(form: light_cljs.compiler_data.Form, root: light_cljs.compiler_data.FormId) -> light_cljs.compiler_data.Form {
+    let buf = DatumRemapBuf { gen: [], val: [], epoch: 0 }
+    subform_clone_with_buf(form, root, mut buf)
+}
+
+priv fn clone_datum_ids(src: [light_cljs.compiler_data.DatumId]) -> Vec<light_cljs.compiler_data.DatumId> {
+    let out: Vec<light_cljs.compiler_data.DatumId> = Vec.with_capacity(src.len())
+    for i in 0..src.len() { out.push(src[i]) }
+    out
+}
+
+priv fn an_metadata_is(a: Analyzer, node: light_cljs.parser.NodeId, key: str, expected: str) -> bool {
+    let .Some(gref) = an_metadata_ref(a, node, key) else { return false }
+    let val_form = a.generated_forms[gref.form_idx]
+    let d = val_form.data[gref.root.index]
+    match val_form.arena.entries[d.index].kind {
+        .Boolean(true) => expected == "true"
+        .Boolean(false) => expected == "false"
+        .Symbol(n) => {
+            n.ns.is_none() && light_cljs.compiler_data.utf16_to_utf8_lossy(n.name) == expected
+        }
+        .Keyword(n) => {
+            n.ns.is_none() && light_cljs.compiler_data.utf16_to_utf8_lossy(n.name) == expected
+        }
+        .String(u) => light_cljs.compiler_data.utf16_to_utf8_lossy(u) == expected
+        _ => false
+    }
+}
+
+priv fn an_definition_provenance(
+    mut a: Analyzer,
+    id: light_cljs.parser.NodeId,
+    mut entries: Vec<light_cljs.ir.ExprId>
+) {
+    let start_off: u64 = match an_generated_ref(a, id) {
+        .Some(gref) => a.generated_forms[gref.form_idx].spans[gref.root.index].start
+        .None => a.nodes[id.index].span.start
+    }
+    let (ln, c) = an_source_line_column(mut a, start_off) ?? (1, 1)
+    let file = a.resolution.source_name.clone() ?? a.ns.clone()
+    let line = ln
+    let col = c
+    entries.push(an_push_kw_direct(mut a, "file", 5))
+    let file_sid = an_own_string(mut a, light_cljs.compiler_data.utf8_to_utf16(file))
+    entries.push(an_push(mut a, .String(file_sid), a.nodes[id.index].span, .Value))
+    entries.push(an_push_kw_direct(mut a, "line", 5))
+    entries.push(an_push_u64_direct(mut a, line))
+    entries.push(an_push_kw_direct(mut a, "column", 7))
+    entries.push(an_push_u64_direct(mut a, col))
+}
+
+priv fn an_push_kw_direct(mut a: Analyzer, name: str, raw_len: u64) -> light_cljs.ir.ExprId {
+    let nid = light_cljs.ir.NamedLiteralId { index: a.base_named + a.program.named_literals.len() }
+    a.program.named_literals.push(light_cljs.ir.NamedLiteral {
+        ns: .None,
+        name: light_cljs.compiler_data.utf8_to_utf16(name)
+    })
+    an_push(mut a, .Keyword(nid), light_cljs.tokenizer.Span { start: 0, end: raw_len }, .Value)
+}
+
+priv fn an_push_u64_direct(mut a: Analyzer, val: u64) -> light_cljs.ir.ExprId {
+    let s: str = ""
+    std.text.push_u64(mut s, val)
+    an_push(mut a, .Number(val.to_f64()), light_cljs.tokenizer.Span { start: 0, end: s.len() }, .Value)
+}
+
+// =============================================================================
+// Reader view & Form <-> NodeId bridge
+// =============================================================================
+
+priv fn an_take_source_obj(mut a: Analyzer) -> light_cljs.compiler_data.Source {
+    if std.mem.replace(mut a.source_obj, .None) is .Some(s) {
+        return move s
+    }
+    let name = a.resolution.source_name.clone() ?? a.ns.clone()
+    light_cljs.compiler_data.Source.new(a.source_id.id, name, a.source)
+}
+
+priv fn an_ensure_source_obj(mut a: Analyzer) -> light_cljs.compiler_data.Source {
+    if a.source_obj is .Some(s) {
+        return s.clone()
+    }
+    let name = a.resolution.source_name.clone() ?? a.ns.clone()
+    let s = light_cljs.compiler_data.Source.new(a.source_id.id, name, a.source)
+    a.source_obj = .Some(s.clone())
+    s
+}
+
+priv fn an_ensure_reader_view(mut a: Analyzer) -> light_cljs.compiler_reader.NamespaceView needs { ResolutionBase } {
+    let view = match std.mem.replace(mut a.reader_view, .None) {
+        .Some(v) => v
+        .None => {
+            let v = light_cljs.compiler_reader.NamespaceView.new(a.ns, a.source_id)
+            for i in 0..a.aliases.len() {
+                v.aliases.insert(
+                    light_cljs.compiler_data.Name.new(.None, a.aliases[i].alias),
+                    light_cljs.compiler_data.Name.new(.None, a.aliases[i].target)
+                )
+            }
+            let core_exn: [str; 7] = ["ExceptionInfo", "ex-info", "ex-data", "ex-message", "ex-cause", "instance?", "Throwable->map"]
+            for i in 0..7 {
+                let nm = core_exn[i]
+                v.refers.insert(
+                    light_cljs.compiler_data.Name.new(.None, nm),
+                    light_cljs.compiler_data.Name.new(.Some("cljs.core"), nm)
+                )
+            }
+            for i in 0..a.resolution.excludes.len() {
+                let ex = a.resolution.excludes[i]
+                v.excludes.insert(light_cljs.compiler_data.Name.new(.None, ex))
+                v.refers.insert(
+                    light_cljs.compiler_data.Name.new(.None, ex),
+                    light_cljs.compiler_data.Name.new(.Some(a.ns.clone()), ex)
+                )
+            }
+            for i in 0..a.resolution.refers.len() {
+                let r = a.resolution.refers[i]
+                v.refers.insert(
+                    light_cljs.compiler_data.Name.new(.None, r.local),
+                    light_cljs.compiler_data.Name.new(.Some(r.ns), r.original)
+                )
+            }
+            if a.base_active {
+                if ResolutionBase.get_ns_globals(a.ns) is .Some(gis) {
+                    for i in 0..gis.len() {
+                        let gi = gis[i]
+                        if !an_global_flags(a, gi).unbound {
+                            let (gns, gnm) = an_global_ns_name(a, gi)
+                            v.refers.insert(
+                                light_cljs.compiler_data.Name.new(.None, gnm),
+                                light_cljs.compiler_data.Name.new(.Some(gns), gnm)
+                            )
+                        }
+                    }
+                }
+            }
+            a.reader_view_globals = 0
+            v
+        }
+    }
+    let glen = a.program.globals.len()
+    for i in a.reader_view_globals..glen {
+        let g = a.program.globals[i]
+        if g.ns == a.ns && !g.unbound {
+            view.refers.insert(
+                light_cljs.compiler_data.Name.new(.None, g.name),
+                light_cljs.compiler_data.Name.new(.Some(g.ns), g.name)
+            )
+        }
+    }
+    a.reader_view_globals = glen
+    view
+}
+
+priv fn an_compiler_read_form(
+    mut a: Analyzer,
+    id: light_cljs.parser.NodeId
+) -> light_cljs.compiler_data.Form needs { ResolutionBase, light_cljs.build_services.ResourceIo, light_cljs.host_evaluator.ScriptHost } fails { light_cljs.compiler_data.ReadError } {
+    if an_generated_form_at(mut a, id) is .Some(f) {
+        return f
+    }
+    let src = an_take_source_obj(mut a)
+    let view = an_ensure_reader_view(mut a)
+    let nodes = std.mem.replace(mut a.nodes, [])
+    let tree = light_cljs.parser.SyntaxTree { nodes, roots: [] }
+    let res = if a.macro_host.data_reader_count() > 0 {
+        let mh = std.mem.replace(mut a.macro_host, light_cljs.macro_host.MacroHost.new())
+        let mh_shared = std.sync.Shared.new_mutex(move mh)
+        let r = provide { light_cljs.macro_host.MacroHostTagReaderSh(mh_shared) } {
+            try light_cljs.compiler_reader.lower_form_with_tag_reader(src, tree, id, view, a.core_bindings, a.discards, mut a.reader_gen)
+        }
+        match std.sync.Shared.try_unwrap_mutex(move mh_shared) {
+            .Ok(mh_back) => { a.macro_host = move mh_back }
+            .Err(rem) => { std.sync.Shared.release_mutex(move rem) }
+        }
+        move r
+    } else {
+        try light_cljs.compiler_reader.lower_form(src, tree, id, view, a.core_bindings, a.discards, mut a.reader_gen)
+    }
+    a.nodes = move tree.nodes
+    a.reader_view = .Some(move view)
+    a.source_obj = .Some(move src)
+    res?
+}
+
+priv fn an_needs_reader(a: Analyzer, root: light_cljs.parser.NodeId) -> bool {
+    if !a.has_reader_syntax {
+        return false
+    }
+    if an_has_generated(a, root) {
+        return false
+    }
+    if a.discards.len() > a.next_discard {
+        let sp = a.nodes[root.index].span
+        for i in a.next_discard..a.discards.len() {
+            let ds = a.nodes[a.discards[i].index].span.start
+            if ds >= sp.start && ds < sp.end {
+                return true
+            }
+        }
+    }
+    match a.nodes[root.index].kind {
+        .Nil | .Boolean(_) | .Number(_) | .String(_) | .Keyword { .. } | .Symbol => return false
+        .Regex | .Tagged { .. } | .Metadata { .. } | .NamespacedMap { .. } | .ReadEval { .. } => return true
+        .Collection { kind: .AnonymousFn, .. } => return true
+        .Prefix { kind: .SyntaxQuote | .Deref | .VarQuote | .Unquote | .UnquoteSplicing, .. } => return true
+        _ => ()
+    }
+    let pending: Vec<light_cljs.parser.NodeId> = [root]
+    while pending.len() > 0 {
+        let .Ok(id) = try pending.pop() else { break }
+        if an_has_generated(a, id) { continue }
+        match a.nodes[id.index].kind {
+            .Regex | .Tagged { .. } | .Metadata { .. } | .NamespacedMap { .. } | .ReadEval { .. } => return true
+            .Collection { kind: .AnonymousFn, .. } => return true
+            .Collection { children, .. } => {
+                for i in 0..children.len() { pending.push(children[i]) }
+            }
+            .Prefix { kind: .SyntaxQuote | .Deref | .VarQuote | .Unquote | .UnquoteSplicing, .. } => return true
+            .Prefix { form, .. } => pending.push(form)
+            _ => ()
+        }
+    }
+    false
+}
+
+priv fn an_read_discards_before(mut a: Analyzer, end: u64) needs { ResolutionBase, light_cljs.build_services.ResourceIo, light_cljs.host_evaluator.ScriptHost } fails { light_cljs.ir.AnalysisError } {
+    while a.next_discard < a.discards.len() {
+        let id = a.discards[a.next_discard]
+        if a.nodes[id.index].span.start >= end {
+            break
+        }
+        a.next_discard += 1
+        an_read_discard(mut a, id)?
+    }
+}
+
+priv fn an_read_discard(mut a: Analyzer, id: light_cljs.parser.NodeId) needs { ResolutionBase, light_cljs.build_services.ResourceIo, light_cljs.host_evaluator.ScriptHost } fails { light_cljs.ir.AnalysisError } {
+    if a.resolution.reader_conditionals {
+        let inner = match a.nodes[id.index].kind {
+            .Discard { form } => form
+            _ => id
+        }
+        an_check_compiler_sets(mut a, inner)?
+    }
+    match try an_compiler_read_form(mut a, id) {
+        .Ok(_) => ()
+        .Err(e) => fail light_cljs.ir.AnalysisError {
+            span: light_cljs.tokenizer.Span { start: e.span.start, end: e.span.end },
+            kind: .MacroExpansion("reader: ${e.message}")
+        }
+    }
+    let id_end = a.nodes[id.index].span.end
+    while a.next_discard < a.discards.len() {
+        let d = a.discards[a.next_discard]
+        if a.nodes[d.index].span.start >= id_end {
+            break
+        }
+        a.next_discard += 1
+        if a.resolution.reader_conditionals {
+            let inner = match a.nodes[d.index].kind {
+                .Discard { form } => form
+                _ => d
+            }
+            an_check_compiler_sets(mut a, inner)?
+        }
+    }
+}
+
+priv fn an_expand_reader(mut a: Analyzer, id: light_cljs.parser.NodeId) -> light_cljs.parser.NodeId needs { ResolutionBase, light_cljs.build_services.ResourceIo, light_cljs.host_evaluator.ScriptHost } fails { light_cljs.ir.AnalysisError } {
+    an_check_compiler_sets(mut a, id)?
+    let form = match try an_compiler_read_form(mut a, id) {
+        .Ok(f) => f
+        .Err(e) => fail light_cljs.ir.AnalysisError {
+            span: light_cljs.tokenizer.Span { start: e.span.start, end: e.span.end },
+            kind: .MacroExpansion("reader: ${e.message}")
+        }
+    }
+    let end = a.nodes[id.index].span.end
+    while a.next_discard < a.discards.len() {
+        if a.nodes[a.discards[a.next_discard].index].span.start >= end {
+            break
+        }
+        a.next_discard += 1
+    }
+    an_import_form(mut a, move form)?
+}
+
+priv fn an_pad_import_tables(mut a: Analyzer) {
+    let n = a.nodes.len()
+    if a.generated.len() < n {
+        a.generated.reserve(n - a.generated.len())
+        while a.generated.len() < n { a.generated.push(.None) }
+    }
+    if a.spellings.len() < n {
+        a.spellings.reserve(n - a.spellings.len())
+        while a.spellings.len() < n { a.spellings.push(.None) }
+    }
+    if a.numbers.len() < n {
+        a.numbers.reserve(n - a.numbers.len())
+        while a.numbers.len() < n { a.numbers.push(.None) }
+    }
+}
+
+priv fn is_counted_macro_expansion(form: light_cljs.compiler_data.Form) -> bool {
+    let n = form.expansions.len()
+    if n == 0 {
+        return false
+    }
+    let last_exp = form.expansions[n - 1]
+    let last_name = light_cljs.compiler_data.utf16_to_utf8_lossy(last_exp.macro_name.name)
+    let last_ns = match last_exp.macro_name.ns {
+        .Some(u) => light_cljs.compiler_data.utf16_to_utf8_lossy(u)
+        .None => ""
+    }
+    if (last_ns == "cljs.core" || last_ns == "clojure.core") && last_name == "defmacro" {
+        return false
+    }
+    if (last_ns == "cljs.core" || last_ns == "clojure.core") && last_name == "fn" {
+        // Skip synthetic protocol/type/object method wrapper `(cljs.core/fn ...)`
+        // emitted by `analyzer_protocols.blood:386` (its root list head is `cljs.core/fn`).
+        if form.nodes[form.root.index].kind is .List(cs) {
+            if !cs.is_empty() {
+                let hdid = form.data[cs[0].index]
+                if form.arena.entries[hdid.index].kind is .Symbol(hn) {
+                    let hname = light_cljs.compiler_data.utf16_to_utf8_lossy(hn.name)
+                    let hns = match hn.ns {
+                        .Some(u) => light_cljs.compiler_data.utf16_to_utf8_lossy(u)
+                        .None => ""
+                    }
+                    if hns == "cljs.core" && hname == "fn" {
+                        return false
+                    }
+                }
+            }
+        }
+    }
+    true
+}
+
+priv fn an_import_form_inner(
+    mut a: Analyzer,
+    move form: light_cljs.compiler_data.Form,
+    count_macro: bool
+) -> light_cljs.parser.NodeId fails { light_cljs.ir.AnalysisError } {
+    let root = form.root
+    let count = form.nodes.len()
+    if count_macro && is_counted_macro_expansion(form) {
+        a.macro_calls += 1
+        if !a.resolution.bundled {
+            a.macro_nodes += count
+        }
+    }
+    let form_idx = a.generated_forms.len()
+    a.generated_forms.push(move form)
+    an_pad_import_tables(mut a)
+    a.nodes.reserve(count)
+    a.generated.reserve(count)
+    a.spellings.reserve(count)
+    a.numbers.reserve(count)
+    let scratch = std.mem.take(mut a.import_scratch)
+    scratch.clear()
+    let res = try an_import_form_at_scratch(mut a, form_idx, root, mut scratch)
+    a.import_scratch = move scratch
+    res?
+}
+
+priv fn an_import_form(
+    mut a: Analyzer,
+    move form: light_cljs.compiler_data.Form
+) -> light_cljs.parser.NodeId fails { light_cljs.ir.AnalysisError } {
+    an_import_form_inner(mut a, move form, true)?
+}
+
+priv fn an_import_unit_form(
+    mut a: Analyzer,
+    move form: light_cljs.compiler_data.Form
+) -> light_cljs.parser.NodeId fails { light_cljs.ir.AnalysisError } {
+    an_import_form_inner(mut a, move form, false)?
+}
+
+priv fn an_import_form_at(
+    mut a: Analyzer,
+    form_idx: u64,
+    fid: light_cljs.compiler_data.FormId
+) -> light_cljs.parser.NodeId fails { light_cljs.ir.AnalysisError } {
+    an_pad_import_tables(mut a)
+    let scratch = std.mem.take(mut a.import_scratch)
+    scratch.clear()
+    let res = try an_import_form_at_scratch(mut a, form_idx, fid, mut scratch)
+    a.import_scratch = move scratch
+    res?
+}
+
+priv fn an_import_form_at_scratch(
+    mut a: Analyzer,
+    form_idx: u64,
+    fid: light_cljs.compiler_data.FormId,
+    mut scratch: Vec<light_cljs.compiler_data.FormId>
+) -> light_cljs.parser.NodeId fails { light_cljs.ir.AnalysisError } {
+    let fspan = a.generated_forms[form_idx].spans[fid.index]
+    let sp = light_cljs.tokenizer.Span { start: fspan.start, end: fspan.end }
+    let spelling: Option<str> = .None
+    let numeric: Option<Option<f64>> = .None
+    let list_tag: u8 = 0
+    let base = scratch.len()
+    match a.generated_forms[form_idx].nodes[fid.index].kind {
+        .List(cs) => {
+            list_tag = 1
+            scratch.reserve(cs.len())
+            for i in 0..cs.len() { scratch.push(cs[i]) }
+        }
+        .Vector(cs) => {
+            list_tag = 2
+            scratch.reserve(cs.len())
+            for i in 0..cs.len() { scratch.push(cs[i]) }
+        }
+        .Map(cs) => {
+            list_tag = 3
+            scratch.reserve(cs.len())
+            for i in 0..cs.len() { scratch.push(cs[i]) }
+        }
+        .Set(cs) => {
+            list_tag = 4
+            scratch.reserve(cs.len())
+            for i in 0..cs.len() { scratch.push(cs[i]) }
+        }
+        .Scalar => ()
+    }
+    let kind: light_cljs.parser.NodeKind = if list_tag != 0 {
+        let end = scratch.len()
+        let kids: Vec<light_cljs.parser.NodeId> = Vec.with_capacity(end - base)
+        for i in base..end {
+            let cfid = scratch[i]
+            kids.push(an_import_form_at_scratch(mut a, form_idx, cfid, mut scratch)?)
+        }
+        scratch.truncate(base)
+        match list_tag {
+            1 => .Collection { kind: .List, children: move kids }
+            2 => .Collection { kind: .Vector, children: move kids }
+            3 => .Collection { kind: .Map, children: move kids }
+            _ => .Collection { kind: .Set, children: move kids }
+        }
+    } else {
+        let form = a.generated_forms[form_idx]
+        let did = form.data[fid.index]
+        match form.arena.entries[did.index].kind {
+            .Nil => .Nil
+            .Boolean(v) => .Boolean(v)
+            .Integer(v) => {
+                numeric = .Some(.Some(v.to_f64()))
+                .Number(.Integer)
+            }
+            .Double(v) => {
+                numeric = .Some(.Some(v))
+                .Number(.Float)
+            }
+            .Keyword(_) => .Keyword { auto_resolve: false }
+            .Ratio { numerator, denominator } => {
+                if denominator != 1 {
+                    fail light_cljs.ir.AnalysisError {
+                        kind: .Unsupported("non-integral ratios are not ClojureScript constants"),
+                        span: sp
+                    }
+                }
+                numeric = .Some(.Some(numerator.to_f64()))
+                .Number(.Integer)
+            }
+            .CompilerLiteral { .. } => .Regex
+            .Character(c) => .String(.Decoded([c]))
+            .String(u) => .String(.Decoded(light_cljs.compiler_data.u16_slice_clone(u)))
+            .Symbol(n) => {
+                let s = light_cljs.compiler_data.utf16_name_to_str_strict(n) ?? ""
+                spelling = .Some(move s)
+                .Symbol
+            }
+            _ => fail light_cljs.ir.AnalysisError {
+                kind: .Unsupported("runtime value generated by a macro"),
+                span: sp
+            }
+        }
+    }
+    let id = light_cljs.parser.NodeId { index: a.nodes.len() }
+    a.nodes.push(light_cljs.parser.Node { kind: move kind, span: sp })
+    a.generated.push(.Some(GeneratedRef { form_idx, root: fid }))
+    a.spellings.push(spelling)
+    a.numbers.push(numeric)
+    id
+}
+
+priv fn an_ir_kw_at(mut a: Analyzer, ns: Option<str>, name: str, sp: light_cljs.tokenizer.Span) -> light_cljs.ir.ExprId {
+    let ns_u16: Option<Vec<u16>> = match ns {
+        .Some(s) => .Some(light_cljs.compiler_data.utf8_to_utf16(s))
+        .None => .None
+    }
+    let nid = light_cljs.ir.NamedLiteralId { index: a.base_named + a.program.named_literals.len() }
+    a.program.named_literals.push(light_cljs.ir.NamedLiteral {
+        ns: move ns_u16,
+        name: light_cljs.compiler_data.utf8_to_utf16(name)
+    })
+    an_push(mut a, .Keyword(nid), sp, .Value)
+}
+
+priv fn an_ir_kw(mut a: Analyzer, ns: Option<str>, name: str) -> light_cljs.ir.ExprId {
+    let raw_len = 1 + name.len() + match ns { .Some(s) => s.len() + 1, .None => 0 }
+    an_ir_kw_at(mut a, ns, name, light_cljs.tokenizer.Span { start: 0, end: raw_len })
+}
+
+priv fn an_ir_sym_at(mut a: Analyzer, ns: Option<str>, name: str, sp: light_cljs.tokenizer.Span) -> light_cljs.ir.ExprId {
+    let ns_u16: Option<Vec<u16>> = match ns {
+        .Some(s) => .Some(light_cljs.compiler_data.utf8_to_utf16(s))
+        .None => .None
+    }
+    let nid = light_cljs.ir.NamedLiteralId { index: a.base_named + a.program.named_literals.len() }
+    a.program.named_literals.push(light_cljs.ir.NamedLiteral {
+        ns: move ns_u16,
+        name: light_cljs.compiler_data.utf8_to_utf16(name)
+    })
+    an_push(mut a, .Symbol(nid), sp, .Value)
+}
+
+priv fn an_ir_sym(mut a: Analyzer, ns: Option<str>, name: str) -> light_cljs.ir.ExprId {
+    let raw_len = name.len() + match ns { .Some(s) => s.len() + 1, .None => 0 }
+    an_ir_sym_at(mut a, ns, name, light_cljs.tokenizer.Span { start: 0, end: raw_len })
+}
+
+priv fn an_ir_bool_at(mut a: Analyzer, v: bool, sp: light_cljs.tokenizer.Span) -> light_cljs.ir.ExprId {
+    an_push(mut a, .Bool(v), sp, .Value)
+}
+
+priv fn an_ir_bool(mut a: Analyzer, v: bool) -> light_cljs.ir.ExprId {
+    let slen: u64 = if v { 4 } else { 5 }
+    an_ir_bool_at(mut a, v, light_cljs.tokenizer.Span { start: 0, end: slen })
+}
+
+priv fn an_ir_nil(mut a: Analyzer) -> light_cljs.ir.ExprId {
+    an_push(mut a, .Nil, light_cljs.tokenizer.Span { start: 0, end: 3 }, .Value)
+}
+
+priv fn an_ir_str(mut a: Analyzer, s: str) -> light_cljs.ir.ExprId {
+    let slen = s.len() + 2
+    let sid = an_own_string(mut a, light_cljs.compiler_data.utf8_to_utf16(s))
+    an_push(mut a, .String(sid), light_cljs.tokenizer.Span { start: 0, end: slen }, .Value)
+}
+
+priv fn an_data_source(mut a: Analyzer, text: str) -> light_cljs.ir.ExprId needs { ResolutionBase, light_cljs.build_services.ResourceIo, light_cljs.host_evaluator.ScriptHost } fails { light_cljs.ir.AnalysisError } {
+    let bytes: [u8] = text
+    let p = light_cljs.parser.Parser.new()
+    let parsed = try p.read_form(bytes)
+    let .Ok(.Some(root)) = parsed else {
+        fail light_cljs.ir.AnalysisError {
+            kind: .InvalidForm("invalid internal data source"),
+            span: light_cljs.tokenizer.Span { start: 0, end: 0 }
+        }
+    }
+    let tree = light_cljs.parser.SyntaxTree { nodes: p.into_nodes(), roots: [root] }
+    let src = light_cljs.compiler_data.Source.new(a.source_id.id, a.ns, text)
+    let view = light_cljs.compiler_reader.NamespaceView.new(a.ns, src.id)
+    let gen = light_cljs.compiler_reader.NameGen.new()
+    let lowered = try light_cljs.compiler_reader.lower_form(src, tree, root, view, a.core_bindings, [], mut gen)
+    let .Ok(form) = lowered else {
+        fail light_cljs.ir.AnalysisError {
+            kind: .InvalidForm("invalid internal data source"),
+            span: light_cljs.tokenizer.Span { start: 0, end: 0 }
+        }
+    }
+    let nid = an_import_form(mut a, form)?
+    an_datum(mut a, nid, .Value)?
+}
+
+// =============================================================================
+// Keywords, symbols, JS globals, dotted fields
+// =============================================================================
+
+priv fn an_keyword_name(
+    a: Analyzer,
+    id: light_cljs.parser.NodeId,
+    auto_resolve: bool
+) -> (Option<Vec<u16>>, Vec<u16>) fails { light_cljs.ir.AnalysisError } {
+    if an_generated_ref(a, id) is .Some(gref) {
+        let form = a.generated_forms[gref.form_idx]
+        let d = form.data[gref.root.index]
+        match form.arena.entries[d.index].kind {
+            .Keyword(n) => {
+                let nsc: Option<Vec<u16>> = match n.ns {
+                    .Some(u) => .Some(light_cljs.compiler_data.u16_slice_clone(u))
+                    .None => .None
+                }
+                return (nsc, light_cljs.compiler_data.u16_slice_clone(n.name))
+            }
+            _ => ()
+        }
+    }
+    let sp = an_spelling(a, id)
+    let skip: u64 = if auto_resolve { 2 } else { 1 }
+    let raw = if skip <= sp.len() { sp[skip..].clone() } else { "" }
+    let (ns_opt, name_s): (Option<str>, str) = if raw == "/" {
+        (.None, raw)
+    } else {
+        match an_split_once_byte(raw, '/') {
+            .Some((ns_s, nm_s)) => (.Some(ns_s), nm_s)
+            .None => (.None, raw)
+        }
+    }
+    let eff_ns: Option<str> = if auto_resolve {
+        match ns_opt {
+            .None => .Some(a.ns.clone())
+            .Some(alias) => {
+                let found: Option<str> = .None
+                let i = a.aliases.len()
+                while i > 0 {
+                    i -= 1
+                    if a.aliases[i].alias == alias {
+                        found = .Some(a.aliases[i].target.clone())
+                        break
+                    }
+                }
+                match found {
+                    .Some(t) => .Some(t)
+                    .None => fail an_error(a, id, .UnresolvedSymbol("keyword namespace alias $alias"))
+                }
+            }
+        }
+    } else {
+        ns_opt
+    }
+    let ns_u16: Option<Vec<u16>> = match eff_ns {
+        .Some(s) => .Some(light_cljs.compiler_data.utf8_to_utf16(s))
+        .None => .None
+    }
+    (ns_u16, light_cljs.compiler_data.utf8_to_utf16(name_s))
+}
+
+priv fn an_keyword(
+    mut a: Analyzer,
+    id: light_cljs.parser.NodeId,
+    auto_resolve: bool
+) -> light_cljs.ir.ExprKind fails { light_cljs.ir.AnalysisError } {
+    let (ns, name) = an_keyword_name(a, id, auto_resolve)?
+    let nid = light_cljs.ir.NamedLiteralId { index: a.base_named + a.program.named_literals.len() }
+    a.program.named_literals.push(light_cljs.ir.NamedLiteral { ns: move ns, name: move name })
+    .Keyword(nid)
+}
+
+priv fn an_validate_symbol(a: Analyzer, id: light_cljs.parser.NodeId) fails { light_cljs.ir.AnalysisError } {
+    if an_generated_ref(a, id) is .Some(gref) {
+        let form = a.generated_forms[gref.form_idx]
+        let d = form.data[gref.root.index]
+        match form.arena.entries[d.index].kind {
+            .Symbol(n) => {
+                if light_cljs.compiler_data.has_lone_surrogate(n.name) {
+                    fail an_error(a, id, .Unsupported("non-Unicode executable symbol generated by a macro"))
+                }
+                if n.ns is .Some(nsu) {
+                    if light_cljs.compiler_data.has_lone_surrogate(nsu) {
+                        fail an_error(a, id, .Unsupported("non-Unicode executable symbol generated by a macro"))
+                    }
+                }
+            }
+            _ => ()
+        }
+    }
+}
+
+priv fn an_symbol_name(a: Analyzer, id: light_cljs.parser.NodeId) -> (Option<Vec<u16>>, Vec<u16>) {
+    if an_generated_ref(a, id) is .Some(gref) {
+        let form = a.generated_forms[gref.form_idx]
+        let d = form.data[gref.root.index]
+        match form.arena.entries[d.index].kind {
+            .Symbol(n) => {
+                let nsc: Option<Vec<u16>> = match n.ns {
+                    .Some(u) => .Some(light_cljs.compiler_data.u16_slice_clone(u))
+                    .None => .None
+                }
+                return (nsc, light_cljs.compiler_data.u16_slice_clone(n.name))
+            }
+            _ => ()
+        }
+    }
+    let raw = an_spelling(a, id)
+    if raw == "/" {
+        (.None, light_cljs.compiler_data.utf8_to_utf16(raw))
+    } else {
+        match an_split_once_byte(raw, '/') {
+            .Some((ns_s, nm_s)) => (
+                .Some(light_cljs.compiler_data.utf8_to_utf16(ns_s)),
+                light_cljs.compiler_data.utf8_to_utf16(nm_s)
+            )
+            .None => (.None, light_cljs.compiler_data.utf8_to_utf16(raw))
+        }
+    }
+}
+
+priv fn an_symbol_literal(mut a: Analyzer, id: light_cljs.parser.NodeId) -> light_cljs.ir.ExprKind {
+    let (ns, name) = an_symbol_name(a, id)
+    let nid = light_cljs.ir.NamedLiteralId { index: a.base_named + a.program.named_literals.len() }
+    a.program.named_literals.push(light_cljs.ir.NamedLiteral { ns: move ns, name: move name })
+    .Symbol(nid)
+}
+
+priv fn an_js_global(mut a: Analyzer, move path: Vec<str>) -> light_cljs.ir.ExprKind needs { ResolutionBase } {
+    an_sync_js_globals(mut a)
+    let key = an_js_path_key(path.view_of())
+    if a.base_active {
+        if ResolutionBase.find_js_global(key) is .Some(bi) {
+            return .JsGlobal(light_cljs.ir.JsGlobalId { index: bi })
+        }
+    }
+    if a.js_globals_index.lookup(key) is .Some(i) {
+        return .JsGlobal(light_cljs.ir.JsGlobalId { index: i })
+    }
+    let id = light_cljs.ir.JsGlobalId { index: a.base_js + a.program.js_globals.len() }
+    a.program.js_globals.push(light_cljs.ir.JsGlobal { path: move path })
+    a.js_globals_index.insert(move key, id.index)
+    a.js_globals_indexed = a.program.js_globals.len()
+    .JsGlobal(id)
+}
+
+priv fn an_split_dots(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let bytes: [u8] = s
+    let start: u64 = 0
+    for i in 0..(bytes.len() + 1) {
+        if i == bytes.len() || bytes[i] == '.' {
+            out.push(s[start..i].clone())
+            start = i + 1
+        }
+    }
+    out
+}
+
+priv fn an_dotted_fields(
+    mut a: Analyzer,
+    id: light_cljs.parser.NodeId,
+    move root: light_cljs.ir.ExprKind,
+    fields: str
+) -> light_cljs.ir.ExprKind needs { ResolutionBase } fails { light_cljs.ir.AnalysisError } {
+    let parts = an_split_dots(fields)
+    match root {
+        .JsGlobal(gid) => {
+            let gp: Vec<str> = if a.base_active && gid.index < a.base_js {
+                ResolutionBase.get_js_global_path(gid.index) ?? []
+            } else {
+                clone_str_vec(a.program.js_globals[gid.index - a.base_js].path.view_of())
+            }
+            let is_pkg = gp.len() >= 2 && gp[0] == light_cljs.ir.PACKAGE_REGISTRY
+            if is_pkg {
+                let path: Vec<str> = Vec.with_capacity(gp.len() + parts.len())
+                for i in 0..gp.len() { path.push(gp[i].clone()) }
+                for i in 0..parts.len() {
+                    let field = parts[i]
+                    if field.len() == 0 {
+                        fail an_error(a, id, .InvalidForm("empty JavaScript property"))
+                    }
+                    let member = munge_js_member(field)
+                    if !js_identifier(member) {
+                        fail an_error(a, id, .Unsupported("JavaScript paths require identifier components"))
+                    }
+                    path.push(member)
+                }
+                return an_js_global(mut a, move path)
+            }
+            let all_ident = for i in 0..parts.len() {
+                if !js_identifier(keyed_js_member(parts[i])) { break false }
+            } else { true }
+            if all_ident {
+                let path: Vec<str> = Vec.with_capacity(gp.len() + parts.len())
+                for i in 0..gp.len() { path.push(gp[i].clone()) }
+                for i in 0..parts.len() { path.push(keyed_js_member(parts[i])) }
+                return an_js_global(mut a, move path)
+            }
+        }
+        _ => ()
+    }
+    let kind = move root
+    for i in 0..parts.len() {
+        if parts[i].len() == 0 {
+            fail an_error(a, id, .InvalidForm("empty JavaScript property"))
+        }
+        let recv = an_push(mut a, move kind, a.nodes[id.index].span, .Value)
+        let prop_id = a.program.push_extra_str(keyed_js_member(parts[i]))
+        kind = .Property { receiver: recv, property: prop_id }
+    }
+    kind
+}
+
+// =============================================================================
+// ReaderDatum validation & hash-trie ordering
+// =============================================================================
+
+priv fn an_check_map_keys(mut a: Analyzer, children: [light_cljs.parser.NodeId]) fails { light_cljs.ir.AnalysisError } {
+    let pc = children.len() / 2
+    let seen = reader_set_with_capacity(pc)
+    for i in 0..pc {
+        let key = children[i * 2]
+        if an_reader_identity(mut a, key, false)? is .Some(data) {
+            if !reader_set_put(mut seen, move data) {
+                fail an_error(a, key, .InvalidForm("duplicate map key"))
+            }
+        }
+    }
+}
+
+priv fn an_check_and_order_map_keys(
+    mut a: Analyzer,
+    id: light_cljs.parser.NodeId,
+    children: [light_cljs.parser.NodeId]
+) -> Vec<light_cljs.parser.NodeId> fails { light_cljs.ir.AnalysisError } {
+    let pc = children.len() / 2
+    let can_order = children.len() > 16
+    if can_order {
+        if an_generated_ref(a, id) is .Some(gref) {
+            let form = a.generated_forms[gref.form_idx]
+            match form.nodes[gref.root.index].origin {
+                .Source | .Metadata => ()
+                _ => can_order = false
+            }
+        }
+    }
+    let seen = reader_set_with_capacity(pc)
+    let entries: Vec<HashOrderEntry> = if can_order { Vec.with_capacity(pc) } else { [] }
+    for i in 0..pc {
+        let key = children[i * 2]
+        if an_reader_identity(mut a, key, false)? is .Some(data) {
+            if can_order {
+                let is_nil = match data { .Nil => true, _ => false }
+                match reader_hash(data) {
+                    .Some(h) => entries.push(HashOrderEntry { first: key, second: children[i * 2 + 1], is_nil, hash: h })
+                    .None => can_order = false
+                }
+            }
+            if !reader_set_put(mut seen, move data) {
+                fail an_error(a, key, .InvalidForm("duplicate map key"))
+            }
+        } else {
+            can_order = false
+        }
+    }
+    if !can_order {
+        return clone_node_ids(children)
+    }
+    entries.sort_by { x, y => cmp_hash_trie(x.is_nil, x.hash, y.is_nil, y.hash) }
+    let out: Vec<light_cljs.parser.NodeId> = Vec.with_capacity(children.len())
+    for i in 0..entries.len() {
+        out.push(entries[i].first)
+        out.push(entries[i].second)
+    }
+    out
+}
+
+@derive(Copy)
+priv struct HashOrderEntry {
+    first: light_cljs.parser.NodeId
+    second: light_cljs.parser.NodeId
+    is_nil: bool
+    hash: u32
+}
+
+priv fn an_source_map_order(
+    mut a: Analyzer,
+    id: light_cljs.parser.NodeId,
+    children: [light_cljs.parser.NodeId]
+) -> Vec<light_cljs.parser.NodeId> fails { light_cljs.ir.AnalysisError } {
+    if children.len() <= 16 {
+        return clone_node_ids(children)
+    }
+    if an_generated_ref(a, id) is .Some(gref) {
+        let form = a.generated_forms[gref.form_idx]
+        match form.nodes[gref.root.index].origin {
+            .Source | .Metadata => ()
+            _ => return clone_node_ids(children)
+        }
+    }
+    let pc = children.len() / 2
+    let entries: Vec<HashOrderEntry> = Vec.with_capacity(pc)
+    for i in 0..pc {
+        let .Some(data) = an_reader_identity(mut a, children[i * 2], false)? else {
+            return clone_node_ids(children)
+        }
+        let is_nil = match data { .Nil => true, _ => false }
+        let .Some(h) = reader_hash(data) else {
+            return clone_node_ids(children)
+        }
+        entries.push(HashOrderEntry { first: children[i * 2], second: children[i * 2 + 1], is_nil, hash: h })
+    }
+    entries.sort_by { x, y => cmp_hash_trie(x.is_nil, x.hash, y.is_nil, y.hash) }
+    let out: Vec<light_cljs.parser.NodeId> = Vec.with_capacity(children.len())
+    for i in 0..entries.len() {
+        out.push(entries[i].first)
+        out.push(entries[i].second)
+    }
+    out
+}
+
+@derive(Copy)
+priv struct HashSetEntry {
+    id: light_cljs.parser.NodeId
+    is_nil: bool
+    hash: u32
+}
+
+priv fn an_source_set_order(
+    mut a: Analyzer,
+    id: light_cljs.parser.NodeId,
+    children: [light_cljs.parser.NodeId]
+) -> Vec<light_cljs.parser.NodeId> fails { light_cljs.ir.AnalysisError } {
+    if an_generated_ref(a, id) is .Some(gref) {
+        let form = a.generated_forms[gref.form_idx]
+        match form.nodes[gref.root.index].origin {
+            .Source => ()
+            _ => return clone_node_ids(children)
+        }
+    }
+    let entries: Vec<HashSetEntry> = Vec.with_capacity(children.len())
+    for i in 0..children.len() {
+        let .Some(data) = an_reader_identity(mut a, children[i], false)? else {
+            return clone_node_ids(children)
+        }
+        let is_nil = match data { .Nil => true, _ => false }
+        let .Some(h) = reader_hash(data) else {
+            return clone_node_ids(children)
+        }
+        entries.push(HashSetEntry { id: children[i], is_nil, hash: h })
+    }
+    entries.sort_by { x, y => cmp_hash_trie(x.is_nil, x.hash, y.is_nil, y.hash) }
+    let out: Vec<light_cljs.parser.NodeId> = Vec.with_capacity(children.len())
+    for i in 0..entries.len() { out.push(entries[i].id) }
+    out
+}
+
+priv fn an_source_constant_collision(
+    mut a: Analyzer,
+    nodes: [light_cljs.parser.NodeId],
+    stride: u64,
+    quoted_collection: bool
+) -> bool fails { light_cljs.ir.AnalysisError } {
+    let seen = reader_set_new()
+    let lowered = reader_set_new()
+    let collision = false
+    let idx: u64 = 0
+    while idx < nodes.len() {
+        let nid = nodes[idx]
+        idx += stride
+        let quoted = quoted_collection
+        if !quoted_collection {
+            match a.nodes[nid.index].kind {
+                .Prefix { kind: .Quote, form } => {
+                    nid = form
+                    quoted = true
+                }
+                .Collection { kind: .List, children } => {
+                    if children.len() == 2 {
+                        match a.nodes[children[0].index].kind {
+                            .Symbol => {
+                                if an_spelling(a, children[0]) == "quote" {
+                                    nid = children[1]
+                                    quoted = true
+                                }
+                            }
+                            _ => ()
+                        }
+                    }
+                }
+                _ => ()
+            }
+        }
+        let compiler_int = false
+        if an_generated_ref(a, nid) is .Some(gref) {
+            let form = a.generated_forms[gref.form_idx]
+            let d = form.data[gref.root.index]
+            match form.arena.entries[d.index].kind {
+                .CompilerLiteral { kind: .BigInteger, .. } => compiler_int = true
+                _ => ()
+            }
+        }
+        if !quoted && !compiler_int {
+            let scalar_ok = match a.nodes[nid.index].kind {
+                .Nil | .Boolean(_) | .Number(_) | .SymbolicValue(_) | .Character(_) | .String(_) | .Keyword { .. } => true
+                _ => false
+            }
+            if !scalar_ok {
+                return false
+            }
+        }
+        let .Some(ident) = an_reader_identity(mut a, nid, false)? else {
+            return false
+        }
+        let low = lowered_constants(ident)
+        if !reader_set_put(mut lowered, move low) {
+            collision = true
+        }
+        if !reader_set_put(mut seen, move ident) {
+            return false
+        }
+    }
+    collision
+}
+
+priv fn an_check_set_members(mut a: Analyzer, children: [light_cljs.parser.NodeId]) fails { light_cljs.ir.AnalysisError } {
+    let seen = reader_set_with_capacity(children.len())
+    for i in 0..children.len() {
+        let member = children[i]
+        if an_reader_identity(mut a, member, false)? is .Some(data) {
+            if !reader_set_put(mut seen, move data) {
+                fail an_error(a, member, .InvalidForm("duplicate set member"))
+            }
+        }
+    }
+}
+
+priv fn an_check_compiler_sets(mut a: Analyzer, root: light_cljs.parser.NodeId) fails { light_cljs.ir.AnalysisError } {
+    match a.nodes[root.index].kind {
+        .Collection { .. } | .Prefix { .. } | .Metadata { .. } | .Tagged { .. }
+        | .Conditional { .. } | .NamespacedMap { .. } => ()
+        _ => return
+    }
+    let pending: Vec<light_cljs.parser.NodeId> = Vec.with_capacity(16)
+    pending.push(root)
+    while pending.len() > 0 {
+        let .Ok(id) = try pending.pop() else { break }
+        match a.nodes[id.index].kind {
+            .Collection { kind, children } => {
+                if kind == .Set {
+                    let cs = clone_node_ids(children)
+                    an_check_set_members(mut a, cs)?
+                }
+                let i = children.len()
+                while i > 0 {
+                    i -= 1
+                    pending.push(children[i])
+                }
+            }
+            .Prefix { form, .. } => pending.push(form)
+            .Metadata { metadata, target } => {
+                pending.push(target)
+                pending.push(metadata)
+            }
+            .Tagged { tag, form } => {
+                pending.push(form)
+                pending.push(tag)
+            }
+            .Conditional { branches, .. } => pending.push(branches)
+            .NamespacedMap { map, .. } => pending.push(map)
+            _ => ()
+        }
+    }
+}
+
+priv fn an_reader_identity(
+    mut a: Analyzer,
+    id: light_cljs.parser.NodeId,
+    case_numbers: bool
+) -> Option<ReaderDatum> fails { light_cljs.ir.AnalysisError } {
+    if an_generated_nesting_exceeded(a) {
+        fail an_error(a, id, .MacroExpansion("generated runtime form nesting limit exceeded"))
+    }
+    a.analysis_depth += 1
+    let res = try an_reader_datum_inner(mut a, id, case_numbers)
+    a.analysis_depth -= 1
+    res?
+}
+
+priv fn an_reader_datum_inner(
+    mut a: Analyzer,
+    id: light_cljs.parser.NodeId,
+    case_numbers: bool
+) -> Option<ReaderDatum> fails { light_cljs.ir.AnalysisError } {
+    if an_generated_ref(a, id) is .Some(gref) {
+        let form = a.generated_forms[gref.form_idx]
+        let d = form.data[gref.root.index]
+        match form.arena.entries[d.index].kind {
+            .Character(c) => return .Some(.Character(c))
+            .CompilerLiteral { kind, payload } => {
+                return match (kind, form.arena.entries[payload.index].kind) {
+                    (.BigInteger, .String(u)) => .Some(.Number {
+                        category: 0,
+                        spelling: light_cljs.compiler_data.utf16_to_utf8_lossy(u)
+                    })
+                    (.Uuid, .String(u)) => .Some(.ReaderLiteral {
+                        kind: 0,
+                        value: light_cljs.compiler_data.utf16_to_utf8_lossy(u)
+                    })
+                    (.Instant, .Double(ms)) => .Some(.ReaderLiteral { kind: 1, value: "$ms" })
+                    _ => .None
+                }
+            }
+            _ => ()
+        }
+    }
+    let kind = a.nodes[id.index].kind
+    match kind {
+        .Nil => .Some(.Nil)
+        .Boolean(v) => .Some(.Bool(v))
+        .Number(nk) => {
+            let gen_opt = an_generated_ref(a, id)
+            let key_opt: Option<light_cljs.reader_literals.NumberKey> = match gen_opt {
+                .Some(gref) => match a.generated_forms[gref.form_idx].nodes[gref.root.index].origin {
+                    .Source => {
+                        let sp = a.generated_forms[gref.form_idx].spans[gref.root.index]
+                        let text = a.source[sp.start..sp.end].clone()
+                        let ek: light_cljs.literals.NumberKind = if text.ends_with("M") {
+                            .Decimal
+                        } else if text.ends_with("N") && !text.starts_with("##") {
+                            .BigInteger
+                        } else if text.contains("/") {
+                            .Ratio
+                        } else {
+                            nk
+                        }
+                        light_cljs.reader_literals.number_key(text, ek)
+                    }
+                    _ => .None
+                }
+                .None => light_cljs.reader_literals.number_key(an_spelling(a, id), nk)
+            }
+            if key_opt is .Some(key) {
+                return .Some(.Number { category: key.category, spelling: key.key })
+            }
+            let val_opt: Option<f64> = if id.index < a.numbers.len() {
+                match a.numbers[id.index] {
+                    .Some(inner) => inner
+                    .None => analyze_number(an_spelling(a, id), nk)
+                }
+            } else {
+                analyze_number(an_spelling(a, id), nk)
+            }
+            let .Some(value) = val_opt else { return .None }
+            if value.is_nan() {
+                return if case_numbers { .None } else { .Some(.NonreflexiveNumber(id.index)) }
+            }
+            let cat: u8 = if nk == .Float { 1 } else { 0 }
+            let sp_s: str = if nk == .Integer {
+                match gen_opt {
+                    .Some(gref) => {
+                        let form = a.generated_forms[gref.form_idx]
+                        let d = form.data[gref.root.index]
+                        match form.arena.entries[d.index].kind {
+                            .Integer(n) => "$n"
+                            _ => "$value"
+                        }
+                    }
+                    .None => light_cljs.reader_literals.integer_key(an_spelling(a, id))
+                }
+            } else {
+                let norm: u64 = if value == 0.0 { 0 } else { value.to_bits() }
+                push_lower_hex_u64(norm)
+            }
+            .Some(.Number { category: cat, spelling: sp_s })
+        }
+        .SymbolicValue(sv) => match sv {
+            .NaN => if case_numbers { .None } else { .Some(.NonreflexiveNumber(id.index)) }
+            .Infinity => .Some(.Number { category: 1, spelling: push_lower_hex_u64(std.f64.INFINITY.to_bits()) })
+            .NegativeInfinity => .Some(.Number { category: 1, spelling: push_lower_hex_u64(std.f64.NEG_INFINITY.to_bits()) })
+        }
+        .String(sv) => {
+            let units = match sv {
+                .Source(sp) => light_cljs.compiler_data.utf8_to_utf16(a.source[sp.start..sp.end].clone())
+                .Decoded(u) => light_cljs.compiler_data.u16_slice_clone(u)
+            }
+            .Some(.String(move units))
+        }
+        .Character(c) => .Some(.Character(c.to_u16()))
+        .Keyword { auto_resolve } => {
+            let (ns, name) = an_keyword_name(a, id, auto_resolve)?
+            .Some(.Named { keyword: true, ns: move ns, name: move name })
+        }
+        .Symbol => {
+            let (ns, name) = an_symbol_name(a, id)
+            .Some(.Named { keyword: false, ns: move ns, name: move name })
+        }
+        .Prefix { kind: .Quote, form } => {
+            let .Some(inner) = an_reader_identity(mut a, form, case_numbers)? else { return .None }
+            let qsym = ReaderDatum.Named {
+                keyword: false,
+                ns: .None,
+                name: light_cljs.compiler_data.utf8_to_utf16("quote")
+            }
+            .Some(.Sequential([move qsym, move inner]))
+        }
+        .Collection { kind: ck, children } => {
+            match ck {
+                .AnonymousFn => .None
+                _ => {
+                    let cs = clone_node_ids(children)
+                    let vals: Vec<ReaderDatum> = Vec.with_capacity(cs.len())
+                    for i in 0..cs.len() {
+                        let .Some(v) = an_reader_identity(mut a, cs[i], case_numbers)? else { return .None }
+                        vals.push(move v)
+                    }
+                    match ck {
+                        .Map => {
+                            let pairs: Vec<ReaderPair> = Vec.with_capacity(vals.len() / 2)
+                            let pi: u64 = 0
+                            while pi + 1 < vals.len() {
+                                pairs.push(ReaderPair { key: vals[pi].clone(), value: vals[pi + 1].clone() })
+                                pi += 2
+                            }
+                            sort_reader_pairs(mut pairs)
+                            .Some(.Map(move pairs))
+                        }
+                        .Set => {
+                            sort_reader_datums(mut vals)
+                            .Some(.Set(move vals))
+                        }
+                        _ => .Some(.Sequential(move vals))
+                    }
+                }
+            }
+        }
+        _ => .None
+    }
+}
+
+priv fn an_attach_metadata(
+    mut a: Analyzer,
+    id: light_cljs.parser.NodeId,
+    value: light_cljs.ir.ExprId,
+    context: light_cljs.ir.ExprContext,
+    quoted: bool
+) -> light_cljs.ir.ExprId needs { ResolutionBase, light_cljs.build_services.ResourceIo, light_cljs.host_evaluator.ScriptHost } fails { light_cljs.ir.AnalysisError } {
+    let .Some(gref) = an_generated_ref(a, id) else { return value }
+    let .Some(meta_fid) = a.generated_forms[gref.form_idx].nodes[gref.root.index].metadata else { return value }
+    let meta_nid = an_import_form_at(mut a, gref.form_idx, meta_fid)?
+    match a.nodes[meta_nid.index].kind {
+        .Collection { kind: .Map, children } => {
+            let kept: Vec<light_cljs.parser.NodeId> = []
+            let pc = children.len() / 2
+            for i in 0..pc {
+                let k = children[i * 2]
+                let v = children[i * 2 + 1]
+                let drop_key = false
+                if an_generated_ref(a, k) is .Some(kgref) {
+                    let kf = a.generated_forms[kgref.form_idx]
+                    let kd = kf.data[kgref.root.index]
+                    match kf.arena.entries[kd.index].kind {
+                        .Keyword(n) => {
+                            let local = light_cljs.compiler_data.utf16_to_utf8_lossy(n.name)
+                            if n.ns.is_none() {
+                                match local {
+                                    "file" | "line" | "column" | "end-column" | "end-line" | "source" => drop_key = true
+                                    _ => ()
+                                }
+                            } else if n.ns is .Some(nsu) {
+                                if light_cljs.compiler_data.utf16_to_utf8_lossy(nsu) == "cljs.analyzer" && local == "analyzed" {
+                                    drop_key = true
+                                }
+                            }
+                        }
+                        _ => ()
+                    }
+                }
+                if !drop_key {
+                    kept.push(k)
+                    kept.push(v)
+                }
+            }
+            if kept.len() == 0 {
+                return value
+            }
+            a.nodes[meta_nid.index].kind = .Collection { kind: .Map, children: move kept }
+        }
+        _ => ()
+    }
+    let meta_expr = if !quoted {
+        an_non_tail_form(mut a, meta_nid, .Value)?
+    } else {
+        an_datum(mut a, meta_nid, .Value)?
+    }
+    let vidx = an_expr_idx(a, value)
+    match a.program.exprs[vidx].kind {
+        .Reify(rid) => {
+            a.program.extra_reifies[rid.index.to_u64()].metadata = .Some(meta_expr)
+            return value
+        }
+        _ => ()
+    }
+    an_push(mut a, .WithMeta { value, metadata: meta_expr }, a.nodes[id.index].span, context)
+}
+
+priv fn an_reader_literal(
+    mut a: Analyzer,
+    gref: GeneratedRef,
+    kind: light_cljs.compiler_data.CompilerLiteralKind,
+    context: light_cljs.ir.ExprContext,
+    quoted: bool
+) -> light_cljs.ir.ExprId needs { ResolutionBase, light_cljs.build_services.ResourceIo, light_cljs.host_evaluator.ScriptHost } fails { light_cljs.ir.AnalysisError } {
+    let fspan = a.generated_forms[gref.form_idx].spans[gref.root.index]
+    let sp = light_cljs.tokenizer.Span { start: fspan.start, end: fspan.end }
+    let did = a.generated_forms[gref.form_idx].data[gref.root.index]
+    let payload_id = match a.generated_forms[gref.form_idx].arena.compiler_literal_data(did) {
+        .Some(p) => p
+        .None => fail light_cljs.ir.AnalysisError { kind: .InvalidForm("missing compiler literal payload"), span: sp }
+    }
+    if kind == .BigInteger {
+        let val = match a.generated_forms[gref.form_idx].arena.entries[payload_id.index].kind {
+            .String(u) => light_cljs.reader_literals.parse_f64_compat(light_cljs.compiler_data.utf16_to_utf8_lossy(u)) ?? std.f64.NAN
+            _ => std.f64.NAN
+        }
+        return an_push(mut a, .Number(val), sp, context)
+    }
+    let payload_nid = match a.generated_forms[gref.form_idx].nodes[gref.root.index].compiler_payload {
+        .Some(pfid) => an_import_form_at(mut a, gref.form_idx, pfid)?
+        .None => {
+            let pf = light_cljs.compiler_data.Form.from_data(
+                a.generated_forms[gref.form_idx].arena.clone(),
+                payload_id,
+                fspan,
+                a.generated_forms[gref.form_idx].nodes[gref.root.index].origin.clone()
+            )
+            an_import_form(mut a, move pf)?
+        }
+    }
+    let items: Vec<light_cljs.ir.ExprId> = []
+    if kind == .JsArray || kind == .JsObject || kind == .Queue {
+        let children: Vec<light_cljs.parser.NodeId> = match a.nodes[payload_nid.index].kind {
+            .Collection { children: cs, .. } => clone_node_ids(cs)
+            _ => []
+        }
+        for i in 0..children.len() {
+            let child = children[i]
+            if kind == .JsObject && (i % 2) == 0 {
+                let s_units: Vec<u16> = match an_generated_ref(a, child) {
+                    .Some(cgref) => {
+                        let cf = a.generated_forms[cgref.form_idx]
+                        let cd = cf.data[cgref.root.index]
+                        match cf.arena.entries[cd.index].kind {
+                            .Keyword(n) => light_cljs.compiler_data.u16_slice_clone(n.name)
+                            .String(u) => light_cljs.compiler_data.u16_slice_clone(u)
+                            _ => []
+                        }
+                    }
+                    .None => []
+                }
+                let sid = an_own_string(mut a, move s_units)
+                items.push(an_push(mut a, .String(sid), sp, .Value))
+            } else {
+                items.push(if quoted {
+                    an_datum(mut a, child, .Value)?
+                } else {
+                    an_non_tail_form(mut a, child, .Value)?
+                })
+            }
+        }
+    } else {
+        items.push(an_datum(mut a, payload_nid, .Value)?)
+    }
+    let items_sp = an_push_exprs(mut a, items.view_of())
+    an_push(mut a, .ReaderLiteral { kind, items: items_sp, quoted }, sp, context)
+}
+
+priv fn an_datum(
+    mut a: Analyzer,
+    id: light_cljs.parser.NodeId,
+    context: light_cljs.ir.ExprContext
+) -> light_cljs.ir.ExprId needs { ResolutionBase, light_cljs.build_services.ResourceIo, light_cljs.host_evaluator.ScriptHost } fails { light_cljs.ir.AnalysisError } {
+    if an_generated_nesting_exceeded(a) {
+        fail an_error(a, id, .MacroExpansion("generated runtime form nesting limit exceeded"))
+    }
+    a.analysis_depth += 1
+    let res = try an_datum_inner(mut a, id, context)
+    a.analysis_depth -= 1
+    res?
+}
+
+priv fn an_datum_inner(
+    mut a: Analyzer,
+    id: light_cljs.parser.NodeId,
+    context: light_cljs.ir.ExprContext
+) -> light_cljs.ir.ExprId needs { ResolutionBase, light_cljs.build_services.ResourceIo, light_cljs.host_evaluator.ScriptHost } fails { light_cljs.ir.AnalysisError } {
+    if an_needs_reader(a, id) {
+        let expanded = an_expand_reader(mut a, id)?
+        return an_datum(mut a, expanded, context)?
+    }
+    if an_generated_ref(a, id) is .Some(gref) {
+        let did = a.generated_forms[gref.form_idx].data[gref.root.index]
+        match a.generated_forms[gref.form_idx].arena.entries[did.index].kind {
+            .CompilerLiteral { kind: lk, .. } => {
+                let val = an_reader_literal(mut a, gref, lk, context, true)?
+                return an_attach_metadata(mut a, id, val, context, true)?
+            }
+            _ => ()
+        }
+    }
+    let sp = a.nodes[id.index].span
+    let kind: light_cljs.ir.ExprKind = match a.nodes[id.index].kind {
+        .Symbol => an_symbol_literal(mut a, id)
+        .Collection { kind: ck, children } => {
+            match ck {
+                .List | .Vector | .Map | .Set => {
+                    let cs = clone_node_ids(children)
+                    let ordered: Vec<light_cljs.parser.NodeId> = if ck == .Map {
+                        an_check_and_order_map_keys(mut a, id, cs)?
+                    } else if ck == .Set {
+                        an_check_set_members(mut a, cs)?
+                        an_source_set_order(mut a, id, cs)?
+                    } else {
+                        clone_node_ids(cs)
+                    }
+                    let items: Vec<light_cljs.ir.ExprId> = Vec.with_capacity(ordered.len())
+                    for i in 0..ordered.len() {
+                        items.push(an_datum(mut a, ordered[i], .Value)?)
+                    }
+                    let items_sp = an_push_exprs(mut a, items.view_of())
+                    match ck {
+                        .List => .List(items_sp)
+                        .Map => {
+                            if cs.len() <= 16 && an_source_constant_collision(mut a, cs, 2, true)? {
+                                .LiteralMap(items_sp)
+                            } else {
+                                .Map(items_sp)
+                            }
+                        }
+                        .Set => .LiteralSet(items_sp)
+                        _ => .Vector(items_sp)
+                    }
+                }
+                _ => return an_form(mut a, id, context)?
+            }
+        }
+        .Prefix { kind: .Quote, form: inner } => {
+            let name_u16 = light_cljs.compiler_data.utf8_to_utf16("quote")
+            let nid = light_cljs.ir.NamedLiteralId { index: a.base_named + a.program.named_literals.len() }
+            a.program.named_literals.push(light_cljs.ir.NamedLiteral { ns: .None, name: move name_u16 })
+            let head = an_push(mut a, .Symbol(nid), sp, .Value)
+            let data = an_datum(mut a, inner, .Value)?
+            .List(an_push_expr2(mut a, head, data))
+        }
+        _ => return an_form(mut a, id, context)?
+    }
+    let val = an_push(mut a, move kind, sp, context)
+    an_attach_metadata(mut a, id, val, context, true)?
+}
+
+// =============================================================================
+// Native core macro Arguments primitive-identity preservation
+// (`src/native_core_macros.rs:144-264`)
+// =============================================================================
+
+@derive(Eq, Hash)
+priv enum PrimitiveKey {
+    Nil
+    Bool(bool)
+    Number(u64)
+    Text(Vec<u16>)
+    Keyword(light_cljs.compiler_data.Name)
+}
+
+priv fn primitive_key(
+    arena: light_cljs.compiler_data.DatumArena,
+    id: light_cljs.compiler_data.DatumId
+) -> Option<PrimitiveKey> {
+    match arena.entries[id.index].kind {
+        .Nil => .Some(.Nil)
+        .Boolean(v) => .Some(.Bool(v))
+        .Integer(v) => {
+            let f = v.to_f64()
+            .Some(.Number(if f.is_nan() { 0x7ff8_0000_0000_0000 } else { f.to_bits() }))
+        }
+        .Double(v) => .Some(.Number(if v.is_nan() { 0x7ff8_0000_0000_0000 } else { v.to_bits() }))
+        .Ratio { numerator, denominator } => {
+            let f = numerator.to_f64() / denominator.to_f64()
+            .Some(.Number(if f.is_nan() { 0x7ff8_0000_0000_0000 } else { f.to_bits() }))
+        }
+        .Character(c) => .Some(.Text([c]))
+        .String(u) => .Some(.Text(light_cljs.compiler_data.u16_slice_clone(u)))
+        .Keyword(n) => .Some(.Keyword(n.clone()))
+        .CompilerLiteral { kind: .BigInteger, payload } => {
+            match arena.entries[payload.index].kind {
+                .String(u) => {
+                    let f = light_cljs.reader_literals.parse_f64_compat(light_cljs.compiler_data.utf16_to_utf8_lossy(u)) ?? std.f64.NAN
+                    .Some(.Number(if f.is_nan() { 0x7ff8_0000_0000_0000 } else { f.to_bits() }))
+                }
+                _ => .None
+            }
+        }
+        _ => .None
+    }
+}
+
+priv fn record_arg_datum(
+    arena: light_cljs.compiler_data.DatumArena,
+    id: light_cljs.compiler_data.DatumId,
+    mut prims: Map<PrimitiveKey, light_cljs.compiler_data.DatumId>,
+    mut idents: Set<u64>
+) {
+    match arena.entries[id.index].kind {
+        .List(cs) | .Vector(cs) | .Map(cs) | .Set(cs) => {
+            for i in 0..cs.len() { record_arg_datum(arena, cs[i], mut prims, mut idents) }
+        }
+        .CompilerLiteral { kind, payload } => {
+            if kind != .BigInteger {
+                record_arg_datum(arena, payload, mut prims, mut idents)
+            }
+        }
+        _ => ()
+    }
+    if arena.metadata(id) is .Some(m) {
+        record_arg_datum(arena, m, mut prims, mut idents)
+    }
+    let _ = idents.insert(id.index)
+    if primitive_key(arena, id) is .Some(pk) {
+        prims.insert(move pk, id)
+    }
+}
+
+priv fn rewrite_returned_datum(
+    mut arena: light_cljs.compiler_data.DatumArena,
+    id: light_cljs.compiler_data.DatumId,
+    prims: Map<PrimitiveKey, light_cljs.compiler_data.DatumId>,
+    idents: Set<u64>
+) -> light_cljs.compiler_data.DatumId {
+    if primitive_key(arena, id) is .Some(pk) {
+        if prims.get_cloned(pk) is .Some(orig) {
+            return orig
+        }
+    }
+    if idents.contains(id.index) {
+        return id
+    }
+    let meta_opt: Option<light_cljs.compiler_data.DatumId> = match arena.metadata(id) {
+        .Some(m) => .Some(rewrite_returned_datum(mut arena, m, prims, idents))
+        .None => .None
+    }
+    let res: light_cljs.compiler_data.DatumId = match arena.entries[id.index].kind {
+        .List(cs) => {
+            let ids = clone_datum_ids(cs)
+            let out: Vec<light_cljs.compiler_data.DatumId> = Vec.with_capacity(ids.len())
+            for i in 0..ids.len() { out.push(rewrite_returned_datum(mut arena, ids[i], prims, idents)) }
+            arena.list(move out)
+        }
+        .Vector(cs) => {
+            let ids = clone_datum_ids(cs)
+            let out: Vec<light_cljs.compiler_data.DatumId> = Vec.with_capacity(ids.len())
+            for i in 0..ids.len() { out.push(rewrite_returned_datum(mut arena, ids[i], prims, idents)) }
+            arena.vector(move out)
+        }
+        .Map(cs) => {
+            let ids = clone_datum_ids(cs)
+            let out: Vec<light_cljs.compiler_data.DatumId> = Vec.with_capacity(ids.len())
+            for i in 0..ids.len() { out.push(rewrite_returned_datum(mut arena, ids[i], prims, idents)) }
+            arena.map(move out)
+        }
+        .Set(cs) => {
+            let ids = clone_datum_ids(cs)
+            let out: Vec<light_cljs.compiler_data.DatumId> = Vec.with_capacity(ids.len())
+            for i in 0..ids.len() { out.push(rewrite_returned_datum(mut arena, ids[i], prims, idents)) }
+            arena.set(move out)
+        }
+        _ => {
+            return match meta_opt {
+                .Some(m) => arena.with_meta(id, m) ?? id
+                .None => id
+            }
+        }
+    }
+    match meta_opt {
+        .Some(m) => arena.with_meta(res, m) ?? res
+        .None => res
+    }
+}
+
+priv fn apply_native_arguments(
+    mut arena: light_cljs.compiler_data.DatumArena,
+    call_id: light_cljs.compiler_data.DatumId,
+    expanded_id: light_cljs.compiler_data.DatumId
+) -> light_cljs.compiler_data.DatumId {
+    let prims: Map<PrimitiveKey, light_cljs.compiler_data.DatumId> = Map.new()
+    let idents: Set<u64> = Set.new()
+    if arena.elements(call_id) is .Some(parts) {
+        for i in 1..parts.len() {
+            record_arg_datum(arena, parts[i], mut prims, mut idents)
+        }
+    }
+    let _ = idents.insert(call_id.index)
+    rewrite_returned_datum(mut arena, expanded_id, prims, idents)
+}

@@ -1,0 +1,87 @@
+namespace light_cljs.stage6u_tests
+
+test "stage6u dev_nrepl build_index declares light.dev" {
+    let prog = light_cljs.ir.Program.new()
+    let idx = light_cljs.dev_nrepl.build_index(prog)
+    let comps = light_cljs.dev_nrepl.completions(idx, "cljs.user", "light.dev/r")
+    let has_ref = false
+    let has_repl = false
+    let has_runtimes = false
+    for i in 0..comps.len() {
+        let c = comps[i].candidate
+        if c == "light.dev/ref" { has_ref = true }
+        if c == "light.dev/repl" { has_repl = true }
+        if c == "light.dev/runtimes" { has_runtimes = true }
+    }
+    assert has_ref && has_repl && has_runtimes
+    let info_opt = light_cljs.dev_nrepl.lookup(idx, "cljs.user", "light.dev/runtimes")
+    assert info_opt.is_some()
+    let sel_opt = light_cljs.dev_nrepl.lookup(idx, "cljs.user", "light.dev/select!")
+    assert sel_opt.is_some()
+}
+
+test "stage6u emit_interactive_unit_mapped produces valid JS and source mapping" {
+    let src = "(+ 20 22)"
+    let tree = light_cljs.parser.parse(src) catch {
+        _ => { assert false; return }
+    }
+    let state = light_cljs.analyzer.InteractiveState.new()
+    let aopts = light_cljs.ir.AnalysisOptions {
+        warning_mode: false
+        checked_arrays: false
+        array_checks: .Off
+    }
+    let ares = light_cljs.analyzer.analyze_interactive_step(
+        mut state, "<repl>", src, tree, "cljs.user",
+        [], [], light_cljs.analyzer.NamespaceResolution.empty(), aopts, true
+    ) catch {
+        _ => { assert false; return }
+    }
+    let (js, mapping) = light_cljs.emitter.emit_interactive_unit_mapped(
+        ares.program,
+        light_cljs.runtime_manifest.RuntimeManifest.empty(),
+        light_cljs.terse.TerseRuntime.empty()
+    )
+    assert js.contains("(__lightInteractiveRuntime)")
+    assert mapping.segments.len() > 0
+    let sent: [light_cljs.dev_repl_util.SentUnit; 1] = [
+        light_cljs.dev_repl_util.SentUnit {
+            url: "light-cljs-repl-1.js"
+            mapping: mapping.clone_mapping()
+            file: "<repl>"
+            text: src
+            start: 0
+        }
+    ]
+    let mapped = provide { std.sys.MemFs } {
+        light_cljs.dev_repl_util.map_stack(
+            "Error: boom\n    at f (light-cljs-repl-1.js:1:1)\n    at client.js:10:2",
+            sent,
+            "/out"
+        )
+    }
+    assert mapped.contains("<repl>:1:")
+    assert !mapped.contains("client.js:10:2")
+}
+
+test "stage6u DevServerState runtime registry and target_runtime" {
+    let st = light_cljs.dev_server.DevServerState.new(
+        "/out",
+        "demo.app",
+        [],
+        light_cljs.dev_server.ServerFlags { loopback_only: true, dependents: false, nrepl_enabled: true }
+    )
+    assert st.target_runtime_on(0, .None) is .Err(_)
+    assert st.target_runtime_on(0, .Some(1)) is .Err(_)
+    st.mounts[0].runtimes.push(light_cljs.dev_server.ConnectedRuntime { id: 1, agent: "node/1", pending_events: [] })
+    st.mounts[0].runtimes.push(light_cljs.dev_server.ConnectedRuntime { id: 2, agent: "node/2", pending_events: [] })
+    assert st.target_runtime_on(0, .None) == .Ok(2)
+    assert st.target_runtime_on(0, .Some(1)) == .Ok(1)
+    assert st.target_runtime_on(0, .Some(99)) is .Err(_)
+    let (sid, ns) = st.open_session(.None)
+    assert ns == "demo.app"
+    assert st.session_runtimes.contains(sid)
+    assert st.close_session(sid)
+    assert !st.session_runtimes.contains(sid)
+    assert !st.mounts[0].events.is_empty()
+}

@@ -1,0 +1,1482 @@
+namespace light_cljs.cache_key
+
+// Port of `src/cache_key.rs`: SHA-256 content-addressed ns_name & output keys.
+
+pub const SCHEMA_VERSION: u32 = 16
+
+@derive(Copy, Eq, Hash, Show)
+pub enum Component {
+    Compiler
+    Options
+    Config
+    Source
+    Resolution
+    Dependencies
+    Inputs
+    View
+}
+
+pub fn Component.index(c: Component) -> u64 {
+    match c {
+        .Compiler => 0
+        .Options => 1
+        .Config => 2
+        .Source => 3
+        .Resolution => 4
+        .Dependencies => 5
+        .Inputs => 6
+        .View => 7
+    }
+}
+
+pub fn Component.from_index(i: u64) -> Component {
+    match i {
+        0 => .Compiler
+        1 => .Options
+        2 => .Config
+        3 => .Source
+        4 => .Resolution
+        5 => .Dependencies
+        6 => .Inputs
+        _ => .View
+    }
+}
+
+pub fn Component.name(c: Component) -> str {
+    match c {
+        .Compiler => "compiler"
+        .Options => "options"
+        .Config => "config"
+        .Source => "source"
+        .Resolution => "resolution"
+        .Dependencies => "dependencies"
+        .Inputs => "inputs"
+        .View => "view"
+    }
+}
+
+@derive(Eq, Show)
+pub struct DependencyKey {
+    pub ns_name: str
+    pub kinds: u8
+    pub key: light_cljs.sha256.Digest
+}
+
+pub struct FrontEndKey {
+    pub digest: light_cljs.sha256.Digest
+    pub components: Vec<light_cljs.sha256.Digest>
+    pub dependencies: Vec<DependencyKey>
+}
+
+pub enum Mismatch {
+    Compiler
+    Options
+    Config
+    Source
+    Resolution
+    Dependency(str)
+    Inputs
+    View
+    Inconsistent
+}
+
+pub fn Mismatch.format(m: Mismatch) -> str {
+    match m {
+        .Compiler => "compiler changed"
+        .Options => "analysis options changed"
+        .Config => "config changed"
+        .Source => "source changed"
+        .Resolution => "resolution changed"
+        .Dependency(name) => "dependency $name changed"
+        .Inputs => "external input changed"
+        .View => "earlier namespaces changed"
+        .Inconsistent => "the stored key is inconsistent"
+    }
+}
+
+priv fn make_front_end_key(
+    move components: Vec<light_cljs.sha256.Digest>,
+    move dependencies: Vec<DependencyKey>
+) -> FrontEndKey {
+    let fp = FastFp.new("light-cljs front-end key")
+    for i in 0..8 {
+        fp.digest(components[i])
+    }
+    FrontEndKey {
+        digest: fp.finish()
+        components
+        dependencies
+    }
+}
+
+pub fn FrontEndKey.component(k: FrontEndKey, c: Component) -> light_cljs.sha256.Digest {
+    k.components[c.index()]
+}
+
+pub fn FrontEndKey.mismatch(stored: FrontEndKey, current: FrontEndKey) -> Option<Mismatch> {
+    if stored.digest == current.digest { return .None }
+    for ci in 0..8 {
+        let comp = Component.from_index(ci)
+        if stored.components[ci] == current.components[ci] { continue }
+        return .Some(match comp {
+            .Compiler => .Compiler
+            .Options => .Options
+            .Config => .Config
+            .Source => .Source
+            .Resolution => .Resolution
+            .Dependencies => {
+                let sdeps = stored.dependencies
+                let cdeps = current.dependencies
+                let min_len = if sdeps.len() < cdeps.len() { sdeps.len() } else { cdeps.len() }
+                let at = min_len
+                for i in 0..min_len {
+                    if sdeps[i].ns_name != cdeps[i].ns_name || sdeps[i].kinds != cdeps[i].kinds || sdeps[i].key != cdeps[i].key {
+                        at = i
+                        break
+                    }
+                }
+                if at < sdeps.len() && at < cdeps.len() && sdeps[at].ns_name == cdeps[at].ns_name {
+                    .Dependency(sdeps[at].ns_name.clone())
+                } else if at < sdeps.len() {
+                    let found_in_now = for j in 0..cdeps.len() {
+                        if cdeps[j].ns_name == sdeps[at].ns_name { break true }
+                    } else { false }
+                    if !found_in_now {
+                        .Dependency(sdeps[at].ns_name.clone())
+                    } else if at < cdeps.len() {
+                        .Dependency(cdeps[at].ns_name.clone())
+                    } else {
+                        .Dependency(sdeps[at].ns_name.clone())
+                    }
+                } else if at < cdeps.len() {
+                    .Dependency(cdeps[at].ns_name.clone())
+                } else {
+                    .Inconsistent
+                }
+            }
+            .Inputs => .Inputs
+            .View => .View
+        })
+    }
+    .Some(.Inconsistent)
+}
+
+@derive(Eq, Show)
+pub struct KeyEnvironment {
+    pub compiler: light_cljs.sha256.Digest
+    pub options: light_cljs.sha256.Digest
+    pub config: light_cljs.sha256.Digest
+}
+
+priv const CORE_TABLE_DIGEST: light_cljs.sha256.Digest = light_cljs.sha256.Digest {
+    d0: 0x4fee0e0b, d1: 0x26a07ac2, d2: 0x331031e6, d3: 0x3da67561,
+    d4: 0x0bf4ae55, d5: 0xce24a5ee, d6: 0xf1b4b529, d7: 0x34e41c3f
+}
+
+priv const EMPTY_EARLIER_NS_DIGEST: light_cljs.sha256.Digest = light_cljs.sha256.Digest {
+    d0: 0x8491188b, d1: 0xd668a030, d2: 0x3bc40206, d3: 0x04da6d54,
+    d4: 0x93b6c869, d5: 0xaeca7850, d6: 0xea752c65, d7: 0x920c7e6a
+}
+
+priv const EMPTY_EARLIER_DECL_DIGEST: light_cljs.sha256.Digest = light_cljs.sha256.Digest {
+    d0: 0x29513f68, d1: 0x11a59cef, d2: 0x2e620c83, d3: 0x20f9a6e4,
+    d4: 0x04a55589, d5: 0x4126b36d, d6: 0xe91e9b4a, d7: 0xd8391ad8
+}
+
+priv const FIELD_DOMAIN: u8 = 1
+priv const FIELD_BYTES: u8 = 2
+priv const FIELD_TEXT: u8 = 3
+priv const FIELD_NUMBER: u8 = 4
+priv const FIELD_DIGEST: u8 = 5
+priv const FIELD_COUNT: u8 = 6
+priv const ABSENT_HDR: [u8; 9] = [7, 0, 0, 0, 0, 0, 0, 0, 0]
+priv const PRESENT_HDR: [u8; 9] = [8, 0, 0, 0, 0, 0, 0, 0, 0]
+
+@inline(always)
+priv fn digest_from_bytes32(b: [u8; 32]) -> light_cljs.sha256.Digest {
+    light_cljs.sha256.Digest {
+        d0: std.bytes.load_u32_be(b, 0)
+        d1: std.bytes.load_u32_be(b, 4)
+        d2: std.bytes.load_u32_be(b, 8)
+        d3: std.bytes.load_u32_be(b, 12)
+        d4: std.bytes.load_u32_be(b, 16)
+        d5: std.bytes.load_u32_be(b, 20)
+        d6: std.bytes.load_u32_be(b, 24)
+        d7: std.bytes.load_u32_be(b, 28)
+    }
+}
+
+@inline(always)
+pub fn fast_digest_str(s: str) -> light_cljs.sha256.Digest {
+    let sb: [u8] = s
+    fast_digest(sb)
+}
+
+pub fn fast_digest(data: [u8]) -> light_cljs.sha256.Digest {
+    digest_from_bytes32(std.crypto.sha256(data))
+}
+
+priv struct FastFp {
+    h: std.crypto.Sha256
+}
+
+@overflow(wrap)
+priv fn FastFp.header(mut fp: FastFp, kind: u8, len: u64) requires !fp.h.is_wiped() {
+    let hdr: [u8; 9] = [
+        kind,
+        (len & 0xff).to_u8(),
+        ((len >> 8) & 0xff).to_u8(),
+        ((len >> 16) & 0xff).to_u8(),
+        ((len >> 24) & 0xff).to_u8(),
+        ((len >> 32) & 0xff).to_u8(),
+        ((len >> 40) & 0xff).to_u8(),
+        ((len >> 48) & 0xff).to_u8(),
+        ((len >> 56) & 0xff).to_u8()
+    ]
+    fp.h.update(hdr)
+}
+
+priv fn FastFp.new(domain: str) -> FastFp ensures { r => !r.h.is_wiped() } {
+    let h = std.crypto.Sha256.new()
+    assert !h.is_wiped()
+    let fp = FastFp { h }
+    let bs: [u8] = domain
+    fp.header(FIELD_DOMAIN, bs.len())
+    fp.h.update(bs)
+    fp
+}
+
+priv fn FastFp.bytes(mut fp: FastFp, data: [u8]) requires !fp.h.is_wiped() {
+    fp.header(FIELD_BYTES, data.len())
+    fp.h.update(data)
+}
+
+priv fn FastFp.text(mut fp: FastFp, s: str) requires !fp.h.is_wiped() {
+    let bs: [u8] = s
+    fp.header(FIELD_TEXT, bs.len())
+    fp.h.update(bs)
+}
+
+@overflow(wrap)
+priv fn FastFp.u64_field(mut fp: FastFp, kind: u8, n: u64) requires !fp.h.is_wiped() {
+    let buf: [u8; 17] = [
+        kind, 8, 0, 0, 0, 0, 0, 0, 0,
+        (n & 0xff).to_u8(),
+        ((n >> 8) & 0xff).to_u8(),
+        ((n >> 16) & 0xff).to_u8(),
+        ((n >> 24) & 0xff).to_u8(),
+        ((n >> 32) & 0xff).to_u8(),
+        ((n >> 40) & 0xff).to_u8(),
+        ((n >> 48) & 0xff).to_u8(),
+        ((n >> 56) & 0xff).to_u8()
+    ]
+    fp.h.update(buf)
+}
+
+@inline(always)
+priv fn FastFp.number(mut fp: FastFp, n: u64) requires !fp.h.is_wiped() {
+    fp.u64_field(FIELD_NUMBER, n)
+}
+
+@inline(always)
+priv fn FastFp.count(mut fp: FastFp, c: u64) requires !fp.h.is_wiped() {
+    fp.u64_field(FIELD_COUNT, c)
+}
+
+@inline(always)
+priv fn FastFp.flag(mut fp: FastFp, f: bool) requires !fp.h.is_wiped() {
+    fp.u64_field(FIELD_NUMBER, if f { 1 } else { 0 })
+}
+
+@overflow(wrap)
+priv fn FastFp.digest(mut fp: FastFp, d: light_cljs.sha256.Digest) requires !fp.h.is_wiped() {
+    let buf: [u8; 41] = [
+        FIELD_DIGEST, 32, 0, 0, 0, 0, 0, 0, 0,
+        ((d.d0 >> 24) & 0xff).to_u8(), ((d.d0 >> 16) & 0xff).to_u8(), ((d.d0 >> 8) & 0xff).to_u8(), (d.d0 & 0xff).to_u8(),
+        ((d.d1 >> 24) & 0xff).to_u8(), ((d.d1 >> 16) & 0xff).to_u8(), ((d.d1 >> 8) & 0xff).to_u8(), (d.d1 & 0xff).to_u8(),
+        ((d.d2 >> 24) & 0xff).to_u8(), ((d.d2 >> 16) & 0xff).to_u8(), ((d.d2 >> 8) & 0xff).to_u8(), (d.d2 & 0xff).to_u8(),
+        ((d.d3 >> 24) & 0xff).to_u8(), ((d.d3 >> 16) & 0xff).to_u8(), ((d.d3 >> 8) & 0xff).to_u8(), (d.d3 & 0xff).to_u8(),
+        ((d.d4 >> 24) & 0xff).to_u8(), ((d.d4 >> 16) & 0xff).to_u8(), ((d.d4 >> 8) & 0xff).to_u8(), (d.d4 & 0xff).to_u8(),
+        ((d.d5 >> 24) & 0xff).to_u8(), ((d.d5 >> 16) & 0xff).to_u8(), ((d.d5 >> 8) & 0xff).to_u8(), (d.d5 & 0xff).to_u8(),
+        ((d.d6 >> 24) & 0xff).to_u8(), ((d.d6 >> 16) & 0xff).to_u8(), ((d.d6 >> 8) & 0xff).to_u8(), (d.d6 & 0xff).to_u8(),
+        ((d.d7 >> 24) & 0xff).to_u8(), ((d.d7 >> 16) & 0xff).to_u8(), ((d.d7 >> 8) & 0xff).to_u8(), (d.d7 & 0xff).to_u8()
+    ]
+    fp.h.update(buf)
+}
+
+@inline(always)
+priv fn FastFp.absent(mut fp: FastFp) requires !fp.h.is_wiped() {
+    fp.h.update(ABSENT_HDR)
+}
+
+@inline(always)
+priv fn FastFp.present(mut fp: FastFp) requires !fp.h.is_wiped() {
+    fp.h.update(PRESENT_HDR)
+}
+
+priv fn FastFp.optional_text(mut fp: FastFp, s: Option<str>) requires !fp.h.is_wiped() {
+    match s {
+        .Some(t) => {
+            fp.present()
+            fp.text(t)
+        }
+        .None => fp.absent()
+    }
+}
+
+priv fn FastFp.finish(mut fp: FastFp) -> light_cljs.sha256.Digest requires !fp.h.is_wiped() {
+    digest_from_bytes32(fp.h.finish())
+}
+
+priv fn compute_core_table() -> light_cljs.sha256.Digest {
+    let hash = light_cljs.sha256.Sha256.new()
+    let n = light_cljs.core_fn_id.all_count()
+    for i in 0..n {
+        if light_cljs.core_fn_id.CoreFnId.from_row(i) is .Some(id) {
+            let line = "${id.variant_name()}\n"
+            let lb: [u8] = line
+            hash.update(lb)
+        }
+    }
+    hash.finish()
+}
+
+pub fn core_table() -> light_cljs.sha256.Digest {
+    CORE_TABLE_DIGEST
+}
+
+test "precomputed core_table matches compute_core_table" {
+    assert core_table() == compute_core_table()
+}
+
+pub fn empty_config() -> light_cljs.sha256.Digest {
+    light_cljs.build_config.BuildConfiguration.new().fingerprint()
+}
+
+priv fn hex_nibble(b: u8) -> Option<u8> {
+    if b >= '0' && b <= '9' { .Some(b - '0') }
+    else if b >= 'a' && b <= 'f' { .Some(b - 'a' + 10) }
+    else if b >= 'A' && b <= 'F' { .Some(b - 'A' + 10) }
+    else { .None }
+}
+
+priv fn parse_hex_u32(bs: [u8], off: u64) -> Option<u32> {
+    let w: u32 = 0
+    for i in 0..8 {
+        let .Some(n) = hex_nibble(bs[off + i]) else { return .None }
+        w = (w << 4) | n.to_u32()
+    }
+    .Some(w)
+}
+
+pub fn parse_hex_digest(hex: str) -> Option<light_cljs.sha256.Digest> {
+    let hb: [u8] = hex
+    if hb.len() != 64 { return .None }
+    let .Some(d0) = parse_hex_u32(hb, 0) else { return .None }
+    let .Some(d1) = parse_hex_u32(hb, 8) else { return .None }
+    let .Some(d2) = parse_hex_u32(hb, 16) else { return .None }
+    let .Some(d3) = parse_hex_u32(hb, 24) else { return .None }
+    let .Some(d4) = parse_hex_u32(hb, 32) else { return .None }
+    let .Some(d5) = parse_hex_u32(hb, 40) else { return .None }
+    let .Some(d6) = parse_hex_u32(hb, 48) else { return .None }
+    let .Some(d7) = parse_hex_u32(hb, 56) else { return .None }
+    .Some(light_cljs.sha256.Digest { d0, d1, d2, d3, d4, d5, d6, d7 })
+}
+
+pub enum CompilerEngine {
+    V8(str)
+    Bbp { form_graphs: bool }
+    NoEngine
+}
+
+pub struct CompilerIdSpec {
+    pub build_id: light_cljs.sha256.Digest
+    pub core_table_hash: light_cljs.sha256.Digest
+    pub interactive: bool
+    pub script_engine: Option<str>
+    pub engine: CompilerEngine
+}
+
+pub fn compiler_identity(spec: CompilerIdSpec) -> light_cljs.sha256.Digest {
+    let fp = FastFp.new("light-cljs compiler")
+    fp.digest(spec.build_id)
+    fp.number(SCHEMA_VERSION.to_u64())
+    fp.digest(spec.core_table_hash)
+    if spec.interactive {
+        fp.text("interactive")
+    }
+    if spec.script_engine is .Some(eng) {
+        if !spec.interactive {
+            fp.text("host")
+            fp.text(eng)
+            return fp.finish()
+        }
+    }
+    match spec.engine {
+        .V8(ver) => { fp.text("v8"); fp.text(ver) }
+        .Bbp { form_graphs } => { fp.text("big-boy-pants-js"); fp.flag(form_graphs) }
+        .NoEngine => fp.text("no-embedded-engine")
+    }
+    fp.finish()
+}
+
+pub fn inventory(namespaces: [light_cljs.dependency_manifest.NamespaceRecord]) -> light_cljs.sha256.Digest {
+    let inv = FastFp.new("light-cljs namespace inventory")
+    inv.count(namespaces.len())
+    for i in 0..namespaces.len() {
+        let rec = namespaces[i]
+        inv.text(rec.name)
+        inv.text(rec.source.file)
+        inv.flag(rec.source.kind.allows_reader_conditionals())
+        inv.flag(rec.source.origin == .Bundled)
+        if rec.source.compile_half is .Some(half) {
+            inv.present()
+            inv.text(half.file)
+            inv.number(half.kind.tag())
+        }
+    }
+    inv.finish()
+}
+
+pub struct SourceDigestSpec {
+    pub name: str
+    pub file: str
+    pub kind: light_cljs.dependency_manifest.SourceKind
+    pub origin: light_cljs.dependency_manifest.SourceOrigin
+    pub text: str
+    pub compile_half_file: Option<str>
+    pub compile_half_kind: light_cljs.dependency_manifest.SourceKind
+    pub compile_half_text: Option<str>
+    pub entry: str
+}
+
+pub fn source_digest_parts(spec: SourceDigestSpec) -> light_cljs.sha256.Digest {
+    let src = FastFp.new("light-cljs source")
+    src.text(spec.name)
+    src.flag(spec.name == spec.entry)
+    src.text(spec.file)
+    src.flag(spec.kind.allows_reader_conditionals())
+    src.flag(spec.origin == .Bundled)
+    src.digest(fast_digest_str(spec.text))
+    if spec.compile_half_file is .Some(cf) {
+        if spec.compile_half_text is .Some(ct) {
+            src.present()
+            src.text(cf)
+            src.number(spec.compile_half_kind.tag())
+            src.digest(fast_digest_str(ct))
+        }
+    }
+    src.finish()
+}
+
+pub fn source_digest_loaded_borrowed(
+    src_rec: light_cljs.dependency_manifest.LoadedSource,
+    text: str,
+    has_half_text: bool,
+    half_text: str,
+    entry: str
+) -> light_cljs.sha256.Digest {
+    let src = FastFp.new("light-cljs source")
+    src.text(src_rec.name)
+    src.flag(src_rec.name == entry)
+    src.text(src_rec.file)
+    src.flag(src_rec.kind.allows_reader_conditionals())
+    src.flag(src_rec.origin == .Bundled)
+    src.digest(fast_digest_str(text))
+    if has_half_text {
+        if src_rec.compile_half is .Some(half) {
+            src.present()
+            src.text(half.file)
+            src.number(half.kind.tag())
+            src.digest(fast_digest_str(half_text))
+        }
+    }
+    src.finish()
+}
+
+pub fn source_digest_precompute(
+    rec: light_cljs.dependency_manifest.NamespaceRecord,
+    text: str,
+    compile_half_text: Option<str>,
+    entry: str
+) -> light_cljs.sha256.Digest {
+    match compile_half_text {
+        .Some(ht) => source_digest_borrowed(rec, text, true, ht, entry)
+        .None => source_digest_borrowed(rec, text, false, "", entry)
+    }
+}
+
+pub fn source_digest_precompute_borrowed(
+    rec: light_cljs.dependency_manifest.NamespaceRecord,
+    text: str,
+    has_half_text: bool,
+    half_text: str,
+    entry: str
+) -> light_cljs.sha256.Digest {
+    source_digest_borrowed(rec, text, has_half_text, half_text, entry)
+}
+
+priv fn source_digest_borrowed(
+    rec: light_cljs.dependency_manifest.NamespaceRecord
+    text: str
+    has_half_text: bool
+    half_text: str
+    entry: str
+) -> light_cljs.sha256.Digest {
+    let src = FastFp.new("light-cljs source")
+    src.text(rec.name)
+    src.flag(rec.name == entry)
+    src.text(rec.source.file)
+    src.flag(rec.source.kind.allows_reader_conditionals())
+    src.flag(rec.source.origin == .Bundled)
+    src.digest(fast_digest_str(text))
+    if has_half_text {
+        if rec.source.compile_half is .Some(half) {
+            src.present()
+            src.text(half.file)
+            src.number(half.kind.tag())
+            src.digest(fast_digest_str(half_text))
+        }
+    }
+    src.finish()
+}
+
+priv fn hash_candidates(mut fp: FastFp, cands: [light_cljs.dependency_manifest.Candidate]) requires !fp.h.is_wiped() {
+    fp.count(cands.len())
+    for i in 0..cands.len() {
+        let cb: [u8] = cands[i].path
+        fp.bytes(cb)
+        fp.flag(cands[i].present)
+    }
+}
+
+priv fn hash_lookup(mut fp: FastFp, lk: light_cljs.dependency_manifest.Lookup) requires !fp.h.is_wiped() {
+    fp.text(lk.ns_name)
+    fp.text(lk.requester)
+    hash_candidates(mut fp, lk.candidates.view_of())
+    fp.optional_text(lk.found)
+    if lk.compile_half_found is .Some(ch) {
+        fp.present()
+        fp.text(ch)
+    }
+}
+
+priv fn hash_external_input(mut fp: FastFp, inp: light_cljs.dependency_manifest.ExternalInput) requires !fp.h.is_wiped() {
+    match inp {
+        .Resource(res) => {
+            fp.number(0)
+            fp.text(res.path)
+            hash_candidates(mut fp, res.candidates.view_of())
+            match res.found {
+                .None => fp.absent()
+                .Some(rf) => {
+                    fp.present()
+                    fp.optional_text(rf.identity)
+                    fp.digest(rf.sha256)
+                    fp.number(rf.bytes)
+                }
+            }
+            fp.flag(res.stable)
+        }
+        .Namespace(name) => {
+            fp.number(1)
+            fp.text(name)
+        }
+        .Provider { token, fingerprint } => {
+            fp.number(2)
+            fp.text(token)
+            fp.text(fingerprint)
+        }
+        .Configuration { sha256 } => {
+            fp.number(3)
+            fp.digest(sha256)
+        }
+        .ViewNamespaces => { fp.number(4); fp.number(0) }
+        .ViewDeclarations => { fp.number(4); fp.number(1) }
+        .ViewConfig => { fp.number(4); fp.number(2) }
+    }
+}
+
+pub fn declaration_key(
+    rec: light_cljs.dependency_manifest.NamespaceRecord,
+    key: FrontEndKey,
+    prefix: light_cljs.sha256.Digest
+) -> light_cljs.sha256.Digest {
+    let fp = FastFp.new("light-cljs declaration key")
+    fp.text(rec.name)
+    fp.text(rec.source.file)
+    fp.flag(rec.source.kind.allows_reader_conditionals())
+    fp.flag(rec.source.origin == .Bundled)
+    fp.digest(prefix)
+    if rec.source.compile_half is .Some(half) {
+        fp.present()
+        fp.text(half.file)
+        fp.number(half.kind.tag())
+    }
+    for ci in 0..8 {
+        if ci != 3 {
+            fp.digest(key.components[ci])
+        }
+    }
+    fp.finish()
+}
+
+// A runtime consumer installs symbolic references against the current
+// program. A macro (or a helper it calls) can execute arbitrary earlier
+// bodies, so retain a separate transitive implementation key for those edges.
+priv fn runtime_key(rec: light_cljs.dependency_manifest.NamespaceRecord, key: FrontEndKey) -> light_cljs.sha256.Digest {
+    let .Some(v) = rec.declarations else { return key.digest }
+    let fp = FastFp.new("light-cljs runtime dependency")
+    fp.digest(v.iface)
+    if v.prefix is .Some(p) { fp.digest(p) }
+    declaration_key(rec, key, fp.finish())
+}
+
+pub struct NamespaceKeys {
+    pub keys: Vec<FrontEndKey>
+    interfaces: Vec<light_cljs.sha256.Digest>
+    implementations: Vec<light_cljs.sha256.Digest>
+    chain: Vec<light_cljs.sha256.Digest>
+    declared: Vec<light_cljs.sha256.Digest>
+    // Only a fixed batch manifest can reuse its namespace inventory. A
+    // speculative prefix can grow or roll back even before a key is appended.
+    cached_inventory: Option<light_cljs.sha256.Digest>
+    cached_empty_inputs: Option<light_cljs.sha256.Digest>
+    cached_empty_view: Option<light_cljs.sha256.Digest>
+}
+
+pub fn NamespaceKeys.new() -> NamespaceKeys {
+    NamespaceKeys {
+        keys: [], interfaces: [], implementations: [], chain: [], declared: [], cached_inventory: .None,
+        cached_empty_inputs: .None, cached_empty_view: .None
+    }
+}
+
+pub fn NamespaceKeys.len(nk: NamespaceKeys) -> u64 { nk.keys.len() }
+pub fn NamespaceKeys.is_empty(nk: NamespaceKeys) -> bool { nk.keys.is_empty() }
+
+priv fn earlier_digest(nk: NamespaceKeys, id: light_cljs.dependency_manifest.NamespaceId) -> light_cljs.sha256.Digest {
+    let idx = id.index.to_u64()
+    if idx < nk.chain.len() {
+        nk.chain[idx]
+    } else {
+        EMPTY_EARLIER_NS_DIGEST
+    }
+}
+
+priv fn declared_digest(nk: NamespaceKeys, id: light_cljs.dependency_manifest.NamespaceId) -> light_cljs.sha256.Digest {
+    let idx = id.index.to_u64()
+    if idx < nk.declared.len() {
+        nk.declared[idx]
+    } else {
+        EMPTY_EARLIER_DECL_DIGEST
+    }
+}
+
+pub fn NamespaceKeys.declaration_chain(nk: NamespaceKeys) -> light_cljs.sha256.Digest {
+    declared_digest(nk, light_cljs.dependency_manifest.NamespaceId { index: nk.len().to_u32() })
+}
+
+pub fn NamespaceKeys.dependency(nk: NamespaceKeys, idx: u64, kinds: u8) -> light_cljs.sha256.Digest {
+    let full = light_cljs.dependency_manifest.EDGE_HELPER | light_cljs.dependency_manifest.EDGE_OBSERVED | light_cljs.dependency_manifest.EDGE_MACRO_PROVIDER
+    if (kinds & full) != 0 { nk.implementations[idx] } else { nk.interfaces[idx] }
+}
+
+pub fn NamespaceKeys.append(
+    mut nk: NamespaceKeys,
+    rec: light_cljs.dependency_manifest.NamespaceRecord,
+    move key: FrontEndKey
+) {
+    let id = light_cljs.dependency_manifest.NamespaceId { index: nk.keys.len().to_u32() }
+    if nk.chain.is_empty() {
+        nk.chain.push(EMPTY_EARLIER_NS_DIGEST)
+        nk.declared.push(EMPTY_EARLIER_DECL_DIGEST)
+    }
+    let ch = FastFp.new("light-cljs earlier namespaces")
+    ch.digest(earlier_digest(nk, id))
+    ch.text(rec.name)
+    ch.digest(key.digest)
+    nk.chain.push(ch.finish())
+
+    let dc = FastFp.new("light-cljs earlier declarations")
+    dc.digest(declared_digest(nk, id))
+    dc.text(rec.name)
+    dc.text(rec.source.file)
+    dc.flag(rec.source.kind.allows_reader_conditionals())
+    dc.flag(rec.source.origin == .Bundled)
+    dc.flag(rec.coarse)
+    if rec.source.compile_half is .Some(half) {
+        dc.present()
+        dc.text(half.file)
+        dc.number(half.kind.tag())
+    }
+    match rec.declarations {
+        .None => {
+            dc.absent()
+            dc.digest(key.digest)
+        }
+        .Some(view_d) => {
+            dc.present()
+            dc.digest(view_d.iface)
+            match view_d.prefix {
+                .None => dc.absent()
+                .Some(pref) => {
+                    dc.present()
+                    dc.digest(declaration_key(rec, key, pref))
+                }
+            }
+        }
+    }
+    nk.declared.push(dc.finish())
+    nk.interfaces.push(runtime_key(rec, key))
+    let implementation = key.digest
+    if rec.declarations.is_some() && !rec.reqs.is_empty() {
+        let fp = FastFp.new("light-cljs implementation")
+        fp.digest(key.digest)
+        for rq in rec.reqs {
+            if rq.target is .Namespace(t) {
+                if t.to_u64() < nk.implementations.len() {
+                    fp.digest(nk.implementations[t.to_u64()])
+                }
+            }
+        }
+        implementation = fp.finish()
+    }
+    nk.implementations.push(implementation)
+    nk.keys.push(move key)
+}
+
+pub fn NamespaceKeys.pop(mut nk: NamespaceKeys) {
+    if !nk.keys.is_empty() {
+        let pi = try nk.interfaces.pop()
+        assert pi.is_ok()
+        let pf = try nk.implementations.pop()
+        assert pf.is_ok()
+        let p0 = try nk.keys.pop()
+        assert p0.is_ok()
+        let p1 = try nk.chain.pop()
+        assert p1.is_ok()
+        let p2 = try nk.declared.pop()
+        assert p2.is_ok()
+    }
+}
+
+priv fn form_tag(f: light_cljs.dependency_manifest.RequireForm) -> u64 {
+    match f {
+        .Declared => 0
+        .ClojureRewrite => 1
+        .ImplicitLazy => 2
+    }
+}
+
+priv fn hash_reqs(
+    mut res_fp: FastFp
+    namespaces: [light_cljs.dependency_manifest.NamespaceRecord]
+    lookups: [light_cljs.dependency_manifest.Lookup]
+    rec: light_cljs.dependency_manifest.NamespaceRecord
+) requires !res_fp.h.is_wiped() {
+    hash_lookup(mut res_fp, lookups[rec.source.lookup.index.to_u64()])
+    res_fp.count(rec.reqs.len())
+    for i in 0..rec.reqs.len() {
+        let rq = rec.reqs[i]
+        res_fp.text(rq.written)
+        match rq.target {
+            .Namespace(tid) => {
+                res_fp.number(0)
+                res_fp.text(namespaces[tid.to_u64()].name)
+            }
+            .Core => res_fp.number(1)
+            .Host => res_fp.number(2)
+        }
+        res_fp.number(form_tag(rq.form))
+        res_fp.count(rq.lookups.len())
+        for li in 0..rq.lookups.len() {
+            hash_lookup(mut res_fp, lookups[rq.lookups[li].index.to_u64()])
+        }
+    }
+}
+
+priv fn next_on_manifest_borrowed(
+    mut nk: NamespaceKeys,
+    env: KeyEnvironment,
+    manifest: light_cljs.dependency_manifest.DependencyManifest,
+    id: light_cljs.dependency_manifest.NamespaceId,
+    text: str,
+    has_half_text: bool,
+    half_text: str,
+    entry: str
+) -> FrontEndKey {
+    assert id.index.to_u64() == nk.keys.len()
+    let rec = manifest.namespaces[id.index.to_u64()]
+    let src_d = source_digest_borrowed(rec, text, has_half_text, half_text, entry)
+    let res_fp = FastFp.new("light-cljs resolution")
+    hash_reqs(mut res_fp, manifest.namespaces.view_of(), manifest.lookups.view_of(), rec)
+    let res_d = res_fp.finish()
+
+    let exact = light_cljs.dependency_manifest.EdgeKinds { bits: light_cljs.dependency_manifest.EDGE_COMPILATION & (0xff ^ light_cljs.dependency_manifest.EDGE_COARSE) }
+    let row = manifest.dependencies(id)
+    let deps: Vec<DependencyKey> = []
+    for i in 0..row.len() {
+        let (target, kinds) = row[i]
+        if kinds.intersects(exact) {
+            let tidx = target.index.to_u64()
+            deps.push(DependencyKey {
+                ns_name: manifest.namespaces[tidx].name.clone()
+                kinds: kinds.bits
+                key: nk.dependency(tidx, kinds.bits)
+            })
+        }
+    }
+    let dfp = FastFp.new("light-cljs dependencies")
+    dfp.count(deps.len())
+    for i in 0..deps.len() {
+        let d = deps[i]
+        dfp.text(d.ns_name)
+        dfp.number(d.kinds.to_u64())
+        dfp.digest(d.key)
+    }
+    let dep_d = dfp.finish()
+
+    let want_ns = false
+    let want_decl = false
+    let inp_d = if rec.external_inputs.is_empty() {
+        match nk.cached_empty_inputs {
+            .Some(d) => d
+            .None => {
+                let ifp = FastFp.new("light-cljs inputs")
+                ifp.count(0)
+                let d = ifp.finish()
+                nk.cached_empty_inputs = .Some(d)
+                d
+            }
+        }
+    } else {
+        let ifp = FastFp.new("light-cljs inputs")
+        ifp.count(rec.external_inputs.len())
+        for i in 0..rec.external_inputs.len() {
+            let inp = manifest.inputs[rec.external_inputs[i].index.to_u64()]
+            hash_external_input(mut ifp, inp)
+            match inp {
+                .ViewNamespaces => want_ns = true
+                .ViewDeclarations => want_decl = true
+                _ => ()
+            }
+        }
+        ifp.finish()
+    }
+
+    let inv_opt: Option<light_cljs.sha256.Digest> = if want_ns {
+        match nk.cached_inventory {
+            .Some(d) => .Some(d)
+            .None => {
+                let d = inventory(manifest.namespaces.view_of())
+                nk.cached_inventory = .Some(d)
+                .Some(d)
+            }
+        }
+    } else { .None }
+
+    let view_d = if !rec.coarse && !want_decl && !want_ns && rec.absent.is_empty() {
+        match nk.cached_empty_view {
+            .Some(d) => d
+            .None => {
+                let vfp = FastFp.new("light-cljs view")
+                vfp.flag(false)
+                vfp.flag(false)
+                vfp.flag(false)
+                vfp.count(0)
+                let d = vfp.finish()
+                nk.cached_empty_view = .Some(d)
+                d
+            }
+        }
+    } else {
+        let vfp = FastFp.new("light-cljs view")
+        vfp.flag(rec.coarse)
+        vfp.flag(want_decl)
+        vfp.flag(want_ns)
+        if want_decl {
+            vfp.digest(earlier_digest(nk, id))
+        } else if rec.coarse {
+            vfp.digest(declared_digest(nk, id))
+        }
+        if want_ns {
+            if inv_opt is .Some(ih) {
+                vfp.digest(ih)
+            }
+        }
+        vfp.count(rec.absent.len())
+        for i in 0..rec.absent.len() {
+            let name = rec.absent[i]
+            vfp.text(name)
+            match manifest.id(name) {
+                .Some(fid) => {
+                    if fid.index < id.index {
+                        vfp.present()
+                        vfp.digest(nk.keys[fid.index.to_u64()].digest)
+                    } else {
+                        vfp.absent()
+                    }
+                }
+                .None => vfp.absent()
+            }
+        }
+        vfp.finish()
+    }
+
+    let components: Vec<light_cljs.sha256.Digest> = Vec.with_capacity(8)
+    components.push(env.compiler)
+    components.push(env.options)
+    components.push(env.config)
+    components.push(src_d)
+    components.push(res_d)
+    components.push(dep_d)
+    components.push(inp_d)
+    components.push(view_d)
+    make_front_end_key(move components, move deps)
+}
+
+pub fn NamespaceKeys.next_on_manifest(
+    mut nk: NamespaceKeys,
+    env: KeyEnvironment,
+    manifest: light_cljs.dependency_manifest.DependencyManifest,
+    id: light_cljs.dependency_manifest.NamespaceId,
+    text: str,
+    compile_half_text: Option<str>,
+    entry: str
+) -> FrontEndKey {
+    match compile_half_text {
+        .Some(ht) => next_on_manifest_borrowed(mut nk, env, manifest, id, text, true, ht, entry)
+        .None => next_on_manifest_borrowed(mut nk, env, manifest, id, text, false, "", entry)
+    }
+}
+
+pub fn NamespaceKeys.next_on_prefix(
+    mut nk: NamespaceKeys,
+    env: KeyEnvironment,
+    prefix: light_cljs.manifest_prefix.ManifestPrefix,
+    id: light_cljs.dependency_manifest.NamespaceId,
+    text: str,
+    compile_half_text: Option<str>,
+    entry: str
+) -> FrontEndKey {
+    assert id.index.to_u64() == nk.keys.len()
+    let rec = prefix.namespaces[id.index.to_u64()]
+    let src_d = match compile_half_text {
+        .Some(ht) => source_digest_borrowed(rec, text, true, ht, entry)
+        .None => source_digest_borrowed(rec, text, false, "", entry)
+    }
+    nk.next_on_prefix_with_src_digest(env, prefix, id, src_d)
+}
+
+pub fn resolution_digest_loaded(
+    loader: light_cljs.dependency_manifest.LoaderRecord,
+    idx: u64,
+    seen_pos: Map<str, u64>
+) -> light_cljs.sha256.Digest {
+    let src = loader.sources[idx]
+    let res_fp = FastFp.new("light-cljs resolution")
+    hash_lookup(mut res_fp, loader.lookups[src.lookup.index.to_u64()])
+    res_fp.count(src.reqs.len())
+    for i in 0..src.reqs.len() {
+        let rq = src.reqs[i]
+        res_fp.text(rq.written)
+        if rq.target == "cljs.core" || rq.target == "clojure.core" {
+            res_fp.number(1)
+        } else if seen_pos.lookup(rq.target) is .Some(pos) {
+            if pos < idx {
+                res_fp.number(0)
+                res_fp.text(rq.target)
+            } else {
+                res_fp.number(2)
+            }
+        } else {
+            res_fp.number(2)
+        }
+        res_fp.number(form_tag(rq.form))
+        res_fp.count(rq.lookups.len())
+        for li in 0..rq.lookups.len() {
+            hash_lookup(mut res_fp, loader.lookups[rq.lookups[li].index.to_u64()])
+        }
+    }
+    res_fp.finish()
+}
+
+pub fn NamespaceKeys.next_on_prefix_with_precomputed_fast(
+    mut nk: NamespaceKeys,
+    env: KeyEnvironment,
+    prefix: light_cljs.manifest_prefix.ManifestPrefix,
+    id: light_cljs.dependency_manifest.NamespaceId,
+    src_d: light_cljs.sha256.Digest,
+    res_d: light_cljs.sha256.Digest
+) -> FrontEndKey {
+    assert id.index.to_u64() == nk.keys.len()
+    let rec = prefix.namespaces[id.index.to_u64()]
+    let exact = light_cljs.dependency_manifest.EdgeKinds { bits: light_cljs.dependency_manifest.EDGE_COMPILATION & (0xff ^ light_cljs.dependency_manifest.EDGE_COARSE) }
+    let row = prefix.dependency_row(id)
+    let exact_cnt: u64 = 0
+    for i in 0..row.len() {
+        if row[i].1.intersects(exact) { exact_cnt += 1 }
+    }
+    let dfp = FastFp.new("light-cljs dependencies")
+    dfp.count(exact_cnt)
+    for i in 0..row.len() {
+        let (target, kinds) = row[i]
+        if kinds.intersects(exact) {
+            let tidx = target.index.to_u64()
+            dfp.text(prefix.namespaces[tidx].name)
+            dfp.number(kinds.bits.to_u64())
+            dfp.digest(nk.dependency(tidx, kinds.bits))
+        }
+    }
+    let dep_d = dfp.finish()
+
+    let want_ns = false
+    let want_decl = false
+    let inp_d = if rec.external_inputs.is_empty() {
+        match nk.cached_empty_inputs {
+            .Some(d) => d
+            .None => {
+                let ifp = FastFp.new("light-cljs inputs")
+                ifp.count(0)
+                let d = ifp.finish()
+                nk.cached_empty_inputs = .Some(d)
+                d
+            }
+        }
+    } else {
+        let ifp = FastFp.new("light-cljs inputs")
+        ifp.count(rec.external_inputs.len())
+        for i in 0..rec.external_inputs.len() {
+            let inp = prefix.inputs[rec.external_inputs[i].index.to_u64()]
+            hash_external_input(mut ifp, inp)
+            match inp {
+                .ViewNamespaces => want_ns = true
+                .ViewDeclarations => want_decl = true
+                _ => ()
+            }
+        }
+        ifp.finish()
+    }
+
+    let view_d = if !rec.coarse && !want_decl && !want_ns && rec.absent.is_empty() {
+        match nk.cached_empty_view {
+            .Some(d) => d
+            .None => {
+                let vfp = FastFp.new("light-cljs view")
+                vfp.flag(false)
+                vfp.flag(false)
+                vfp.flag(false)
+                vfp.count(0)
+                let d = vfp.finish()
+                nk.cached_empty_view = .Some(d)
+                d
+            }
+        }
+    } else {
+        let vfp = FastFp.new("light-cljs view")
+        vfp.flag(rec.coarse)
+        vfp.flag(want_decl)
+        vfp.flag(want_ns)
+        if want_decl {
+            vfp.digest(earlier_digest(nk, id))
+        } else if rec.coarse {
+            vfp.digest(declared_digest(nk, id))
+        }
+        if want_ns { vfp.digest(inventory(prefix.namespaces.view_of())) }
+        vfp.count(rec.absent.len())
+        for i in 0..rec.absent.len() {
+            let name = rec.absent[i]
+            vfp.text(name)
+            match prefix.id(name) {
+                .Some(fid) => {
+                    if fid.index < id.index {
+                        vfp.present()
+                        vfp.digest(nk.keys[fid.index.to_u64()].digest)
+                    } else {
+                        vfp.absent()
+                    }
+                }
+                .None => vfp.absent()
+            }
+        }
+        vfp.finish()
+    }
+
+    let components: Vec<light_cljs.sha256.Digest> = Vec.with_capacity(8)
+    components.push(env.compiler)
+    components.push(env.options)
+    components.push(env.config)
+    components.push(src_d)
+    components.push(res_d)
+    components.push(dep_d)
+    components.push(inp_d)
+    components.push(view_d)
+    make_front_end_key(move components, [])
+}
+
+pub fn NamespaceKeys.next_on_prefix_with_src_digest(
+    mut nk: NamespaceKeys,
+    env: KeyEnvironment,
+    prefix: light_cljs.manifest_prefix.ManifestPrefix,
+    id: light_cljs.dependency_manifest.NamespaceId,
+    src_d: light_cljs.sha256.Digest
+) -> FrontEndKey {
+    assert id.index.to_u64() == nk.keys.len()
+    let rec = prefix.namespaces[id.index.to_u64()]
+    let res_fp = FastFp.new("light-cljs resolution")
+    hash_reqs(mut res_fp, prefix.namespaces.view_of(), prefix.lookups.view_of(), rec)
+    let res_d = res_fp.finish()
+
+    let exact = light_cljs.dependency_manifest.EdgeKinds { bits: light_cljs.dependency_manifest.EDGE_COMPILATION & (0xff ^ light_cljs.dependency_manifest.EDGE_COARSE) }
+    let row = prefix.dependency_row(id)
+    let deps: Vec<DependencyKey> = []
+    for i in 0..row.len() {
+        let (target, kinds) = row[i]
+        if kinds.intersects(exact) {
+            let tidx = target.index.to_u64()
+            deps.push(DependencyKey {
+                ns_name: prefix.namespaces[tidx].name.clone()
+                kinds: kinds.bits
+                key: nk.dependency(tidx, kinds.bits)
+            })
+        }
+    }
+    let dfp = FastFp.new("light-cljs dependencies")
+    dfp.count(deps.len())
+    for i in 0..deps.len() {
+        let d = deps[i]
+        dfp.text(d.ns_name)
+        dfp.number(d.kinds.to_u64())
+        dfp.digest(d.key)
+    }
+    let dep_d = dfp.finish()
+
+    let want_ns = false
+    let want_decl = false
+    let inp_d = if rec.external_inputs.is_empty() {
+        match nk.cached_empty_inputs {
+            .Some(d) => d
+            .None => {
+                let ifp = FastFp.new("light-cljs inputs")
+                ifp.count(0)
+                let d = ifp.finish()
+                nk.cached_empty_inputs = .Some(d)
+                d
+            }
+        }
+    } else {
+        let ifp = FastFp.new("light-cljs inputs")
+        ifp.count(rec.external_inputs.len())
+        for i in 0..rec.external_inputs.len() {
+            let inp = prefix.inputs[rec.external_inputs[i].index.to_u64()]
+            hash_external_input(mut ifp, inp)
+            match inp {
+                .ViewNamespaces => want_ns = true
+                .ViewDeclarations => want_decl = true
+                _ => ()
+            }
+        }
+        ifp.finish()
+    }
+
+    let view_d = if !rec.coarse && !want_decl && !want_ns && rec.absent.is_empty() {
+        match nk.cached_empty_view {
+            .Some(d) => d
+            .None => {
+                let vfp = FastFp.new("light-cljs view")
+                vfp.flag(false)
+                vfp.flag(false)
+                vfp.flag(false)
+                vfp.count(0)
+                let d = vfp.finish()
+                nk.cached_empty_view = .Some(d)
+                d
+            }
+        }
+    } else {
+        let vfp = FastFp.new("light-cljs view")
+        vfp.flag(rec.coarse)
+        vfp.flag(want_decl)
+        vfp.flag(want_ns)
+        if want_decl {
+            vfp.digest(earlier_digest(nk, id))
+        } else if rec.coarse {
+            vfp.digest(declared_digest(nk, id))
+        }
+        if want_ns { vfp.digest(inventory(prefix.namespaces.view_of())) }
+        vfp.count(rec.absent.len())
+        for i in 0..rec.absent.len() {
+            let name = rec.absent[i]
+            vfp.text(name)
+            match prefix.id(name) {
+                .Some(fid) => {
+                    if fid.index < id.index {
+                        vfp.present()
+                        vfp.digest(nk.keys[fid.index.to_u64()].digest)
+                    } else {
+                        vfp.absent()
+                    }
+                }
+                .None => vfp.absent()
+            }
+        }
+        vfp.finish()
+    }
+
+    let components: Vec<light_cljs.sha256.Digest> = Vec.with_capacity(8)
+    components.push(env.compiler)
+    components.push(env.options)
+    components.push(env.config)
+    components.push(src_d)
+    components.push(res_d)
+    components.push(dep_d)
+    components.push(inp_d)
+    components.push(view_d)
+    make_front_end_key(move components, move deps)
+}
+
+priv fn push_on_manifest_borrowed(
+    mut nk: NamespaceKeys,
+    env: KeyEnvironment,
+    manifest: light_cljs.dependency_manifest.DependencyManifest,
+    id: light_cljs.dependency_manifest.NamespaceId,
+    text: str,
+    has_half_text: bool,
+    half_text: str,
+    entry: str
+) {
+    let key = next_on_manifest_borrowed(mut nk, env, manifest, id, text, has_half_text, half_text, entry)
+    nk.append(manifest.namespaces[id.index.to_u64()], move key)
+}
+
+pub fn NamespaceKeys.push_on_manifest(
+    mut nk: NamespaceKeys,
+    env: KeyEnvironment,
+    manifest: light_cljs.dependency_manifest.DependencyManifest,
+    id: light_cljs.dependency_manifest.NamespaceId,
+    text: str,
+    compile_half_text: Option<str>,
+    entry: str
+) {
+    match compile_half_text {
+        .Some(ht) => push_on_manifest_borrowed(mut nk, env, manifest, id, text, true, ht, entry)
+        .None => push_on_manifest_borrowed(mut nk, env, manifest, id, text, false, "", entry)
+    }
+}
+
+pub fn NamespaceKeys.push_on_prefix(
+    mut nk: NamespaceKeys,
+    env: KeyEnvironment,
+    prefix: light_cljs.manifest_prefix.ManifestPrefix,
+    id: light_cljs.dependency_manifest.NamespaceId,
+    text: str,
+    compile_half_text: Option<str>,
+    entry: str
+) {
+    let key = nk.next_on_prefix(env, prefix, id, text, compile_half_text, entry)
+    nk.append(prefix.namespaces[id.index.to_u64()], move key)
+}
+
+pub fn NamespaceKeys.compute(
+    env: KeyEnvironment,
+    manifest: light_cljs.dependency_manifest.DependencyManifest,
+    sources: [str],
+    entry: str
+) -> NamespaceKeys {
+    let count = manifest.namespaces.len()
+    let keys = NamespaceKeys.new()
+    let next_half = count
+    for i in 0..count {
+        let id = light_cljs.dependency_manifest.NamespaceId { index: i.to_u32() }
+        if manifest.namespaces[i].source.compile_half.is_some() {
+            let ht = sources[next_half]
+            next_half += 1
+            push_on_manifest_borrowed(mut keys, env, manifest, id, sources[i], true, ht, entry)
+        } else {
+            push_on_manifest_borrowed(mut keys, env, manifest, id, sources[i], false, "", entry)
+        }
+    }
+    move keys
+}
+
+@derive(Copy, Eq, Show)
+pub enum OutputLayout {
+    Script
+    Module
+    Chunks
+    Reloadable
+}
+
+@derive(Eq, Show)
+pub enum SourceMapOutput {
+    None
+    File(str)
+    Inline
+}
+
+pub struct EmissionOptions {
+    pub application: light_cljs.application.ApplicationOptions
+    pub layout: OutputLayout
+    pub source_map: SourceMapOutput
+    pub include_sources: bool
+    pub modules: Option<light_cljs.sha256.Digest>
+}
+
+priv fn emission_fields(mut fp: FastFp, opts: EmissionOptions) requires !fp.h.is_wiped() {
+    let app = opts.application
+    fp.number(match app.optimize {
+        .None => 0
+        .Prepare => 1
+        .Advanced => 2
+    })
+    fp.count(app.exports.len())
+    for i in 0..app.exports.len() {
+        fp.number(app.exports[i].index)
+    }
+    fp.count(app.defines.len())
+    for i in 0..app.defines.len() {
+        let d = app.defines[i]
+        fp.text(d.name)
+        match d.value {
+            .Boolean(v) => { fp.number(0); fp.flag(v) }
+            .Number(v) => { fp.number(1); fp.number(v.to_bits()) }
+            .String(v) => { fp.number(2); fp.text(v) }
+        }
+    }
+    fp.flag(app.no_inlining)
+    fp.flag(app.no_folding)
+    fp.flag(app.pseudo_names)
+    // Invalidate older minified bundles without discarding namespace analysis.
+    if app.optimize.is_advanced() && !app.pseudo_names { fp.text("terse-v2") }
+    fp.optional_text(app.runtime_key)
+    fp.number(match opts.layout {
+        .Script => 0
+        .Module => 1
+        .Chunks => 2
+        .Reloadable => 3
+    })
+    match opts.source_map {
+        .None => fp.number(0)
+        .File(name) => { fp.number(1); fp.text(name) }
+        .Inline => fp.number(2)
+    }
+    fp.flag(opts.include_sources)
+    match opts.modules {
+        .Some(m) => { fp.present(); fp.digest(m) }
+        .None => fp.absent()
+    }
+}
+
+pub fn emission_key(
+    env: KeyEnvironment,
+    front_end: FrontEndKey,
+    opts: EmissionOptions
+) -> light_cljs.sha256.Digest {
+    let fp = FastFp.new("light-cljs emission key")
+    fp.digest(front_end.digest)
+    fp.digest(env.compiler)
+    emission_fields(mut fp, opts)
+    fp.finish()
+}
+
+pub fn output_key(
+    env: KeyEnvironment,
+    program: light_cljs.sha256.Digest,
+    opts: EmissionOptions
+) -> light_cljs.sha256.Digest {
+    let fp = FastFp.new("light-cljs output key")
+    fp.digest(program)
+    fp.digest(env.compiler)
+    emission_fields(mut fp, opts)
+    fp.finish()
+}
+
+priv fn candidates_eq(
+    a: [light_cljs.dependency_manifest.Candidate],
+    b: [light_cljs.dependency_manifest.Candidate]
+) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i].path != b[i].path || a[i].present != b[i].present {
+            return false
+        }
+    }
+    true
+}
+
+priv fn opt_str_eq(a: Option<str>, b: Option<str>) -> bool {
+    match (a, b) {
+        (.Some(x), .Some(y)) => x == y
+        (.None, .None) => true
+        _ => false
+    }
+}
+
+pub fn inputs_unchanged(
+    inputs: [light_cljs.dependency_manifest.ExternalInput],
+    backend: light_cljs.source_provider.SourceBackend
+) -> Result<(), Mismatch> needs { std.sys.Fs } {
+    for i in 0..inputs.len() {
+        match inputs[i] {
+            .Resource(res) => {
+                if backend.resource_supply() is .Absent {
+                    return .Err(.Inputs)
+                }
+                let ans = backend.load_resource(res.path)
+                if !candidates_eq(ans.candidates.view_of(), res.candidates.view_of()) {
+                    return .Err(.Inputs)
+                }
+                let ok = match (ans.outcome, res.found) {
+                    (.NotFound, .None) => true
+                    (.Found(now), .Some(then_res)) => {
+                        let nb: [u8] = now.text
+                        opt_str_eq(now.identity, then_res.identity)
+                            && nb.len() == then_res.bytes
+                            && light_cljs.sha256.digest(nb) == then_res.sha256
+                    }
+                    (.Ambiguous(_), .None) => true
+                    _ => false
+                }
+                if !ok {
+                    return .Err(.Inputs)
+                }
+            }
+            _ => ()
+        }
+    }
+    .Ok(())
+}
+
+pub fn fingerprint_data_readers(
+    mut fp: light_cljs.sha256.Fingerprint,
+    units: [(light_cljs.compiler_data.Name, str)],
+    default_unit: Option<str>
+) {
+    let sorted: Vec<(Option<str>, str, str)> = Vec.with_capacity(units.len())
+    for i in 0..units.len() {
+        let (tag, u) = units[i]
+        let ns_s: Option<str> = match tag.ns {
+            .Some(u16s) => .Some(light_cljs.compiler_data.utf16_to_utf8_lossy(u16s))
+            .None => .None
+        }
+        let nm_s = light_cljs.compiler_data.utf16_to_utf8_lossy(tag.name)
+        sorted.push((move ns_s, move nm_s, u.clone()))
+    }
+    sorted.sort_by { a, b =>
+        let ns_ord = match (a.0, b.0) {
+            (.None, .None) => Ordering.Equal
+            (.None, .Some(_)) => Ordering.Less
+            (.Some(_), .None) => Ordering.Greater
+            (.Some(x), .Some(y)) => light_cljs.build_config.cmp_str_bytes(x, y)
+        }
+        if ns_ord != .Equal { ns_ord } else { light_cljs.build_config.cmp_str_bytes(a.1, b.1) }
+    }
+    fp.count(sorted.len())
+    for i in 0..sorted.len() {
+        fp.optional_text(sorted[i].0)
+        fp.text(sorted[i].1)
+        fp.text(sorted[i].2)
+    }
+    fp.optional_text(default_unit)
+}

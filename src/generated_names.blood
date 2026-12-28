@@ -1,0 +1,282 @@
+namespace light_cljs.generated_names
+
+// Port of `src/generated_names.rs` + `Counters`/`GeneratedNames` from `src/namespace_artifact.rs`.
+
+pub const GENERATED_NAME_LIMIT: u64 = 1u64 << 48
+pub const BOOTSTRAP_SCOPE: u64 = 0
+
+@derive(Copy, Eq, Hash, Show)
+pub struct Counters {
+    pub syntax_quote: u64
+    pub anonymous: u64
+    pub binding: u64
+    pub destructure: u64
+}
+
+pub fn Counters.zero() -> Counters {
+    Counters { syntax_quote: 0, anonymous: 0, binding: 0, destructure: 0 }
+}
+
+pub fn Counters.initial() -> Counters {
+    Counters { syntax_quote: 1, anonymous: 1, binding: 0, destructure: 0 }
+}
+
+pub fn Counters.max(a: Counters, b: Counters) -> Counters {
+    Counters {
+        syntax_quote: if a.syntax_quote > b.syntax_quote { a.syntax_quote } else { b.syntax_quote }
+        anonymous: if a.anonymous > b.anonymous { a.anonymous } else { b.anonymous }
+        binding: if a.binding > b.binding { a.binding } else { b.binding }
+        destructure: if a.destructure > b.destructure { a.destructure } else { b.destructure }
+    }
+}
+
+pub fn Counters.get(c: Counters, idx: u64) -> u64 {
+    match idx {
+        0 => c.syntax_quote
+        1 => c.anonymous
+        2 => c.binding
+        _ => c.destructure
+    }
+}
+
+pub fn Counters.allocator_name(idx: u64) -> str {
+    match idx {
+        0 => "syntax-quote"
+        1 => "anonymous"
+        2 => "binding"
+        _ => "destructure"
+    }
+}
+
+pub struct GeneratedNamesError {
+    pub msg: str
+}
+
+@derive(Eq, Show)
+pub struct GeneratedNames {
+    pub from: Counters
+    pub to: Counters
+    pub gensym_to: u64
+    pub gensyms: Vec<Vec<u16>>
+}
+
+pub fn GeneratedNames.empty() -> GeneratedNames {
+    GeneratedNames {
+        from: Counters.zero()
+        to: Counters.zero()
+        gensym_to: 0
+        gensyms: []
+    }
+}
+
+pub fn GeneratedNames.clone_names(n: GeneratedNames) -> GeneratedNames {
+    let gs: Vec<Vec<u16>> = Vec.with_capacity(n.gensyms.len())
+    for i in 0..n.gensyms.len() {
+        let row = n.gensyms[i]
+        let copy: Vec<u16> = Vec.with_capacity(row.len())
+        for j in 0..row.len() { copy.push(row[j]) }
+        gs.push(move copy)
+    }
+    GeneratedNames {
+        from: n.from
+        to: n.to
+        gensym_to: n.gensym_to
+        gensyms: move gs
+    }
+}
+
+pub fn GeneratedNames.validate(n: GeneratedNames) fails { GeneratedNamesError } {
+    for i in 0..4 {
+        let from_v = n.from.get(i)
+        let to_v = n.to.get(i)
+        let name = Counters.allocator_name(i)
+        if from_v > to_v {
+            fail GeneratedNamesError { msg: "its $name window runs backward" }
+        }
+        if to_v > GENERATED_NAME_LIMIT {
+            fail GeneratedNamesError { msg: "its $name mark is out of range" }
+        }
+    }
+    if n.gensym_to > GENERATED_NAME_LIMIT {
+        fail GeneratedNamesError { msg: "its gensym mark is out of range" }
+    }
+}
+
+@derive(Eq, Show)
+pub struct GeneratedId {
+    pub prefix: Option<str>
+    pub expansion: bool
+    pub number: u64
+}
+
+pub fn GeneratedId.format(id: GeneratedId) -> str {
+    match id.prefix {
+        .Some(p) => {
+            if id.expansion {
+                "${p}_0_${id.number}"
+            } else {
+                "${p}_${id.number}"
+            }
+        }
+        .None => "${id.number}"
+    }
+}
+
+/// 64-bit FNV-1a discriminator matching `src/generated_names.rs::namespace_discriminator`.
+@overflow(wrap)
+pub fn namespace_discriminator(name: str, text: str) -> u64 {
+    let hash: u64 = 0xcbf29ce484222325
+    let prime: u64 = 0x00000100000001b3
+    let nb: [u8] = name
+    for i in 0..nb.len() {
+        hash = (hash ^ nb[i].to_u64()) * prime
+    }
+    hash = (hash ^ 0xff) * prime
+    let tb: [u8] = text
+    for i in 0..tb.len() {
+        hash = (hash ^ tb[i].to_u64()) * prime
+    }
+    if hash == 0 { 1 } else { hash }
+}
+
+pub fn reader_definition_discriminator(key: str, unit: str) -> u64 {
+    namespace_discriminator(key, unit)
+}
+
+pub fn namespace_metadata_discriminator(name: str, text: str) -> u64 {
+    namespace_discriminator("@$name", text)
+}
+
+@derive(Eq, Show)
+pub struct Reservation {
+    pub to: Counters
+    pub gensym_to: u64
+    pub gensyms: Vec<Vec<u16>>
+}
+
+pub fn Reservation.empty() -> Reservation {
+    Reservation { to: Counters.zero(), gensym_to: 0, gensyms: [] }
+}
+
+pub fn Reservation.of(names_list: [GeneratedNames]) -> Reservation {
+    let res = Reservation.empty()
+    for i in 0..names_list.len() {
+        let n = names_list[i]
+        let ok = try n.validate()
+        if ok is .Err(_) { continue }
+        res.to = Counters.max(res.to, n.to)
+        if n.gensym_to > res.gensym_to { res.gensym_to = n.gensym_to }
+        for gi in 0..n.gensyms.len() {
+            let row = n.gensyms[gi]
+            let copy: Vec<u16> = Vec.with_capacity(row.len())
+            for j in 0..row.len() { copy.push(row[j]) }
+            res.gensyms.push(move copy)
+        }
+    }
+    move res
+}
+
+/// Disjoint half-open interval tracker matching `src/generated_names.rs::Taken`.
+pub struct Taken {
+    syntax_quote: Vec<(u64, u64)>
+    anonymous: Vec<(u64, u64)>
+    binding: Vec<(u64, u64)>
+    destructure: Vec<(u64, u64)>
+}
+
+pub fn Taken.new() -> Taken {
+    Taken { syntax_quote: [], anonymous: [], binding: [], destructure: [] }
+}
+
+priv fn insert_interval(mut ivs: Vec<(u64, u64)>, start: u64, end: u64) {
+    if start >= end { return }
+    let pos: u64 = 0
+    while pos < ivs.len() && ivs[pos].0 < start { pos += 1 }
+    if pos < ivs.len() && ivs[pos].0 == start {
+        ivs[pos] = (start, end)
+        return
+    }
+    ivs.push((start, end))
+    let i = ivs.len() - 1
+    while i > pos {
+        ivs[i] = ivs[i - 1]
+        i -= 1
+    }
+    ivs[pos] = (start, end)
+}
+
+priv fn has_overlap(ivs: [(u64, u64)], start: u64, end: u64) -> bool {
+    if start >= end { return false }
+    for i in 0..ivs.len() {
+        if ivs[i].0 >= end { break }
+        if ivs[i].1 > start { return true }
+    }
+    false
+}
+
+pub fn Taken.take(mut t: Taken, from: Counters, to: Counters) {
+    insert_interval(mut t.syntax_quote, from.syntax_quote, to.syntax_quote)
+    insert_interval(mut t.anonymous, from.anonymous, to.anonymous)
+    insert_interval(mut t.binding, from.binding, to.binding)
+    insert_interval(mut t.destructure, from.destructure, to.destructure)
+}
+
+pub fn Taken.overlap(t: Taken, from: Counters, to: Counters) -> Option<str> {
+    if has_overlap(t.syntax_quote.view_of(), from.syntax_quote, to.syntax_quote) { return .Some("syntax-quote") }
+    if has_overlap(t.anonymous.view_of(), from.anonymous, to.anonymous) { return .Some("anonymous") }
+    if has_overlap(t.binding.view_of(), from.binding, to.binding) { return .Some("binding") }
+    if has_overlap(t.destructure.view_of(), from.destructure, to.destructure) { return .Some("destructure") }
+    .None
+}
+
+/// Deterministic explicit allocator scope matching `Scope` in `src/generated_names.rs`.
+pub struct NameScope {
+    pub prefix: str
+    pub read: u64
+    pub expanded: u64
+    pub gensym: u64
+}
+
+pub fn NameScope.new_namespace(discriminator: u64) -> NameScope {
+    NameScope { prefix: "$discriminator", read: 1, expanded: 1, gensym: 1 }
+}
+
+pub fn NameScope.child(mut s: NameScope) -> NameScope {
+    let n = s.expanded
+    s.expanded += 1
+    NameScope { prefix: "${s.prefix}_$n", read: 1, expanded: 1, gensym: 1 }
+}
+
+pub fn NameScope.next_syntax_quote(mut s: NameScope) -> GeneratedId {
+    let n = s.read
+    s.read += 1
+    GeneratedId { prefix: .Some(s.prefix.clone()), expansion: false, number: n }
+}
+
+pub fn NameScope.next_anonymous(mut s: NameScope) -> GeneratedId {
+    let n = s.read
+    s.read += 1
+    GeneratedId { prefix: .Some(s.prefix.clone()), expansion: false, number: n }
+}
+
+pub fn NameScope.next_binding(mut s: NameScope) -> GeneratedId {
+    let n = s.expanded
+    s.expanded += 1
+    GeneratedId { prefix: .Some(s.prefix.clone()), expansion: true, number: n }
+}
+
+pub fn NameScope.next_destructure(mut s: NameScope) -> GeneratedId {
+    let n = s.expanded
+    s.expanded += 1
+    GeneratedId { prefix: .Some(s.prefix.clone()), expansion: true, number: n }
+}
+
+pub fn NameScope.gensym(mut s: NameScope, base: str) -> str {
+    let n = s.gensym
+    s.gensym += 1
+    "$base${s.prefix}_$n"
+}
+
+pub fn NameScope.reader_gensym_prefix(s: NameScope) -> str {
+    "${s.prefix}_0_"
+}

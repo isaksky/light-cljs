@@ -1,0 +1,36 @@
+namespace light_cljs.canonical_path
+
+// Port of `src/canonical_path.rs`: canonical paths without Windows verbatim prefix.
+
+priv fn is_ascii_alpha(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+}
+
+pub fn simplify_windows(path: str) -> str {
+    let prefix = "\\\\?\\"
+    if !path.starts_with(prefix) {
+        return path.clone()
+    }
+    let pb: [u8] = path
+    let plain_bytes = pb[4..pb.len()]
+    let is_drive = plain_bytes.len() >= 3
+        && is_ascii_alpha(plain_bytes[0])
+        && plain_bytes[1] == ':'
+        && plain_bytes[2] == '\\'
+    if is_drive && plain_bytes.len() < 260 {
+        std.text.from_utf8_slice(plain_bytes) catch {
+            std.Malformed { .. } => path.clone()
+        }
+    } else {
+        path.clone()
+    }
+}
+
+pub fn canonicalize(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let resolved = std.sys.Fs.resolve(path)?
+    if std.path.host_flavor() is .Windows {
+        simplify_windows(resolved)
+    } else {
+        move resolved
+    }
+}

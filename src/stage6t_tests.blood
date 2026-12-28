@@ -1,0 +1,224 @@
+namespace light_cljs.stage6t_tests
+
+priv fn roundtrip_fs_write() -> Result<(), str> needs { std.sys.Fs } {
+    let p = "out/fs_write_test.txt"
+    std.sys.Fs.make_dir_all("out") catch { std.sys.IoError { kind, .. } => return .Err("mkdir: ${kind.message()}") }
+    light_cljs.fs_write.write_text(p, "hello world 123456") catch { std.sys.IoError { kind, .. } => return .Err("w1: ${kind.message()}") }
+    let r1 = std.sys.Fs.read_text(p) catch { _ => return .Err("r1") }
+    if r1 != "hello world 123456" { return .Err("r1 mismatch: $r1") }
+    // Overwrite with shorter text — verifies truncation.
+    light_cljs.fs_write.write_text(p, "short") catch { std.sys.IoError { kind, .. } => return .Err("w2: ${kind.message()}") }
+    let r2 = std.sys.Fs.read_text(p) catch { _ => return .Err("r2") }
+    if r2 != "short" { return .Err("r2 mismatch: $r2") }
+    // Overwrite with empty text.
+    light_cljs.fs_write.write_text(p, "") catch { std.sys.IoError { kind, .. } => return .Err("w3: ${kind.message()}") }
+    let r3 = std.sys.Fs.read_text(p) catch { _ => return .Err("r3") }
+    if r3 != "" { return .Err("r3 mismatch: $r3") }
+    // Atomic write (zero fsync) create + overwrite.
+    let pa = "out/fs_write_atomic.txt"
+    light_cljs.fs_write.write_text_atomic(pa, "alpha-beta-gamma") catch { std.sys.IoError { kind, .. } => return .Err("a1: ${kind.message()}") }
+    let ra1 = std.sys.Fs.read_text(pa) catch { _ => return .Err("ra1") }
+    if ra1 != "alpha-beta-gamma" { return .Err("ra1 mismatch: $ra1") }
+    light_cljs.fs_write.write_text_atomic(pa, "ok") catch { std.sys.IoError { kind, .. } => return .Err("a2: ${kind.message()}") }
+    let ra2 = std.sys.Fs.read_text(pa) catch { _ => return .Err("ra2") }
+    if ra2 != "ok" { return .Err("ra2 mismatch: $ra2") }
+    .Ok(())
+}
+
+test "stage6t fs_write truncate and atomic under MemFs" {
+    let res = provide { std.sys.MemFs } { roundtrip_fs_write() }
+    assert res.is_ok()
+}
+
+priv fn roundtrip_fs_write_tempdir() -> Result<(), str> needs { std.sys.Env, std.sys.Fs } {
+    let tmp = std.r#test.TempDir.with_prefix("lcljs_s6t_") catch {
+        std.sys.IoError { kind, .. } => return .Err("tempdir: ${kind.message()}")
+    }
+    let flavor = std.path.host_flavor()
+    let p = std.path.join_in(flavor, tmp.path(), "out.js")
+    let pa = std.path.join_in(flavor, tmp.path(), "live.js")
+    let ok: Option<bool> = try {
+        light_cljs.fs_write.write_text(p, "0123456789abcdef")?
+        let a = std.sys.Fs.read_text(p)?
+        if a != "0123456789abcdef" { tmp.close_quiet(); return .Err("a=$a") }
+        light_cljs.fs_write.write_text(p, "xy")?
+        let b = std.sys.Fs.read_text(p)?
+        if b != "xy" { tmp.close_quiet(); return .Err("b=$b") }
+        light_cljs.fs_write.write_text(p, "")?
+        let c = std.sys.Fs.read_text(p)?
+        if c != "" { tmp.close_quiet(); return .Err("c=$c") }
+        light_cljs.fs_write.write_text_atomic(pa, "atomic-one")?
+        let d = std.sys.Fs.read_text(pa)?
+        if d != "atomic-one" { tmp.close_quiet(); return .Err("d=$d") }
+        light_cljs.fs_write.write_text_atomic(pa, "z")?
+        let e = std.sys.Fs.read_text(pa)?
+        if e != "z" { tmp.close_quiet(); return .Err("e=$e") }
+        true
+    }
+    tmp.close_quiet()
+    match ok {
+        .Some(_) => .Ok(())
+        .None => .Err("io failure")
+    }
+}
+
+test "stage6t fs_write truncate and atomic on TempDir" {
+    let res = provide { std.sys.Host } { roundtrip_fs_write_tempdir() }
+    assert res.is_ok()
+}
+
+test "stage6t runtime_file matches legacy key.apply path" {
+    let key = light_cljs.dev_build.dev_key(.Some("app"), "demo.app")
+    let rt = light_cljs.runtime_source_data.dev_runtime_source().trim()
+    let expected = key.apply("globalThis.__lightRuntime$$LKEY = $rt;\n")
+    let got = light_cljs.dev_build.runtime_file(key)
+    assert got == expected
+    assert !got.contains("$$LKEY")
+    assert !got.contains("$$LHASH")
+}
+
+test "stage6t source_map lazy annotated_runtime" {
+    let sources: [light_cljs.source_map.SourceFile; 1] = [
+        light_cljs.source_map.SourceFile { url: "app.cljs", text: "(def x 1)\n" }
+    ]
+    let m_user = light_cljs.source_map.SourceMapping {
+        segments: [
+            light_cljs.source_map.Segment { line: 0, column: 0, source: 0, byte: 0, has_name: false, name_idx: 0 }
+        ]
+        names: []
+    }
+    let j_user = m_user.to_json(.Some("app.js"), sources, false)
+    assert j_user.contains("\"app.cljs\"")
+    assert !j_user.contains(light_cljs.source_map.RUNTIME_SOURCE_URL)
+
+    let m_rt = light_cljs.source_map.SourceMapping {
+        segments: [
+            light_cljs.source_map.Segment { line: 0, column: 0, source: light_cljs.source_map.RUNTIME, byte: 0, has_name: false, name_idx: 0 }
+        ]
+        names: []
+    }
+    let j_rt = m_rt.to_json(.Some("app.js"), sources, false)
+    assert j_rt.contains(light_cljs.source_map.RUNTIME_SOURCE_URL)
+}
+
+priv fn compile_with_ctx(src: str, level: light_cljs.opt_level.OptimizationLevel, ctx: light_cljs.application.PrepareContext) -> str {
+    let tree = light_cljs.parser.parse(src) catch {
+        _ => { assert false; return "" }
+    }
+    let aopts = light_cljs.analyzer.default_options()
+    let ares = light_cljs.analyzer.analyze_named_with_warnings("app.cljs", src, tree, aopts, .None, true) catch {
+        _ => { assert false; return "" }
+    }
+    let prepared = light_cljs.application.prepare_owned_application_ctx(
+        move ares.program,
+        light_cljs.application.ApplicationOptions.new(level),
+        ctx
+    )
+    prepared.emit_js_ctx(ctx)
+}
+
+test "stage6t PrepareContext.for_level matches embedded for None and Prepare" {
+    let src = "(defn add [a b] (+ a b)) (println (add 1 2))"
+    let emb = light_cljs.application.PrepareContext.embedded()
+    let none_ctx = light_cljs.application.PrepareContext.for_level(.None, false)
+    let prep_ctx = light_cljs.application.PrepareContext.for_level(.Prepare, false)
+    assert compile_with_ctx(src, .None, none_ctx) == compile_with_ctx(src, .None, emb)
+    assert compile_with_ctx(src, .Prepare, prep_ctx) == compile_with_ctx(src, .Prepare, emb)
+}
+
+priv fn run_deftest_cache_roundtrip() -> Result<(), str> needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    let tmp = std.r#test.TempDir.with_prefix("lcljs_s6t_dt_") catch {
+        std.sys.IoError { kind, .. } => return .Err("tempdir: ${kind.message()}")
+    }
+    let flavor = std.path.host_flavor()
+    let src_dir = std.path.join_in(flavor, tmp.path(), "src")
+    let demo_dir = std.path.join_in(flavor, src_dir, "demo")
+    let cache_dir = std.path.join_in(flavor, tmp.path(), "cache")
+    std.sys.Fs.make_dir_all(demo_dir) catch {
+        std.sys.IoError { kind, .. } => { tmp.close_quiet(); return .Err("mkdir: ${kind.message()}") }
+    }
+    let test_path = std.path.join_in(flavor, demo_dir, "math_test.cljs")
+    let test_src = "(ns demo.math-test (:require [cljs.test :refer [deftest is testing]]))\n(deftest math-ok (testing \"add\" (is (= 4 (+ 2 2)))))\n"
+    light_cljs.fs_write.write_text(test_path, test_src) catch {
+        std.sys.IoError { kind, .. } => { tmp.close_quiet(); return .Err(kind.message()) }
+    }
+    let cfg = light_cljs.compiler.CompileConfig {
+        options: light_cljs.analyzer.default_options()
+        slots: light_cljs.scheduler.SLOTS_ONE
+        assertions_enabled: true
+        scope_override: .None
+    }
+    let m = light_cljs.module.Module { entries: ["demo.math-test"], has_init_fn: false, init_fn: "", exports: [] }
+    let bcfg = light_cljs.build_config.BuildConfiguration.new()
+    light_cljs.cli_help.apply_load_tests(mut bcfg, true)
+
+    let r1 = light_cljs.compiler.analyze_module_from_roots_cached_with_config(
+        m, [src_dir.clone()], cfg, light_cljs.compile_cache.CacheOptions.for_dir(cache_dir), bcfg
+    ) catch {
+        err => { tmp.close_quiet(); return .Err("cold: ${err.format()}") }
+    }
+    if r1.cache_counts.hits != 0 || !r1.cache_counts.unpublished.is_empty() || r1.cache_counts.published == 0 {
+        let msg = "cold hits=${r1.cache_counts.hits} pub=${r1.cache_counts.published} unpub=${r1.cache_counts.unpublished.len()}"
+        tmp.close_quiet()
+        return .Err(move msg)
+    }
+    let ns_count = r1.cache_counts.published
+    let files1 = light_cljs.dev_build.emit_dev_build_on(
+        r1.compiled.program,
+        light_cljs.runtime_manifest.RuntimeManifest.empty(),
+        light_cljs.terse.TerseRuntime.empty(),
+        [],
+        .Some("unit"),
+        light_cljs.scheduler.SLOTS_ONE
+    )
+
+    let m2 = light_cljs.module.Module { entries: ["demo.math-test"], has_init_fn: false, init_fn: "", exports: [] }
+    let bcfg2 = light_cljs.build_config.BuildConfiguration.new()
+    light_cljs.cli_help.apply_load_tests(mut bcfg2, true)
+    let r2 = light_cljs.compiler.analyze_module_from_roots_cached_with_config(
+        m2, [src_dir.clone()], cfg, light_cljs.compile_cache.CacheOptions.for_dir(cache_dir), bcfg2
+    ) catch {
+        err => { tmp.close_quiet(); return .Err("warm: ${err.format()}") }
+    }
+    if r2.cache_counts.hits != ns_count || !r2.cache_counts.misses.is_empty() {
+        let extra = if !r2.cache_counts.misses.is_empty() {
+            let mm = r2.cache_counts.misses[0]
+            " (${mm.ns_name}: ${mm.kind}: ${mm.description})"
+        } else { "" }
+        let msg = "warm hits=${r2.cache_counts.hits}/${ns_count} misses=${r2.cache_counts.misses.len()}$extra"
+        tmp.close_quiet()
+        return .Err(move msg)
+    }
+    let files2 = light_cljs.dev_build.emit_dev_build_on(
+        r2.compiled.program,
+        light_cljs.runtime_manifest.RuntimeManifest.empty(),
+        light_cljs.terse.TerseRuntime.empty(),
+        [],
+        .Some("unit"),
+        light_cljs.scheduler.SLOTS_ONE
+    )
+    if files1.len() != files2.len() {
+        tmp.close_quiet()
+        return .Err("file count ${files1.len()} vs ${files2.len()}")
+    }
+    for i in 0..files1.len() {
+        if files1[i].name != files2[i].name || files1[i].text != files2[i].text {
+            let nm = files1[i].name.clone()
+            tmp.close_quiet()
+            return .Err("cold vs warm mismatch in $nm")
+        }
+    }
+    tmp.close_quiet()
+    .Ok(())
+}
+
+test "stage6t deftest namespace caches cleanly with identical cold vs warm dev JS" {
+    let res = provide { std.sys.Host } {
+        provide { std.sys.Clock.Live } {
+            provide { std.tasks.PoolTasks } {
+                run_deftest_cache_roundtrip()
+            }
+        }
+    }
+    assert res.is_ok()
+}

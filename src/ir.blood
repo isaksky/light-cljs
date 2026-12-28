@@ -1,0 +1,1487 @@
+namespace light_cljs.ir
+
+pub const PACKAGE_REGISTRY: str = "lightCljsPackages"
+pub const RUNTIME_KEY: str = "$$LKEY"
+
+@derive(Copy, Eq, Hash, Show)
+pub struct ExprId {
+    pub index: u64
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct LocalId {
+    pub index: u64
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct StringId {
+    pub index: u64
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct NamedLiteralId {
+    pub index: u64
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct GlobalId {
+    pub index: u64
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct JsGlobalId {
+    pub index: u64
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct RecurTargetId {
+    pub index: u64
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct LazyTargetId {
+    pub index: u64
+}
+
+@derive(Eq, Hash, Show)
+pub struct NamedLiteral {
+    pub ns: Option<Vec<u16>>
+    pub name: Vec<u16>
+}
+
+@derive(Eq, Show)
+pub struct RecurTarget {
+    pub params: Vec<LocalId>
+    pub protocol_impl: bool
+    pub receiver_from_this: bool
+    pub used: bool
+    pub argument_slots: Vec<Option<u64>>
+}
+
+@derive(Eq, Show)
+pub struct GlobalBinding {
+    pub type_descriptor: bool
+    pub declared: bool
+    pub unbound: bool
+    pub constant: bool
+    pub define: bool
+    pub boolean_tag: bool
+    pub metadata: Option<ExprId>
+    pub ns: str
+    pub name: str
+    pub span: light_cljs.tokenizer.Span
+    pub source_index: u64
+}
+
+@derive(Eq, Show)
+pub struct JsGlobal {
+    pub path: Vec<str>
+}
+
+@derive(Copy, Eq, Show)
+pub enum ExprContext {
+    Value
+    Discard
+    Return
+}
+
+@derive(Eq, Show)
+pub struct TypeLayout {
+    pub constructor: Option<GlobalId>
+    pub body: Option<ExprId>
+    pub masks: Option<ExprId>
+    pub map_constructor: Option<GlobalId>
+    pub fields: Vec<str>
+    pub mutable: bool
+}
+
+@derive(Eq, Show)
+pub struct FnMethod {
+    pub params: Vec<LocalId>
+    pub rest: Option<LocalId>
+    pub body: ExprId
+    pub target: RecurTargetId
+    pub captures: Vec<LocalId>
+    pub asynchronous: bool
+}
+
+@derive(Copy, Eq, Show)
+pub struct CatchClause {
+    pub class: Option<ExprId>
+    pub binding: LocalId
+    pub body: ExprId
+}
+
+@derive(Eq, Show)
+pub struct ProtocolMethod {
+    pub global: GlobalId
+    pub key: str
+    pub arities: Vec<u64>
+    pub variadic: Option<u64>
+}
+
+@derive(Eq, Show)
+pub enum MethodDispatch {
+    Protocol(str)
+    Builtin(str)
+}
+
+@derive(Eq, Show)
+pub struct DispatchMethod {
+    pub dispatch: MethodDispatch
+    pub method: FnMethod
+}
+
+@derive(Copy, Eq, Show)
+pub struct ExprPair {
+    pub first: ExprId
+    pub second: ExprId
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct LocalInit {
+    pub local: LocalId
+    pub init: ExprId
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct ExprSpan {
+    pub start: u32
+    pub len: u32
+}
+
+pub fn ExprSpan.empty() -> ExprSpan { ExprSpan { start: 0, len: 0 } }
+pub fn ExprSpan.is_empty(s: ExprSpan) -> bool { s.len == 0 }
+pub fn ExprSpan.count(s: ExprSpan) -> u64 { s.len.to_u64() }
+
+@derive(Copy, Eq, Hash, Show)
+pub struct LocalInitSpan {
+    pub start: u32
+    pub len: u32
+}
+
+pub fn LocalInitSpan.empty() -> LocalInitSpan { LocalInitSpan { start: 0, len: 0 } }
+pub fn LocalInitSpan.is_empty(s: LocalInitSpan) -> bool { s.len == 0 }
+pub fn LocalInitSpan.count(s: LocalInitSpan) -> u64 { s.len.to_u64() }
+
+@derive(Copy, Eq, Hash, Show)
+pub struct ExprPairSpan {
+    pub start: u32
+    pub len: u32
+}
+
+pub fn ExprPairSpan.empty() -> ExprPairSpan { ExprPairSpan { start: 0, len: 0 } }
+pub fn ExprPairSpan.count(s: ExprPairSpan) -> u64 { s.len.to_u64() }
+
+pub const NONE_U32: u32 = 4294967295u32
+
+@derive(Copy, Eq, Hash, Show)
+pub struct OptExprId {
+    pub raw: u32
+}
+
+pub fn OptExprId.none() -> OptExprId { OptExprId { raw: NONE_U32 } }
+pub fn OptExprId.some(id: ExprId) -> OptExprId { OptExprId { raw: id.index.to_u32() } }
+pub fn OptExprId.from_opt(o: Option<ExprId>) -> OptExprId {
+    match o {
+        .Some(id) => OptExprId { raw: id.index.to_u32() }
+        .None => OptExprId { raw: NONE_U32 }
+    }
+}
+pub fn OptExprId.is_some(o: OptExprId) -> bool { o.raw != NONE_U32 }
+pub fn OptExprId.is_none(o: OptExprId) -> bool { o.raw == NONE_U32 }
+pub fn OptExprId.to_opt(o: OptExprId) -> Option<ExprId> {
+    if o.raw == NONE_U32 { .None } else { .Some(ExprId { index: o.raw.to_u64() }) }
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct ExtraStrId {
+    pub index: u32
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct OptExtraStrId {
+    pub raw: u32
+}
+
+pub fn OptExtraStrId.none() -> OptExtraStrId { OptExtraStrId { raw: NONE_U32 } }
+pub fn OptExtraStrId.some(id: ExtraStrId) -> OptExtraStrId { OptExtraStrId { raw: id.index } }
+pub fn OptExtraStrId.is_some(o: OptExtraStrId) -> bool { o.raw != NONE_U32 }
+pub fn OptExtraStrId.to_opt(o: OptExtraStrId) -> Option<ExtraStrId> {
+    if o.raw == NONE_U32 { .None } else { .Some(ExtraStrId { index: o.raw }) }
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct FnDataId {
+    pub index: u32
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct TryDataId {
+    pub index: u32
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct JsTemplateDataId {
+    pub index: u32
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct DefProtocolDataId {
+    pub index: u32
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct ExtendTypeDataId {
+    pub index: u32
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct ReifyDataId {
+    pub index: u32
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct DefTypeDataId {
+    pub index: u32
+}
+
+@derive(Eq, Show)
+pub struct FnData {
+    pub name: Option<LocalId>
+    pub methods: Vec<FnMethod>
+}
+
+@derive(Eq, Show)
+pub struct TryData {
+    pub body: ExprId
+    pub catches: Vec<CatchClause>
+    pub finally_expr: Option<ExprId>
+}
+
+@derive(Eq, Show)
+pub struct JsTemplateData {
+    pub segments: Vec<str>
+    pub args: ExprSpan
+}
+
+@derive(Eq, Show)
+pub struct DefProtocolData {
+    pub global: GlobalId
+    pub methods: Vec<ProtocolMethod>
+    pub via_metadata: bool
+}
+
+@derive(Eq, Show)
+pub struct ExtendTypeData {
+    pub instance: bool
+    pub return_target: bool
+    pub target: ExprId
+    pub methods: Vec<DispatchMethod>
+}
+
+@derive(Eq, Show)
+pub struct ReifyData {
+    pub metadata: Option<ExprId>
+    pub captures: Vec<LocalId>
+    pub methods: Vec<DispatchMethod>
+}
+
+@derive(Show)
+pub struct DefTypeData {
+    pub record: bool
+    pub global: GlobalId
+    pub methods: Vec<DispatchMethod>
+    pub layout: Box<TypeLayout>
+}
+
+@derive(Copy, Show)
+pub enum ExprKind {
+    Nil
+    Bool(bool)
+    Number(f64)
+    String(StringId)
+    ReaderLiteral {
+        kind: light_cljs.compiler_data.CompilerLiteralKind
+        items: ExprSpan
+        quoted: bool
+    }
+    DefinitionTest {
+        value: ExprId
+        unit: u64
+    }
+    NamespaceView {
+        ns: StringId
+        value: ExprId
+    }
+    WithMeta {
+        value: ExprId
+        metadata: ExprId
+    }
+    Var {
+        value: ExprId
+        symbol: NamedLiteralId
+        metadata: OptExprId
+        definition: bool
+    }
+    Keyword(NamedLiteralId)
+    Symbol(NamedLiteralId)
+    List(ExprSpan)
+    Vector(ExprSpan)
+    Map(ExprSpan)
+    Set(ExprSpan)
+    LiteralMap(ExprSpan)
+    LiteralSet(ExprSpan)
+    CoreFn(light_cljs.core_fn_id.CoreFnId)
+    Local(LocalId)
+    Global(GlobalId)
+    JsGlobal(JsGlobalId)
+    ThisAs {
+        binding: LocalId
+        body: ExprId
+    }
+    JsArguments
+    JsTemplate(JsTemplateDataId)
+    JsIndex {
+        receiver: ExprId
+        indices: ExprSpan
+    }
+    JsDelete {
+        receiver: ExprId
+        key: ExprId
+    }
+    QualifiedMethod {
+        class: ExprId
+        method: OptExtraStrId
+    }
+    CopyArguments(ExprId)
+    DefProtocol(DefProtocolDataId)
+    ProtocolPredicate {
+        protocol: ExprId
+        value: ExprId
+        key: ExtraStrId
+        direct: bool
+    }
+    ExtendType(ExtendTypeDataId)
+    Reify(ReifyDataId)
+    DefType(DefTypeDataId)
+    Construct {
+        callee: ExprId
+        args: ExprSpan
+    }
+    Assert {
+        test_expr: ExprId
+        form: StringId
+        message: OptExprId
+    }
+    Def {
+        global: GlobalId
+        init: OptExprId
+        test_expr: OptExprId
+        once: bool
+    }
+    SetGlobal {
+        target: ExprId
+        value: ExprId
+    }
+    Binding {
+        bindings: ExprPairSpan
+        body: ExprId
+    }
+    WithOutStr(ExprId)
+    Exists(ExprId)
+    Loadable {
+        target: LazyTargetId
+        class: ExprId
+    }
+    LoadableType
+    BindingExists(ExprId)
+    BooleanHint(ExprId)
+    Property {
+        receiver: ExprId
+        property: ExtraStrId
+    }
+    MethodCall {
+        receiver: ExprId
+        args: ExprSpan
+        method: ExtraStrId
+    }
+    If {
+        test_expr: ExprId
+        yes: ExprId
+        no: ExprId
+    }
+    Do(ExprSpan)
+    Let {
+        bindings: LocalInitSpan
+        body: ExprId
+    }
+    LetFn {
+        bindings: LocalInitSpan
+        body: ExprId
+    }
+    Loop {
+        target: RecurTargetId
+        bindings: LocalInitSpan
+        body: ExprId
+    }
+    Recur {
+        target: RecurTargetId
+        args: ExprSpan
+    }
+    Throw(ExprId)
+    Await(ExprId)
+    Try(TryDataId)
+    Case {
+        test_expr: ExprId
+        branches: ExprPairSpan
+        default_branch: OptExprId
+        strict: bool
+        keyword_tests: bool
+    }
+    Fn(FnDataId)
+    Call {
+        callee: ExprId
+        args: ExprSpan
+    }
+    InstanceOf {
+        class: ExprId
+        value: ExprId
+    }
+}
+
+@derive(Copy, Show)
+pub struct Expr {
+    pub kind: ExprKind
+    pub span: light_cljs.tokenizer.Span
+    pub source_index: u64
+    pub context: ExprContext
+    pub compile_half: bool
+}
+
+@derive(Eq, Show)
+pub struct LocalBinding {
+    pub name: str
+    pub span: light_cljs.tokenizer.Span
+    pub source_index: u64
+}
+
+@derive(Eq, Show)
+pub struct CompilationUse {
+    pub name: str
+    pub generation: u64
+    pub analyses: u64
+    pub emissions: u64
+}
+
+@derive(Copy, Eq, Show)
+pub struct LazyTarget {
+    pub site: ExprId
+    pub ns_index: u64
+    pub global: Option<GlobalId>
+}
+
+@derive(Eq, Show)
+pub enum AnalysisErrorKind {
+    UnresolvedSymbol(str)
+    Unsupported(str)
+    InvalidForm(str)
+    InvalidBinding
+    DuplicateParameter(str)
+    NumberOutOfRange(str)
+    MacroExpansion(str)
+    LazyTarget(str)
+    DuplicateDefinition(str)
+}
+
+@derive(Eq, Show)
+pub struct AnalysisError {
+    pub kind: AnalysisErrorKind
+    pub span: light_cljs.tokenizer.Span
+}
+
+pub fn AnalysisError.message(err: AnalysisError) -> str {
+    match err.kind {
+        .UnresolvedSymbol(name) => "unresolved symbol: $name"
+        .Unsupported(what) => "unsupported construct: $what"
+        .InvalidForm(msg) => msg.clone()
+        .InvalidBinding => "binding must be an unqualified symbol without '.' and cannot be '&'"
+        .DuplicateParameter(name) => "duplicate parameter: $name"
+        .MacroExpansion(msg) => "macro expansion: $msg"
+        .LazyTarget(msg) => msg.clone()
+        .DuplicateDefinition(msg) => msg.clone()
+        .NumberOutOfRange(msg) => msg.clone()
+    }
+}
+
+@derive(Eq, Show)
+pub struct AnalysisWarning {
+    pub kind: str
+    pub message: str
+    pub span: light_cljs.tokenizer.Span
+    pub source_index: u64
+    pub file: Option<str>
+    pub line: u64
+    pub col: u64
+    pub has_line_col: bool
+    pub compile_half: bool
+}
+
+@derive(Copy, Eq, Show)
+pub enum CheckedArrays {
+    Off
+    Warn
+    Error
+}
+
+@derive(Copy, Eq, Show)
+pub struct AnalysisOptions {
+    pub warning_mode: bool
+    pub checked_arrays: bool
+    pub array_checks: CheckedArrays
+}
+
+@derive(Copy, Eq, Show)
+pub struct FieldBindingInfo {
+    pub target: RecurTargetId
+    pub mutable: bool
+}
+
+@derive(Eq, Show)
+pub struct ProgramPackage {
+    pub source_index: u64
+    pub name: str
+    pub side_effect: bool
+}
+
+@derive(Eq, Show)
+pub struct RuntimeReaderNamespace {
+    pub aliases: Vec<(str, str)>
+    pub refers: Vec<(str, str, str)>
+    pub excludes: Vec<str>
+    pub macros: Vec<str>
+}
+
+pub struct Program {
+    pub namespaces: Vec<str>
+    pub reader_contexts: Map<str, RuntimeReaderNamespace>
+    pub namespace_imports: Map<str, Vec<(str, str)>>
+    pub namespace_entries: Map<ExprId, str>
+    pub compilation_uses: Vec<CompilationUse>
+    pub exprs: Vec<Expr>
+    pub extra_exprs: Vec<ExprId>
+    pub extra_local_inits: Vec<LocalInit>
+    pub extra_expr_pairs: Vec<ExprPair>
+    pub extra_strs: Vec<str>
+    pub extra_fns: Vec<FnData>
+    pub extra_tries: Vec<TryData>
+    pub extra_js_templates: Vec<JsTemplateData>
+    pub extra_def_protocols: Vec<DefProtocolData>
+    pub extra_extend_types: Vec<ExtendTypeData>
+    pub extra_reifies: Vec<ReifyData>
+    pub extra_def_types: Vec<DefTypeData>
+    pub locals: Vec<LocalBinding>
+    pub recur_targets: Vec<RecurTarget>
+    pub protocols: Map<GlobalId, Vec<ProtocolMethod>>
+    pub record_constructors: Set<GlobalId>
+    pub field_bindings: Map<LocalId, FieldBindingInfo>
+    pub type_methods: Set<RecurTargetId>
+    pub macro_functions: Set<ExprId>
+    pub globals: Vec<GlobalBinding>
+    pub js_globals: Vec<JsGlobal>
+    pub strings: Vec<Vec<u16>>
+    pub named_literals: Vec<NamedLiteral>
+    pub lazy_targets: Vec<LazyTarget>
+    pub lazy_namespaces: Vec<str>
+    pub namespace_requires: Vec<Vec<u64>>
+    pub namespace_lazy_only: Vec<bool>
+    pub compile_half_sources: Vec<Option<u64>>
+    pub packages: Vec<ProgramPackage>
+    pub has_module: bool
+    pub module_entries: Vec<str>
+    pub has_module_init_fn: bool
+    pub module_init_fn: str
+    pub module_export_names: Vec<(str, str)>
+    pub module_export_globals: Vec<GlobalId>
+    pub module_source_index: u64
+    pub root: ExprId
+}
+
+pub fn Program.new() -> Program {
+    Program {
+        namespaces: [],
+        reader_contexts: Map.new(),
+        namespace_imports: Map.new(),
+        namespace_entries: Map.new(),
+        compilation_uses: [],
+        exprs: [],
+        extra_exprs: [],
+        extra_local_inits: [],
+        extra_expr_pairs: [],
+        extra_strs: [],
+        extra_fns: [],
+        extra_tries: [],
+        extra_js_templates: [],
+        extra_def_protocols: [],
+        extra_extend_types: [],
+        extra_reifies: [],
+        extra_def_types: [],
+        locals: [],
+        recur_targets: [],
+        protocols: Map.new(),
+        record_constructors: Set.new(),
+        field_bindings: Map.new(),
+        type_methods: Set.new(),
+        macro_functions: Set.new(),
+        globals: [],
+        js_globals: [],
+        strings: [],
+        named_literals: [],
+        lazy_targets: [],
+        lazy_namespaces: [],
+        namespace_requires: [],
+        namespace_lazy_only: [],
+        compile_half_sources: [],
+        packages: [],
+        has_module: false,
+        module_entries: [],
+        has_module_init_fn: false,
+        module_init_fn: "",
+        module_export_names: [],
+        module_export_globals: [],
+        module_source_index: 0,
+        root: ExprId { index: 0 }
+    }
+}
+
+@inline
+@overflow(wrap)
+pub fn Program.expr_slice(prog: Program, span: ExprSpan) -> [ExprId] from { prog } {
+    if span.len == 0 {
+        return prog.extra_exprs.view_of()[0..0]
+    }
+    let s = span.start.to_u64()
+    prog.extra_exprs.view_of()[s..(s + span.len.to_u64())]
+}
+
+@inline
+@overflow(wrap)
+pub fn Program.expr_at(prog: Program, span: ExprSpan, i: u64) -> ExprId {
+    prog.extra_exprs[span.start.to_u64() + i]
+}
+
+@inline
+@overflow(wrap)
+pub fn Program.push_expr_slice(mut prog: Program, xs: [ExprId]) -> ExprSpan {
+    if xs.is_empty() {
+        return ExprSpan.empty()
+    }
+    let start = prog.extra_exprs.len().to_u32()
+    prog.extra_exprs.reserve(xs.len())
+    for i in 0..xs.len() {
+        prog.extra_exprs.push(xs[i])
+    }
+    ExprSpan { start, len: xs.len().to_u32() }
+}
+
+@inline
+@overflow(wrap)
+pub fn Program.push_expr1(mut prog: Program, a: ExprId) -> ExprSpan {
+    let start = prog.extra_exprs.len().to_u32()
+    prog.extra_exprs.push(a)
+    ExprSpan { start, len: 1 }
+}
+
+@inline
+@overflow(wrap)
+pub fn Program.push_expr2(mut prog: Program, a: ExprId, b: ExprId) -> ExprSpan {
+    let start = prog.extra_exprs.len().to_u32()
+    prog.extra_exprs.reserve(2)
+    prog.extra_exprs.push(a)
+    prog.extra_exprs.push(b)
+    ExprSpan { start, len: 2 }
+}
+
+@inline
+@overflow(wrap)
+pub fn Program.push_expr3(mut prog: Program, a: ExprId, b: ExprId, c: ExprId) -> ExprSpan {
+    let start = prog.extra_exprs.len().to_u32()
+    prog.extra_exprs.reserve(3)
+    prog.extra_exprs.push(a)
+    prog.extra_exprs.push(b)
+    prog.extra_exprs.push(c)
+    ExprSpan { start, len: 3 }
+}
+
+@inline
+@overflow(wrap)
+pub fn Program.replace_expr_slice(mut prog: Program, old: ExprSpan, xs: [ExprId]) -> ExprSpan {
+    let n = xs.len()
+    if n == 0 {
+        return ExprSpan.empty()
+    }
+    if n <= old.len.to_u64() {
+        let base = old.start.to_u64()
+        for i in 0..n {
+            prog.extra_exprs[base + i] = xs[i]
+        }
+        return ExprSpan { start: old.start, len: n.to_u32() }
+    }
+    prog.push_expr_slice(xs)
+}
+
+@inline
+@overflow(wrap)
+pub fn Program.local_init_slice(prog: Program, span: LocalInitSpan) -> [LocalInit] from { prog } {
+    if span.len == 0 {
+        return prog.extra_local_inits.view_of()[0..0]
+    }
+    let s = span.start.to_u64()
+    prog.extra_local_inits.view_of()[s..(s + span.len.to_u64())]
+}
+
+@inline
+@overflow(wrap)
+pub fn Program.local_init_at(prog: Program, span: LocalInitSpan, i: u64) -> LocalInit {
+    prog.extra_local_inits[span.start.to_u64() + i]
+}
+
+@inline
+@overflow(wrap)
+pub fn Program.push_local_inits(mut prog: Program, xs: [LocalInit]) -> LocalInitSpan {
+    if xs.is_empty() {
+        return LocalInitSpan.empty()
+    }
+    let start = prog.extra_local_inits.len().to_u32()
+    prog.extra_local_inits.reserve(xs.len())
+    for i in 0..xs.len() {
+        prog.extra_local_inits.push(xs[i])
+    }
+    LocalInitSpan { start, len: xs.len().to_u32() }
+}
+
+@inline
+@overflow(wrap)
+pub fn Program.push_local_init1(mut prog: Program, li: LocalInit) -> LocalInitSpan {
+    let start = prog.extra_local_inits.len().to_u32()
+    prog.extra_local_inits.push(li)
+    LocalInitSpan { start, len: 1 }
+}
+
+@inline
+@overflow(wrap)
+pub fn Program.replace_local_inits(mut prog: Program, old: LocalInitSpan, xs: [LocalInit]) -> LocalInitSpan {
+    let n = xs.len()
+    if n == 0 {
+        return LocalInitSpan.empty()
+    }
+    if n <= old.len.to_u64() {
+        let base = old.start.to_u64()
+        for i in 0..n {
+            prog.extra_local_inits[base + i] = xs[i]
+        }
+        return LocalInitSpan { start: old.start, len: n.to_u32() }
+    }
+    prog.push_local_inits(xs)
+}
+
+@inline
+@overflow(wrap)
+pub fn Program.expr_pair_slice(prog: Program, span: ExprPairSpan) -> [ExprPair] from { prog } {
+    if span.len == 0 {
+        return prog.extra_expr_pairs.view_of()[0..0]
+    }
+    let s = span.start.to_u64()
+    prog.extra_expr_pairs.view_of()[s..(s + span.len.to_u64())]
+}
+
+@inline
+@overflow(wrap)
+pub fn Program.push_expr_pairs(mut prog: Program, xs: [ExprPair]) -> ExprPairSpan {
+    if xs.is_empty() {
+        return ExprPairSpan.empty()
+    }
+    let start = prog.extra_expr_pairs.len().to_u32()
+    prog.extra_expr_pairs.reserve(xs.len())
+    for i in 0..xs.len() {
+        prog.extra_expr_pairs.push(xs[i])
+    }
+    ExprPairSpan { start, len: xs.len().to_u32() }
+}
+
+@inline
+@overflow(wrap)
+pub fn Program.clone_expr_span(mut prog: Program, span: ExprSpan) -> ExprSpan {
+    if span.len == 0 {
+        return ExprSpan.empty()
+    }
+    let old_s = span.start.to_u64()
+    let n = span.len.to_u64()
+    let new_s = prog.extra_exprs.len().to_u32()
+    prog.extra_exprs.reserve(n)
+    for i in 0..n {
+        let v = prog.extra_exprs[old_s + i]
+        prog.extra_exprs.push(v)
+    }
+    ExprSpan { start: new_s, len: span.len }
+}
+
+@inline
+@overflow(wrap)
+pub fn Program.clone_local_init_span(mut prog: Program, span: LocalInitSpan) -> LocalInitSpan {
+    if span.len == 0 {
+        return LocalInitSpan.empty()
+    }
+    let old_s = span.start.to_u64()
+    let n = span.len.to_u64()
+    let new_s = prog.extra_local_inits.len().to_u32()
+    prog.extra_local_inits.reserve(n)
+    for i in 0..n {
+        let v = prog.extra_local_inits[old_s + i]
+        prog.extra_local_inits.push(v)
+    }
+    LocalInitSpan { start: new_s, len: span.len }
+}
+
+@inline
+@overflow(wrap)
+pub fn Program.clone_expr_pair_span(mut prog: Program, span: ExprPairSpan) -> ExprPairSpan {
+    if span.len == 0 {
+        return ExprPairSpan.empty()
+    }
+    let old_s = span.start.to_u64()
+    let n = span.len.to_u64()
+    let new_s = prog.extra_expr_pairs.len().to_u32()
+    prog.extra_expr_pairs.reserve(n)
+    for i in 0..n {
+        let v = prog.extra_expr_pairs[old_s + i]
+        prog.extra_expr_pairs.push(v)
+    }
+    ExprPairSpan { start: new_s, len: span.len }
+}
+
+priv fn ir_clone_local_ids(src: [LocalId]) -> Vec<LocalId> {
+    let out: Vec<LocalId> = Vec.with_capacity(src.len())
+    for i in 0..src.len() { out.push(src[i]) }
+    out
+}
+
+priv fn ir_clone_strs(src: [str]) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity(src.len())
+    for i in 0..src.len() { out.push(src[i].clone()) }
+    out
+}
+
+priv fn ir_clone_fn_method(m: FnMethod) -> FnMethod {
+    FnMethod {
+        params: ir_clone_local_ids(m.params.view_of())
+        rest: m.rest
+        body: m.body
+        target: m.target
+        captures: ir_clone_local_ids(m.captures.view_of())
+        asynchronous: m.asynchronous
+    }
+}
+
+priv fn ir_clone_fn_methods(src: [FnMethod]) -> Vec<FnMethod> {
+    let out: Vec<FnMethod> = Vec.with_capacity(src.len())
+    for i in 0..src.len() { out.push(ir_clone_fn_method(src[i])) }
+    out
+}
+
+priv fn ir_clone_dispatch_methods(src: [DispatchMethod]) -> Vec<DispatchMethod> {
+    let out: Vec<DispatchMethod> = Vec.with_capacity(src.len())
+    for i in 0..src.len() {
+        let dm = src[i]
+        let disp: MethodDispatch = match dm.dispatch {
+            .Protocol(s) => .Protocol(s.clone())
+            .Builtin(s) => .Builtin(s.clone())
+        }
+        out.push(DispatchMethod { dispatch: move disp, method: ir_clone_fn_method(dm.method) })
+    }
+    out
+}
+
+priv fn ir_clone_protocol_methods(src: [ProtocolMethod]) -> Vec<ProtocolMethod> {
+    let out: Vec<ProtocolMethod> = Vec.with_capacity(src.len())
+    for i in 0..src.len() {
+        let pm = src[i]
+        let arities: Vec<u64> = Vec.with_capacity(pm.arities.len())
+        for ai in 0..pm.arities.len() { arities.push(pm.arities[ai]) }
+        out.push(ProtocolMethod {
+            global: pm.global
+            key: pm.key.clone()
+            arities: move arities
+            variadic: pm.variadic
+        })
+    }
+    out
+}
+
+@inline
+@overflow(wrap)
+pub fn Program.push_extra_str(mut prog: Program, move s: str) -> ExtraStrId {
+    let idx = prog.extra_strs.len().to_u32()
+    prog.extra_strs.push(move s)
+    ExtraStrId { index: idx }
+}
+
+@inline
+@overflow(wrap)
+pub fn Program.push_opt_extra_str(mut prog: Program, move o: Option<str>) -> OptExtraStrId {
+    match move o {
+        .Some(s) => OptExtraStrId { raw: prog.push_extra_str(move s).index }
+        .None => OptExtraStrId.none()
+    }
+}
+
+@inline
+@overflow(wrap)
+pub fn Program.extra_str(prog: Program, id: ExtraStrId) -> view str from { prog } {
+    prog.extra_strs[id.index.to_u64()]
+}
+
+@inline
+@overflow(wrap)
+pub fn Program.opt_extra_str(prog: Program, id: OptExtraStrId) -> Option<view str> from { prog } {
+    if id.raw == NONE_U32 { .None } else { .Some(prog.extra_strs[id.raw.to_u64()]) }
+}
+
+@inline
+@overflow(wrap)
+pub fn Program.push_fn_data(mut prog: Program, move d: FnData) -> FnDataId {
+    let idx = prog.extra_fns.len().to_u32()
+    prog.extra_fns.push(move d)
+    FnDataId { index: idx }
+}
+
+@inline
+@overflow(wrap)
+pub fn Program.fn_data(prog: Program, id: FnDataId) -> view FnData from { prog } {
+    prog.extra_fns[id.index.to_u64()]
+}
+
+@inline
+@overflow(wrap)
+pub fn Program.push_try_data(mut prog: Program, move d: TryData) -> TryDataId {
+    let idx = prog.extra_tries.len().to_u32()
+    prog.extra_tries.push(move d)
+    TryDataId { index: idx }
+}
+
+@inline
+@overflow(wrap)
+pub fn Program.try_data(prog: Program, id: TryDataId) -> view TryData from { prog } {
+    prog.extra_tries[id.index.to_u64()]
+}
+
+@inline
+@overflow(wrap)
+pub fn Program.push_js_template_data(mut prog: Program, move d: JsTemplateData) -> JsTemplateDataId {
+    let idx = prog.extra_js_templates.len().to_u32()
+    prog.extra_js_templates.push(move d)
+    JsTemplateDataId { index: idx }
+}
+
+@inline
+@overflow(wrap)
+pub fn Program.js_template_data(prog: Program, id: JsTemplateDataId) -> view JsTemplateData from { prog } {
+    prog.extra_js_templates[id.index.to_u64()]
+}
+
+@inline
+@overflow(wrap)
+pub fn Program.push_def_protocol_data(mut prog: Program, move d: DefProtocolData) -> DefProtocolDataId {
+    let idx = prog.extra_def_protocols.len().to_u32()
+    prog.extra_def_protocols.push(move d)
+    DefProtocolDataId { index: idx }
+}
+
+@inline
+@overflow(wrap)
+pub fn Program.def_protocol_data(prog: Program, id: DefProtocolDataId) -> view DefProtocolData from { prog } {
+    prog.extra_def_protocols[id.index.to_u64()]
+}
+
+@inline
+@overflow(wrap)
+pub fn Program.push_extend_type_data(mut prog: Program, move d: ExtendTypeData) -> ExtendTypeDataId {
+    let idx = prog.extra_extend_types.len().to_u32()
+    prog.extra_extend_types.push(move d)
+    ExtendTypeDataId { index: idx }
+}
+
+@inline
+@overflow(wrap)
+pub fn Program.extend_type_data(prog: Program, id: ExtendTypeDataId) -> view ExtendTypeData from { prog } {
+    prog.extra_extend_types[id.index.to_u64()]
+}
+
+@inline
+@overflow(wrap)
+pub fn Program.push_reify_data(mut prog: Program, move d: ReifyData) -> ReifyDataId {
+    let idx = prog.extra_reifies.len().to_u32()
+    prog.extra_reifies.push(move d)
+    ReifyDataId { index: idx }
+}
+
+@inline
+@overflow(wrap)
+pub fn Program.reify_data(prog: Program, id: ReifyDataId) -> view ReifyData from { prog } {
+    prog.extra_reifies[id.index.to_u64()]
+}
+
+@inline
+@overflow(wrap)
+pub fn Program.push_def_type_data(mut prog: Program, move d: DefTypeData) -> DefTypeDataId {
+    let idx = prog.extra_def_types.len().to_u32()
+    prog.extra_def_types.push(move d)
+    DefTypeDataId { index: idx }
+}
+
+@inline
+@overflow(wrap)
+pub fn Program.def_type_data(prog: Program, id: DefTypeDataId) -> view DefTypeData from { prog } {
+    prog.extra_def_types[id.index.to_u64()]
+}
+
+/// Deep-clones an `ExprKind` (including copying any non-empty span or complex pool payload
+/// into `prog.extra_*`) so every live `Expr` uniquely owns mutable pool entries.
+pub fn Program.clone_kind_value(mut prog: Program, kind: ExprKind) -> ExprKind {
+    match kind {
+        .ReaderLiteral { kind: rk, items, quoted } => .ReaderLiteral {
+            kind: rk
+            items: prog.clone_expr_span(items)
+            quoted
+        }
+        .List(items) => .List(prog.clone_expr_span(items))
+        .Vector(items) => .Vector(prog.clone_expr_span(items))
+        .Map(items) => .Map(prog.clone_expr_span(items))
+        .Set(items) => .Set(prog.clone_expr_span(items))
+        .LiteralMap(items) => .LiteralMap(prog.clone_expr_span(items))
+        .LiteralSet(items) => .LiteralSet(prog.clone_expr_span(items))
+        .JsTemplate(tid) => {
+            let src = prog.extra_js_templates[tid.index.to_u64()]
+            let segs = ir_clone_strs(src.segments.view_of())
+            let args = prog.clone_expr_span(src.args)
+            .JsTemplate(prog.push_js_template_data(JsTemplateData { segments: move segs, args }))
+        }
+        .JsIndex { receiver, indices } => .JsIndex {
+            receiver
+            indices: prog.clone_expr_span(indices)
+        }
+        .DefProtocol(dpid) => {
+            let src = prog.extra_def_protocols[dpid.index.to_u64()]
+            let ms = ir_clone_protocol_methods(src.methods.view_of())
+            .DefProtocol(prog.push_def_protocol_data(DefProtocolData { global: src.global, methods: move ms, via_metadata: src.via_metadata }))
+        }
+        .ExtendType(etid) => {
+            let src = prog.extra_extend_types[etid.index.to_u64()]
+            let ms = ir_clone_dispatch_methods(src.methods.view_of())
+            .ExtendType(prog.push_extend_type_data(ExtendTypeData { instance: src.instance, return_target: src.return_target, target: src.target, methods: move ms }))
+        }
+        .Reify(rid) => {
+            let src = prog.extra_reifies[rid.index.to_u64()]
+            let caps = ir_clone_local_ids(src.captures.view_of())
+            let ms = ir_clone_dispatch_methods(src.methods.view_of())
+            .Reify(prog.push_reify_data(ReifyData { metadata: src.metadata, captures: move caps, methods: move ms }))
+        }
+        .DefType(dtid) => {
+            let src = prog.extra_def_types[dtid.index.to_u64()]
+            let lv = src.layout.view()
+            let lay = TypeLayout {
+                constructor: lv.constructor
+                body: lv.body
+                masks: lv.masks
+                map_constructor: lv.map_constructor
+                fields: ir_clone_strs(lv.fields.view_of())
+                mutable: lv.mutable
+            }
+            let ms = ir_clone_dispatch_methods(src.methods.view_of())
+            .DefType(prog.push_def_type_data(DefTypeData { record: src.record, global: src.global, methods: move ms, layout: std.Box.new(move lay) }))
+        }
+        .Construct { callee, args } => .Construct { callee, args: prog.clone_expr_span(args) }
+        .Binding { bindings, body } => .Binding { bindings: prog.clone_expr_pair_span(bindings), body }
+        .MethodCall { receiver, args, method } => .MethodCall {
+            receiver
+            args: prog.clone_expr_span(args)
+            method
+        }
+        .Do(items) => .Do(prog.clone_expr_span(items))
+        .Let { bindings, body } => .Let { bindings: prog.clone_local_init_span(bindings), body }
+        .LetFn { bindings, body } => .LetFn { bindings: prog.clone_local_init_span(bindings), body }
+        .Loop { target, bindings, body } => .Loop { target, bindings: prog.clone_local_init_span(bindings), body }
+        .Recur { target, args } => .Recur { target, args: prog.clone_expr_span(args) }
+        .Try(tid) => {
+            let src = prog.extra_tries[tid.index.to_u64()]
+            let cs: Vec<CatchClause> = Vec.with_capacity(src.catches.len())
+            for i in 0..src.catches.len() { cs.push(src.catches[i]) }
+            .Try(prog.push_try_data(TryData { body: src.body, catches: move cs, finally_expr: src.finally_expr }))
+        }
+        .Case { test_expr, branches, default_branch, strict, keyword_tests } => .Case {
+            test_expr
+            branches: prog.clone_expr_pair_span(branches)
+            default_branch
+            strict
+            keyword_tests
+        }
+        .Fn(fid) => {
+            let src = prog.extra_fns[fid.index.to_u64()]
+            let ms = ir_clone_fn_methods(src.methods.view_of())
+            .Fn(prog.push_fn_data(FnData { name: src.name, methods: move ms }))
+        }
+        .Call { callee, args } => .Call { callee, args: prog.clone_expr_span(args) }
+        other => other
+    }
+}
+
+/// Deep-clones `prog.exprs[id.index].kind` so the copy owns distinct flat-pool entries.
+pub fn Program.clone_expr_kind(mut prog: Program, id: ExprId) -> ExprKind {
+    let k = prog.exprs[id.index].kind
+    prog.clone_kind_value(k)
+}
+
+/// Pushes child `ExprId`s of `kind` in the exact order of `src/program_fragment.rs::visit_children`.
+@overflow(wrap)
+pub fn push_children(prog: Program, kind: ExprKind, mut out: Vec<ExprId>) {
+    match kind {
+        .Nil | .Bool(_) | .Number(_) | .String(_) | .Keyword(_) | .Symbol(_)
+        | .CoreFn(_) | .Local(_) | .Global(_) | .JsGlobal(_) | .JsArguments
+        | .LoadableType | .DefProtocol(_) => ()
+        .Loadable { class: v, .. }
+        | .DefinitionTest { value: v, .. }
+        | .NamespaceView { value: v, .. }
+        | .ThisAs { body: v, .. }
+        | .QualifiedMethod { class: v, .. }
+        | .Property { receiver: v, .. }
+        | .CopyArguments(v)
+        | .WithOutStr(v)
+        | .Exists(v)
+        | .BindingExists(v)
+        | .BooleanHint(v)
+        | .Throw(v)
+        | .Await(v) => out.push(v)
+        .ReaderLiteral { items, .. }
+        | .List(items)
+        | .Vector(items)
+        | .Map(items)
+        | .Set(items)
+        | .LiteralMap(items)
+        | .LiteralSet(items)
+        | .Do(items)
+        | .Recur { args: items, .. } => {
+            let s = items.start.to_u64()
+            for i in 0..items.len.to_u64() { out.push(prog.extra_exprs[s + i]) }
+        }
+        .JsTemplate(tid) => {
+            let items = prog.extra_js_templates[tid.index.to_u64()].args
+            let s = items.start.to_u64()
+            for i in 0..items.len.to_u64() { out.push(prog.extra_exprs[s + i]) }
+        }
+        .WithMeta { value: a, metadata: b }
+        | .JsDelete { receiver: a, key: b }
+        | .ProtocolPredicate { protocol: a, value: b, .. }
+        | .SetGlobal { target: a, value: b }
+        | .InstanceOf { class: a, value: b } => {
+            out.push(a)
+            out.push(b)
+        }
+        .Var { value, metadata, .. } => {
+            out.push(value)
+            if metadata.to_opt() is .Some(m) { out.push(m) }
+        }
+        .JsIndex { receiver, indices: args }
+        | .MethodCall { receiver, args, .. }
+        | .Construct { callee: receiver, args }
+        | .Call { callee: receiver, args } => {
+            out.push(receiver)
+            let s = args.start.to_u64()
+            for i in 0..args.len.to_u64() { out.push(prog.extra_exprs[s + i]) }
+        }
+        .ExtendType(etid) => {
+            let d = prog.extra_extend_types[etid.index.to_u64()]
+            out.push(d.target)
+            for i in 0..d.methods.len() { out.push(d.methods[i].method.body) }
+        }
+        .Reify(rid) => {
+            let d = prog.extra_reifies[rid.index.to_u64()]
+            if d.metadata is .Some(m) { out.push(m) }
+            for i in 0..d.methods.len() { out.push(d.methods[i].method.body) }
+        }
+        .DefType(dtid) => {
+            let d = prog.extra_def_types[dtid.index.to_u64()]
+            let lv = d.layout.view()
+            if lv.body is .Some(b) { out.push(b) }
+            if lv.masks is .Some(m) { out.push(m) }
+            for i in 0..d.methods.len() { out.push(d.methods[i].method.body) }
+        }
+        .Assert { test_expr, message, .. } => {
+            out.push(test_expr)
+            if message.to_opt() is .Some(m) { out.push(m) }
+        }
+        .Def { init, test_expr, .. } => {
+            if init.to_opt() is .Some(i) { out.push(i) }
+            if test_expr.to_opt() is .Some(t) { out.push(t) }
+        }
+        .Binding { bindings, body } => {
+            let s = bindings.start.to_u64()
+            for i in 0..bindings.len.to_u64() {
+                let p = prog.extra_expr_pairs[s + i]
+                out.push(p.first)
+                out.push(p.second)
+            }
+            out.push(body)
+        }
+        .If { test_expr, yes, no } => {
+            out.push(test_expr)
+            out.push(yes)
+            out.push(no)
+        }
+        .Let { bindings, body } | .LetFn { bindings, body } | .Loop { bindings, body, .. } => {
+            let s = bindings.start.to_u64()
+            for i in 0..bindings.len.to_u64() { out.push(prog.extra_local_inits[s + i].init) }
+            out.push(body)
+        }
+        .Try(tid) => {
+            let d = prog.extra_tries[tid.index.to_u64()]
+            out.push(d.body)
+            for i in 0..d.catches.len() {
+                if d.catches[i].class is .Some(c) { out.push(c) }
+                out.push(d.catches[i].body)
+            }
+            if d.finally_expr is .Some(f) { out.push(f) }
+        }
+        .Case { test_expr, branches, default_branch, .. } => {
+            out.push(test_expr)
+            let s = branches.start.to_u64()
+            for i in 0..branches.len.to_u64() {
+                let p = prog.extra_expr_pairs[s + i]
+                out.push(p.first)
+                out.push(p.second)
+            }
+            if default_branch.to_opt() is .Some(d) { out.push(d) }
+        }
+        .Fn(fid) => {
+            let d = prog.extra_fns[fid.index.to_u64()]
+            for i in 0..d.methods.len() { out.push(d.methods[i].body) }
+        }
+    }
+}
+
+/// Unwrap single-expression `Do` wrappers (`src/application.rs::unwrap_do`).
+pub fn unwrap_do(prog: Program, id_in: ExprId) -> ExprId {
+    let id = id_in
+    loop {
+        match prog.exprs[id.index].kind {
+            .Do(items) => {
+                if items.len != 1 {
+                    break id
+                }
+                id = prog.extra_exprs[items.start.to_u64()]
+            }
+            _ => break id
+        }
+    }
+}
+
+/// Pushes every global an expression directly reads or defines (`src/application.rs::visit_globals`).
+pub fn push_globals(prog: Program, kind: ExprKind, mut out: Vec<GlobalId>) {
+    match kind {
+        .Global(g) | .Def { global: g, .. } => out.push(g)
+        .DefProtocol(dpid) => {
+            let d = prog.extra_def_protocols[dpid.index.to_u64()]
+            out.push(d.global)
+            for i in 0..d.methods.len() {
+                out.push(d.methods[i].global)
+            }
+        }
+        .DefType(dtid) => {
+            let d = prog.extra_def_types[dtid.index.to_u64()]
+            out.push(d.global)
+            let lv = d.layout.view()
+            if lv.constructor is .Some(c) { out.push(c) }
+            if lv.map_constructor is .Some(mc) { out.push(mc) }
+        }
+        _ => ()
+    }
+}
+
+/// Returns true if `units` equals ASCII byte slice `needle`.
+@overflow(wrap)
+pub fn u16_eq_ascii(units: [u16], needle: [u8]) -> bool {
+    if units.len() != needle.len() {
+        return false
+    }
+    for i in 0..needle.len() {
+        if units[i] != needle[i].to_u16() {
+            return false
+        }
+    }
+    true
+}
+
+/// Whether `g` carries truthy `:dynamic` metadata (`src/application.rs::dynamic`).
+pub fn dynamic_global(prog: Program, g: GlobalId) -> bool {
+    let .Some(id) = prog.globals[g.index].metadata else {
+        return false
+    }
+    let .Map(items) = prog.exprs[id.index].kind else {
+        return true
+    }
+    let dyn_bytes: [u8] = "dynamic"
+    let base = items.start.to_u64()
+    let n = items.len.to_u64()
+    let i: u64 = 0
+    while i + 1 < n {
+        let key_id = prog.extra_exprs[base + i]
+        let val_id = prog.extra_exprs[base + i + 1]
+        i += 2
+        if prog.exprs[key_id.index].kind is .Keyword(nid) {
+            let nl = prog.named_literals[nid.index]
+            if nl.ns.is_none() && u16_eq_ascii(nl.name, dyn_bytes) {
+                match prog.exprs[val_id.index].kind {
+                    .Nil | .Bool(false) => ()
+                    _ => return true
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Whether `id` contains an `Await` outside nested `Fn` expressions (`src/program_fragment.rs::awaits`).
+pub fn expr_awaits(prog: Program, id: ExprId) -> bool {
+    let pending: Vec<ExprId> = [id]
+    while pending.len() > 0 {
+        let cur = pending.pop() catch { std.NotFound { .. } => break }
+        match prog.exprs[cur.index].kind {
+            .Await(_) => return true
+            .Fn(_) => ()
+            _ => push_children(prog, prog.exprs[cur.index].kind, mut pending)
+        }
+    }
+    false
+}
+
+/// Flatten top-level `Do` spines in evaluation order (`src/application.rs::flatten`).
+pub fn flatten_top_level(prog: Program, id: ExprId, mut out: Vec<ExprId>) {
+    match prog.exprs[id.index].kind {
+        .Do(items) => {
+            let base = items.start.to_u64()
+            for i in 0..items.len.to_u64() {
+                flatten_top_level(prog, prog.extra_exprs[base + i], mut out)
+            }
+        }
+        _ => out.push(id)
+    }
+}
+
+priv fn is_map_edit_call_expr(prog: Program, id: ExprId) -> bool {
+    match prog.exprs[id.index].kind {
+        .Call { callee, .. } => match prog.exprs[callee.index].kind {
+            .CoreFn(.Assoc) | .CoreFn(.Dissoc) | .CoreFn(.Update) => true
+            _ => false
+        }
+        _ => false
+    }
+}
+
+/// Matches `src/cond_edit_fusion.rs::conditional_edit`.
+pub fn conditional_edit(prog: Program, yes: ExprId, no: ExprId) -> bool {
+    let no_local = prog.exprs[no.index].kind is .Local(_)
+    let yes_local = prog.exprs[yes.index].kind is .Local(_)
+    (no_local && is_map_edit_call_expr(prog, yes))
+        || (yes_local && is_map_edit_call_expr(prog, no))
+}
+
+priv fn push_utf8_cp(mut out: std.bytes.Bytes, cp: u32) {
+    if cp < 0x80 {
+        out.push_byte(cp.to_u8())
+    } else if cp < 0x800 {
+        out.push_byte((0xC0 | (cp >> 6)).to_u8())
+        out.push_byte((0x80 | (cp & 0x3F)).to_u8())
+    } else if cp < 0x10000 {
+        out.push_byte((0xE0 | (cp >> 12)).to_u8())
+        out.push_byte((0x80 | ((cp >> 6) & 0x3F)).to_u8())
+        out.push_byte((0x80 | (cp & 0x3F)).to_u8())
+    } else {
+        out.push_byte((0xF0 | (cp >> 18)).to_u8())
+        out.push_byte((0x80 | ((cp >> 12) & 0x3F)).to_u8())
+        out.push_byte((0x80 | ((cp >> 6) & 0x3F)).to_u8())
+        out.push_byte((0x80 | (cp & 0x3F)).to_u8())
+    }
+}
+
+/// Convert UTF-16 code units to UTF-8 matching Rust `String::from_utf16_lossy`.
+@overflow(wrap)
+pub fn utf16_to_lossy_str(units: [u16]) -> str {
+    let out = std.bytes.Bytes.with_capacity(units.len())
+    let i: u64 = 0
+    while i < units.len() {
+        let u = units[i]
+        if u >= 0xD800 && u <= 0xDBFF {
+            if i + 1 < units.len() {
+                let lo = units[i + 1]
+                if lo >= 0xDC00 && lo <= 0xDFFF {
+                    let cp: u32 = 0x10000 + (((u - 0xD800).to_u32()) << 10) + (lo - 0xDC00).to_u32()
+                    push_utf8_cp(mut out, cp)
+                    i += 2
+                    continue
+                }
+            }
+            out.push_byte(0xEF)
+            out.push_byte(0xBF)
+            out.push_byte(0xBD)
+            i += 1
+        } else if u >= 0xDC00 && u <= 0xDFFF {
+            out.push_byte(0xEF)
+            out.push_byte(0xBF)
+            out.push_byte(0xBD)
+            i += 1
+        } else {
+            push_utf8_cp(mut out, u.to_u32())
+            i += 1
+        }
+    }
+    out.to_str() ?? ""
+}
+
+/// Whether `units` contains ASCII byte sequence `needle` (`src/call_shapes.rs::contains_utf16_ascii`).
+@overflow(wrap)
+pub fn contains_utf16_ascii(units: [u16], needle: [u8]) -> bool {
+    let n = needle.len()
+    if n == 0 {
+        return true
+    }
+    if units.len() < n {
+        return false
+    }
+    let first = needle[0].to_u16()
+    let limit = units.len() - n
+    let i: u64 = 0
+    while i <= limit {
+        if units[i] == first {
+            let ok = true
+            let j: u64 = 1
+            while j < n {
+                if units[i + j] != needle[j].to_u16() {
+                    ok = false
+                    break
+                }
+                j += 1
+            }
+            if ok {
+                return true
+            }
+        }
+        i += 1
+    }
+    false
+}
+
+pub fn Program.declares_macros(prog: Program, ns: str) -> bool {
+    match prog.reader_contexts.get_view(ns) {
+        .Some(ctx) => !ctx.macros.is_empty()
+        .None => false
+    }
+}

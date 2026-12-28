@@ -1,0 +1,281 @@
+namespace bbp.vm.language_tag
+
+@inline(always)
+priv fn letter(c: u8) -> bool {
+    c >= 97 && c <= 122
+}
+
+@inline(always)
+priv fn digit(c: u8) -> bool {
+    c >= 48 && c <= 57
+}
+
+priv fn alpha(s: [u8]) -> bool {
+    for c in s {
+        if !letter(c) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn alnum(s: [u8]) -> bool {
+    for c in s {
+        if !letter(c) && !digit(c) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn language(s: [u8]) -> bool {
+    let n = s.len()
+    ((n >= 2 && n <= 3) || (n >= 5 && n <= 8)) && alpha(s)
+}
+
+priv fn script(s: [u8]) -> bool {
+    s.len() == 4 && alpha(s)
+}
+
+priv fn is_region(s: [u8]) -> bool {
+    if s.len() == 2 {
+        return alpha(s)
+    }
+    if s.len() != 3 {
+        return false
+    }
+    for c in s {
+        if !digit(c) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn variant(s: [u8]) -> bool {
+    let n = s.len()
+    alnum(s) && ((n >= 5 && n <= 8) || (n == 4 && digit(s[0])))
+}
+
+priv fn same(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0..a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn same_str(a: [u8], b: str) -> bool {
+    let bs: [u8] = b
+    same(a, bs)
+}
+
+@inline(always)
+priv fn field_key(s: [u8]) -> bool {
+    s.len() == 2 && letter(s[0]) && digit(s[1])
+}
+
+priv fn base_end(text: [u8], starts: [i64], ends: [i64], from: i64, to: i64) -> i64 {
+    let fu = from.to_u64()
+    if !language(text[starts[fu].to_u64()..ends[fu].to_u64()]) {
+        return -1
+    }
+    let i: i64 = from + 1
+    if i < to && script(text[starts[i.to_u64()].to_u64()..ends[i.to_u64()].to_u64()]) {
+        i += 1
+    }
+    if i < to && is_region(text[starts[i.to_u64()].to_u64()..ends[i.to_u64()].to_u64()]) {
+        i += 1
+    }
+    let variants: i64 = i
+    while i < to && (ends[i.to_u64()] - starts[i.to_u64()]) != 1 {
+        let v = text[starts[i.to_u64()].to_u64()..ends[i.to_u64()].to_u64()]
+        if !variant(v) {
+            return -1
+        }
+        for k in variants..i {
+            let ku = k.to_u64()
+            if same(text[starts[ku].to_u64()..ends[ku].to_u64()], v) {
+                return -1
+            }
+        }
+        i += 1
+    }
+    i
+}
+
+priv fn unicode_type(s: [u8]) -> bool {
+    let len: i64 = 0
+    for c in s {
+        if c == 45 {
+            if len < 3 || len > 8 {
+                return false
+            }
+            len = 0
+        } else if letter(c) || digit(c) {
+            len += 1
+        } else {
+            return false
+        }
+    }
+    len >= 3 && len <= 8
+}
+
+priv fn unicode_extension(text: [u8], starts: [i64], ends: [i64], from: i64, to: i64) -> bool {
+    let j: i64 = from
+    while j < to && (ends[j.to_u64()] - starts[j.to_u64()]) != 2 {
+        let ju = j.to_u64()
+        if !unicode_type(text[starts[ju].to_u64()..ends[ju].to_u64()]) {
+            return false
+        }
+        j += 1
+    }
+    while j < to {
+        let ju = j.to_u64()
+        let key = text[starts[ju].to_u64()..ends[ju].to_u64()]
+        if !alnum(key) || !letter(key[1]) {
+            return false
+        }
+        j += 1
+        let first: i64 = j
+        while j < to && (ends[j.to_u64()] - starts[j.to_u64()]) != 2 {
+            j += 1
+        }
+        if first < j {
+            let value = text[starts[first.to_u64()].to_u64()..ends[(j - 1).to_u64()].to_u64()]
+            let is_co = same_str(key, "co") && (same_str(value, "phonebook") || same_str(value, "dictionary"))
+            if !is_co && !unicode_type(value) {
+                return false
+            }
+        }
+    }
+    true
+}
+
+priv fn transform_extension(text: [u8], starts: [i64], ends: [i64], from: i64, to: i64) -> bool {
+    let first: i64 = from
+    while first < to && !field_key(text[starts[first.to_u64()].to_u64()..ends[first.to_u64()].to_u64()]) {
+        first += 1
+    }
+    if first > from && base_end(text, starts, ends, from, first) != first {
+        return false
+    }
+    let k: i64 = first
+    while k < to {
+        k += 1
+        let values: i64 = k
+        while k < to && !field_key(text[starts[k.to_u64()].to_u64()..ends[k.to_u64()].to_u64()]) {
+            let ku = k.to_u64()
+            if !unicode_type(text[starts[ku].to_u64()..ends[ku].to_u64()]) {
+                return false
+            }
+            k += 1
+        }
+        if k == values {
+            return false
+        }
+    }
+    true
+}
+
+@overflow(wrap)
+pub fn language_subtag(units: [u16]) -> i64 {
+    if units.len() == 0 || units.len() >= 512 {
+        return -1
+    }
+    let text: Vec<u8> = Vec.with_capacity<u8>(units.len())
+    for u in units {
+        if u >= 128 {
+            return -1
+        }
+        text.push(if u >= 65 && u <= 90 { (u + 32).to_u8() } else { u.to_u8() })
+    }
+    let starts: Vec<i64> = []
+    let ends: Vec<i64> = []
+    let begin: i64 = 0
+    let tv = text.view_of()
+    for i in 0..tv.len() {
+        if tv[i] == 45 {
+            starts.push(begin)
+            ends.push(i.to_i64())
+            begin = i.to_i64() + 1
+        }
+    }
+    starts.push(begin)
+    ends.push(tv.len().to_i64())
+    let n: i64 = starts.len().to_i64()
+    if n >= 64 {
+        return -1
+    }
+    let sv = starts.view_of()
+    let ev = ends.view_of()
+    for k in 0..n.to_u64() {
+        if ev[k] == sv[k] {
+            return -1
+        }
+    }
+    let i: i64 = base_end(tv, sv, ev, 0, n)
+    if i < 0 {
+        return -1
+    }
+    let seen: u64 = 0
+    while i < n {
+        let iu = i.to_u64()
+        let singleton = tv[sv[iu].to_u64()..ev[iu].to_u64()]
+        if singleton.len() != 1 || !alnum(singleton) {
+            return -1
+        }
+        let c = singleton[0]
+        let shift: u64 = if digit(c) {
+            ((c - 48) + 26).to_u64()
+        } else {
+            (c - 97).to_u64()
+        }
+        let bit: u64 = 1u64 << shift
+        if (seen & bit) != 0 {
+            return -1
+        }
+        seen |= bit
+        i += 1
+        let start: i64 = i
+        if c == 120 { // 'x'
+            if i == n {
+                return -1
+            }
+            for k in i..n {
+                let ku = k.to_u64()
+                if (ev[ku] - sv[ku]) > 8 || !alnum(tv[sv[ku].to_u64()..ev[ku].to_u64()]) {
+                    return -1
+                }
+            }
+            return ev[0]
+        }
+        while i < n && (ev[i.to_u64()] - sv[i.to_u64()]) != 1 {
+            i += 1
+        }
+        if start == i {
+            return -1
+        }
+        if c == 117 { // 'u'
+            if !unicode_extension(tv, sv, ev, start, i) {
+                return -1
+            }
+        } else {
+            for k in start..i {
+                let ku = k.to_u64()
+                let len = ev[ku] - sv[ku]
+                if len < 2 || len > 8 || !alnum(tv[sv[ku].to_u64()..ev[ku].to_u64()]) {
+                    return -1
+                }
+            }
+            if c == 116 && !transform_extension(tv, sv, ev, start, i) { // 't'
+                return -1
+            }
+        }
+    }
+    ev[0]
+}

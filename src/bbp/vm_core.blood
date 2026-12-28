@@ -1,0 +1,133 @@
+namespace bbp.vm.core
+
+@derive(Copy)
+pub enum Value {
+    Undefined
+    Null
+    Bool(bool)
+    Number(f64)
+    Object(i64)
+}
+
+@derive(Copy, Eq, Show)
+pub enum LoadError {
+    None
+    Limits
+    Empty
+    Unknown
+    Truncated
+    Constant
+    Local
+    Branch
+    Underflow
+    Join
+    Fallthrough
+    ConstantType
+    Version
+}
+
+@derive(Copy, Eq, Show)
+pub enum Status {
+    Ready
+    Complete
+    Failed
+}
+
+@derive(Copy, Eq, Show)
+pub enum Fault {
+    None
+    UnsupportedOperand
+    ObjectLimit
+    InvalidState
+}
+
+@derive(Copy, Eq, Show)
+pub enum Outcome {
+    Yielded
+    Complete
+    Failed
+    Busy
+}
+
+@derive(Copy, Eq)
+pub struct Instruction {
+    pub op: u8
+    pub arg: i64
+    pub offset: i64
+    pub depth: i64
+}
+
+pub fn Instruction.default() -> Instruction {
+    Instruction { op: 0, arg: 0, offset: 0, depth: -1 }
+}
+
+pub struct Program {
+    pub instructions: Vec<Instruction>
+    pub constants: Vec<Value>
+    pub locals: i64
+    pub max_stack: i64
+    pub valid: bool
+    pub error: LoadError
+    pub error_offset: i64
+}
+
+pub fn Program.new() -> Program {
+    Program {
+        instructions: []
+        constants: []
+        locals: 0
+        max_stack: 0
+        valid: false
+        error: .None
+        error_offset: 0
+    }
+}
+
+pub struct Job {
+    pub locals: Vec<Value>
+    pub operands: Vec<Value>
+    pub effects: Vec<f64>
+    pub pc: i64
+    pub status: Status
+    pub result: Value
+    pub fault: Fault
+    pub fault_pc: i64
+    pub claimed: bool
+}
+
+pub fn Job.new() -> Job {
+    Job {
+        locals: []
+        operands: []
+        effects: []
+        pc: 0
+        status: .Ready
+        result: .Undefined
+        fault: .None
+        fault_pc: 0
+        claimed: false
+    }
+}
+
+@derive(Copy, Eq)
+pub struct Session {
+    pub next_object: i64
+}
+
+pub fn Session.new() -> Session {
+    Session { next_object: 1 }
+}
+
+pub fn number_binary(op: i64, x: f64, y: f64) -> Value {
+    match op {
+        7 | 73 => .Number(x + y)
+        8 => .Number(x - y)
+        9 => .Number(x * y)
+        33 => .Number(x / y)
+        34 => .Number(x % y)
+        38 | 75 => .Bool(x > y)
+        39 | 76 => .Bool(x <= y)
+        40 | 77 => .Bool(x >= y)
+        _ => .Bool(x < y)
+    }
+}

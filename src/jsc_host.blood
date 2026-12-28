@@ -1,0 +1,311 @@
+namespace light_cljs.jsc_host
+
+// macOS-only `JavaScriptCore.framework` differential oracle over the exact
+// same `ScriptHost` interface used by `playground/` and `scripter/`.
+
+pub extern service JscFfi {
+    fn alloc_out(n: std.ffi.CSize) -> std.ffi.MutPtr<u8> = "light_cljs_jsc_alloc_out"
+    fn free(p: std.ffi.MutPtr<u8>) = "light_cljs_jsc_free"
+    fn open(session: u64, services: [u8], @ptr mut err_out: [u64], @ptr mut err_len: [u64]) -> i32 = "light_cljs_jsc_open"
+    fn call(session: u64, name: [u8], args: [u8], @ptr mut out_ptr: [u64], @ptr mut out_len: [u64]) -> i32 = "light_cljs_jsc_call"
+    fn install(session: u64, name: [u8], index: u64, strings: i32, @ptr mut err_out: [u64], @ptr mut err_len: [u64]) -> i32 = "light_cljs_jsc_install"
+    fn close(session: u64) = "light_cljs_jsc_close"
+    fn eval_new() -> u64 = "light_cljs_jsc_eval_new"
+    fn eval_script(handle: u64, src: [u8], @ptr mut out_ptr: [u64], @ptr mut out_len: [u64]) -> i32 = "light_cljs_jsc_eval_script"
+    fn eval_close(handle: u64) = "light_cljs_jsc_eval_close"
+}
+
+priv fn take_jsc_str(ptr_raw: u64, len_raw: u64) -> str needs { JscFfi, std.Unsafe } {
+    if len_raw == 0 || ptr_raw == 0 {
+        if ptr_raw != 0 {
+            JscFfi.free(std.ffi.MutPtr.from_raw<u8>(ptr_raw))
+        }
+        return ""
+    }
+    let p = std.ffi.Ptr.from_raw<u8>(ptr_raw)
+    let out: Vec<u8> = Vec.with_capacity(len_raw)
+    for i in 0..len_raw {
+        out.push(std.ffi.Ptr.read(std.ffi.Ptr.add(p, i)))
+    }
+    JscFfi.free(std.ffi.MutPtr.from_raw<u8>(ptr_raw))
+    (try std.text.from_utf8(out)).ok() ?? ""
+}
+
+priv fn write_jsc_out(s: str, out_ptr_raw: u64, out_len_raw: u64) needs { JscFfi, std.Unsafe } {
+    let bs: [u8] = s
+    let n = bs.len()
+    let op = std.ffi.MutPtr.from_raw<u64>(out_ptr_raw)
+    let ol = std.ffi.MutPtr.from_raw<u64>(out_len_raw)
+    if n == 0 {
+        std.ffi.MutPtr.write(op, 0)
+        std.ffi.MutPtr.write(ol, 0)
+        return
+    }
+    let dst = JscFfi.alloc_out(std.ffi.CSize.from_u64(n))
+    for i in 0..n {
+        std.ffi.MutPtr.write(std.ffi.MutPtr.add(dst, i), bs[i])
+    }
+    std.ffi.MutPtr.write(op, dst.raw())
+    std.ffi.MutPtr.write(ol, n)
+}
+
+@c_fn("light_cljs_jsc_serve_cb")
+pub fn jsc_serve_cb(
+    session: u64
+    index: u64
+    strings: i32
+    req_ptr: std.ffi.Ptr<u8>
+    req_len: std.ffi.CSize
+    out_ptr: std.ffi.MutPtr<u64>
+    out_len: std.ffi.MutPtr<u64>
+) -> i32 {
+    provide { JscFfi } {
+        provide { std.Unsafe } {
+            let n = req_len.to_u64()
+            let req_bs: Vec<u8> = Vec.with_capacity(n)
+            for i in 0..n {
+                req_bs.push(std.ffi.Ptr.read(std.ffi.Ptr.add(req_ptr, i)))
+            }
+            let req = (try std.text.from_utf8(req_bs)).ok() ?? ""
+            let serve_res = provide { std.sys.Host } {
+                light_cljs.host_evaluator.serve_with_fs(session, index, strings != 0, req)
+            }
+            match serve_res {
+                .Ok(ans) => {
+                    write_jsc_out(ans, out_ptr.raw(), out_len.raw())
+                    0
+                }
+                .Err(msg) => {
+                    write_jsc_out(msg, out_ptr.raw(), out_len.raw())
+                    1
+                }
+            }
+        }
+    }
+}
+
+pub layer JscScriptHost: light_cljs.host_evaluator.ScriptHost needs { JscFfi, std.Unsafe } {
+    fn engine() -> Option<str> {
+        if std.os.target() is .MacOs {
+            .Some("javascriptcore")
+        } else {
+            .None
+        }
+    }
+    fn open(session: u64, services: str) -> Result<(), str> {
+        if !(std.os.target() is .MacOs) {
+            return .Err("JavaScriptCore is only available on macOS")
+        }
+        let ep: [u64; 1] = [0]
+        let el: [u64; 1] = [0]
+        let sb: [u8] = services
+        let st = JscFfi.open(session, sb, mut ep, mut el)
+        if st == 0 {
+            let _ = take_jsc_str(ep[0], el[0])
+            .Ok(())
+        } else {
+            .Err(take_jsc_str(ep[0], el[0]))
+        }
+    }
+    fn call(session: u64, name: str, arguments: str) -> Result<str, str> {
+        if !(std.os.target() is .MacOs) {
+            return .Err("JavaScriptCore is only available on macOS")
+        }
+        let op: [u64; 1] = [0]
+        let ol: [u64; 1] = [0]
+        let nb: [u8] = name
+        let ab: [u8] = arguments
+        let st = JscFfi.call(session, nb, ab, mut op, mut ol)
+        let text = take_jsc_str(op[0], ol[0])
+        if st == 0 { .Ok(move text) } else { .Err(move text) }
+    }
+    fn install(session: u64, name: str, index: u64, strings: bool) -> Result<(), str> {
+        if !(std.os.target() is .MacOs) {
+            return .Err("JavaScriptCore is only available on macOS")
+        }
+        let ep: [u64; 1] = [0]
+        let el: [u64; 1] = [0]
+        let nb: [u8] = name
+        let st = JscFfi.install(session, nb, index, if strings { 1 } else { 0 }, mut ep, mut el)
+        if st == 0 {
+            let _ = take_jsc_str(ep[0], el[0])
+            .Ok(())
+        } else {
+            .Err(take_jsc_str(ep[0], el[0]))
+        }
+    }
+    fn close(session: u64) {
+        if std.os.target() is .MacOs {
+            JscFfi.close(session)
+        }
+    }
+    fn now_ms() -> f64 {
+        std.perf.now_ns().to_f64() / 1000000.0f64
+    }
+}
+
+@derive(Copy)
+pub struct JscEvalVm {
+    handle: u64
+}
+
+pub fn JscEvalVm.open() -> Result<JscEvalVm, str> needs { JscFfi, std.Unsafe } {
+    if !(std.os.target() is .MacOs) {
+        return .Err("JavaScriptCore is only available on macOS")
+    }
+    let h = JscFfi.eval_new()
+    if h == 0 { return .Err("failed to create JavaScriptCore eval context") }
+    .Ok(JscEvalVm { handle: h })
+}
+
+pub fn JscEvalVm.eval(vm: JscEvalVm, src: str) -> Result<str, str> needs { JscFfi, std.Unsafe } {
+    let op: [u64; 1] = [0]
+    let ol: [u64; 1] = [0]
+    let bs: [u8] = src
+    let st = JscFfi.eval_script(vm.handle, bs, mut op, mut ol)
+    let text = take_jsc_str(op[0], ol[0])
+    if st == 0 { .Ok(move text) } else { .Err(move text) }
+}
+
+pub fn JscEvalVm.close(mut vm: JscEvalVm) needs { JscFfi, std.Unsafe } {
+    if vm.handle != 0 {
+        JscFfi.eval_close(vm.handle)
+        vm.handle = 0
+    }
+}
+
+priv fn str_to_bytes(s: str) -> Vec<u8> {
+    let bs: [u8] = s
+    let out: Vec<u8> = Vec.with_capacity(bs.len())
+    for b in bs { out.push(b) }
+    out
+}
+
+@derive(Copy)
+pub struct JscEvalOptions {
+    pub warning_mode: bool
+    pub elide_asserts: bool
+}
+
+pub fn eval_cljs_source_jsc(
+    file_name: str
+    src: str
+    roots: [str]
+    eval_opts: JscEvalOptions
+) -> Result<(Vec<u8>, Vec<u8>, str), (Vec<u8>, Vec<u8>, str)> needs { std.sys.Fs, JscFfi, std.Unsafe } {
+    if !(std.os.target() is .MacOs) {
+        return .Err(([], [], "JavaScriptCore is only available on macOS"))
+    }
+    let warning_mode = eval_opts.warning_mode
+    let elide_asserts = eval_opts.elide_asserts
+    let opts = light_cljs.dev_session.DevSessionOptions.default_options()
+    opts.has_provider = !roots.is_empty()
+    let rcopy: Vec<str> = Vec.with_capacity(roots.len())
+    for i in 0..roots.len() { rcopy.push(roots[i].clone()) }
+    opts.roots = move rcopy
+    opts.assertions = !elide_asserts
+    opts.warning_mode = warning_mode
+    opts.opaque_packages = true
+    let dev = light_cljs.dev_session.DevSession.new(move opts)
+    if !roots.is_empty() {
+        dev.set_resource_roots(roots)
+    }
+    let key = light_cljs.dev_build.dev_key(.Some("jsc"), file_name)
+    let unit_key = key.units()
+    dev.set_page_key(key.clone())
+    dev.set_mark_ns_loaded(true)
+    let inp = light_cljs.source_provider.SourceInput.new(file_name.clone(), src.clone())
+    let actions = provide { JscScriptHost } {
+        let acts = dev.source_script_host(inp)
+        dev.close_script_host()
+        move acts
+    }
+    let stderr_b = std.bytes.Bytes.new()
+    let err_msg: Option<str> = .None
+    for i in 0..actions.len() {
+        match actions[i] {
+            .Warnings(ws) => {
+                if warning_mode {
+                    for wi in 0..ws.len() {
+                        stderr_b.push_str("WARNING: ${ws[wi].format()}\n")
+                    }
+                }
+            }
+            .Error(e) => {
+                err_msg = .Some(e.format())
+            }
+            _ => ()
+        }
+    }
+    if err_msg is .Some(em) {
+        return .Err(([], std.bytes.Bytes.into_vec(move stderr_b), move em))
+    }
+    let vm = match JscEvalVm.open() {
+        .Ok(v) => move v
+        .Err(m) => return .Err(([], std.bytes.Bytes.into_vec(move stderr_b), move m))
+    }
+    let rt_js = light_cljs.dev_build.runtime_file(key)
+    let rt_b = std.bytes.Bytes.new()
+    rt_b.push_str("__lightRuntime")
+    rt_b.push_byte('$')
+    rt_b.push_str(key.raw_key())
+    let rt_global = rt_b.to_str() ?? "__lightRuntime"
+    if vm.eval(rt_js) is .Err(m) {
+        let out_s = vm.eval("globalThis.__lightOut.join('')").ok() ?? ""
+        let err_s = vm.eval("globalThis.__lightErr.join('')").ok() ?? ""
+        stderr_b.push_str(err_s)
+        vm.close()
+        return .Err((str_to_bytes(out_s), std.bytes.Bytes.into_vec(move stderr_b), move m))
+    }
+    let assert_js = if elide_asserts { "false" } else { "true" }
+    let init_js = "(() => { const r = globalThis.$rt_global; const c = r.core; c.printFn = (s) => globalThis.__lightOut.push(String(s)); c.printErrFn = (s) => globalThis.__lightErr.push(String(s)); c.assertions = $assert_js; c.currentNs = c.createNs(r.symbol(null, 'cljs.user')); globalThis.__lightFmtErr = (rt, e) => { const cm = rt.compilerExceptionMessage ? rt.compilerExceptionMessage(e) : undefined; if (cm && cm !== 'Error') return String(cm); if (e instanceof Error) { const n = e.name ? String(e.name) : 'Error'; const m = e.message != null && String(e.message) !== '' ? String(e.message) : ''; return m ? (n + ': ' + m) : n; } return String(e); }; })();"
+    if vm.eval(init_js) is .Err(m) {
+        let out_s = vm.eval("globalThis.__lightOut.join('')").ok() ?? ""
+        let err_s = vm.eval("globalThis.__lightErr.join('')").ok() ?? ""
+        stderr_b.push_str(err_s)
+        vm.close()
+        return .Err((str_to_bytes(out_s), std.bytes.Bytes.into_vec(move stderr_b), move m))
+    }
+    let last_val = "null"
+    let run_err: Option<str> = .None
+    for i in 0..actions.len() {
+        match actions[i] {
+            .Namespace(nm) => {
+                let nb = std.bytes.Bytes.new()
+                light_cljs.source_map.json_string_into(mut nb, nm)
+                let njs = nb.to_str() ?? "\"cljs.user\""
+                if vm.eval("(() => { const r = globalThis.$rt_global; r.core.currentNs = r.core.createNs(r.symbol(null, $njs)); })();") is .Err(m) {
+                    run_err = .Some(move m)
+                    break
+                }
+            }
+            .Load(units) => {
+                for ui in 0..units.len() {
+                    let (ujs, _) = units[ui].apply_key_with_source_map(unit_key)
+                    if vm.eval("(() => { const r = globalThis.$rt_global; try { return ($ujs)(r); } catch (e) { throw globalThis.__lightFmtErr(r, e); } })();") is .Err(m) {
+                        run_err = .Some(move m)
+                        break
+                    }
+                }
+                if run_err.is_some() { break }
+            }
+            .Invoke(unit) => {
+                let (ujs, _) = unit.apply_key_with_source_map(unit_key)
+                let ev = vm.eval("(() => { const r = globalThis.$rt_global; try { globalThis.__lightLast = ($ujs)(r); return r.core.printForHost(globalThis.__lightLast); } catch (e) { throw globalThis.__lightFmtErr(r, e); } })();")
+                match move ev {
+                    .Ok(v) => { last_val = move v }
+                    .Err(m) => { run_err = .Some(move m); break }
+                }
+            }
+            _ => ()
+        }
+    }
+    let out_s = vm.eval("globalThis.__lightOut.join('')").ok() ?? ""
+    let err_s = vm.eval("globalThis.__lightErr.join('')").ok() ?? ""
+    stderr_b.push_str(err_s)
+    vm.close()
+    if run_err is .Some(rm) {
+        return .Err((str_to_bytes(out_s), std.bytes.Bytes.into_vec(move stderr_b), move rm))
+    }
+    .Ok((str_to_bytes(out_s), std.bytes.Bytes.into_vec(move stderr_b), move last_val))
+}

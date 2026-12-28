@@ -6,12 +6,12 @@ Unlike an interpreter, code compiles to real JavaScript via `light-cljs`'s incre
 
 ## Quick start
 
-Requires the same `wasm32-unknown-unknown` toolchain, `wasm-bindgen`, and `bb` setup as [playground/README.md](../playground/README.md).
+Requires the same Blood `0.0.22`, Clang/`wasm-ld`, and `bb` setup as [playground/README.md](../playground/README.md).
 
 ```sh
-bb scripter/build.bb build   # compile scripter/crate -> scripter/dist
+bb scripter/build.bb build   # compile scripter/wasm -> scripter/dist
 bb scripter/build.bb check   # run Node integration checks against scripter/dist
-bb scripter/build.bb lint    # cargo check scripter/crate for wasm32 with -D warnings
+bb scripter/build.bb lint    # blood check && blood lint in scripter/wasm
 bb scripter/build.bb serve   # serve scripter/dist at http://localhost:8788
 ```
 
@@ -84,7 +84,7 @@ Inside ClojureScript, require the package normally: `(:require ["some-lib" :as l
 
 ## Architecture
 
-- **`scripter/crate`** compiles `light-cljs` (`default-features = false`) to WebAssembly and exposes `ScripterSession` over `DevSession`, `DynamicSourceProvider`, and `dev_build::runtime_file`.
+- **`scripter/wasm`** compiles `light_cljs` to WebAssembly via Blood and exposes the `scripter_*` `@export` API over `DevSession`, `MemorySourceProvider`, and `dev_build.runtime_file` (zero embedded BBP VM).
 - **`compiler-worker.js` + `macro-host.js`** run the WASM compiler and compile-time macro expansion inside a Web Worker, keeping macro state phase-isolated from the page's globals and keeping compilation off the UI thread.
 - **`light-cljs-scripter.js`** evaluates the shared runtime once on the main thread and executes each compiled unit (with remapped inline source maps containing `sourcesContent`) against it.
 

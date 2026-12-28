@@ -1,0 +1,84 @@
+namespace light_cljs.stage6n_tests
+
+test "cli_help count_flag, MacroLimitFlags, apply_load_tests, module_flag" {
+    let a1: Vec<str> = ["4"]
+    let idx: u64 = 0
+    assert light_cljs.cli_help.count_flag("--jobs", a1, mut idx) == .Ok(4)
+    let a0: Vec<str> = ["0"]
+    idx = 0
+    assert light_cljs.cli_help.count_flag("--jobs", a0, mut idx).is_err()
+    idx = 0
+    assert light_cljs.cli_help.count_flag("--jobs", [], mut idx).is_err()
+    let am: Vec<str> = ["1048576"]
+    let ml = light_cljs.cli_help.MacroLimitFlags.empty()
+    idx = 0
+    assert ml.accept("--macro-memory-limit", am, mut idx) == .Ok(true)
+    assert ml.memory_limit == .Some(1048576)
+    idx = 0
+    assert ml.accept("--other", am, mut idx) == .Ok(false)
+
+    let cfg = light_cljs.build_config.BuildConfiguration.new()
+    light_cljs.cli_help.apply_load_tests(mut cfg, true)
+    assert cfg.is_empty()
+    light_cljs.cli_help.apply_load_tests(mut cfg, false)
+    assert cfg.get(light_cljs.cli_help.LOAD_TESTS_KEY) == .Some("false")
+    light_cljs.cli_help.apply_load_tests(mut cfg, true)
+    assert cfg.get(light_cljs.cli_help.LOAD_TESTS_KEY) == .Some("true")
+
+    let m = light_cljs.module.Module.empty()
+    assert light_cljs.cli_help.module_flag(mut m, "--entry", "app.core").is_ok()
+    assert light_cljs.cli_help.module_flag(mut m, "--init-fn", "app.core/init").is_ok()
+    assert light_cljs.cli_help.module_flag(mut m, "--init-fn", "app.core/init2").is_err()
+    assert light_cljs.cli_help.module_flag(mut m, "--export", "run=app.core/main").is_ok()
+    assert light_cljs.cli_help.module_flag(mut m, "--export", "bad").is_err()
+}
+
+test "dev_watch_cli port_value, poll_value, wants_help, parse_watch_args" {
+    assert light_cljs.dev_watch_cli.port_value("--serve", "0") == .Ok(0)
+    assert light_cljs.dev_watch_cli.port_value("--serve", "9630") == .Ok(9630)
+    assert light_cljs.dev_watch_cli.port_value("--serve", "65536").is_err()
+    assert light_cljs.dev_watch_cli.poll_value("250") == .Ok(250)
+    assert light_cljs.dev_watch_cli.poll_value("0").is_err()
+
+    assert light_cljs.dev_watch_cli.wants_help(["--help"])
+    assert light_cljs.dev_watch_cli.wants_help(["--entry", "a", "-h"])
+    assert !light_cljs.dev_watch_cli.wants_help(["--", "--help"])
+
+    let args: Vec<str> = [
+        "--entry", "app.core", "--source-paths", "src", "--out-dir", "out",
+        "--poll-ms", "250", "--elide-asserts", "--no-load-tests", "--serve", "8080",
+        "--serve-host", "0.0.0.0", "--reload-dependents", "--bundler", "esbuild",
+        "--nrepl", "7888", "--stats", "--cache-dir", "tmp-cache",
+        "--cache-blocker", "app.macro", "--cache-retention", "5",
+        "--macro-memory-limit", "33554432", "--config", "app/k=:v"
+    ]
+    match light_cljs.dev_watch_cli.parse_watch_args(args) {
+        .Ok(o) => {
+            assert o.entry == "app.core"
+            assert o.out_dir == "out"
+            assert o.poll_ms == 250
+            assert !o.assertions
+            assert o.serve == .Some(8080)
+            assert o.serve_host == .Some("0.0.0.0")
+            assert o.reload_dependents
+            assert o.bundler == .Esbuild
+            assert o.nrepl == .Some(7888)
+            assert o.stats
+            assert o.cache_dir == .Some("tmp-cache")
+            assert o.cache_retention == .Some(5)
+            assert o.macro_limits.memory_limit == .Some(33554432)
+            assert o.blockers.len() == 1
+            assert o.configuration.get(light_cljs.cli_help.LOAD_TESTS_KEY) == .Some("false")
+            assert o.configuration.get("app/k") == .Some(":v")
+        }
+        .Err(e) => {
+            dbg(e)
+            assert false
+        }
+    }
+    assert light_cljs.dev_watch_cli.parse_watch_args(["--entry", "a", "--source-paths", "src"]).is_err()
+    assert light_cljs.dev_watch_cli.parse_watch_args(["--entry", "a", "--source-paths", "src", "--out-dir", "o", "--serve-host", "127.0.0.1"]).is_err()
+    assert light_cljs.dev_watch_cli.parse_watch_args(["--entry", "a", "--source-paths", "src", "--out-dir", "o", "--no-cache", "--cache-dir", "c"]).is_err()
+    assert light_cljs.dev_watch_cli.parse_watch_args(["--entry", "a", "--source-paths", "src", "--out-dir", "o", "--serve", "1", "--nrepl", "2", "--no-nrepl"]).is_err()
+    assert light_cljs.dev_watch_cli.parse_watch_args(["--entry", "a", "--source-paths", "src", "--out-dir", "o", "--reloadable"]).is_err()
+}

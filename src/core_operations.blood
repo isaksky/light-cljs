@@ -1,0 +1,683 @@
+namespace light_cljs.core_operations
+
+/// A set of value classes encoded in the low 15 bits of `bits`.
+@derive(Copy, Eq, Hash, Show)
+pub struct Type {
+    pub bits: u16
+}
+
+pub const NEVER: Type = Type { bits: 0 }
+pub const NIL: Type = Type { bits: 1 << 0 }
+pub const BOOLEAN: Type = Type { bits: 1 << 1 }
+pub const NUMBER: Type = Type { bits: 1 << 2 }
+pub const STRING: Type = Type { bits: 1 << 3 }
+pub const KEYWORD: Type = Type { bits: 1 << 4 }
+pub const SYMBOL: Type = Type { bits: 1 << 5 }
+pub const FN: Type = Type { bits: 1 << 6 }
+pub const SEQ: Type = Type { bits: 1 << 7 }
+pub const VECTOR: Type = Type { bits: 1 << 8 }
+pub const MAP: Type = Type { bits: 1 << 9 }
+pub const SET: Type = Type { bits: 1 << 10 }
+pub const LIST: Type = Type { bits: 1 << 11 }
+pub const RECORD: Type = Type { bits: 1 << 12 }
+pub const OBJECT: Type = Type { bits: 1 << 13 }
+pub const HOST: Type = Type { bits: 1 << 14 }
+pub const ANY: Type = Type { bits: (1 << 15) - 1 }
+
+pub fn Type.union(a: Type, b: Type) -> Type {
+    Type { bits: a.bits | b.bits }
+}
+
+pub fn Type.intersection(a: Type, b: Type) -> Type {
+    Type { bits: a.bits & b.bits }
+}
+
+pub fn Type.difference(a: Type, b: Type) -> Type {
+    Type { bits: a.bits & (b.bits ^ 0xFFFF) }
+}
+
+pub fn Type.contains(a: Type, b: Type) -> bool {
+    (b.bits & (a.bits ^ 0xFFFF)) == 0
+}
+
+pub fn Type.is_never(a: Type) -> bool {
+    a.bits == 0
+}
+
+priv fn class_name(bit: u64) -> str {
+    match bit {
+        0 => "nil"
+        1 => "boolean"
+        2 => "number"
+        3 => "string"
+        4 => "keyword"
+        5 => "symbol"
+        6 => "fn"
+        7 => "seq"
+        8 => "vector"
+        9 => "map"
+        10 => "set"
+        11 => "list"
+        12 => "record"
+        13 => "object"
+        _ => "host"
+    }
+}
+
+priv fn type_atom_bytes(bs: [u8]) -> Option<Type> {
+    let n = bs.len()
+    if n == 2 {
+        if std.bytes.eq(bs, "fn") { .Some(FN) } else { .None }
+    } else if n == 3 {
+        match bs[0] {
+            'n' => if std.bytes.eq(bs, "nil") { .Some(NIL) } else { .None }
+            's' => if std.bytes.eq(bs, "seq") { .Some(SEQ) } else if std.bytes.eq(bs, "set") { .Some(SET) } else { .None }
+            'm' => if std.bytes.eq(bs, "map") { .Some(MAP) } else { .None }
+            _ => .None
+        }
+    } else if n == 4 {
+        match bs[0] {
+            'l' => if std.bytes.eq(bs, "list") { .Some(LIST) } else { .None }
+            'h' => if std.bytes.eq(bs, "host") { .Some(HOST) } else { .None }
+            'c' => if std.bytes.eq(bs, "coll") { .Some(Type { bits: SEQ.bits | VECTOR.bits | MAP.bits | SET.bits | LIST.bits }) } else { .None }
+            _ => .None
+        }
+    } else if n == 6 {
+        match bs[0] {
+            'n' => if std.bytes.eq(bs, "number") { .Some(NUMBER) } else { .None }
+            's' => if std.bytes.eq(bs, "string") { .Some(STRING) } else if std.bytes.eq(bs, "symbol") { .Some(SYMBOL) } else if std.bytes.eq(bs, "scalar") { .Some(Type { bits: NIL.bits | BOOLEAN.bits | NUMBER.bits | STRING.bits | KEYWORD.bits | SYMBOL.bits }) } else { .None }
+            'v' => if std.bytes.eq(bs, "vector") { .Some(VECTOR) } else { .None }
+            'r' => if std.bytes.eq(bs, "record") { .Some(RECORD) } else { .None }
+            'o' => if std.bytes.eq(bs, "object") { .Some(OBJECT) } else { .None }
+            _ => .None
+        }
+    } else if n == 7 {
+        match bs[0] {
+            'b' => if std.bytes.eq(bs, "boolean") { .Some(BOOLEAN) } else { .None }
+            'k' => if std.bytes.eq(bs, "keyword") { .Some(KEYWORD) } else { .None }
+            's' => if std.bytes.eq(bs, "seqable") { .Some(Type { bits: NIL.bits | STRING.bits | SEQ.bits | VECTOR.bits | MAP.bits | SET.bits | LIST.bits }) } else { .None }
+            _ => .None
+        }
+    } else {
+        .None
+    }
+}
+
+priv fn parse_type_bytes(bs: [u8], start: u64, end: u64) -> Option<Type> {
+    let sub = bs[start..end]
+    if std.bytes.eq(sub, "any") { return .Some(ANY) }
+    if std.bytes.eq(sub, "never") { return .Some(NEVER) }
+    let acc = NEVER
+    let pos = start
+    while pos <= end {
+        let bar = std.bytes.find_byte(bs, pos, end, '|')
+        let .Some(pt) = type_atom_bytes(bs[pos..bar]) else {
+            return .None
+        }
+        if !acc.intersection(pt).is_never() {
+            return .None
+        }
+        acc = acc.union(pt)
+        if bar == end { break }
+        pos = bar + 1
+    }
+    .Some(acc)
+}
+
+pub fn Type.parse(text: str) -> Option<Type> {
+    let bytes: [u8] = text
+    parse_type_bytes(bytes, 0, bytes.len())
+}
+
+pub fn Type.format(t: Type) -> str {
+    if t.bits == ANY.bits { return "any" }
+    if t.bits == 0 { return "never" }
+    let out = std.bytes.Bytes.new()
+    let wrote = false
+    for bit in 0..15 {
+        let mask: u16 = 1u16 << bit.to_u16()
+        if (t.bits & mask) != 0 {
+            if wrote { out.push_byte('|') }
+            out.push_str(class_name(bit))
+            wrote = true
+        }
+    }
+    out.to_str() ?? ""
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum Purity {
+    Pure
+    Allocates
+    Throws
+    Effect
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum Calls {
+    None
+    Dispatch
+    Invoke
+}
+
+@derive(Copy, Eq, Show)
+pub enum Term {
+    Type(Type)
+    Argument(u64)
+    Element(u64)
+    Arguments(u64)
+    Elements(u64)
+    State(u64)
+    Returns(u64)
+}
+
+@derive(Eq, Show)
+pub struct Descriptor {
+    pub terms: Vec<Term>
+}
+
+pub fn Descriptor.spread(d: Descriptor) -> Option<Term> {
+    if d.terms.len() != 1 { return .None }
+    match d.terms[0] {
+        .Arguments(i) => .Some(.Arguments(i))
+        .Elements(i) => .Some(.Elements(i))
+        _ => .None
+    }
+}
+
+@derive(Eq, Show)
+pub struct Callback {
+    pub index: u64
+    pub calls: Vec<Vec<Descriptor>>
+}
+
+@derive(Eq, Show)
+pub struct Arity {
+    pub params: Vec<Type>
+    pub rest: Option<Type>
+    pub callbacks: Vec<Callback>
+    pub returns: Option<Type>
+}
+
+pub fn Arity.callback(a: Arity, index: u64) -> Option<u64> {
+    for i in 0..a.callbacks.len() {
+        if a.callbacks[i].index == index {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+pub fn Arity.accepts_count(a: Arity, count: u64) -> bool {
+    if a.rest.is_some() {
+        count >= a.params.len()
+    } else {
+        count == a.params.len()
+    }
+}
+
+pub fn Arity.param(a: Arity, index: u64) -> Option<Type> {
+    if index < a.params.len() {
+        .Some(a.params[index])
+    } else {
+        a.rest
+    }
+}
+
+pub fn Arity.admits(a: Arity, args: [Type]) -> bool {
+    if !a.accepts_count(args.len()) { return false }
+    for i in 0..args.len() {
+        match a.param(i) {
+            .Some(p) => {
+                if !p.contains(args[i]) { return false }
+            }
+            .None => return false
+        }
+    }
+    true
+}
+
+@derive(Copy, Eq, Show)
+pub struct CallSummary {
+    pub returns: Type
+    pub purity: Purity
+    pub calls: Calls
+}
+
+@derive(Eq, Show)
+pub struct Operation {
+    pub variant: str
+    pub name: str
+    pub value: Type
+    pub arities: Option<Vec<Arity>>
+    pub returns: Type
+    pub elements: Option<Descriptor>
+    pub otherwise: Type
+    pub purity: Purity
+    pub calls: Calls
+    pub units: Vec<str>
+    pub line: u64
+}
+
+pub fn Operation.arity_idx(op: Operation, count: u64) -> Option<u64> {
+    let .Some(arities) = op.arities else { return .None }
+    for i in 0..arities.len() {
+        if arities[i].rest.is_none() && arities[i].params.len() == count {
+            return .Some(i)
+        }
+    }
+    for i in 0..arities.len() {
+        if arities[i].accepts_count(count) {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+pub fn Operation.returns_for(op: Operation, count: u64) -> Type {
+    match op.arities {
+        .Some(arities) => match op.arity_idx(count) {
+            .Some(idx) => arities[idx].returns ?? op.returns
+            .None => op.returns
+        }
+        .None => op.returns
+    }
+}
+
+pub fn Operation.call(op: Operation, args: [Type]) -> CallSummary {
+    match op.arities {
+        .Some(arities) => match op.arity_idx(args.len()) {
+            .Some(idx) => {
+                if arities[idx].admits(args) {
+                    return CallSummary {
+                        returns: arities[idx].returns ?? op.returns,
+                        purity: op.purity,
+                        calls: op.calls
+                    }
+                }
+            }
+            .None => ()
+        }
+        .None => ()
+    }
+    CallSummary { returns: op.otherwise, purity: .Effect, calls: .Invoke }
+}
+
+@derive(Eq, Show)
+pub struct TableError {
+    pub line: u64
+    pub message: str
+}
+
+priv fn slice_owned(src: str, start: u64, end: u64) -> str {
+    let v: view str = src[start..end]
+    v.to_owned()
+}
+
+priv fn is_ascii_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r'
+}
+
+priv fn parse_index_prefix_bytes(bs: [u8], start: u64, end: u64, prefix: u8) -> Option<u64> {
+    if end - start < 2 || bs[start] != prefix {
+        return .None
+    }
+    let val: u64 = 0
+    for i in (start + 1)..end {
+        let b = bs[i]
+        if b < '0' || b > '9' { return .None }
+        val = val * 10 + (b - '0').to_u64()
+    }
+    .Some(val)
+}
+
+priv fn parse_descriptor_bytes(bs: [u8], start: u64, end: u64) -> Option<Descriptor> {
+    let terms: Vec<Term> = []
+    let pos = start
+    while pos <= end {
+        let bar = std.bytes.find_byte(bs, pos, end, '|')
+        let rlen = bar - pos
+        let from_plus = rlen > 0 && bs[bar - 1] == '+'
+        let body_end = if from_plus { bar - 1 } else { bar }
+        let term: Term = if parse_index_prefix_bytes(bs, pos, body_end, 'a') is .Some(idx) {
+            if from_plus { .Arguments(idx) } else { .Argument(idx) }
+        } else if parse_index_prefix_bytes(bs, pos, body_end, 'e') is .Some(idx) {
+            if from_plus { .Elements(idx) } else { .Element(idx) }
+        } else if !from_plus && parse_index_prefix_bytes(bs, pos, body_end, 'r') is .Some(idx) {
+            .Returns(idx)
+        } else if !from_plus && parse_index_prefix_bytes(bs, pos, body_end, 's') is .Some(idx) {
+            .State(idx)
+        } else if !from_plus {
+            match parse_type_bytes(bs, pos, body_end) {
+                .Some(t) => .Type(t)
+                .None => return .None
+            }
+        } else {
+            return .None
+        }
+        terms.push(term)
+        if bar == end { break }
+        pos = bar + 1
+    }
+    .Some(Descriptor { terms })
+}
+
+priv fn parse_calls_bytes(bs: [u8], start: u64, end: u64) -> Option<Vec<Vec<Descriptor>>> {
+    let calls: Vec<Vec<Descriptor>> = []
+    let pos = start
+    loop {
+        let close_pos = std.bytes.find_byte(bs, pos, end, ')')
+        if close_pos >= end {
+            return .None
+        }
+        let call_descs: Vec<Descriptor> = []
+        if close_pos > pos {
+            let dpos = pos
+            while dpos <= close_pos {
+                let comma = std.bytes.find_byte(bs, dpos, close_pos, ',')
+                let .Some(desc) = parse_descriptor_bytes(bs, dpos, comma) else {
+                    return .None
+                }
+                call_descs.push(desc)
+                if comma == close_pos { break }
+                dpos = comma + 1
+            }
+        }
+        for p in 0..call_descs.len() {
+            let d = call_descs[p]
+            let has_from = for ti in 0..d.terms.len() {
+                match d.terms[ti] {
+                    .Arguments(_) | .Elements(_) => break true
+                    _ => ()
+                }
+            } else {
+                false
+            }
+            if has_from && (p + 1 != call_descs.len() || d.spread().is_none()) {
+                return .None
+            }
+        }
+        calls.push(call_descs)
+        let after = close_pos + 1
+        if after >= end {
+            return .Some(calls)
+        }
+        if bs[after] != '(' {
+            return .None
+        }
+        pos = after + 1
+    }
+}
+
+priv fn parse_params_bytes(row: str, bs: [u8], start: u64, end: u64) -> Option<Vec<Arity>> fails { TableError } {
+    if std.bytes.eq(bs[start..end], "-") {
+        return .None
+    }
+    let arities: Vec<Arity> = []
+    let pos = start
+    while pos < end && is_ascii_ws(bs[pos]) { pos += 1 }
+    while pos < end {
+        if bs[pos] != '[' {
+            let txt = slice_owned(row, start, end)
+            fail TableError { line: 0, message: "invalid params `$txt`" }
+        }
+        let close_pos = std.bytes.find_byte(bs, pos + 1, end, ']')
+        if close_pos >= end {
+            let txt = slice_owned(row, start, end)
+            fail TableError { line: 0, message: "invalid params `$txt`" }
+        }
+        let body_start = pos + 1
+        let after = close_pos + 1
+        let ret_ty: Option<Type> = if after < end && bs[after] == ':' {
+            let rstart = after + 1
+            let rend = rstart
+            while rend < end && !is_ascii_ws(bs[rend]) { rend += 1 }
+            let .Some(ty) = parse_type_bytes(bs, rstart, rend) else {
+                let rstr = slice_owned(row, rstart, rend)
+                fail TableError { line: 0, message: "invalid arity returns type `$rstr`" }
+            }
+            after = rend
+            .Some(ty)
+        } else {
+            .None
+        }
+        pos = after
+        while pos < end && is_ascii_ws(bs[pos]) { pos += 1 }
+
+        let params: Vec<Type> = []
+        let rest_ty: Option<Type> = .None
+        let callbacks: Vec<Callback> = []
+        let bi = body_start
+        while bi < close_pos {
+            while bi < close_pos && is_ascii_ws(bs[bi]) { bi += 1 }
+            if bi >= close_pos { break }
+            let ws = bi
+            while bi < close_pos && !is_ascii_ws(bs[bi]) { bi += 1 }
+            let we = bi
+            if we - ws == 1 && bs[ws] == '&' {
+                while bi < close_pos && is_ascii_ws(bs[bi]) { bi += 1 }
+                if bi >= close_pos {
+                    let txt = slice_owned(row, start, end)
+                    fail TableError { line: 0, message: "missing rest type in `$txt`" }
+                }
+                let ts = bi
+                while bi < close_pos && !is_ascii_ws(bs[bi]) { bi += 1 }
+                let te = bi
+                let .Some(ty) = parse_type_bytes(bs, ts, te) else {
+                    let ty_s = slice_owned(row, ts, te)
+                    fail TableError { line: 0, message: "invalid type `$ty_s`" }
+                }
+                rest_ty = .Some(ty)
+                while bi < close_pos && is_ascii_ws(bs[bi]) { bi += 1 }
+                if bi < close_pos {
+                    let txt = slice_owned(row, start, end)
+                    fail TableError { line: 0, message: "the rest type must come last in `$txt`" }
+                }
+            } else if we - ws >= 3 && bs[ws] == 'f' && bs[ws + 1] == 'n' && bs[ws + 2] == '(' {
+                let .Some(calls) = parse_calls_bytes(bs, ws + 3, we) else {
+                    let word = slice_owned(row, ws, we)
+                    fail TableError { line: 0, message: "invalid callback shape `$word`" }
+                }
+                callbacks.push(Callback { index: params.len(), calls })
+                params.push(FN)
+            } else {
+                let .Some(ty) = parse_type_bytes(bs, ws, we) else {
+                    let word = slice_owned(row, ws, we)
+                    fail TableError { line: 0, message: "invalid type `$word`" }
+                }
+                params.push(ty)
+            }
+        }
+        for ci in 0..callbacks.len() {
+            let cb = callbacks[ci]
+            for cl in 0..cb.calls.len() {
+                let call = cb.calls[cl]
+                for di in 0..call.len() {
+                    let desc = call[di]
+                    for ti in 0..desc.terms.len() {
+                        let ok = match desc.terms[ti] {
+                            .Type(_) => true
+                            .Argument(idx) | .Element(idx) | .Arguments(idx) | .Elements(idx) | .State(idx) => {
+                                idx < params.len() || rest_ty.is_some()
+                            }
+                            .Returns(idx) => for ck in 0..callbacks.len() {
+                                if callbacks[ck].index == idx { break true }
+                            } else { false }
+                        }
+                        if !ok {
+                            let txt = slice_owned(row, start, end)
+                            fail TableError { line: 0, message: "a callback shape names a missing parameter in `$txt`" }
+                        }
+                    }
+                }
+            }
+        }
+        arities.push(Arity { params, rest: rest_ty, callbacks, returns: ret_ty })
+    }
+    if arities.len() == 0 {
+        fail TableError { line: 0, message: "empty params; use `-`" }
+    }
+    .Some(arities)
+}
+
+priv fn parse_row(row: str, line: u64) -> Operation fails { TableError } {
+    let rb: [u8] = row
+    let rlen = rb.len()
+    let c0_s: u64 = 0
+    let c0_e = std.bytes.find_byte(rb, c0_s, rlen, '\t')
+    if c0_e >= rlen { fail TableError { line, message: "expected 9 tab-separated columns, found 1" } }
+    let c1_s = c0_e + 1
+    let c1_e = std.bytes.find_byte(rb, c1_s, rlen, '\t')
+    if c1_e >= rlen { fail TableError { line, message: "expected 9 tab-separated columns, found 2" } }
+    let c2_s = c1_e + 1
+    let c2_e = std.bytes.find_byte(rb, c2_s, rlen, '\t')
+    if c2_e >= rlen { fail TableError { line, message: "expected 9 tab-separated columns, found 3" } }
+    let c3_s = c2_e + 1
+    let c3_e = std.bytes.find_byte(rb, c3_s, rlen, '\t')
+    if c3_e >= rlen { fail TableError { line, message: "expected 9 tab-separated columns, found 4" } }
+    let c4_s = c3_e + 1
+    let c4_e = std.bytes.find_byte(rb, c4_s, rlen, '\t')
+    if c4_e >= rlen { fail TableError { line, message: "expected 9 tab-separated columns, found 5" } }
+    let c5_s = c4_e + 1
+    let c5_e = std.bytes.find_byte(rb, c5_s, rlen, '\t')
+    if c5_e >= rlen { fail TableError { line, message: "expected 9 tab-separated columns, found 6" } }
+    let c6_s = c5_e + 1
+    let c6_e = std.bytes.find_byte(rb, c6_s, rlen, '\t')
+    if c6_e >= rlen { fail TableError { line, message: "expected 9 tab-separated columns, found 7" } }
+    let c7_s = c6_e + 1
+    let c7_e = std.bytes.find_byte(rb, c7_s, rlen, '\t')
+    if c7_e >= rlen { fail TableError { line, message: "expected 9 tab-separated columns, found 8" } }
+    let c8_s = c7_e + 1
+    let extra = std.bytes.find_byte(rb, c8_s, rlen, '\t')
+    if extra < rlen {
+        let count: u64 = 10
+        let p = extra + 1
+        while p < rlen {
+            let nx = std.bytes.find_byte(rb, p, rlen, '\t')
+            if nx >= rlen { break }
+            count += 1
+            p = nx + 1
+        }
+        fail TableError { line, message: "expected 9 tab-separated columns, found $count" }
+    }
+    let c8_e = rlen
+
+    let variant = slice_owned(row, c0_s, c0_e)
+    let name = slice_owned(row, c1_s, c1_e)
+    let lt = std.bytes.find_byte(rb, c4_s, c4_e, '<')
+    let (ret_end, elements): (u64, Option<Descriptor>) = if lt < c4_e {
+        let es = lt + 1
+        if es >= c4_e || rb[c4_e - 1] != '>' {
+            let rstr = slice_owned(row, es, c4_e)
+            fail TableError { line, message: "$variant: invalid element type `<$rstr`" }
+        }
+        let .Some(desc) = parse_descriptor_bytes(rb, es, c4_e - 1) else {
+            let rstr = slice_owned(row, es, c4_e)
+            fail TableError { line, message: "$variant: invalid element type `<$rstr`" }
+        }
+        (lt, .Some(desc))
+    } else {
+        (c4_e, .None)
+    }
+    let .Some(val_ty) = parse_type_bytes(rb, c2_s, c2_e) else {
+        let value_s = slice_owned(row, c2_s, c2_e)
+        fail TableError { line, message: "$variant: invalid value type `$value_s`" }
+    }
+    let arities = match try parse_params_bytes(row, rb, c3_s, c3_e) {
+        .Ok(a) => a
+        .Err(e) => fail TableError { line, message: "$variant: ${e.message}" }
+    }
+    let .Some(ret_ty) = parse_type_bytes(rb, c4_s, ret_end) else {
+        let returns_s = slice_owned(row, c4_s, ret_end)
+        fail TableError { line, message: "$variant: invalid returns type `$returns_s`" }
+    }
+    let .Some(oth_ty) = parse_type_bytes(rb, c5_s, c5_e) else {
+        let otherwise_s = slice_owned(row, c5_s, c5_e)
+        fail TableError { line, message: "$variant: invalid otherwise type `$otherwise_s`" }
+    }
+    let psub = rb[c6_s..c6_e]
+    let purity: Purity = if std.bytes.eq(psub, "pure") { .Pure }
+        else if std.bytes.eq(psub, "allocates") { .Allocates }
+        else if std.bytes.eq(psub, "throws") { .Throws }
+        else if std.bytes.eq(psub, "effect") { .Effect }
+        else {
+            let purity_s = slice_owned(row, c6_s, c6_e)
+            fail TableError { line, message: "$variant: invalid purity `$purity_s`" }
+        }
+    let csub = rb[c7_s..c7_e]
+    let calls: Calls = if csub.len() == 1 && csub[0] == '-' { .None }
+        else if std.bytes.eq(csub, "dispatch") { .Dispatch }
+        else if std.bytes.eq(csub, "invoke") { .Invoke }
+        else {
+            let calls_s = slice_owned(row, c7_s, c7_e)
+            fail TableError { line, message: "$variant: invalid calls `$calls_s`" }
+        }
+    let units: Vec<str> = []
+    if !(c8_e - c8_s == 1 && rb[c8_s] == '-') {
+        let up = c8_s
+        while up <= c8_e {
+            let comma = std.bytes.find_byte(rb, up, c8_e, ',')
+            if comma == up {
+                let units_s = slice_owned(row, c8_s, c8_e)
+                fail TableError { line, message: "$variant: invalid units `$units_s`" }
+            }
+            units.push(slice_owned(row, up, comma))
+            if comma == c8_e { break }
+            up = comma + 1
+        }
+    }
+    if name.len() == 0 {
+        fail TableError { line, message: "$variant: empty name" }
+    }
+    Operation {
+        variant,
+        name,
+        value: val_ty,
+        arities,
+        returns: ret_ty,
+        elements,
+        otherwise: oth_ty,
+        purity,
+        calls,
+        units,
+        line
+    }
+}
+
+pub fn load_operations() -> Vec<Operation> fails { TableError } {
+    let rows = light_cljs.core_operations_data.raw_rows()
+    let out: Vec<Operation> = Vec.with_capacity(rows.len())
+    for i in 0..rows.len() {
+        out.push(parse_row(rows[i].text, rows[i].line)?)
+    }
+    out
+}
+
+test "every row parses and names its variant" {
+    let ops = load_operations()?
+    assert ops.len() == light_cljs.core_fn_id.all_count()
+    for row in 0..ops.len() {
+        let .Some(id) = light_cljs.core_fn_id.CoreFnId.from_row(row) else {
+            assert false
+            return
+        }
+        assert id.table_row() == row
+        assert id.variant_name() == ops[row].variant
+        assert light_cljs.core_fn_id.CoreFnId.resolve(ops[row].name) == .Some(id)
+    }
+}
+
+test "types form a lattice and round trip" {
+    let .Some(seqish) = Type.parse("seq|list|nil") else { assert false; return }
+    assert seqish == NIL.union(SEQ).union(LIST)
+    assert seqish.format() == "nil|seq|list"
+    assert ANY.contains(seqish) && seqish.contains(LIST)
+    assert !seqish.contains(VECTOR)
+    assert seqish.intersection(LIST.union(MAP)) == LIST
+    assert seqish.difference(NIL.union(MAP)) == SEQ.union(LIST)
+    assert ANY.difference(ANY) == NEVER
+    assert Type.parse("any") == .Some(ANY)
+    assert Type.parse("never") == .Some(NEVER)
+    let .Some(combo) = Type.parse("scalar|fn|coll") else { assert false; return }
+    assert combo.format() == "nil|boolean|number|string|keyword|symbol|fn|seq|vector|map|set|list"
+}

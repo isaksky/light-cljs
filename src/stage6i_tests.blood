@@ -1,0 +1,97 @@
+namespace light_cljs.stage6i_tests
+
+test "form_bridge version, limits, and exact equality" {
+    assert light_cljs.form_bridge.FORM_BRIDGE_VERSION == 5
+    let lim = light_cljs.form_bridge.ConversionLimits.default()
+    assert lim.nodes == 100_000 && lim.depth == 128
+
+    let a = light_cljs.compiler_data.DatumArena.new()
+    let p0 = a.double(0.0f64)
+    let n0 = a.double(-0.0f64)
+    assert !light_cljs.form_bridge.exact(a, p0, n0)
+    let nan1 = a.double(std.f64.from_bits(0x7ff8000000000001u64))
+    let nan2 = a.double(std.f64.from_bits(0x7ff8000000000002u64))
+    let nan1b = a.double(std.f64.from_bits(0x7ff8000000000001u64))
+    assert !light_cljs.form_bridge.exact(a, nan1, nan2)
+    assert light_cljs.form_bridge.exact(a, nan1, nan1b)
+
+    let s1 = a.symbol(light_cljs.compiler_data.Name.new(.Some("app"), "x"))
+    let s2 = a.symbol(light_cljs.compiler_data.Name.new(.Some("app"), "x"))
+    let m1 = a.keyword(light_cljs.compiler_data.Name.new(.None, "tag"))
+    let sm1 = a.with_meta(s1, m1) ?? s1
+    assert !light_cljs.form_bridge.exact(a, sm1, s2)
+    let sm2 = a.with_meta(s2, m1) ?? s2
+    assert light_cljs.form_bridge.exact(a, sm1, sm2)
+
+    let lit1 = a.compiler_literal(.Regex, p0)
+    let lit2 = a.compiler_literal(.Regex, p0)
+    let lit3 = a.compiler_literal(.Regex, n0)
+    assert light_cljs.form_bridge.exact(a, lit1, lit2)
+    assert !light_cljs.form_bridge.exact(a, lit1, lit3)
+}
+
+test "build_services resolve_path and site_directory" {
+    let none_dir: Option<Vec<str>> = .None
+    assert light_cljs.build_services.resolve_path("app/data.txt", none_dir) == .Ok("app/data.txt")
+    let site = light_cljs.build_services.Site { ns_name: "my-app.core", file: .None }
+    assert light_cljs.build_services.resolve_path("./data.txt", .Some(light_cljs.build_services.site_directory(site, .None))) == .Ok("my_app/data.txt")
+    let site2 = light_cljs.build_services.Site { ns_name: "my-app.ui.core", file: .None }
+    assert light_cljs.build_services.resolve_path("../shared/x.txt", .Some(light_cljs.build_services.site_directory(site2, .None))) == .Ok("my_app/shared/x.txt")
+    let site_root = light_cljs.build_services.Site { ns_name: "core", file: .None }
+    assert light_cljs.build_services.resolve_path("./x.txt", .Some(light_cljs.build_services.site_directory(site_root, .None))) == .Ok("x.txt")
+    assert light_cljs.build_services.resolve_path("../x.txt", .Some(light_cljs.build_services.site_directory(site_root, .None))).is_err()
+    assert light_cljs.build_services.resolve_path("./x.txt", none_dir).is_err()
+    assert light_cljs.build_services.resolve_path("/x.txt", none_dir).is_err()
+    assert light_cljs.build_services.resolve_path("a//b", none_dir).is_err()
+    assert light_cljs.build_services.resolve_path("a/../..", none_dir).is_err()
+    assert light_cljs.build_services.resolve_path("", none_dir).is_err()
+}
+
+test "build_services serve_request protocol and ObservationLog" {
+    let cfg = light_cljs.build_config.BuildConfiguration.new()
+    try { cfg.insert("app/flavor", ":dev")? } catch { _ => assert false }
+    let ctx = light_cljs.build_services.BuildContext.new(.Stable, move cfg)
+    ctx.analyze(0, "app.core", .Some("gen/core.cljs"))
+    let log: Option<light_cljs.dependency_manifest.ObservationLog> = .Some(light_cljs.dependency_manifest.ObservationLog.empty())
+    let no_units: Vec<u32> = []
+    let r1 = light_cljs.build_services.serve_request(
+        ctx,
+        mut log,
+        "e\u{0000}\u{0000}resource\u{0000}./x.txt\u{0000}",
+        { _u => .None },
+        no_units,
+        { p => light_cljs.build_services.ResourceAnswer { outcome: .Found(light_cljs.build_services.ResourceInput { file: p.clone(), identity: .None, text: p.clone() }), candidates: [] } },
+        { f => if f.starts_with("gen/") { .Some("gen") } else { .None } },
+        { _n => .Ok("fn-var") }
+    )
+    assert r1 == "vgen/x.txt"
+    let r2 = light_cljs.build_services.serve_request(
+        ctx,
+        mut log,
+        "e\u{0000}\u{0000}config\u{0000}app/flavor\u{0000}",
+        { _u => .None },
+        no_units,
+        { _p => light_cljs.build_services.ResourceAnswer { outcome: .NotFound, candidates: [] } },
+        { _f => .None },
+        { _n => .Ok("fn-var") }
+    )
+    assert r2 == "v:dev"
+    let inactive = light_cljs.build_services.BuildContext.inactive()
+    let r3 = light_cljs.build_services.serve_request(
+        inactive,
+        mut log,
+        "e\u{0000}\u{0000}classify\u{0000}foo/bar\u{0000}",
+        { _u => .None },
+        no_units,
+        { _p => light_cljs.build_services.ResourceAnswer { outcome: .NotFound, candidates: [] } },
+        { _f => .None },
+        { _n => .Ok("macro") }
+    )
+    assert r3 == "vmacro"
+    if log is .Some(l) {
+        assert l.inputs.len() == 1
+        assert match l.inputs[0].input { .Resource(rd) => !rd.stable, _ => false }
+    } else {
+        assert false
+    }
+}

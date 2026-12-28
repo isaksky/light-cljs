@@ -1,0 +1,60 @@
+namespace light_cljs.stage6j_tests
+
+test "test_runner target and runner_sources" {
+    assert light_cljs.test_runner.TestTarget.named("node-test") == .Some(.Node)
+    assert light_cljs.test_runner.TestTarget.named("browser-test") == .Some(.Browser)
+    assert light_cljs.test_runner.TestTarget.named("other").is_none()
+    let srcs = light_cljs.test_runner.runner_sources(["app.a-test", "app.b-test"])
+    assert srcs.len() == 2
+    assert srcs[0].0 == "light_cljs/test_console.cljs"
+    assert srcs[1].0 == "light_cljs/test_runner.cljs"
+    assert srcs[0].1.contains("(enable-console-print!)")
+    assert srcs[1].1.contains("(t/run-tests 'app.a-test 'app.b-test)")
+    let node_srcs = light_cljs.test_runner.build_runner_sources(.Node, ["app.a-test"])
+    assert node_srcs[1].1.contains("(set! (.-exitCode js/process) 1)")
+    let web_srcs = light_cljs.test_runner.build_runner_sources(.Browser, ["app.a-test"])
+    assert web_srcs[1].1.contains("^:dev/after-load rerun")
+    let flavor = std.path.host_flavor()
+    assert light_cljs.test_runner.TestBuild.node_file("out", false) == std.path.join_in(flavor, "out", "index.js")
+    assert light_cljs.test_runner.TestBuild.node_file("out", true) == std.path.join_in(flavor, "out", "light-cljs.test-runner.js")
+    let o: light_cljs.test_runner.RunOutcome = .Passed
+    assert o is .Passed
+}
+
+test "test_runner matching with Blood JS RegExp" {
+    let names: Vec<str> = ["app.core", "app.core-test", "app.foo-spec", "app.bar-spec", "lib.num42"]
+    let m1 = try light_cljs.test_runner.matching("-test$", names)
+    assert m1 == .Ok(["app.core-test"])
+    let m2 = try light_cljs.test_runner.matching("(foo|bar)-spec$", names)
+    assert m2 == .Ok(["app.foo-spec", "app.bar-spec"])
+    let m3 = try light_cljs.test_runner.matching("[0-9]+", names)
+    assert m3 == .Ok(["lib.num42"])
+    let m4 = try light_cljs.test_runner.matching("[unclosed", names)
+    assert m4.is_err()
+}
+
+test "test_runner source_namespaces and TestBuild.write_runner under MemFs" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("src/app") catch { _ => assert false }
+        std.sys.write_text("src/app/both_test.lcljs", "(ns app.both-test)") catch { _ => assert false }
+        std.sys.write_text("src/app/both_test.cljs", "(ns app.both-test)") catch { _ => assert false }
+        std.sys.write_text("src/app/plain_test.cljs", "(ns app.plain-test)") catch { _ => assert false }
+        std.sys.write_text("src/app/shared_test.cljc", "(ns app.shared-test)") catch { _ => assert false }
+        std.sys.write_text("src/app/ignored_test.clj", "(ns app.ignored-test)") catch { _ => assert false }
+        std.sys.write_text("src/app/.hidden_test.cljs", "(ns app.hidden-test)") catch { _ => assert false }
+        std.sys.write_text("src/app/bad-dash.cljs", "(ns app.bad-dash)") catch { _ => assert false }
+        let found = try light_cljs.test_runner.source_namespaces(["src"])
+        assert found == .Ok(["app.both-test", "app.plain-test", "app.shared-test"])
+        let tb = light_cljs.test_runner.TestBuild {
+            target: .Node
+            roots: ["src"]
+            ns_regexp: .None
+            autorun: false
+            runner_root: "runner"
+        }
+        let w1 = try tb.write_runner()
+        assert w1.is_ok()
+        let w2 = try tb.write_runner()
+        assert w2 == .Ok([])
+    }
+}

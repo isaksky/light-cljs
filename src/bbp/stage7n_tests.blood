@@ -1,0 +1,54 @@
+namespace bbp.stage7n_tests
+
+test "SessionVm persistent heap across scripts and error recovery" {
+    let s = bbp.vm.eval_core.SessionVm.new()
+    let r1 = s.eval_script("var count = 0; function inc(n) { count += n; return count; } inc(5);", 100000)
+    assert r1.status == .Returned && bbp.vm.value.num(r1.value) == 5.0f64
+
+    let r2 = s.eval_script("inc(10);", 100000)
+    assert r2.status == .Returned && bbp.vm.value.num(r2.value) == 15.0f64
+
+    let r3 = s.eval_script("class Box { constructor(v) { this.v = v; } } class BigBox extends Box { constructor(v) { super(v * 2); } } var b = new BigBox(7); b.v;", 100000)
+    assert r3.status == .Returned && bbp.vm.value.num(r3.value) == 14.0f64
+
+    let r4 = s.eval_script("throw new Error('boom');", 100000)
+    assert r4.status == .Thrown
+
+    let r5 = s.eval_script("var big = 100000000000000000000n; (big + BigInt(inc(b.v))).toString();", 100000)
+    assert r5.status == .Returned && s.heap.str_as_utf8(r5.value) == "100000000000000000029"
+}
+
+test "SessionVm BigInt and TemplateObject across scripts" {
+    let s = bbp.vm.eval_core.SessionVm.new()
+    let r1 = s.eval_script(r"function tag(ss, x) { return ss[0] + x; } var bigA = 12345678901234567890n; tag`v=${1}`;", 100000)
+    assert r1.status == .Returned && s.heap.str_as_utf8(r1.value) == "v=1"
+
+    let r2 = s.eval_script(r"var bigB = 98765432109876543210n; (bigA + bigB).toString() + '|' + tag`k=${2}`;", 100000)
+    assert r2.status == .Returned && s.heap.str_as_utf8(r2.value) == "111111111011111111100|k=2"
+}
+
+test "parse_main_target and eval_cljs_source *file*/*command-line-args*" {
+    assert light_cljs.eval_cli.parse_main_target("app.main") == .Ok(("app.main", "-main"))
+    assert light_cljs.eval_cli.parse_main_target("app.main/run") == .Ok(("app.main", "run"))
+    assert light_cljs.eval_cli.parse_main_target("bad/ns/extra").is_err()
+    assert light_cljs.eval_cli.parse_main_target("1bad").is_err()
+    assert light_cljs.eval_cli.parse_main_target(":kw").is_err()
+    assert light_cljs.eval_cli.parse_main_target("app/").is_err()
+
+    let opts = light_cljs.eval_cli.EvalCliOptions.new(false)
+    opts.arguments.push("alpha")
+    opts.arguments.push("--beta")
+    let r = provide { std.sys.Host } {
+        provide { std.os.Libc } {
+            provide { std.Unsafe } {
+                provide { bbp.host.sys.BbpHostSys } {
+                    light_cljs.eval_cli.eval_cljs_source_mode("<unit>.cljc", "[*file* *command-line-args*]", opts, light_cljs.eval_cli.EvalSourceMode { stdin_eof_only: false, stream_io: false })
+                }
+            }
+        }
+    }
+    match r {
+        .Ok((_, _, rendered)) => assert rendered == "[\"<unit>.cljc\" (\"alpha\" \"--beta\")]"
+        .Err(_) => assert false
+    }
+}

@@ -1,0 +1,229 @@
+namespace light_cljs.stage11_direct_ir_tests
+
+// Wave 3 Track 3 tests: direct SyntaxTree -> IR lowering parity & fallbacks,
+// ReaderSet duplicate detection & hash-trie ordering, direct protocol IR,
+// ParseError prefix stripping, and terse.resolve_unwrapping_iife equivalence.
+
+priv fn analyze_src(src: str) -> light_cljs.ir.Program fails { light_cljs.parser.ParseError, light_cljs.ir.AnalysisError } {
+    let tree = light_cljs.parser.parse(src)?
+    light_cljs.analyzer.analyze(src, tree)?
+}
+
+priv fn analyze_src_err(src: str) -> str {
+    let tree = match try light_cljs.parser.parse(src) {
+        .Ok(t) => t
+        .Err(e) => return e.message()
+    }
+    match try light_cljs.analyzer.analyze(src, tree) {
+        .Ok(_) => ""
+        .Err(e) => e.message()
+    }
+}
+
+priv fn emit_js(src: str) -> str fails { light_cljs.parser.ParseError, light_cljs.ir.AnalysisError } {
+    let prog = analyze_src(src)?
+    let ctx = light_cljs.application.PrepareContext.for_level(.Prepare, false)
+    let app = light_cljs.application.prepare_owned_application_ctx(move prog, light_cljs.application.ApplicationOptions.new(.None), ctx)
+    app.emit_js_ctx(ctx)
+}
+
+test "stage11 direct core macros analyze cleanly in value, discard, and return contexts" {
+    let src = """
+    (comment (println 1) #{1 2})
+    (when true 1 2)
+    (when-not false 3 4)
+    (if-not true :a :b)
+    (if-not false :c)
+    (cond)
+    (cond false 1 true 2 :else 3)
+    (and)
+    (and 1)
+    (and 1 2 3)
+    (or)
+    (or 1)
+    (or false nil 4)
+    (if-let [x 1] (+ x 1) 0)
+    (if-let [y false] y)
+    (when-let [z 2] (+ z 1) (+ z 2))
+    (if-some [a false] a :missing)
+    (if-some [b nil] b :was-nil)
+    (when-some [c 0] c (+ c 1))
+    (-> 1 (+ 2) (* 3))
+    (->> [1 2 3] (map inc) (reduce +))
+    (some-> {:a 1} :a inc)
+    (some->> [1 2] first inc)
+    (some-> nil)
+    (let [x 10 y (+ x 5)] (+ x y))
+    (loop [i 0 acc 0] (if (< i 3) (recur (+ i 1) (+ acc i)) acc))
+    (fn [a b] (+ a b))
+    (fn ([a] a) ([a b] (+ a b)))
+    (fn self-fn [n] (if (= n 0) 0 (self-fn (- n 1))))
+    (defn simple-add "adds two" [x y] (+ x y))
+    (defn- priv-multi ([x] x) ([x y] (+ x y)))
+    (do (when true (and 1 2)) (let [k (or nil 9)] (if-some [v k] v 0)))
+    """
+    let prog = analyze_src(src)?
+    assert prog.exprs.len() > 40
+    assert prog.globals.len() >= 2
+}
+
+test "stage11 fallback edge cases preserve exact semantics and errors" {
+    // Destructuring in let, loop, fn, defn, if-let, when-some
+    let src = """
+    (let [{:keys [a b]} {:a 1 :b 2} [c d] [3 4]] (+ a b c d))
+    (loop [[x & xs] [1 2 3] acc 0] (if x (recur xs (+ acc x)) acc))
+    (fn [{:keys [x]}] x)
+    (defn with-destr [{:keys [a]} & rest] [a rest])
+    (if-let [{:keys [k]} {:k 7}] k 0)
+    (when-some [[h] [9]] h)
+    (defn with-attr {:custom true} [x] x)
+    (defn with-pre [x] {:pre [(number? x)]} (+ x 1))
+    (let [f (^:async fn [x] x)] f)
+    (let [m {:a 1}] (some-> m (#(assoc % :b 2)) :b))
+    (-> {:a 1} (#(assoc % :b 2)))
+    (let [when (fn [x] (+ x 10))
+          and (fn [x y] (* x y))
+          or (fn [x] (- x 1))
+          let (fn [x] x)]
+      [(when 1) (and 2 3) (or 5) (let 8)])
+    """
+    let prog = analyze_src(src)?
+    assert prog.exprs.len() > 20
+
+    // Odd cond clause and invalid arities must still fail cleanly via macro fallback.
+    let odd_err = analyze_src_err("(cond true)")
+    assert odd_err.len() > 0
+    let when_err = analyze_src_err("(when)")
+    assert when_err.len() > 0
+    let if_not_err = analyze_src_err("(if-not true)")
+    assert if_not_err.len() > 0
+}
+
+test "stage11 direct protocol and record lowering preserves method dispatch and metadata" {
+    let src = """
+    (defprotocol PCalc
+      "Calculator protocol"
+      (calc [this x] [this x y] "calc doc"))
+    (defrecord Box [a b]
+      PCalc
+      (calc [this x] (+ a b x))
+      (calc [this x y] (+ a b x y)))
+    (extend-type string
+      PCalc
+      (calc [this x] (str this x))
+      (calc [this x y] (str this x y)))
+    (let [r (->Box 1 2)]
+      [(calc r 3) (calc r 3 4) (calc "hi" 5)])
+    """
+    let js = emit_js(src)?
+    assert js.contains("PCalc")
+    assert js.contains("Box")
+}
+
+test "advanced protocols share record defaults and keep metadata names" {
+    let src = """
+    (defprotocol Paint (paint [o] [o n]))
+    (defprotocol Label :extend-via-metadata true (label [o]))
+    (defrecord Swatch [color] Paint
+      (paint [_] color)
+      (paint [_ n] (+ color n)))
+    (let [v (->Swatch 7)]
+      [paint (paint v) (paint v 2) (hash v) (satisfies? Paint v)
+       (label (with-meta v {`label (fn [_] "blue")}))])
+    """
+    let prog = analyze_src(src)?
+    let ctx = light_cljs.application.PrepareContext.for_level(.Advanced, false)
+    let app = light_cljs.application.prepare_owned_application_ctx(move prog, light_cljs.application.ApplicationOptions.new(.Advanced), ctx)
+    let js = app.emit_js_ctx(ctx)
+    assert js.contains("cljs.user/Paint/paint")
+    assert !js.contains("\"cljs.user/paint\"")
+    assert js.contains("\"cljs.user/label\"")
+    let at = js.find("cljs.user/Swatch color") ?? js.len()
+    assert at < js.len()
+    assert !js[at..].contains("IHash/-hash")
+}
+
+test "advanced record hash keeps a named slot with just the type salt" {
+    let src = """
+    (defrecord Many [a b c d])
+    (let [m (->Many :one 2 3 "4")]
+      [(.-cljs$$core$$IHash$$_hash$$arity$$1 m) (hash m)])
+    """
+    let prog = analyze_src(src)?
+    let ctx = light_cljs.application.PrepareContext.for_level(.Advanced, false)
+    let app = light_cljs.application.prepare_owned_application_ctx(move prog, light_cljs.application.ApplicationOptions.new(.Advanced), ctx)
+    let js = app.emit_js_ctx(ctx)
+    let at = js.find("cljs.user/Many a b c d") ?? js.len()
+    assert at < js.len()
+    let body = js[at..]
+    assert body.contains("IHash/-hash")
+    let salt = body.find("^") ?? body.len()
+    assert salt < body.len()
+    assert !body[salt + 1..].contains("^")
+}
+
+test "stage11 large map literals reject duplicates and preserve deterministic ordering" {
+    let b = std.bytes.Bytes.new()
+    b.push_str("{")
+    for i in 0..256 {
+        if i > 0 { b.push_byte(' ') }
+        b.push_str(":k")
+        b.push_u64(i)
+        b.push_byte(' ')
+        b.push_u64(i)
+    }
+    b.push_byte('}')
+    let src = std.bytes.Bytes.into_str(move b) ?? "{}"
+    let prog = analyze_src(src)?
+    assert prog.exprs.len() > 500
+
+    let dup_err = analyze_src_err("{:a 1 :b 2 :a 3}")
+    assert dup_err.contains("duplicate map key")
+    let dup_set = analyze_src_err("#{1 2 1}")
+    assert dup_set.contains("duplicate set member")
+    let dup_zero = analyze_src_err("{0.0 :a -0.0 :b}")
+    assert dup_zero.contains("duplicate map key")
+}
+
+test "stage11 ParseError.message strips enum prefixes" {
+    let e1 = light_cljs.parser.ParseError {
+        kind: .InvalidConditional,
+        span: light_cljs.tokenizer.Span { start: 0, end: 1 },
+        related: .None
+    }
+    let m1 = e1.message()
+    assert m1 == "invalid reader form: InvalidConditional"
+    assert !m1.contains("ErrorKind.")
+
+    let e2 = light_cljs.parser.ParseError {
+        kind: .Lexical(.UnterminatedString),
+        span: light_cljs.tokenizer.Span { start: 0, end: 1 },
+        related: .None
+    }
+    let m2 = e2.message()
+    assert m2 == "lexical error: UnterminatedString"
+    assert !m2.contains("LexError.")
+}
+
+test "stage11 resolve_unwrapping_iife matches js_syntax.resolve on large IIFE body" {
+    let b = std.bytes.Bytes.new()
+    b.push_str("(() => {\n")
+    for i in 0..120 {
+        b.push_str("  const k")
+        b.push_u64(i)
+        b.push_str(" = ")
+        b.push_u64(i)
+        b.push_str(";\n")
+    }
+    b.push_str("  return k0 + k119;\n})();")
+    let src = std.bytes.Bytes.into_str(move b) ?? ""
+    let toks = light_cljs.js_syntax.lex_section(src, 0, src.len(), false)?
+    let parts = light_cljs.js_syntax.partners(src, toks.view_of())
+    let direct = light_cljs.js_syntax.resolve(src, toks.view_of())?
+    let unwrapped = light_cljs.terse.resolve_unwrapping_iife(src, toks.view_of(), parts.view_of())?
+    assert direct.parents == unwrapped.parents
+    assert direct.declarations == unwrapped.declarations
+    assert direct.occurrences == unwrapped.occurrences
+    assert direct.statements == unwrapped.statements
+    assert direct.parameter_expressions == unwrapped.parameter_expressions
+}

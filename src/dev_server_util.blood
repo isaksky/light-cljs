@@ -1,0 +1,201 @@
+namespace light_cljs.dev_server_util
+
+// Pure helpers and data structures ported from `src/dev_server.rs`.
+
+@derive(Copy, Eq, Hash, Show)
+pub struct MountId {
+    pub id: u32
+}
+
+pub struct Diagnostic {
+    pub message: str
+    pub file: Option<str>
+    pub line: Option<u64>
+    pub column: Option<u64>
+}
+
+pub struct LoadUnit {
+    pub ns_name: str
+    pub file: str
+    pub js: str
+    pub reqs: Vec<str>
+}
+
+priv fn split_path_components(path: str) -> Vec<str> {
+    let bytes: [u8] = path
+    let out: Vec<str> = []
+    if path.starts_with("/") {
+        out.push("/")
+    }
+    let start: u64 = 0
+    for i in 0..bytes.len() {
+        if bytes[i] == '/' {
+            if i > start {
+                if (try std.text.from_utf8_slice(bytes[start..i])) is .Ok(part) {
+                    if part != "." {
+                        out.push(move part)
+                    }
+                }
+            }
+            start = i + 1
+        }
+    }
+    if bytes.len() > start {
+        if (try std.text.from_utf8_slice(bytes[start..bytes.len()])) is .Ok(part) {
+            if part != "." {
+                out.push(move part)
+            }
+        }
+    }
+    out
+}
+
+pub fn served_prefix(root: str, out_dir: str) -> Option<Vec<str>> {
+    let parts = split_path_components(root)
+    let base = split_path_components(out_dir)
+    let min_len = if parts.len() < base.len() { parts.len() } else { base.len() }
+    let common: u64 = 0
+    while common < min_len && parts[common] == base[common] {
+        common += 1
+    }
+    if common == 0 {
+        return .None
+    }
+    let suffix: Vec<str> = Vec.with_capacity(parts.len() - common)
+    for i in common..parts.len() {
+        suffix.push(parts[i].clone())
+    }
+    .Some(move suffix)
+}
+
+priv fn ascii_lower(s: str) -> str {
+    let bytes: [u8] = s
+    let out = std.bytes.Bytes.with_capacity(bytes.len())
+    for b in bytes {
+        if b >= 'A' && b <= 'Z' {
+            out.push_byte(b + 32)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() ?? s.clone()
+}
+
+priv fn is_ipv4_loopback(s: str) -> bool {
+    let bytes: [u8] = s
+    let dots: u64 = 0
+    let start: u64 = 0
+    let octets: Vec<u64> = []
+    for i in 0..=bytes.len() {
+        if i == bytes.len() || bytes[i] == '.' {
+            if i == start || i - start > 3 {
+                return false
+            }
+            if i - start > 1 && bytes[start] == '0' {
+                return false
+            }
+            let val: u64 = 0
+            for j in start..i {
+                let b = bytes[j]
+                if b < '0' || b > '9' {
+                    return false
+                }
+                val = val * 10 + (b - '0').to_u64()
+            }
+            if val > 255 {
+                return false
+            }
+            octets.push(val)
+            if i < bytes.len() { dots += 1 }
+            start = i + 1
+        }
+    }
+    dots == 3 && octets.len() == 4 && octets[0] == 127
+}
+
+pub fn loopback_host(host: str) -> bool {
+    let bytes: [u8] = host
+    let raw_name: str = if host.starts_with("[") {
+        let close = for i in 1..bytes.len() {
+            if bytes[i] == ']' { break i }
+        } else {
+            bytes.len()
+        }
+        (try std.text.from_utf8_slice(bytes[1..close])).ok() ?? ""
+    } else {
+        let colon: Option<u64> = .None
+        let i = bytes.len()
+        while i > 0 {
+            i -= 1
+            if bytes[i] == ':' {
+                colon = .Some(i)
+                break
+            }
+        }
+        match colon {
+            .Some(pos) => (try std.text.from_utf8_slice(bytes[0..pos])).ok() ?? ""
+            .None => host.clone()
+        }
+    }
+    let name = ascii_lower(raw_name)
+    if name == "localhost" || name.ends_with(".localhost") || name == "::1" || name == "0:0:0:0:0:0:0:1" {
+        return true
+    }
+    is_ipv4_loopback(name)
+}
+
+priv fn hex_nibble(b: u8) -> Option<u8> {
+    if b >= '0' && b <= '9' { return .Some(b - '0') }
+    if b >= 'a' && b <= 'f' { return .Some(b - 'a' + 10) }
+    if b >= 'A' && b <= 'F' { return .Some(b - 'A' + 10) }
+    .None
+}
+
+pub fn percent_decode(segment: str) -> Option<str> {
+    let bytes: [u8] = segment
+    let out: Vec<u8> = Vec.with_capacity(bytes.len())
+    let i: u64 = 0
+    while i < bytes.len() {
+        if bytes[i] == '%' {
+            if i + 2 >= bytes.len() {
+                return .None
+            }
+            let .Some(hi) = hex_nibble(bytes[i + 1]) else { return .None }
+            let .Some(lo) = hex_nibble(bytes[i + 2]) else { return .None }
+            out.push((hi << 4) | lo)
+            i += 3
+        } else {
+            out.push(bytes[i])
+            i += 1
+        }
+    }
+    (try std.text.from_utf8_slice(out)).ok()
+}
+
+pub fn format_sse(message: str) -> str {
+    "data: $message\n\n"
+}
+
+pub fn format_sse_named(ev: str, data: str) -> str {
+    "event: $ev\ndata: $data\n\n"
+}
+
+pub fn parse_http_request_line(line: str) -> Option<(str, str)> {
+    let trimmed = line.trim()
+    let bytes: [u8] = trimmed
+    let sp1 = for i in 0..bytes.len() {
+        if bytes[i] == ' ' { break i }
+    } else { return .None }
+    let sp2 = for i in (sp1 + 1)..bytes.len() {
+        if bytes[i] == ' ' { break i }
+    } else { return .None }
+    if sp1 == 0 || sp2 <= sp1 + 1 {
+        return .None
+    }
+    let method = (try std.text.from_utf8_slice(bytes[0..sp1])).ok() ?? ""
+    let target = (try std.text.from_utf8_slice(bytes[(sp1 + 1)..sp2])).ok() ?? ""
+    if method.is_empty() || target.is_empty() {
+        return .None
+    }
+    .Some((move method, move target))
+}

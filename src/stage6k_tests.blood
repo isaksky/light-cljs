@@ -1,0 +1,54 @@
+namespace light_cljs.stage6k_tests
+
+test "bencode roundtrip, lookup, and errors" {
+    assert light_cljs.bencode.OPS.len() == 9
+    let doc = light_cljs.bencode.BencodeDoc.new()
+    let ops = doc.add_texts(light_cljs.bencode.OPS)
+    let id_v = doc.add_text("7")
+    let num_v = doc.add_int(-42)
+    let entries: Vec<light_cljs.bencode.DictEntry> = [
+        light_cljs.bencode.DictEntry { key: [111, 112], value: doc.add_text("describe") }
+        light_cljs.bencode.DictEntry { key: [105, 100], value: id_v }
+        light_cljs.bencode.DictEntry { key: [110], value: num_v }
+        light_cljs.bencode.DictEntry { key: [111, 112, 115], value: ops }
+    ]
+    let root = doc.add_dict(move entries)
+    let out = std.bytes.Bytes.new()
+    doc.write(root, mut out)
+    let doc2 = light_cljs.bencode.BencodeDoc.new()
+    let parsed = light_cljs.bencode.parse(mut doc2, out)
+    if parsed is .Ok(.Some(rid)) {
+        assert light_cljs.bencode.BencodeDoc.eq_nodes(doc, root, doc2, rid)
+        if doc2.get(rid, "id") is .Some(iid) {
+            assert doc2.as_str(iid) == .Some("7")
+        } else { assert false }
+    } else { assert false }
+    let doc3 = light_cljs.bencode.BencodeDoc.new()
+    assert light_cljs.bencode.parse(mut doc3, "i-0e").is_err()
+    assert light_cljs.bencode.parse(mut doc3, "i01e").is_err()
+    assert light_cljs.bencode.parse(mut doc3, "di1e1:ae").is_err()
+}
+
+test "dev_json roundtrip, escapes, and errors" {
+    let text = " {\"op\":\"reply\",\"id\":\"7\",\"value\":\"[1 \\\"two\\\" \\\\ \\/]\",\"n\":-1.5e3,\"list\":[true,false,null,[],{}],\"text\":\"\\u00e9\\ud83d\\ude00\\ud800x\\u2028\"} "
+    let doc = light_cljs.dev_json.JsonDoc.new()
+    let id = match light_cljs.dev_json.parse(mut doc, text) {
+        .Ok(v) => v
+        .Err(_) => { assert false; light_cljs.dev_json.JsonId { index: 0 } }
+    }
+    if doc.get(id, "id") is .Some(iid) {
+        assert doc.as_str(iid) == .Some("7")
+    } else { assert false }
+    let out = std.bytes.Bytes.new()
+    doc.write(id, mut out)
+    let written = out.to_str() ?? ""
+    let doc2 = light_cljs.dev_json.JsonDoc.new()
+    match light_cljs.dev_json.parse(mut doc2, written) {
+        .Ok(id2) => assert light_cljs.dev_json.JsonDoc.eq_nodes(doc, id, doc2, id2)
+        .Err(_) => assert false
+    }
+    let bad = light_cljs.dev_json.JsonDoc.new()
+    assert light_cljs.dev_json.parse(mut bad, "01").is_err()
+    assert light_cljs.dev_json.parse(mut bad, "[1,]").is_err()
+    assert light_cljs.dev_json.parse(mut bad, "1 2").is_err()
+}

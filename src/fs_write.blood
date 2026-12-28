@@ -1,0 +1,28 @@
+namespace light_cljs.fs_write
+
+// Fast non-fsynced file writers for compiler build outputs (matching Rust `fs::write`),
+// plus zero-fsync rename-atomic replacement for live-served dev/watch files.
+
+pub fn write_bytes(path: str, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Truncate)?
+    let wres = try std.sys.Fs.write_all(fd, bytes)
+    let cres = try std.sys.Fs.close(move fd)
+    match wres {
+        .Err(err) => fail err
+        .Ok(_) => ()
+    }
+    match cres {
+        .Err(err) => fail err
+        .Ok(_) => ()
+    }
+}
+
+pub fn write_text(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let bs: [u8] = text
+    write_bytes(path, bs)?
+}
+
+pub fn write_text_atomic(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let bs: [u8] = text
+    std.sys.Fs.write_atomic(path, bs)?
+}

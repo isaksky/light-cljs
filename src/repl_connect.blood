@@ -1,0 +1,474 @@
+namespace light_cljs.repl_connect
+
+// Pure REPL form framing and JSON request builders ported from `src/repl_connect.rs`.
+
+pub const FILE: str = "<stdin>.cljc"
+
+@derive(Eq, Show)
+pub enum NextKind {
+    Forms(u64)
+    Empty
+    Incomplete
+    Error(str)
+}
+
+priv fn is_incomplete_error(err: light_cljs.parser.ParseError) -> bool {
+    match err.kind {
+        .UnexpectedEof(_) => true
+        .Lexical(lex) => lex is .UnterminatedString || lex is .UnterminatedRegex
+        _ => false
+    }
+}
+
+pub fn next_single_form(text: str) -> NextKind {
+    let bytes: [u8] = text
+    let parser = light_cljs.parser.Parser.new().retaining_discards()
+    let step = try parser.read_form(bytes)
+    match step {
+        .Ok(.Some(id)) => .Forms(parser.nodes[id.index].span.end)
+        .Ok(.None) => .Empty
+        .Err(err) => {
+            if is_incomplete_error(err) {
+                .Incomplete
+            } else {
+                .Error(err.message())
+            }
+        }
+    }
+}
+
+pub fn next_forms(text: str) -> NextKind {
+    let bytes: [u8] = text
+    let parser = light_cljs.parser.Parser.new().retaining_discards()
+    let end: Option<u64> = .None
+    loop {
+        let step = try parser.read_form(bytes)
+        match step {
+            .Ok(.Some(id)) => {
+                end = .Some(parser.nodes[id.index].span.end)
+            }
+            .Ok(.None) => {
+                return match end {
+                    .Some(e) => .Forms(e)
+                    .None => .Empty
+                }
+            }
+            .Err(err) => {
+                return match end {
+                    .Some(e) => .Forms(e)
+                    .None => {
+                        if is_incomplete_error(err) {
+                            .Incomplete
+                        } else {
+                            .Error(err.message())
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub fn build_open_request(build: Option<str>) -> str {
+    let doc = light_cljs.dev_json.JsonDoc.new()
+    let op_k: str = "op"
+    let op_v = doc.nodes.len()
+    doc.nodes.push(.String("open"))
+    let members: Vec<light_cljs.dev_json.JsonMember> = [
+        light_cljs.dev_json.JsonMember { key: op_k, value: light_cljs.dev_json.JsonId { index: op_v } }
+    ]
+    if build is .Some(b) {
+        let bv = doc.nodes.len()
+        doc.nodes.push(.String(b.clone()))
+        members.push(light_cljs.dev_json.JsonMember { key: "build", value: light_cljs.dev_json.JsonId { index: bv } })
+    }
+    let root = light_cljs.dev_json.JsonId { index: doc.nodes.len() }
+    doc.nodes.push(.Object(move members))
+    let out = std.bytes.Bytes.new()
+    doc.write(root, mut out)
+    out.to_str() ?? "{}"
+}
+
+pub fn build_eval_request(session: str, code: str, file: str, line: u64, column: u64) -> str {
+    let doc = light_cljs.dev_json.JsonDoc.new()
+    let op_id = light_cljs.dev_json.JsonId { index: doc.nodes.len() }
+    doc.nodes.push(.String("eval"))
+    let sess_id = light_cljs.dev_json.JsonId { index: doc.nodes.len() }
+    doc.nodes.push(.String(session.clone()))
+    let code_id = light_cljs.dev_json.JsonId { index: doc.nodes.len() }
+    doc.nodes.push(.String(code.clone()))
+    let file_id = light_cljs.dev_json.JsonId { index: doc.nodes.len() }
+    doc.nodes.push(.String(file.clone()))
+    let line_id = light_cljs.dev_json.JsonId { index: doc.nodes.len() }
+    doc.nodes.push(.Number(line.to_f64()))
+    let col_id = light_cljs.dev_json.JsonId { index: doc.nodes.len() }
+    doc.nodes.push(.Number(column.to_f64()))
+    let members: Vec<light_cljs.dev_json.JsonMember> = [
+        light_cljs.dev_json.JsonMember { key: "op", value: op_id }
+        light_cljs.dev_json.JsonMember { key: "session", value: sess_id }
+        light_cljs.dev_json.JsonMember { key: "code", value: code_id }
+        light_cljs.dev_json.JsonMember { key: "file", value: file_id }
+        light_cljs.dev_json.JsonMember { key: "line", value: line_id }
+        light_cljs.dev_json.JsonMember { key: "column", value: col_id }
+    ]
+    let root = light_cljs.dev_json.JsonId { index: doc.nodes.len() }
+    doc.nodes.push(.Object(move members))
+    let out = std.bytes.Bytes.new()
+    doc.write(root, mut out)
+    out.to_str() ?? "{}"
+}
+
+pub fn parse_host_port(address: str) -> Result<(str, u16), str> {
+    let bs: [u8] = address
+    let colon: Option<u64> = .None
+    let i = bs.len()
+    while i > 0 {
+        i -= 1
+        if bs[i] == ':' {
+            colon = .Some(i)
+            break
+        }
+    }
+    let .Some(pos) = colon else {
+        return .Err("expected HOST:PORT, got: $address")
+    }
+    let host = address[0..pos].clone()
+    let port_s = address[(pos + 1)..address.len()].clone()
+    let port_res: Option<u64> = try std.num.parse_u64(port_s)
+    match port_res {
+        .Some(p) if p > 0 && p <= 65535 => .Ok((move host, p.to_u16()))
+        _ => .Err("invalid port in address: $address")
+    }
+}
+
+priv fn parse_addr(address: str) -> Result<std.sys.SocketAddr, str> {
+    let (host, port) = parse_host_port(address)?
+    let ip = if host == "localhost" {
+        std.sys.Ipv4Addr.LOCALHOST
+    } else {
+        match try std.sys.Ipv4Addr.parse(host) {
+            .Ok(a) => a
+            .Err(_) => return .Err("invalid IPv4 host: $host")
+        }
+    }
+    .Ok(std.sys.SocketAddr.V4 { ip, port })
+}
+
+priv fn find_hdr_end(hay: [u8]) -> Option<u64> {
+    let sep: [u8] = "\r\n\r\n"
+    if hay.len() < 4 { return .None }
+    let lim = hay.len() - 4
+    for i in 0..=lim {
+        if hay[i] == sep[0] && hay[i + 1] == sep[1] && hay[i + 2] == sep[2] && hay[i + 3] == sep[3] {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+pub fn post_repl(address: str, body: str) -> Result<(u16, str), str> needs { std.sys.Net } {
+    let addr = parse_addr(address)?
+    let fd = std.sys.Net.connect(addr, .None) catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is .Other { code } && (code == 61 || code == 111) {
+                return .Err("ConnectionRefused: cannot connect to $address: ${kind.message()}")
+            }
+            return .Err("cannot connect to $address: ${kind.message()}")
+        }
+    }
+    let req = "POST /repl HTTP/1.1\r\nHost: $address\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n$body"
+    let req_bs: [u8] = req
+    std.sys.Net.send(fd, req_bs) catch {
+        std.sys.IoError { kind, .. } => {
+            std.sys.Net.close_quiet(move fd)
+            return .Err("cannot send to $address: ${kind.message()}")
+        }
+    }
+    let raw = std.bytes.Bytes.new()
+    loop {
+        let n = std.sys.Net.recv_upto(fd, mut raw, 4096) catch { std.sys.IoError { .. } => break }
+        if n == 0 { break }
+    }
+    std.sys.Net.close_quiet(move fd)
+    let bs = raw.view_of()
+    let .Some(idx) = find_hdr_end(bs) else {
+        return .Err("malformed HTTP answer")
+    }
+    let head_s = (try std.text.from_utf8_slice(bs[0..idx])).ok() ?? ""
+    let body_s = (try std.text.from_utf8_slice(bs[(idx + 4)..bs.len()])).ok() ?? ""
+    let parts = head_s.split(" ")
+    if parts.len() < 2 {
+        return .Err("malformed HTTP answer")
+    }
+    let code_opt: Option<u64> = try std.num.parse_u64(parts[1])
+    let .Some(code) = code_opt else {
+        return .Err("malformed HTTP status")
+    }
+    .Ok((code.to_u16(), move body_s))
+}
+
+pub struct Connection {
+    pub address: str
+    pub session: str
+    pub ns_name: str
+    pub builds: Vec<str>
+}
+
+pub fn Connection.open(address: str) -> Result<Connection, str> needs { std.sys.Net } {
+    let (status, body) = post_repl(address, "{\"op\":\"open\"}")?
+    if status != 200 {
+        return .Err("the dev server answered $status: ${body.trim()}")
+    }
+    let doc = light_cljs.dev_json.JsonDoc.new()
+    let root = match light_cljs.dev_json.parse(mut doc, body) {
+        .Ok(r) => r
+        .Err(e) => return .Err("the dev server's answer is not JSON: $e")
+    }
+    let .Some(sid_id) = doc.get(root, "session") else {
+        return .Err("the server's answer has no session: $body")
+    }
+    let .Some(session) = doc.as_str(sid_id) else {
+        return .Err("the server's answer has no session: $body")
+    }
+    let .Some(ns_id) = doc.get(root, "namespace") else {
+        return .Err("the server's answer has no namespace: $body")
+    }
+    let .Some(ns_name) = doc.as_str(ns_id) else {
+        return .Err("the server's answer has no namespace: $body")
+    }
+    let builds: Vec<str> = []
+    if doc.get(root, "builds") is .Some(bid) {
+        if doc.nodes[bid.index] is .Array(items) {
+            for i in 0..items.len() {
+                if doc.as_str(items[i]) is .Some(b) {
+                    builds.push(b.clone())
+                }
+            }
+        }
+    }
+    .Ok(Connection {
+        address: address.clone()
+        session: move session
+        ns_name: move ns_name
+        builds: move builds
+    })
+}
+
+pub fn Connection.bind(mut c: Connection, build: str) -> Result<(), str> needs { std.sys.Net } {
+    let req = build_eval_request(c.session, "(light.dev/repl :$build)", FILE, 1, 1)
+    let (status, body) = post_repl(c.address, req)?
+    if status != 200 {
+        return .Err("the dev server answered $status: ${body.trim()}")
+    }
+    let doc = light_cljs.dev_json.JsonDoc.new()
+    let root = match light_cljs.dev_json.parse(mut doc, body) {
+        .Ok(r) => r
+        .Err(e) => return .Err("the dev server's answer is not JSON: $e")
+    }
+    if doc.get(root, "results") is .Some(rid) {
+        if doc.nodes[rid.index] is .Array(items) {
+            for i in 0..items.len() {
+                if doc.get(items[i], "error") is .Some(eid) {
+                    let msg = match doc.get(eid, "diagnostic") {
+                        .Some(did) => match doc.get(did, "message") {
+                            .Some(mid) => doc.as_str(mid) ?? ""
+                            .None => ""
+                        }
+                        .None => ""
+                    }
+                    return .Err(move msg)
+                }
+            }
+        }
+    }
+    if doc.get(root, "namespace") is .Some(nid) {
+        if doc.as_str(nid) is .Some(ns_v) {
+            c.ns_name = move ns_v
+        }
+    }
+    .Ok(())
+}
+
+pub fn Connection.close(c: Connection) needs { std.sys.Net } {
+    let _ = post_repl(c.address, "{\"op\":\"close\",\"session\":\"${c.session}\"}")
+}
+
+pub fn Connection.evaluate(
+    mut c: Connection,
+    code: str,
+    line: u64,
+    col: u64
+) -> Result<(), str> needs { std.sys.Net, std.sys.Stdio } {
+    let req = build_eval_request(c.session, code, FILE, line, col)
+    let (status, body) = post_repl(c.address, req)?
+    if status != 200 {
+        return .Err("the dev server answered $status: ${body.trim()}")
+    }
+    let doc = light_cljs.dev_json.JsonDoc.new()
+    let root = match light_cljs.dev_json.parse(mut doc, body) {
+        .Ok(r) => r
+        .Err(e) => return .Err("the dev server's answer is not JSON: $e")
+    }
+    if doc.get(root, "namespace") is .Some(nid) {
+        if doc.as_str(nid) is .Some(ns_v) {
+            c.ns_name = move ns_v
+        }
+    }
+    if doc.get(root, "results") is .Some(rid) {
+        if doc.nodes[rid.index] is .Array(items) {
+            for i in 0..items.len() {
+                let item = items[i]
+                if doc.get(item, "warnings") is .Some(wid) {
+                    if doc.nodes[wid.index] is .Array(ws) {
+                        for j in 0..ws.len() {
+                            if doc.get(ws[j], "message") is .Some(mid) {
+                                if doc.as_str(mid) is .Some(wm) {
+                                    std.sys.Stdio.eprintln("WARNING: $wm")
+                                }
+                            }
+                        }
+                    }
+                }
+                if doc.get(item, "value") is .Some(vid) {
+                    if doc.as_str(vid) is .Some(vs) {
+                        let ln = "$vs\n"
+                        let bs: [u8] = ln
+                        std.sys.Stdio.write_out(bs) catch {
+                            std.sys.IoError { kind, .. } => return .Err(kind.message())
+                        }
+                    }
+                }
+                if doc.get(item, "error") is .Some(eid) {
+                    let msg = match doc.get(eid, "diagnostic") {
+                        .Some(did) => match doc.get(did, "message") {
+                            .Some(mid) => doc.as_str(mid) ?? ""
+                            .None => ""
+                        }
+                        .None => ""
+                    }
+                    std.sys.Stdio.eprintln("light-cljs: $msg")
+                }
+            }
+        }
+    }
+    .Ok(())
+}
+
+priv fn line_col_pos(text: str, base_line: u64, base_col: u64, at: u64) -> (u64, u64) {
+    let bs: [u8] = text
+    let n = if at < bs.len() { at } else { bs.len() }
+    let nl_count: u64 = 0
+    let last_nl: Option<u64> = .None
+    for i in 0..n {
+        if bs[i] == '\n' {
+            nl_count += 1
+            last_nl = .Some(i)
+        }
+    }
+    match last_nl {
+        .Some(p) => (base_line + nl_count, n - p)
+        .None => (base_line, base_col + n)
+    }
+}
+
+pub fn run_repl_loop(mut conn: Connection) -> u8 needs { std.sys.Net, std.sys.Stdio } {
+    let in_buf = std.bytes.Bytes.new()
+    loop {
+        let n = std.sys.Stdio.read_in(mut in_buf) catch { std.sys.IoError { .. } => 0 }
+        if n == 0 { break }
+    }
+    let pending = in_buf.to_str() ?? ""
+    let line: u64 = 1
+    let col: u64 = 1
+    let status_rc: u8 = 0
+    loop {
+        match next_forms(pending) {
+            .Forms(end_pos) => {
+                let code = pending[0..end_pos].clone()
+                let (nl, nc) = line_col_pos(pending, line, col, end_pos)
+                let tail = pending[end_pos..pending.len()].clone()
+                match conn.evaluate(code, line, col) {
+                    .Ok(()) => ()
+                    .Err(err) => {
+                        std.sys.Stdio.eprintln("light-cljs: $err")
+                        status_rc = 1
+                        break
+                    }
+                }
+                line = nl
+                col = nc
+                pending = move tail
+            }
+            .Empty => break
+            .Incomplete => {
+                let (el, ec) = line_col_pos(pending, line, col, pending.len())
+                std.sys.Stdio.eprintln("$FILE:$el:$ec: unexpected end of input in an unfinished form")
+                status_rc = 1
+                break
+            }
+            .Error(msg) => {
+                std.sys.Stdio.eprintln("light-cljs: $FILE:$line:$col: $msg")
+                status_rc = 1
+                break
+            }
+        }
+    }
+    conn.close()
+    status_rc
+}
+
+pub fn run_cljs_repl_cli(args: Vec<str>) -> u8 needs { std.sys.Net, std.sys.Stdio } {
+    let connect: Option<str> = .None
+    let typed: Vec<str> = []
+    let i: u64 = 1
+    while i < args.len() {
+        let a = args[i]
+        if a == "--help" || a == "-h" {
+            return light_cljs.cli_help.print_full_help()
+        } else if a == "--connect" {
+            if connect.is_some() {
+                std.sys.Stdio.eprintln("light-cljs cljs-repl: --connect may only be given once")
+                return 1
+            }
+            if i + 1 >= args.len() {
+                std.sys.Stdio.eprintln("light-cljs cljs-repl: --connect requires HOST:PORT")
+                return 1
+            }
+            let val = args[i + 1]
+            if val.is_empty() || val.starts_with("-") {
+                std.sys.Stdio.eprintln("light-cljs cljs-repl: --connect requires HOST:PORT")
+                return 1
+            }
+            connect = .Some(val.clone())
+            i += 2
+        } else if a == "--print-length" || a == "--print-level" {
+            if i + 1 >= args.len() {
+                std.sys.Stdio.eprintln("light-cljs cljs-repl: $a requires a value")
+                return 1
+            }
+            i += 2
+        } else if a.starts_with("-") {
+            std.sys.Stdio.eprintln("light-cljs cljs-repl: $a is not a flag of cljs-repl, which connects to a running watch; it takes --connect, --print-length and --print-level")
+            return 1
+        } else {
+            typed.push(a.clone())
+            i += 1
+        }
+    }
+    let .Some(address) = connect else {
+        std.sys.Stdio.eprintln("light-cljs cljs-repl: pass --connect HOST:PORT")
+        return 1
+    }
+    if typed.len() > 1 {
+        std.sys.Stdio.eprintln("light-cljs cljs-repl: takes one build id")
+        return 1
+    }
+    let conn = match Connection.open(address) {
+        .Ok(c) => move c
+        .Err(err) => {
+            std.sys.Stdio.eprintln("light-cljs cljs-repl: cannot open a REPL session at $address: $err")
+            return 1
+        }
+    }
+    run_repl_loop(mut conn)
+}

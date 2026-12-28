@@ -1,0 +1,124 @@
+namespace light_cljs.blocker_reach_spec
+
+// Four namespaces in load order. Node i may require any subset of [0, i).
+// Retain the graph in the state so conformance replays every distinct history.
+priv const NODES: u64 = 4
+
+@derive(Copy, Eq, Hash)
+priv struct Prefix {
+    len: u64
+    edges: u64
+    blocked: u64
+}
+
+priv fn empty_prefix() -> Prefix {
+    Prefix { len: 0, edges: 0, blocked: 0 }
+}
+
+priv fn bit(i: u64) -> u64 { 1u64 << i }
+
+@derive(Copy)
+priv struct Model {
+    blockers: u64
+}
+
+impl verify.Model<Prefix, u64> for Model {
+    fn init(_m: Self, mut out: Vec<Prefix>) {
+        out.push(empty_prefix())
+    }
+
+    fn actions(_m: Self, s: Prefix, mut out: Vec<u64>) {
+        if s.len < NODES {
+            for row in 0..bit(s.len) { out.push(row) }
+        }
+    }
+
+    fn step(m: Self, s: Prefix, row: u64) -> Option<Prefix> {
+        // Independently walk from the new namespace back to its ancestors.
+        // All edges point to an earlier node, so one descending pass suffices.
+        let reach = bit(s.len) | row
+        let i = s.len
+        while i > 0 {
+            i -= 1
+            if (reach & bit(i)) != 0 {
+                reach |= (s.edges >> (NODES * i)) & (bit(NODES) - 1)
+            }
+        }
+        let hit = if (reach & m.blockers) != 0 { bit(s.len) } else { 0 }
+        .Some(Prefix {
+            len: s.len + 1
+            edges: s.edges | (row << (NODES * s.len))
+            blocked: s.blocked | hit
+        })
+    }
+}
+
+impl verify.Named<u64> for Model {
+    fn action_name(_m: Self, _a: u64) -> str { "admit" }
+}
+
+@derive(Copy, Show)
+priv enum Reference { Require, Qualified, Aliased }
+
+priv struct Probe {
+    blockers: Vec<str>
+    via: Reference
+    state: Prefix
+    actual: light_cljs.cache_policy.BlockerReach
+}
+
+impl verify.Sut<Prefix, u64> for Probe {
+    fn reset(mut p: Self) {
+        p.state = empty_prefix()
+        p.actual = light_cljs.cache_policy.BlockerReach.new(p.blockers.view_of())
+    }
+
+    fn apply(mut p: Self, row: u64) fails { verify.Refused } {
+        let n = p.state.len
+        let reqs: Vec<str> = []
+        let aliases: Vec<(str, str)> = []
+        let symbols: Vec<str> = []
+        for i in 0..n {
+            if (row & bit(i)) == 0 { continue }
+            match p.via {
+                .Require => reqs.push("app.n$i")
+                .Qualified => symbols.push("app.n$i/f")
+                .Aliased => {
+                    aliases.push(("a$i", "app.n$i"))
+                    symbols.push("a$i/f")
+                }
+            }
+        }
+        if p.actual.admit("app.n$n", reqs.view_of(), aliases.view_of(), symbols.view_of()) {
+            p.state.blocked |= bit(n)
+        }
+        p.state.edges |= row << (NODES * n)
+        p.state.len += 1
+    }
+
+    fn observe(p: Self) -> Prefix { p.state }
+}
+
+test "cache blockers propagate exactly through four ordered namespaces" {
+    let modes: [Reference; 3] = [.Require, .Qualified, .Aliased]
+    for mask in 0..bit(NODES) {
+        let spec = verify.spec<Model, Prefix, u64>(Model { blockers: mask })
+        let space = spec.explore(.{ name: "cache blockers $mask" })
+        // 1 empty prefix + 1, 2, 8, 64 graphs at successive lengths.
+        assert space.states_len() == 76
+        assert space.generated_edges() == 75
+        for via in modes {
+            let blockers: Vec<str> = []
+            for i in 0..NODES {
+                if (mask & bit(i)) != 0 { blockers.push("app.n$i") }
+            }
+            let probe = Probe {
+                blockers: move blockers
+                via
+                state: empty_prefix()
+                actual: light_cljs.cache_policy.BlockerReach.new([])
+            }
+            spec.conform(space, mut probe, .{ name: "cache blockers $mask via $via" })
+        }
+    }
+}

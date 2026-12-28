@@ -1,0 +1,411 @@
+namespace light_cljs.stage14_flat_ir_tests
+
+priv fn mk_nil(source_index: u64) -> light_cljs.ir.Expr {
+    light_cljs.ir.Expr {
+        kind: .Nil
+        span: light_cljs.tokenizer.Span { start: 0, end: 0 }
+        context: .Value
+        source_index
+        compile_half: false
+    }
+}
+
+priv fn mk_num(v: f64, source_index: u64) -> light_cljs.ir.Expr {
+    light_cljs.ir.Expr {
+        kind: .Number(v)
+        span: light_cljs.tokenizer.Span { start: 0, end: 0 }
+        context: .Value
+        source_index
+        compile_half: false
+    }
+}
+
+priv fn eid(n: u64) -> light_cljs.ir.ExprId { light_cljs.ir.ExprId { index: n } }
+
+priv fn mk_local_binding(name: str) -> light_cljs.ir.LocalBinding {
+    light_cljs.ir.LocalBinding {
+        name: name.clone()
+        span: light_cljs.tokenizer.Span { start: 0, end: 0 }
+        source_index: 0
+    }
+}
+
+priv fn mk_global_binding(ns: str, name: str) -> light_cljs.ir.GlobalBinding {
+    light_cljs.ir.GlobalBinding {
+        type_descriptor: false
+        declared: false
+        unbound: false
+        constant: false
+        define: false
+        boolean_tag: false
+        metadata: .None
+        ns: ns.clone()
+        name: name.clone()
+        span: light_cljs.tokenizer.Span { start: 0, end: 0 }
+        source_index: 0
+    }
+}
+
+test "stage14 flat ir spans push slice at count is_empty" {
+    let prog = light_cljs.ir.Program.new()
+
+    // ExprSpan: empty, 1, 2, 3, multi
+    let e0 = prog.push_expr_slice([])
+    assert e0.is_empty()
+    assert e0.count() == 0
+    assert prog.expr_slice(e0).len() == 0
+
+    let id0 = light_cljs.ir.ExprId { index: 10 }
+    let id1 = light_cljs.ir.ExprId { index: 11 }
+    let id2 = light_cljs.ir.ExprId { index: 12 }
+    let id3 = light_cljs.ir.ExprId { index: 13 }
+    let e1 = prog.push_expr1(id0)
+    assert !e1.is_empty()
+    assert e1.count() == 1
+    assert prog.expr_at(e1, 0) == id0
+
+    let e2 = prog.push_expr2(id1, id2)
+    assert e2.count() == 2
+    assert prog.expr_slice(e2)[0] == id1
+    assert prog.expr_slice(e2)[1] == id2
+
+    let e3 = prog.push_expr3(id0, id2, id3)
+    assert e3.count() == 3
+    assert prog.expr_at(e3, 2) == id3
+
+    let em = prog.push_expr_slice([id3, id2, id1, id0])
+    assert em.count() == 4
+    assert prog.expr_at(em, 1) == id2
+    assert prog.extra_exprs.len() == 10
+
+    // LocalInitSpan: empty, 1, multi
+    let l0 = light_cljs.ir.LocalId { index: 0 }
+    let l1 = light_cljs.ir.LocalId { index: 1 }
+    let l2 = light_cljs.ir.LocalId { index: 2 }
+    let le = prog.push_local_inits([])
+    assert le.is_empty()
+    assert le.count() == 0
+
+    let li1 = prog.push_local_init1(light_cljs.ir.LocalInit { local: l0, init: id0 })
+    assert li1.count() == 1
+    assert prog.local_init_at(li1, 0).local == l0
+    assert prog.local_init_at(li1, 0).init == id0
+
+    let lim = prog.push_local_inits([
+        light_cljs.ir.LocalInit { local: l1, init: id1 },
+        light_cljs.ir.LocalInit { local: l2, init: id2 }
+    ])
+    assert lim.count() == 2
+    assert prog.local_init_slice(lim)[1].init == id2
+    assert prog.extra_local_inits.len() == 3
+
+    // ExprPairSpan: empty, multi
+    let pe = prog.push_expr_pairs([])
+    assert pe.len == 0
+    assert pe.count() == 0
+
+    let pm = prog.push_expr_pairs([
+        light_cljs.ir.ExprPair { first: id0, second: id1 },
+        light_cljs.ir.ExprPair { first: id2, second: id3 }
+    ])
+    assert pm.len != 0
+    assert pm.count() == 2
+    assert prog.expr_pair_slice(pm)[0].first == id0
+    assert prog.expr_pair_slice(pm)[1].second == id3
+    assert prog.extra_expr_pairs.len() == 2
+}
+
+test "stage14 flat ir replace in-place vs append preserves neighbors" {
+    let prog = light_cljs.ir.Program.new()
+
+    // ExprSpan neighbors
+    let left_e = prog.push_expr2(eid(1), eid(2))
+    let mid_e = prog.push_expr3(eid(10), eid(20), eid(30))
+    let right_e = prog.push_expr2(eid(98), eid(99))
+    let pool_len_before = prog.extra_exprs.len()
+
+    // Shrink in place (2 <= 3) -> no pool growth
+    let mid_shrunk = prog.replace_expr_slice(mid_e, [eid(40), eid(50)])
+    assert mid_shrunk.start == mid_e.start
+    assert mid_shrunk.count() == 2
+    assert prog.extra_exprs.len() == pool_len_before
+
+    // Same-size replace in place via replace_expr_slice (1 <= 2) -> no pool growth
+    let mid_one = prog.replace_expr_slice(mid_shrunk, [eid(77)])
+    assert mid_one.start == mid_e.start
+    assert mid_one.count() == 1
+    assert prog.expr_at(mid_one, 0) == eid(77)
+    assert prog.extra_exprs.len() == pool_len_before
+
+    // Grow beyond old.len (3 > 1) -> appends to pool
+    let mid_grown = prog.replace_expr_slice(mid_one, [eid(7), eid(8), eid(9)])
+    assert mid_grown.start.to_u64() == pool_len_before
+    assert mid_grown.count() == 3
+    assert prog.expr_at(left_e, 0) == eid(1)
+    assert prog.expr_at(left_e, 1) == eid(2)
+    assert prog.expr_at(right_e, 0) == eid(98)
+    assert prog.expr_at(right_e, 1) == eid(99)
+
+    // LocalInitSpan in-place vs append
+    let l0 = light_cljs.ir.LocalId { index: 0 }
+    let l1 = light_cljs.ir.LocalId { index: 1 }
+    let l2 = light_cljs.ir.LocalId { index: 2 }
+    let li_left = prog.push_local_init1(light_cljs.ir.LocalInit { local: l0, init: eid(1) })
+    let li_mid = prog.push_local_inits([
+        light_cljs.ir.LocalInit { local: l0, init: eid(2) },
+        light_cljs.ir.LocalInit { local: l1, init: eid(3) }
+    ])
+    let li_right = prog.push_local_init1(light_cljs.ir.LocalInit { local: l2, init: eid(4) })
+    let li_len_before = prog.extra_local_inits.len()
+
+    let li_shrunk = prog.replace_local_inits(li_mid, [light_cljs.ir.LocalInit { local: l1, init: eid(30) }])
+    assert li_shrunk.start == li_mid.start
+    assert li_shrunk.count() == 1
+    assert prog.extra_local_inits.len() == li_len_before
+
+    let li_grown = prog.replace_local_inits(li_shrunk, [
+        light_cljs.ir.LocalInit { local: l0, init: eid(50) },
+        light_cljs.ir.LocalInit { local: l1, init: eid(51) },
+        light_cljs.ir.LocalInit { local: l2, init: eid(52) }
+    ])
+    assert li_grown.start.to_u64() == li_len_before
+    assert li_grown.count() == 3
+    assert prog.local_init_at(li_left, 0).init == eid(1)
+    assert prog.local_init_at(li_right, 0).init == eid(4)
+
+    // ExprPairSpan neighbors remain untouched when new pairs are appended
+    let ep_left = prog.push_expr_pairs([light_cljs.ir.ExprPair { first: eid(1), second: eid(2) }])
+    let ep_mid = prog.push_expr_pairs([
+        light_cljs.ir.ExprPair { first: eid(3), second: eid(4) },
+        light_cljs.ir.ExprPair { first: eid(5), second: eid(6) }
+    ])
+    let ep_right = prog.push_expr_pairs([light_cljs.ir.ExprPair { first: eid(7), second: eid(8) }])
+    assert prog.extra_expr_pairs.len() == 4
+    assert prog.expr_pair_slice(ep_left)[0].first == eid(1)
+    assert prog.expr_pair_slice(ep_mid)[1].second == eid(6)
+    assert prog.expr_pair_slice(ep_right)[0].second == eid(8)
+}
+
+test "stage14 flat ir clone_expr_kind and clone_kind_value keep unique spans" {
+    let prog = light_cljs.ir.Program.new()
+    prog.exprs.push(mk_num(1.0, 0))
+    prog.exprs.push(mk_num(2.0, 0))
+    let vec_sp = prog.push_expr2(light_cljs.ir.ExprId { index: 0 }, light_cljs.ir.ExprId { index: 1 })
+    prog.exprs.push(light_cljs.ir.Expr {
+        kind: .Vector(vec_sp)
+        span: light_cljs.tokenizer.Span { start: 0, end: 0 }
+        context: .Value
+        source_index: 0
+        compile_half: false
+    })
+    let cloned_vec = prog.clone_expr_kind(light_cljs.ir.ExprId { index: 2 })
+    let .Vector(cv_sp) = cloned_vec else { assert false; return }
+    assert cv_sp.start != vec_sp.start
+    prog.extra_exprs[cv_sp.start.to_u64()] = light_cljs.ir.ExprId { index: 1 }
+    assert prog.expr_at(vec_sp, 0).index == 0
+    assert prog.expr_at(cv_sp, 0).index == 1
+
+    let li_sp = prog.push_local_init1(light_cljs.ir.LocalInit {
+        local: light_cljs.ir.LocalId { index: 0 }
+        init: light_cljs.ir.ExprId { index: 0 }
+    })
+    let cloned_let = prog.clone_kind_value(.Let { bindings: li_sp, body: light_cljs.ir.ExprId { index: 1 } })
+    let .Let { bindings: cli_sp, .. } = cloned_let else { assert false; return }
+    assert cli_sp.start != li_sp.start
+    prog.extra_local_inits[cli_sp.start.to_u64()] = light_cljs.ir.LocalInit {
+        local: light_cljs.ir.LocalId { index: 0 }
+        init: light_cljs.ir.ExprId { index: 1 }
+    }
+    assert prog.local_init_at(li_sp, 0).init.index == 0
+    assert prog.local_init_at(cli_sp, 0).init.index == 1
+
+    let ep_sp = prog.push_expr_pairs([
+        light_cljs.ir.ExprPair { first: light_cljs.ir.ExprId { index: 0 }, second: light_cljs.ir.ExprId { index: 1 } }
+    ])
+    let cloned_case = prog.clone_kind_value(.Case {
+        strict: true, keyword_tests: false
+        test_expr: light_cljs.ir.ExprId { index: 0 }
+        branches: ep_sp
+        default_branch: light_cljs.ir.OptExprId.none()
+    })
+    let .Case { branches: cep_sp, .. } = cloned_case else { assert false; return }
+    assert cep_sp.start != ep_sp.start
+    prog.extra_expr_pairs[cep_sp.start.to_u64()] = light_cljs.ir.ExprPair {
+        first: light_cljs.ir.ExprId { index: 1 }
+        second: light_cljs.ir.ExprId { index: 0 }
+    }
+    assert prog.expr_pair_slice(ep_sp)[0].first.index == 0
+    assert prog.expr_pair_slice(cep_sp)[0].first.index == 1
+}
+
+priv fn emit_adv(move prog: light_cljs.ir.Program) -> str {
+    let ctx = light_cljs.application.PrepareContext.for_level(.Advanced, false)
+    let app_opts = light_cljs.application.ApplicationOptions.new(.Advanced)
+    let prep = light_cljs.application.prepare_owned_application_ctx(move prog, app_opts, ctx)
+    prep.emit_js_ctx(ctx)
+}
+
+priv fn run_artifact_roundtrip(base: str) -> Result<(), str> needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    let flavor = std.path.host_flavor()
+    let root = std.path.join_in(flavor, base, "src")
+    let cache_dir = std.path.join_in(flavor, base, "cache")
+    let ns_dir = std.path.join_in(flavor, root, "rt14")
+    std.sys.Fs.make_dir_all(ns_dir) catch { _ => return .Err("mkdir") }
+    let src_a = "(ns rt14.a)\n(defprotocol Greeter (greet [this who]))\n(defrecord Person [name] Greeter (greet [this who] (try (str who \":\" name) (catch :default e (.-message e)))))\n(def top-v (let [a (js/Number 1)] (case a 1 [a 2] [0])))\n(defn calc [x]\n  (let [y (+ x 1)\n        v [y (+ y 2)]\n        m {:k v :s #{1 2 3}}\n        p (->Person \"hi\")]\n    (loop [i 0 acc 0]\n      (if (< i 3)\n        (recur (inc i) (+ acc (case i 0 10 1 20 30)))\n        (+ acc (count (:k m)) (count (greet p \"a\")) (count (.toUpperCase (.-name p))))))))\n"
+    let src_m = "(ns rt14.main (:require [rt14.a :as a]))\n(js/console.log (a/calc 5) a/top-v)\n"
+    std.sys.write_text(std.path.join_in(flavor, ns_dir, "a.cljs"), src_a) catch { _ => return .Err("write a") }
+    std.sys.write_text(std.path.join_in(flavor, ns_dir, "main.cljs"), src_m) catch { _ => return .Err("write main") }
+
+    let prov1 = match try light_cljs.source_provider.FileSourceProvider.from_roots([root.clone()]) {
+        .Ok(p) => move p
+        .Err(e) => return .Err(e.message())
+    }
+    let opts = light_cljs.analyzer.default_options()
+    let cc = light_cljs.compiler.CompileConfig {
+        options: opts, scope_override: .Some(1414), assertions_enabled: true,
+        slots: light_cljs.scheduler.Slots { count: 4 }
+    }
+    let copts = light_cljs.compile_cache.CacheOptions.for_dir(cache_dir)
+    let cold = match try light_cljs.compiler.analyze_entry_with_backend_cached_config(
+        "rt14.main", .None, .Files(move prov1), cc, copts, light_cljs.build_config.BuildConfiguration.new()
+    ) {
+        .Ok(r) => move r
+        .Err(e) => return .Err(e.format())
+    }
+    let js_cold = emit_adv(move cold.compiled.program)
+
+    // Warm cached run goes through shell + direct body decode + install
+    let prov2 = match try light_cljs.source_provider.FileSourceProvider.from_roots([root.clone()]) {
+        .Ok(p) => move p
+        .Err(e) => return .Err(e.message())
+    }
+    let cc2 = light_cljs.compiler.CompileConfig {
+        options: opts, scope_override: .Some(1414), assertions_enabled: true,
+        slots: light_cljs.scheduler.Slots { count: 4 }
+    }
+    let copts2 = light_cljs.compile_cache.CacheOptions.for_dir(cache_dir)
+    let warm = match try light_cljs.compiler.analyze_entry_with_backend_cached_config(
+        "rt14.main", .None, .Files(move prov2), cc2, copts2, light_cljs.build_config.BuildConfiguration.new()
+    ) {
+        .Ok(r) => move r
+        .Err(e) => return .Err(e.format())
+    }
+    if warm.cache_counts.hits == 0 { return .Err("expected cache hits on warm run") }
+    let js_warm = emit_adv(move warm.compiled.program)
+    if js_warm != js_cold { return .Err("warm JS != cold JS") }
+
+    // Exercise direct decode + decode_shell_from_manifest_owned + decode_body_exprs_direct_into
+    let st = light_cljs.artifact_store.Store.open(cache_dir)
+    let snap = st.snapshot_all()
+    let cands = match snap.candidates("rt14.a") { .Ok(v) => v, .Err(_) => return .Err("candidates") }
+    if cands.is_empty() { return .Err("no cached artifact for rt14.a") }
+    let lim = light_cljs.artifact_codec.DecodeLimits.default()
+    let bytes_full = match st.read_object(cands[0], lim.max_bytes) { .Ok(v) => move v, .Err(_) => return .Err("read full") }
+    let (_, full_art) = light_cljs.artifact_codec_decode.decode(bytes_full.view_of(), lim) catch { _ => return .Err("full decode") }
+    if full_art.ir.extra_exprs.is_empty() {
+        return .Err("expected non-empty top-level extra_exprs in rt14.a artifact")
+    }
+    let full_ee_len: u64 = 0
+    let full_li_len: u64 = 0
+    let full_ep_len: u64 = 0
+    if full_art.bodies is .Some(fb_box) {
+        let fb = fb_box.view()
+        full_ee_len = fb.ir.extra_exprs.len()
+        full_li_len = fb.ir.extra_local_exprs.len()
+        full_ep_len = fb.ir.extra_expr_pairs.len()
+    } else {
+        return .Err("expected bodies in full decoded rt14.a artifact")
+    }
+    if full_ee_len == 0 || full_li_len == 0 || full_ep_len == 0 {
+        return .Err("expected non-empty body extra pools in rt14.a: ee=${full_ee_len} li=${full_li_len} ep=${full_ep_len}")
+    }
+    let bytes_sh = match st.read_object(cands[0], lim.max_bytes) { .Ok(v) => move v, .Err(_) => return .Err("read sh") }
+    let manifest = light_cljs.artifact_codec_decode.read_manifest(bytes_sh.view_of(), lim) catch { _ => return .Err("manifest") }
+    let shell = light_cljs.artifact_codec_decode.decode_shell_from_manifest_owned(move bytes_sh, manifest, lim, false) catch { _ => return .Err("shell decode") }
+    if shell.body_shell is .Some(bs_box) {
+        let bv = bs_box.view()
+        let empty_ns: Vec<u64> = std.Vec.filled(1 + shell.artifact.references.namespaces.len() + bv.references.namespaces.len(), 0)
+        let ext_cnt = shell.artifact.references.globals.len() + bv.references.globals.len()
+        let ext_gs: Vec<light_cljs.ir.GlobalId> = []
+        for i in 0..ext_cnt { ext_gs.push(light_cljs.ir.GlobalId { index: i }) }
+        let ext_ms: Vec<Option<light_cljs.ir.ExprId>> = std.Vec.filled(ext_cnt, .None)
+        let own_cnt = shell.artifact.declarations.globals.len() + bv.declarations.globals.len()
+        let own_gs: Vec<light_cljs.ir.GlobalId> = []
+        for i in 0..own_cnt { own_gs.push(light_cljs.ir.GlobalId { index: ext_cnt + i }) }
+        let jgs: Vec<light_cljs.ir.JsGlobalId> = []
+        for i in 0..bv.js_globals.len() { jgs.push(light_cljs.ir.JsGlobalId { index: i }) }
+        let top_expr_count = shell.artifact.ir.exprs.len()
+        let remap = light_cljs.artifact_codec_decode.DirectIrRemap {
+            source_index: 0, namespaces: empty_ns, ext_globals: ext_gs, ext_metadata: ext_ms,
+            own_globals: own_gs, globals_base: 0, js_globals: jgs,
+            expr_base: top_expr_count, expr_count: bv.expr_count,
+            local_base: 0, local_count: bv.locals.len(),
+            recur_base: 0, recur_count: bv.recur_targets.len(),
+            str_base: 0, str_count: bv.strings.len(),
+            named_base: 0, named_count: bv.named_literals.len(),
+            lazy_base: 0, lazy_count: bv.declarations.lazy_targets.len(),
+            first_unit: 0
+        }
+        let exprs_out: Vec<light_cljs.ir.Expr> = []
+        let ee_out: Vec<light_cljs.ir.ExprId> = []
+        let li_out: Vec<light_cljs.ir.LocalInit> = []
+        let ep_out: Vec<light_cljs.ir.ExprPair> = []
+        let pools_out = light_cljs.artifact_codec_decode.DirectExtraPools.new()
+        let _ = light_cljs.artifact_codec_decode.decode_body_exprs_direct_into(
+            mut shell, remap, top_expr_count, mut exprs_out, mut ee_out, mut li_out, mut ep_out, mut pools_out
+        ) catch { e => return .Err("direct body decode: ${e.display()}") }
+        if exprs_out.len() != bv.expr_count { return .Err("expr count mismatch") }
+        if ee_out.len() != full_ee_len || li_out.len() != full_li_len || ep_out.len() != full_ep_len {
+            return .Err("direct body pool count mismatch: got ${ee_out.len()}/${li_out.len()}/${ep_out.len()} vs ${full_ee_len}/${full_li_len}/${full_ep_len}")
+        }
+        if pools_out.extra_strs.is_empty() || pools_out.extra_fns.is_empty()
+            || pools_out.extra_tries.is_empty() || pools_out.extra_def_types.is_empty() {
+            return .Err("expected non-empty complex extra pools in rt14.a direct decode: strs=${pools_out.extra_strs.len()} fns=${pools_out.extra_fns.len()} tries=${pools_out.extra_tries.len()} dt=${pools_out.extra_def_types.len()}")
+        }
+    } else {
+        return .Err("expected body_shell for rt14.a")
+    }
+
+    // Exercise reify roundtrip separately (reify emits ExprId.index, which shifts
+    // between cold analysis and cached top/body split; verify warm1 == warm2 + pool decode).
+    let src_rf = "(ns rt14.rf)\n(defprotocol Greeter (greet [this who]))\n(defn mk [x] (let [r (reify Greeter (greet [this w] (str x w)))] (greet r \"b\")))\n(js/console.log (mk \"a\"))\n"
+    std.sys.write_text(std.path.join_in(flavor, ns_dir, "rf.cljs"), src_rf) catch { _ => return .Err("write rf") }
+    let rf_cache = std.path.join_in(flavor, base, "cache_rf")
+    let rf_prov0 = match try light_cljs.source_provider.FileSourceProvider.from_roots([root.clone()]) { .Ok(p) => move p, .Err(e) => return .Err(e.message()) }
+    let _ = match try light_cljs.compiler.analyze_entry_with_backend_cached_config(
+        "rt14.rf", .None, .Files(move rf_prov0),
+        light_cljs.compiler.CompileConfig { options: opts, scope_override: .Some(1415), assertions_enabled: true, slots: light_cljs.scheduler.Slots { count: 4 } },
+        light_cljs.compile_cache.CacheOptions.for_dir(rf_cache), light_cljs.build_config.BuildConfiguration.new()
+    ) { .Ok(r) => move r, .Err(e) => return .Err(e.format()) }
+    let rf_prov1 = match try light_cljs.source_provider.FileSourceProvider.from_roots([root.clone()]) { .Ok(p) => move p, .Err(e) => return .Err(e.message()) }
+    let rf_w1 = match try light_cljs.compiler.analyze_entry_with_backend_cached_config(
+        "rt14.rf", .None, .Files(move rf_prov1),
+        light_cljs.compiler.CompileConfig { options: opts, scope_override: .Some(1415), assertions_enabled: true, slots: light_cljs.scheduler.Slots { count: 4 } },
+        light_cljs.compile_cache.CacheOptions.for_dir(rf_cache), light_cljs.build_config.BuildConfiguration.new()
+    ) { .Ok(r) => move r, .Err(e) => return .Err(e.format()) }
+    let rf_prov2 = match try light_cljs.source_provider.FileSourceProvider.from_roots([root.clone()]) { .Ok(p) => move p, .Err(e) => return .Err(e.message()) }
+    let rf_w2 = match try light_cljs.compiler.analyze_entry_with_backend_cached_config(
+        "rt14.rf", .None, .Files(move rf_prov2),
+        light_cljs.compiler.CompileConfig { options: opts, scope_override: .Some(1415), assertions_enabled: true, slots: light_cljs.scheduler.Slots { count: 4 } },
+        light_cljs.compile_cache.CacheOptions.for_dir(rf_cache), light_cljs.build_config.BuildConfiguration.new()
+    ) { .Ok(r) => move r, .Err(e) => return .Err(e.format()) }
+    if rf_w1.cache_counts.hits == 0 || rf_w2.cache_counts.hits == 0 { return .Err("expected cache hits on rt14.rf warm runs") }
+    if rf_w1.compiled.program.extra_reifies.is_empty() { return .Err("expected non-empty extra_reifies in rt14.rf") }
+    if emit_adv(move rf_w1.compiled.program) != emit_adv(move rf_w2.compiled.program) {
+        return .Err("rt14.rf warm1 JS != warm2 JS")
+    }
+    .Ok(())
+}
+
+test "stage14 artifact capture encode decode install roundtrip" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let td = std.r#test.TempDir.with_prefix("lcljs_s14_flat_ir_") catch { _ => { assert false; return } }
+        let res = run_artifact_roundtrip(td.path())
+        let closed = try td.close()
+        assert closed.is_ok()
+        if res is .Err(msg) {
+            std.sys.Stdio.eprintln("stage14 roundtrip err: $msg")
+            assert false
+        }
+    }
+}

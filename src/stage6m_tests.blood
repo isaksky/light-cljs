@@ -1,0 +1,85 @@
+namespace light_cljs.stage6m_tests
+
+test "bbw1 encode and decode roundtrip, -0.0, utf16, tokens, snapshots" {
+    let buf: Vec<u8> = []
+    let pos = light_cljs.bbw1.begin_array(mut buf)
+    light_cljs.bbw1.write_null(mut buf)
+    light_cljs.bbw1.write_bool(mut buf, true)
+    light_cljs.bbw1.write_f64(mut buf, -0.0f64)
+    light_cljs.bbw1.write_f64(mut buf, 42.0f64)
+    light_cljs.bbw1.write_u64(mut buf, 3000000000)
+    light_cljs.bbw1.write_str(mut buf, "héllo 😀")
+    light_cljs.bbw1.write_token(mut buf, 7)
+    light_cljs.bbw1.finish_array(mut buf, pos, 7)
+
+    let doc = light_cljs.bbw1.BbwDoc.new()
+    let root = light_cljs.bbw1.parse(mut doc, buf)
+    if root is .Ok(id) {
+        if doc.nodes[id.index] is .Array(items) {
+            assert items.len() == 7
+            assert doc.nodes[items[0].index] is .Null
+            assert doc.nodes[items[1].index] is .Boolean(true)
+            let neg0_ok = match doc.nodes[items[2].index] {
+                .Number(v) => v == 0.0f64 && (v.to_bits() >> 63) == 1
+                _ => false
+            }
+            assert neg0_ok
+        } else { assert false }
+    } else { assert false }
+
+    let bin = light_cljs.bbw1.json_str_to_bin("[null,true,12,\"ok\"]")
+    assert bin.is_ok()
+    assert light_cljs.bbw1.parse(mut doc, [0x09, 1, 0, 0, 0]).is_err()
+}
+
+test "dev_repl_util command, vlq, lookup, edn_string, normalize_path, map_stack" {
+    let arena = light_cljs.compiler_data.DatumArena.new()
+    let sym = arena.symbol(light_cljs.compiler_data.Name.new(.Some("light.dev"), "repl"))
+    let kw = arena.keyword(light_cljs.compiler_data.Name.new(.None, "app"))
+    let form = arena.list([sym, kw])
+    assert light_cljs.dev_repl_util.command(arena, form) == .Some(.Ok(.Repl("app")))
+    assert light_cljs.dev_repl_util.LIGHT_DEV.len() == 5
+
+    assert light_cljs.dev_repl_util.vlq("AAAA") == .Some([0, 0, 0, 0])
+    assert light_cljs.dev_repl_util.vlq("SAAQ") == .Some([9, 0, 0, 8])
+    assert light_cljs.dev_repl_util.vlq("D") == .Some([-1])
+    assert light_cljs.dev_repl_util.vlq("gB") == .Some([16])
+    assert light_cljs.dev_repl_util.vlq("g").is_none()
+
+    let mappings = "AAAA,IACE;EAAI"
+    assert light_cljs.dev_repl_util.lookup(mappings, 0, 0) == .Some((0, 0, 0))
+    assert light_cljs.dev_repl_util.lookup(mappings, 0, 3) == .Some((0, 0, 0))
+    assert light_cljs.dev_repl_util.lookup(mappings, 0, 9) == .Some((0, 1, 2))
+    assert light_cljs.dev_repl_util.lookup(mappings, 1, 1).is_none()
+    assert light_cljs.dev_repl_util.lookup(mappings, 1, 5) == .Some((0, 1, 6))
+    assert light_cljs.dev_repl_util.lookup(mappings, 2, 0).is_none()
+
+    assert light_cljs.dev_repl_util.normalize_path("/a/dev/../src/./b.cljs") == "/a/src/b.cljs"
+    let edn = std.bytes.Bytes.new()
+    light_cljs.dev_repl_util.edn_string(mut edn, "a \"b\" \\ c\n")
+    assert (edn.to_str() ?? "") == "\"a \\\"b\\\" \\\\ c\\n\""
+    let stack = "Error: boom\n    at f (http://127.0.0.1:1/runtime.js:3:4)\n    at x.js:1"
+    let out = provide { std.sys.MemFs } {
+        light_cljs.dev_repl_util.map_stack(stack, [], "/nonexistent")
+    }
+    assert out == stack
+}
+
+test "eval_cli parse_args flags, retired flags, and script args" {
+    let r = light_cljs.eval_cli.parse_args(false, [
+        "--elide-asserts", "--warnings", "--print-length", "50",
+        "--memory-limit", "1024", "-e", "(+ 1 2)", "-e", "(* 3 4)",
+        "a", "--", "--b"
+    ])
+    if r is .Ok(.Some(opts)) {
+        assert opts.elide_asserts && opts.warning_mode
+        assert opts.print.length == .Some(50)
+        assert opts.memory_limit == 1024
+        assert opts.input == .Text("(+ 1 2)\n(* 3 4)")
+        assert opts.arguments == ["a", "--b"]
+    } else { assert false }
+    assert light_cljs.eval_cli.parse_args(false, ["--fuel", "10"]).is_err()
+    assert light_cljs.eval_cli.parse_args(true, ["--connect", "127.0.0.1:9"]).is_err()
+    assert light_cljs.eval_cli.parse_args(true, ["--help"]) is .Ok(.None)
+    assert light_cljs.eval_cli.parse_args(false, []).is_err()
+}

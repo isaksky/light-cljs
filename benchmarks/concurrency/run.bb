@@ -6,7 +6,7 @@
 ;; Usage: bb benchmarks/concurrency/run.bb OUTPUT-DIR [--binary PATH] [--entry NS]
 ;;          [--source-paths DIR]... [--sample] [-- EXTRA-COMPILER-ARGS...]
 ;;
-;; The binary is --binary, else LIGHT_CLJS_BINARY, else target/release/light-cljs.
+;; The binary is --binary, else LIGHT_CLJS_BINARY, else target/light-cljs.
 ;; Without --source-paths the five Penpot port roots of benchmarks/penpot.bb are used.
 ;; The entry defaults to app.main. Writes ENTRY.js (stdout), ENTRY.probe.tsv (probe
 ;; lines plus `/usr/bin/time -l`) and, with --sample, ENTRY.sample.txt and the
@@ -47,7 +47,7 @@
 (fs/create-dirs output)
 (def binary (str (fs/absolutize (or (:binary options)
                                     (System/getenv "LIGHT_CLJS_BINARY")
-                                    (fs/path repo "target/release/light-cljs")))))
+                                    (fs/path repo "target/light-cljs")))))
 (when-not (fs/executable? binary) (usage! (str "No executable binary at " binary)))
 (def entry (or (:entry options) "app.main"))
 (def roots (if (seq (:roots options))

@@ -1,0 +1,1531 @@
+namespace light_cljs.emitter
+
+// Truthiness, short-circuit lowering, direct protocol calls, native form
+// calls, lowered core operations, membership tests, nth/keyword/field reads,
+// and string/property emission (`src/emitter.rs` lines 5998–7712).
+
+pub fn Emitter.compile_time_opt(e: Emitter) -> bool {
+    e.demand_roots && !e.native_forms
+}
+
+priv fn Emitter.short_circuit_condition(
+    mut e: Emitter
+    prog: light_cljs.ir.Program
+    app: Application
+    shared: SharedTables
+    id: light_cljs.ir.ExprId
+) -> Option<(light_cljs.ir.ExprId, light_cljs.ir.ExprId, bool)> {
+    let .Let { bindings, body } = prog.exprs[id.index].kind else { return .None }
+    let .Some((tmp, init, other, is_and)) = light_cljs.inference_types.short_circuit(prog, prog.local_init_slice(bindings), body) else {
+        return .None
+    }
+    if recurs_outward(prog, other) { return .None }
+    let pending: Vec<light_cljs.ir.ExprId> = [other]
+    while pending.len() > 0 {
+        let node = pending.pop() ?? light_cljs.ir.ExprId { index: 0 }
+        match prog.exprs[node.index].kind {
+            .Local(loc) => { if loc == tmp { return .None } }
+            .Reify(rid) => { if prog.reify_data(rid).captures.contains(tmp) { return .None } }
+            _ => ()
+        }
+        light_cljs.program_fragment.push_children_fast(prog, prog.exprs[node.index].kind, mut pending)
+    }
+    if (e.scope_flags(prog, shared, id) & SCOPE_READ) != 0 { return .None }
+    .Some((init, other, is_and))
+}
+
+priv fn Emitter.clojure_truth_condition(
+    mut e: Emitter
+    prog: light_cljs.ir.Program
+    manifest: light_cljs.runtime_manifest.RuntimeManifest
+    app: Application
+    shared: SharedTables
+    fns: FunctionNames
+    id: light_cljs.ir.ExprId
+) {
+    match prog.exprs[id.index].kind {
+        .BooleanHint(v) => e.clojure_truth_condition(prog, manifest, app, shared, fns, v)
+        .Nil | .Bool(false) => e.output.push_str("false")
+        .Bool(true) | .Number(_) | .String(_) | .Keyword(_) | .Symbol(_) => e.output.push_str("true")
+        .Local(loc) => {
+            if !prog.field_bindings.contains(loc) && e.plain_local(prog, loc) {
+                e.output.push_byte('(')
+                e.local_value(prog, loc)
+                e.output.push_str(" != null && ")
+                e.local_value(prog, loc)
+                e.output.push_str(" !== false)")
+            } else {
+                e.clojure_truth_fallback(prog, manifest, app, shared, fns, id)
+            }
+        }
+        _ => e.clojure_truth_fallback(prog, manifest, app, shared, fns, id)
+    }
+}
+
+priv fn Emitter.clojure_truth_fallback(
+    mut e: Emitter
+    prog: light_cljs.ir.Program
+    manifest: light_cljs.runtime_manifest.RuntimeManifest
+    app: Application
+    shared: SharedTables
+    fns: FunctionNames
+    id: light_cljs.ir.ExprId
+) {
+    if e.short_circuit_condition(prog, app, shared, id) is .Some((init, other, is_and)) {
+        e.output.push_byte('(')
+        e.clojure_truth_condition(prog, manifest, app, shared, fns, init)
+        e.output.push_str(if is_and { " && " } else { " || " })
+        e.clojure_truth_condition(prog, manifest, app, shared, fns, other)
+        e.output.push_byte(')')
+    } else if e.has_operands {
+        let op = e.operands.live
+        e.operands.live = op + 1
+        if op + 1 > e.operands.declared { e.operands.declared = op + 1 }
+        e.output.push_str("((operand")
+        e.output.push_u64(op)
+        e.output.push_str(" = ")
+        e.value(prog, manifest, app, shared, fns, id)
+        e.output.push_str(") != null && operand")
+        e.output.push_u64(op)
+        e.output.push_str(" !== false)")
+        e.operands.live = op
+    } else {
+        e.truth_open()
+        e.value(prog, manifest, app, shared, fns, id)
+        e.output.push_byte(')')
+    }
+}
+
+pub fn Emitter.condition(
+    mut e: Emitter
+    prog: light_cljs.ir.Program
+    manifest: light_cljs.runtime_manifest.RuntimeManifest
+    app: Application
+    shared: SharedTables
+    fns: FunctionNames
+    id: light_cljs.ir.ExprId
+) {
+    if e.membership(prog, app, id) is .Some(mem) {
+        e.membership_value(prog, manifest, app, shared, fns, mem, true)
+    } else if prog.exprs[id.index].kind is .BooleanHint(v) {
+        e.value(prog, manifest, app, shared, fns, v)
+    } else if app.has_inference && e.has_direct && app.inference.value(id).truth_is_js() {
+        e.value(prog, manifest, app, shared, fns, id)
+    } else if e.compile_time_opt() {
+        e.clojure_truth_condition(prog, manifest, app, shared, fns, id)
+    } else {
+        e.truth_open()
+        e.value(prog, manifest, app, shared, fns, id)
+        e.output.push_byte(')')
+    }
+}
+
+pub fn Emitter.truth_open(mut e: Emitter) {
+    if e.native_forms {
+        e.output.push_str("__rt.cljTruth(")
+    } else {
+        e.truth_used = true
+        e.output.push_str("truth(")
+    }
+}
+
+pub fn Emitter.short_circuit(
+    e: Emitter
+    prog: light_cljs.ir.Program
+    app: Application
+    id: light_cljs.ir.ExprId
+    is_value: bool
+) -> Option<(light_cljs.ir.ExprId, light_cljs.ir.ExprId, bool)> {
+    if !app.has_inference || !e.has_direct { return .None }
+    let .Let { bindings, body } = prog.exprs[id.index].kind else { return .None }
+    let .Some((tmp, init, other, is_and)) = light_cljs.inference_types.short_circuit(prog, prog.local_init_slice(bindings), body) else {
+        return .None
+    }
+    if recurs_outward(prog, other) { return .None }
+    if app.inference.uses(tmp) != 2 || !app.inference.value(init).truth_is_js() { return .None }
+    if is_value && (reads_function_scope(prog, init) || reads_function_scope(prog, other)) {
+        return .None
+    }
+    .Some((init, other, is_and))
+}
+
+pub fn Emitter.short_circuit_value(
+    mut e: Emitter
+    prog: light_cljs.ir.Program
+    manifest: light_cljs.runtime_manifest.RuntimeManifest
+    app: Application
+    shared: SharedTables
+    fns: FunctionNames
+    init: light_cljs.ir.ExprId
+    other: light_cljs.ir.ExprId
+    is_and: bool
+) {
+    e.output.push_byte('(')
+    e.value(prog, manifest, app, shared, fns, init)
+    e.output.push_str(if is_and { " && " } else { " || " })
+    e.value(prog, manifest, app, shared, fns, other)
+    e.output.push_byte(')')
+}
+
+pub fn Emitter.infix(
+    mut e: Emitter
+    prog: light_cljs.ir.Program
+    manifest: light_cljs.runtime_manifest.RuntimeManifest
+    app: Application
+    shared: SharedTables
+    fns: FunctionNames
+    op: str
+    args: [light_cljs.ir.ExprId]
+) {
+    e.output.push_byte('(')
+    for i in 0..args.len() {
+        if i > 0 { e.output.push_str(op) }
+        e.value(prog, manifest, app, shared, fns, args[i])
+    }
+    e.output.push_byte(')')
+}
+
+pub fn Emitter.wrapped(
+    mut e: Emitter
+    prog: light_cljs.ir.Program
+    manifest: light_cljs.runtime_manifest.RuntimeManifest
+    app: Application
+    shared: SharedTables
+    fns: FunctionNames
+    prefix: str
+    val: light_cljs.ir.ExprId
+    suffix: str
+) {
+    e.output.push_byte('(')
+    e.output.push_str(prefix)
+    e.value(prog, manifest, app, shared, fns, val)
+    e.output.push_str(suffix)
+    e.output.push_byte(')')
+}
+
+pub fn Emitter.repeatable(e: Emitter, prog: light_cljs.ir.Program, id: light_cljs.ir.ExprId) -> bool {
+    match prog.exprs[id.index].kind {
+        .Local(loc) => !prog.field_bindings.contains(loc)
+        .Nil | .Bool(_) | .Number(_) | .String(_) | .Keyword(_) => true
+        _ => false
+    }
+}
+
+pub fn Emitter.direct_method_call(
+    mut e: Emitter
+    prog: light_cljs.ir.Program
+    manifest: light_cljs.runtime_manifest.RuntimeManifest
+    app: Application
+    shared: SharedTables
+    fns: FunctionNames
+    slot: str
+    args: [light_cljs.ir.ExprId]
+) {
+    let receiver = args[0]
+    let held: Vec<Option<u64>> = Vec.with_capacity(args.len())
+    let last_opt: Option<u64> = .None
+    for i in 0..args.len() {
+        if !e.repeatable(prog, args[i]) {
+            held.push(.Some(0))
+            last_opt = .Some(i)
+        } else {
+            held.push(.None)
+        }
+    }
+    let .Some(last) = last_opt else {
+        e.output.push_byte('(')
+        e.value(prog, manifest, app, shared, fns, receiver)
+        e.output.push_byte(')')
+        e.keyed_member(slot)
+        e.output.push_byte('(')
+        e.arguments(prog, manifest, app, shared, fns, args)
+        e.output.push_byte(')')
+        return
+    }
+    for i in 0..last {
+        if prog.exprs[args[i].index].kind is .Local(_) {
+            held[i] = .Some(0)
+        }
+    }
+    if e.has_operands {
+        let base = e.operands.live
+        let next = base
+        for i in 0..held.len() {
+            if held[i].is_some() {
+                held[i] = .Some(next)
+                next += 1
+            }
+        }
+        if next > e.operands.declared { e.operands.declared = next }
+        let receiver_only = next == base + 1 && held[0].is_some()
+        if receiver_only {
+            e.output.push_str("(operand")
+            e.output.push_u64(base)
+            e.output.push_str(" = ")
+            e.value(prog, manifest, app, shared, fns, receiver)
+            e.output.push_byte(')')
+        } else {
+            e.output.push_byte('(')
+            for i in 0..args.len() {
+                if held[i] is .Some(op) {
+                    e.operands.live = op
+                    e.output.push_str("operand")
+                    e.output.push_u64(op)
+                    e.output.push_str(" = ")
+                    e.value(prog, manifest, app, shared, fns, args[i])
+                    e.output.push_str(", ")
+                }
+            }
+            e.operands.live = base
+            match held[0] {
+                .Some(op) => { e.output.push_str("operand"); e.output.push_u64(op) }
+                .None => {
+                    e.output.push_byte('(')
+                    e.value(prog, manifest, app, shared, fns, receiver)
+                    e.output.push_byte(')')
+                }
+            }
+        }
+        e.keyed_member(slot)
+        e.output.push_byte('(')
+        for i in 0..args.len() {
+            if i > 0 { e.output.push_str(", ") }
+            match held[i] {
+                .Some(op) => { e.output.push_str("operand"); e.output.push_u64(op) }
+                .None => e.value(prog, manifest, app, shared, fns, args[i])
+            }
+        }
+        e.output.push_byte(')')
+        if !receiver_only { e.output.push_byte(')') }
+        return
+    }
+    let nb = std.bytes.Bytes.new()
+    for i in 0..args.len() {
+        if i > 0 { nb.push_str(", ") }
+        if i == 0 { nb.push_str("r0") } else { nb.push_byte('a'); nb.push_u64(i) }
+    }
+    let names = std.bytes.Bytes.into_str(move nb) ?? ""
+    e.output.push_str("(($names) => r0")
+    e.member(slot)
+    e.output.push_str("($names))(")
+    e.value(prog, manifest, app, shared, fns, receiver)
+    for i in 1..args.len() {
+        e.output.push_str(", ")
+        e.value(prog, manifest, app, shared, fns, args[i])
+    }
+    e.output.push_byte(')')
+}
+
+pub fn Emitter.native_call(
+    mut e: Emitter
+    prog: light_cljs.ir.Program
+    manifest: light_cljs.runtime_manifest.RuntimeManifest
+    app: Application
+    shared: SharedTables
+    fns: FunctionNames
+    callee: light_cljs.ir.ExprId
+    args: [light_cljs.ir.ExprId]
+) -> bool {
+    if args.len() == 3 {
+        if prog.exprs[callee.index].kind is .CoreFn(.AddMethod) {
+            if !e.replaced(app, light_cljs.core_fn_id.CoreFnId.AddMethod.runtime_name()) {
+                e.rt(manifest, app, light_cljs.runtime_slice.RuntimeName.core("addMethod"))
+                e.output.push_byte('(')
+                e.arguments(prog, manifest, app, shared, fns, args[0..2])
+                e.output.push_str(", ")
+                let prev = e.native_multimethod_function
+                e.native_multimethod_function = true
+                e.value(prog, manifest, app, shared, fns, args[2])
+                e.native_multimethod_function = prev
+                e.output.push_byte(')')
+                return true
+            }
+        }
+    }
+    let core: light_cljs.core_fn_id.CoreFnId = match prog.exprs[callee.index].kind {
+        .Keyword(_) => {
+            if args.len() == 1 || args.len() == 2 {
+                e.output.push_str(if args.len() == 1 { "__rt.cljGet2(" } else { "__rt.cljGet(" })
+                e.value(prog, manifest, app, shared, fns, args[0])
+                e.output.push_str(", ")
+                e.value(prog, manifest, app, shared, fns, callee)
+                if args.len() == 2 {
+                    e.output.push_str(", ")
+                    e.value(prog, manifest, app, shared, fns, args[1])
+                }
+                e.output.push_byte(')')
+                return true
+            }
+            return false
+        }
+        .CoreFn(c) => {
+            if e.replaced(app, c.runtime_name()) { return false }
+            c
+        }
+        _ => return false
+    }
+    if core == .Comp && args.is_empty() {
+        e.rt(manifest, app, light_cljs.runtime_slice.RuntimeName.core("identity"))
+        return true
+    }
+    if (core == .Identity || core == .Comp || core == .Partial) && args.len() == 1 {
+        e.value(prog, manifest, app, shared, fns, args[0])
+        return true
+    }
+    if args.len() == 1 && e.native_transducer(core) {
+        e.output.push_byte('(')
+        e.arguments(prog, manifest, app, shared, fns, args)
+        e.output.push_byte(')')
+        return true
+    }
+    if e.native_combinator(core) {
+        e.output.push_byte('(')
+        e.arguments(prog, manifest, app, shared, fns, args)
+        e.output.push_byte(')')
+        return true
+    }
+    if e.native_numeric_call(prog, manifest, app, shared, fns, core, args) { return true }
+    if e.native_chain(prog, manifest, app, shared, fns, core, args) { return true }
+    let n = args.len()
+    let before = ""
+    let intr = ""
+    let after = ""
+    match core {
+        .Count => if n == 1 { intr = "cljCount" } else { return false }
+        .Seq => if n == 1 { intr = "cljSeq" } else { return false }
+        .First => if n == 1 { intr = "cljFirst" } else { return false }
+        .Second => if n == 1 { before = "__rt.cljFirst("; intr = "cljNext"; after = ")" } else { return false }
+        .Rest => if n == 1 { intr = "cljRest" } else { return false }
+        .Next => if n == 1 { intr = "cljNext" } else { return false }
+        .Peek => if n == 1 { intr = "cljPeek" } else { return false }
+        .Cons => if n == 2 { intr = "cljCons" } else { return false }
+        .Nth => if n == 2 { intr = "cljNth" } else if n == 3 { intr = "cljNthOr" } else { return false }
+        .Get => if n == 2 { intr = "cljGet2" } else if n == 3 { intr = "cljGet" } else { return false }
+        .Contains => if n == 2 { intr = "cljContains" } else { return false }
+        .Assoc => if n == 3 { intr = "cljAssoc" } else { return false }
+        .Dissoc => if n == 2 { intr = "cljDissoc" } else { return false }
+        .Conj => if n == 2 { intr = "cljConj" } else { return false }
+        .Disj => if n == 2 { intr = "cljDisj" } else { return false }
+        .Meta => if n == 1 { intr = "cljMeta" } else { return false }
+        .WithMeta => if n == 2 { intr = "cljWithExportedMeta" } else { return false }
+        .Equal => if n == 2 { intr = "formEquals" } else { return false }
+        .Hash => if n == 1 { intr = "formHash" } else { return false }
+        .Concat => {
+            if n == 0 || (n != 2 && n <= NATIVE_CONSTRUCTOR_LIMIT) {
+                before = "__rt.cljConcatAll("; intr = "formList"; after = ")"
+            } else if n == 2 {
+                intr = "cljConcat"
+            } else { return false }
+        }
+        .Not => if n == 1 { before = "(!"; intr = "cljTruth"; after = ")" } else { return false }
+        .Boolean => if n == 1 { intr = "cljTruth" } else { return false }
+        .IsZero => if n == 1 { intr = "cljIsZero" } else { return false }
+        .IsFalse => if n == 1 { intr = "cljIsFalse" } else { return false }
+        .IsString => if n == 1 { before = "(typeof "; intr = "formValue"; after = " === 'string')" } else { return false }
+        .Reduced => if n == 1 { intr = "cljReduced" } else { return false }
+        .IsReduced => if n == 1 { intr = "cljIsReduced" } else { return false }
+        .Unreduced => if n == 1 { intr = "cljUnreduced" } else { return false }
+        .EnsureReduced => {
+            if n != 1 { return false }
+            e.output.push_str("(x => __rt.cljIsReduced(x) ? x : __rt.cljReduced(x))(")
+            e.value(prog, manifest, app, shared, fns, args[0])
+            e.output.push_byte(')')
+            return true
+        }
+        .IsNil => if n == 1 { before = "("; intr = "formValue"; after = " == null)" } else { return false }
+        .IsSome => if n == 1 { before = "("; intr = "formValue"; after = " != null)" } else { return false }
+        .IsEmpty => if n == 1 { before = "("; intr = "cljSeq"; after = " === null)" } else { return false }
+        .IsKeyword => if n == 1 { before = "(__rt.formKind("; intr = "formValue"; after = ") === \"keyword\")" } else { return false }
+        .IsSymbol => if n == 1 { before = "(__rt.formKind("; intr = "formValue"; after = ") === \"symbol\")" } else { return false }
+        .IsList => if n == 1 { intr = "cljIsList" } else { return false }
+        .IsColl => if n == 1 { intr = "cljIsColl" } else { return false }
+        .IsMapEntry => if n == 1 { intr = "cljIsMapEntry" } else { return false }
+        .IsSequential => if n == 1 { intr = "cljIsSequential" } else { return false }
+        .IsVector => if n == 1 { intr = "cljIsVector" } else { return false }
+        .IsMap => if n == 1 { before = "((k) => k === \"map\" || k === \"record\")(__rt.formKind("; intr = "formValue"; after = "))" } else { return false }
+        .IsSet => if n == 1 { before = "(__rt.formKind("; intr = "formValue"; after = ") === \"set\")" } else { return false }
+        .IsSeq => if n == 1 { intr = "cljIsSeq" } else { return false }
+        .Realized => if n == 1 { intr = "cljRealized" } else { return false }
+        .IsChunkedSeq => if n == 1 { intr = "cljChunkedSeq" } else { return false }
+        .ChunkFirst => if n == 1 { intr = "cljChunkFirst" } else { return false }
+        .ChunkRest => if n == 1 { intr = "cljChunkRest" } else { return false }
+        .ChunkNext => if n == 1 { intr = "cljChunkNext" } else { return false }
+        .ChunkCons => if n == 2 { intr = "cljChunkCons" } else { return false }
+        .Chunk => if n == 1 { intr = "freeze" } else { return false }
+        .NthProtocol => if n == 2 { intr = "cljNth" } else if n == 3 { intr = "cljNthOr" } else { return false }
+        .Less | .LessEqual | .Greater | .GreaterEqual => {
+            if n != 2 { return false }
+            let op = match core { .Less => " < ", .LessEqual => " <= ", .Greater => " > ", _ => " >= " }
+            e.output.push_str("(__rt.formValue(")
+            e.value(prog, manifest, app, shared, fns, args[0])
+            e.output.push_str(")${op}__rt.formValue(")
+            e.value(prog, manifest, app, shared, fns, args[1])
+            e.output.push_str("))")
+            return true
+        }
+        .Inc | .Dec => {
+            if n != 1 { return false }
+            e.output.push_str("(__rt.formValue(")
+            e.value(prog, manifest, app, shared, fns, args[0])
+            e.output.push_str(if core == .Inc { ") + 1)" } else { ") - 1)" })
+            return true
+        }
+        .ChunkBuffer => {
+            if n != 1 { return false }
+            e.output.push_byte('(')
+            e.value(prog, manifest, app, shared, fns, args[0])
+            e.output.push_str(", __rt.vectorBuilder())")
+            return true
+        }
+        .ChunkAppend => {
+            if n != 2 { return false }
+            e.output.push_str("(__rt.builderConj(")
+            e.arguments(prog, manifest, app, shared, fns, args)
+            e.output.push_str("), null)")
+            return true
+        }
+        .Vector => if n <= NATIVE_CONSTRUCTOR_LIMIT { intr = "formVector" } else { return false }
+        .List => if n <= NATIVE_CONSTRUCTOR_LIMIT { intr = "formList" } else { return false }
+        .HashSet => if n <= NATIVE_CONSTRUCTOR_LIMIT { before = "__rt.formReaderCollection("; intr = "formSet"; after = ")" } else { return false }
+        .HashMap => if n <= NATIVE_CONSTRUCTOR_LIMIT && n % 2 == 0 { before = "__rt.formReaderCollection("; intr = "formMap"; after = ")" } else { return false }
+        .ArrayMap => if n <= NATIVE_CONSTRUCTOR_LIMIT && n % 2 == 0 { before = "__rt.formReaderCollection(__rt.formArrayMap("; intr = "formVector"; after = "))" } else { return false }
+        .Keyword => if n == 1 { intr = "cljKeyword" } else if n == 2 { intr = "cljKeywordNs" } else { return false }
+        .Symbol => if n == 1 { intr = "cljSymbol" } else if n == 2 { intr = "cljSymbolNs" } else { return false }
+        .ListStar => if n == 1 { intr = "cljSeq" } else { return false }
+        _ => return false
+    }
+    e.output.push_str(before)
+    e.output.push_str("__rt.$intr(")
+    e.arguments(prog, manifest, app, shared, fns, args)
+    e.output.push_byte(')')
+    e.output.push_str(after)
+    true
+}
+
+priv fn Emitter.native_chain(
+    mut e: Emitter
+    prog: light_cljs.ir.Program
+    manifest: light_cljs.runtime_manifest.RuntimeManifest
+    app: Application
+    shared: SharedTables
+    fns: FunctionNames
+    core: light_cljs.core_fn_id.CoreFnId
+    args: [light_cljs.ir.ExprId]
+) -> bool {
+    let n = args.len()
+    let body: str = match core {
+        .Conj => {
+            if n <= 2 { return false }
+            let acc = "a0"
+            for i in 1..n { acc = "__rt.cljConj($acc, a$i)" }
+            acc
+        }
+        .Assoc => {
+            if n <= 3 || n % 2 != 1 { return false }
+            let acc = "a0"
+            let i: u64 = 1
+            while i < n {
+                acc = "__rt.cljAssoc($acc, a$i, a${i + 1})"
+                i += 2
+            }
+            acc
+        }
+        .ListStar => {
+            if n <= 1 { return false }
+            let acc = "a${n - 1}"
+            let i = n - 1
+            while i > 0 {
+                i -= 1
+                acc = "__rt.cljCons(a$i, $acc)"
+            }
+            acc
+        }
+        _ => return false
+    }
+    e.output.push_str("((")
+    e.positional_params(n)
+    e.output.push_str(") => $body)(")
+    e.arguments(prog, manifest, app, shared, fns, args)
+    e.output.push_byte(')')
+    true
+}
+
+priv fn Emitter.native_numeric_call(
+    mut e: Emitter
+    prog: light_cljs.ir.Program
+    manifest: light_cljs.runtime_manifest.RuntimeManifest
+    app: Application
+    shared: SharedTables
+    fns: FunctionNames
+    core: light_cljs.core_fn_id.CoreFnId
+    args: [light_cljs.ir.ExprId]
+) -> bool {
+    let (op, cmp): (str, bool) = match core {
+        .Add => (" + ", false)
+        .Subtract => (" - ", false)
+        .Multiply => (" * ", false)
+        .Divide => (" / ", false)
+        .Less => (" < ", true)
+        .LessEqual => (" <= ", true)
+        .Greater => (" > ", true)
+        .GreaterEqual => (" >= ", true)
+        _ => return false
+    }
+    if args.is_empty() {
+        match core {
+            .Add => e.output.push_byte('0')
+            .Multiply => e.output.push_byte('1')
+            _ => return false
+        }
+        return true
+    }
+    if args.len() == 1 {
+        match core {
+            .Add | .Multiply => e.value(prog, manifest, app, shared, fns, args[0])
+            .Subtract => {
+                e.output.push_str("(-__rt.formValue(")
+                e.value(prog, manifest, app, shared, fns, args[0])
+                e.output.push_str("))")
+            }
+            .Divide => {
+                e.output.push_str("(1 / __rt.formValue(")
+                e.value(prog, manifest, app, shared, fns, args[0])
+                e.output.push_str("))")
+            }
+            _ => e.wrapped(prog, manifest, app, shared, fns, "", args[0], ", true")
+        }
+        return true
+    }
+    let positional = args.len() > 2
+    let has_tmp = positional && e.has_operands
+    let base: u64 = 0
+    if has_tmp {
+        base = e.operands.live
+        e.operands.live += args.len()
+        if e.operands.live > e.operands.declared { e.operands.declared = e.operands.live }
+        e.output.push_byte('(')
+        for i in 0..args.len() {
+            e.output.push_str("operand${base + i} = ")
+            e.value(prog, manifest, app, shared, fns, args[i])
+            e.output.push_str(", ")
+        }
+    } else if positional {
+        e.output.push_str("((")
+        e.positional_params(args.len())
+        e.output.push_str(") => ")
+    }
+    e.output.push_byte('(')
+    let count: u64 = if cmp { args.len() - 1 } else { 1 }
+    for pair in 0..count {
+        if pair > 0 { e.output.push_str(" && ") }
+        let lo = if cmp { pair } else { 0 }
+        let hi = if cmp { pair + 2 } else { args.len() }
+        for idx in lo..hi {
+            if idx > lo { e.output.push_str(op) }
+            e.output.push_str("__rt.formValue(")
+            if has_tmp { e.output.push_str("operand${base + idx}") }
+            else if positional { e.output.push_byte('a'); e.output.push_u64(idx) }
+            else { e.value(prog, manifest, app, shared, fns, args[idx]) }
+            e.output.push_byte(')')
+        }
+    }
+    e.output.push_byte(')')
+    if has_tmp {
+        e.output.push_byte(')')
+        e.operands.live = base
+    } else if positional {
+        e.output.push_str(")(")
+        e.arguments(prog, manifest, app, shared, fns, args)
+        e.output.push_byte(')')
+    }
+    true
+}
+
+pub fn Emitter.non_function_with_meta(
+    e: Emitter
+    prog: light_cljs.ir.Program
+    app: Application
+    value: light_cljs.ir.ExprId
+) -> bool {
+    if !e.has_direct || e.replaced(app, "withMeta") || !app.has_inference { return false }
+    if app.has_vary_meta_mutable_locals {
+        if is_non_fn_with_meta_target(prog, app.inference.facts(), app.vary_meta_mutable_locals.view_of(), e.non_fn_locals.view_of(), value, 4) {
+            return true
+        }
+    }
+    let mask = light_cljs.core_operations.Type.union(light_cljs.core_operations.FN, light_cljs.core_operations.HOST)
+    app.inference.ty(value).intersection(mask).is_never()
+}
+
+pub fn Emitter.implements_with_meta_local_em(
+    e: Emitter
+    prog: light_cljs.ir.Program
+    app: Application
+    test_expr: light_cljs.ir.ExprId
+) -> Option<(light_cljs.ir.LocalId, bool)> {
+    if !app.has_vary_meta_mutable_locals || !e.has_direct || !app.has_inference { return .None }
+    implements_with_meta_local(prog, app.inference.facts(), app.vary_meta_mutable_locals.view_of(), test_expr)
+}
+
+pub fn Emitter.is_non_fn_binding(
+    e: Emitter
+    prog: light_cljs.ir.Program
+    app: Application
+    local: light_cljs.ir.LocalId
+    init: light_cljs.ir.ExprId
+) -> bool {
+    if !app.has_vary_meta_mutable_locals || !e.has_direct || !app.has_inference { return false }
+    if local.index < app.vary_meta_mutable_locals.len() && app.vary_meta_mutable_locals[local.index] {
+        return false
+    }
+    is_non_fn_with_meta_target(prog, app.inference.facts(), app.vary_meta_mutable_locals.view_of(), e.non_fn_locals.view_of(), init, 4)
+}
+
+pub fn Emitter.direct_vec(e: Emitter, app: Application) -> bool {
+    if !e.has_direct || e.replaced(app, "vec") || !app.has_inference { return false }
+    let facts = app.inference.facts()
+    facts.core_slots_runtime_only()
+        && !facts.implements_vector()
+        && !facts.implements_map_entry()
+        && !facts.implements_reduce()
+}
+
+priv fn Emitter.native_transducer(mut e: Emitter, core: light_cljs.core_fn_id.CoreFnId) -> bool {
+    let ctor = match core {
+        .Filter => "f => rf => (...a) => {\n                if (a.length === 0) return invoke(rf);\n                if (a.length === 1) return invoke(rf, a[0]);\n                if (a.length === 2) return __rt.cljTruth(invoke(f, a[1])) ? invoke(rf, ...a) : a[0];\n                throw new Error('Invalid arity: ' + a.length);\n            }"
+        .Remove => "f => rf => (...a) => {\n                if (a.length === 0) return invoke(rf);\n                if (a.length === 1) return invoke(rf, a[0]);\n                if (a.length === 2) return __rt.cljTruth(invoke(f, a[1])) ? a[0] : invoke(rf, ...a);\n                throw new Error('Invalid arity: ' + a.length);\n            }"
+        .Keep => "f => rf => (...a) => {\n                if (a.length === 0) return invoke(rf);\n                if (a.length === 1) return invoke(rf, a[0]);\n                if (a.length !== 2) throw new Error('Invalid arity: ' + a.length);\n                const v = invoke(f, a[1]);\n                return __rt.formValue(v) == null ? a[0] : invoke(rf, a[0], v);\n            }"
+        .KeepIndexed => "f => rf => {\n                let i = -1;\n                return (...a) => {\n                    if (a.length === 0) return invoke(rf);\n                    if (a.length === 1) return invoke(rf, a[0]);\n                    if (a.length !== 2) throw new Error('Invalid arity: ' + a.length);\n                    const v = invoke(f, ++i, a[1]);\n                    return __rt.formValue(v) == null ? a[0] : invoke(rf, a[0], v);\n                };\n            }"
+        .MapSeq => "f => rf => (...a) => {\n                if (a.length < 2) return invoke(rf, ...a);\n                return prepare(rf)(a[0], invoke(f, ...a.slice(1)));\n            }"
+        .Mapcat => "f => rf => (...a) => {\n                if (a.length < 2) return invoke(rf, ...a);\n                let result = a[0];\n                for (let s = __rt.cljSeq(invoke(f, ...a.slice(1))); s !== null; s = __rt.cljNext(s)) {\n                    result = invoke(rf, result, __rt.cljFirst(s));\n                    if (__rt.cljIsReduced(result)) return result;\n                }\n                return result;\n            }"
+        .PartitionAll => "n => {\n                const count = __rt.formValue(n);\n                return rf => {\n                    let buffer = __rt.formVector();\n                    const flush = result => {\n                        const group = buffer; buffer = __rt.formVector();\n                        return invoke(rf, result, group);\n                    };\n                    return (...a) => {\n                        if (a.length === 0) return invoke(rf);\n                        if (a.length === 1) {\n                            const result = __rt.formCount(buffer) === 0 ? a[0] : __rt.cljUnreduced(flush(a[0]));\n                            return invoke(rf, result);\n                        }\n                        if (a.length !== 2) throw new Error('Invalid arity: ' + a.length);\n                        buffer = __rt.formConj(buffer, a[1]);\n                        return __rt.formCount(buffer) === count ? flush(a[0]) : a[0];\n                    };\n                };\n            }"
+        .PartitionBy => "f => rf => {\n                const none = __rt.formKeyword('cljs.core', 'none');\n                let buffer = __rt.formVector(), prior = none;\n                const flush = result => {\n                    const group = buffer; buffer = __rt.formVector();\n                    return invoke(rf, result, group);\n                };\n                return (...a) => {\n                    if (a.length === 0) return invoke(rf);\n                    if (a.length === 1) {\n                        const result = __rt.formCount(buffer) === 0 ? a[0] : __rt.cljUnreduced(flush(a[0]));\n                        return invoke(rf, result);\n                    }\n                    if (a.length !== 2) throw new Error('Invalid arity: ' + a.length);\n                    const previous = prior, key = invoke(f, a[1]); prior = key;\n                    if (__rt.formEquals(previous, none) || __rt.formEquals(previous, key)) {\n                        buffer = __rt.formConj(buffer, a[1]); return a[0];\n                    }\n                    const result = flush(a[0]);\n                    if (!__rt.cljIsReduced(result)) buffer = __rt.formConj(buffer, a[1]);\n                    return result;\n                };\n            }"
+        _ => return false
+    }
+    e.output.push_str("((prepare) => { const invoke = (f, ...a) => prepare(f)(...a); return (")
+    e.output.push_str(ctor)
+    e.output.push_str("); })(")
+    e.native_prepare_invoke()
+    e.output.push_byte(')')
+    true
+}
+
+priv fn Emitter.native_combinator(mut e: Emitter, core: light_cljs.core_fn_id.CoreFnId) -> bool {
+    let ctor = match core {
+        .Identity => "x => x"
+        .Constantly => "x => (...a) => x"
+        .Complement => "f => (...a) => !__rt.cljTruth(invoke(f, ...a))"
+        .Comparator => "f => (x, y) => __rt.cljTruth(invoke(f, x, y)) ? -1 : __rt.cljTruth(invoke(f, y, x)) ? 1 : 0"
+        .Comp => "(...fs) => {\n                const n = fs.length;\n                if (n === 0) return x => x;\n                if (n === 1) return fs[0];\n                const functions = fs.reduce((v, f) => __rt.formConj(v, f), __rt.formVector());\n                return (...a) => {\n                    let r = invoke(__rt.formNth(functions, n - 1), ...a);\n                    for (let i = n - 2; i >= 0; i--) r = invoke(__rt.formNth(functions, i), r);\n                    return r;\n                };\n            }"
+        .Partial => "(...supplied) => {\n                const f = supplied[0];\n                if (supplied.length === 1) return f;\n                const prefix = supplied.length === 0 ? __rt.formVector(undefined, undefined, undefined)\n                    : supplied.slice(1).reduce((v, x) => __rt.formConj(v, x), __rt.formVector());\n                return (...a) => {\n                    const args = [];\n                    for (let i = 0, n = __rt.formCount(prefix); i < n; i++) args.push(__rt.formNth(prefix, i));\n                    return invoke(f, ...args, ...a);\n                };\n            }"
+        .Juxt => "(...fs) => {\n                const functions = fs.length === 0 ? __rt.formVector(undefined, undefined, undefined) : fs.reduce((v, f) => __rt.formConj(v, f), __rt.formVector());\n                return (...a) => {\n                    let result = __rt.formVector();\n                    for (let i = 0, n = __rt.formCount(functions); i < n; i++) result = __rt.formConj(result, invoke(__rt.formNth(functions, i), ...a));\n                    return result;\n                };\n            }"
+        .Fnil => "(f, ...ds) => {\n                const n = ds.length;\n                if (n < 1 || n > 3) throw new Error('Invalid arity: ' + (n + 1));\n                const defaults = ds.reduce((v, x) => __rt.formConj(v, x), __rt.formVector());\n                return (...a) => {\n                    if (a.length < (n === 1 ? 1 : 2)) a.length = 3;\n                    for (let i = 0; i < n && i < a.length; i++) if (__rt.formValue(a[i]) == null) a[i] = __rt.formNth(defaults, i);\n                    return invoke(f, ...a);\n                };\n            }"
+        _ => return false
+    }
+    e.output.push_str("((invoke) => (")
+    e.output.push_str(ctor)
+    e.output.push_str("))((f, ...a) => ")
+    e.native_prepare_invoke()
+    e.output.push_str("(f)(...a))")
+    true
+}
+
+pub fn Emitter.lowered_call(
+    mut e: Emitter
+    prog: light_cljs.ir.Program
+    manifest: light_cljs.runtime_manifest.RuntimeManifest
+    app: Application
+    shared: SharedTables
+    fns: FunctionNames
+    callee: light_cljs.ir.ExprId
+    args: [light_cljs.ir.ExprId]
+) -> bool {
+    if !app.has_inference || !e.has_direct { return false }
+    match prog.exprs[callee.index].kind {
+        .Keyword(lit) => {
+            if args.len() == 1 {
+                if e.field_read(prog, manifest, app, shared, fns, args[0], lit) { return true }
+                let pair: [light_cljs.ir.ExprId; 2] = [args[0], callee]
+                e.site_call(prog, manifest, app, shared, fns, .Get, pair)
+            } else if args.len() == 2 {
+                let triple: [light_cljs.ir.ExprId; 3] = [args[0], callee, args[1]]
+                e.site_call(prog, manifest, app, shared, fns, .Get, triple)
+            } else {
+                false
+            }
+        }
+        .CoreFn(core) => {
+            if e.replaced(app, core.runtime_name()) { return false }
+            e.lowered_core_call(prog, manifest, app, shared, fns, core, args)
+        }
+        _ => false
+    }
+}
+
+// A literal vector of strings has no conversions or sequence effects
+// when core dispatch is intact. Work in UTF-16, including lone surrogates.
+priv fn Emitter.literal_str_apply(
+    mut e: Emitter
+    prog: light_cljs.ir.Program
+    app: Application
+    args: [light_cljs.ir.ExprId]
+) -> bool {
+    if args.len() != 2 || !app.inference.facts().core_slots_runtime_only()
+        || e.replaced(app, light_cljs.core_fn_id.CoreFnId.Str.runtime_name())
+        || !(prog.exprs[args[0].index].kind is .CoreFn(.Str)) { return false }
+    let values = args[1]
+    let sep: Vec<u16> = []
+    if prog.exprs[values.index].kind is .Call { callee, args: a } {
+        if !(prog.exprs[callee.index].kind is .CoreFn(.Interpose))
+            || e.replaced(app, light_cljs.core_fn_id.CoreFnId.Interpose.runtime_name()) { return false }
+        let parts = prog.expr_slice(a)
+        if parts.len() != 2 { return false }
+        let .String(s) = prog.exprs[parts[0].index].kind else { return false }
+        sep = clone_u16s(prog.strings[s.index].view_of())
+        values = parts[1]
+    }
+    let .Vector(vs) = prog.exprs[values.index].kind else { return false }
+    let items = prog.expr_slice(vs)
+    if items.len() > 256 { return false }
+    let text: Vec<u16> = []
+    for i in 0..items.len() {
+        let .String(s) = prog.exprs[items[i].index].kind else { return false }
+        if i != 0 { for j in 0..sep.len() { text.push(sep[j]) } }
+        let units = prog.strings[s.index].view_of()
+        for j in 0..units.len() { text.push(units[j]) }
+        if text.len() > 8192 { return false }
+    }
+    write_string_units(mut e.output, text.view_of(), true)
+    true
+}
+
+priv fn Emitter.lowered_core_call(
+    mut e: Emitter
+    prog: light_cljs.ir.Program
+    manifest: light_cljs.runtime_manifest.RuntimeManifest
+    app: Application
+    shared: SharedTables
+    fns: FunctionNames
+    core: light_cljs.core_fn_id.CoreFnId
+    args: [light_cljs.ir.ExprId]
+) -> bool {
+    let cmp_op = match core {
+        .Less => " < "
+        .LessEqual => " <= "
+        .Greater => " > "
+        .GreaterEqual => " >= "
+        _ => ""
+    }
+    let bit_op = match core {
+        .BitAnd => " & "
+        .BitOr => " | "
+        .BitXor => " ^ "
+        .BitAndNot => " & ~"
+        _ => ""
+    }
+    let n = args.len()
+    if !cmp_op.is_empty() {
+        if n == 1 { e.wrapped(prog, manifest, app, shared, fns, "", args[0], ", true"); return true }
+        if n == 2 { e.infix(prog, manifest, app, shared, fns, cmp_op, args); return true }
+        if n >= 3 {
+            let all_rep = for i in 0..n { if !e.repeatable(prog, args[i]) { break false } } else { true }
+            if all_rep {
+                e.output.push_byte('(')
+                for i in 0..(n - 1) {
+                    if i > 0 { e.output.push_str(" && ") }
+                    e.value(prog, manifest, app, shared, fns, args[i])
+                    e.output.push_str(cmp_op)
+                    e.value(prog, manifest, app, shared, fns, args[i + 1])
+                }
+                e.output.push_byte(')')
+                return true
+            }
+        }
+        return e.site_call(prog, manifest, app, shared, fns, core, args)
+    }
+    if !bit_op.is_empty() {
+        if n == 2 { e.infix(prog, manifest, app, shared, fns, bit_op, args); return true }
+        if n >= 3 {
+            let all_pure = for i in 2..n { if !e.pure_operand(prog, app, shared, args[i]) { break false } } else { true }
+            if all_pure { e.infix(prog, manifest, app, shared, fns, bit_op, args); return true }
+        }
+        return e.site_call(prog, manifest, app, shared, fns, core, args)
+    }
+    match core {
+        .Add => {
+            if n == 0 { e.output.push_byte('0') }
+            else if n == 1 { e.value(prog, manifest, app, shared, fns, args[0]) }
+            else { e.infix(prog, manifest, app, shared, fns, " + ", args) }
+        }
+        .Multiply => {
+            if n == 0 { e.output.push_byte('1') }
+            else if n == 1 { e.value(prog, manifest, app, shared, fns, args[0]) }
+            else { e.infix(prog, manifest, app, shared, fns, " * ", args) }
+        }
+        .Subtract => {
+            if n == 1 { e.wrapped(prog, manifest, app, shared, fns, "- ", args[0], "") }
+            else if n >= 2 { e.infix(prog, manifest, app, shared, fns, " - ", args) }
+            else { return e.site_call(prog, manifest, app, shared, fns, core, args) }
+        }
+        .Divide => {
+            if n == 1 { e.wrapped(prog, manifest, app, shared, fns, "1 / ", args[0], "") }
+            else if n >= 2 { e.infix(prog, manifest, app, shared, fns, " / ", args) }
+            else { return e.site_call(prog, manifest, app, shared, fns, core, args) }
+        }
+        .Inc => if n == 1 { e.wrapped(prog, manifest, app, shared, fns, "", args[0], " + 1") } else { return e.site_call(prog, manifest, app, shared, fns, core, args) }
+        .Dec => if n == 1 { e.wrapped(prog, manifest, app, shared, fns, "", args[0], " - 1") } else { return e.site_call(prog, manifest, app, shared, fns, core, args) }
+        .BitNot => if n == 1 { e.wrapped(prog, manifest, app, shared, fns, "~", args[0], "") } else { return e.site_call(prog, manifest, app, shared, fns, core, args) }
+        .BitShiftLeft => if n == 2 { e.infix(prog, manifest, app, shared, fns, " << ", args) } else { return e.site_call(prog, manifest, app, shared, fns, core, args) }
+        .BitShiftRight => if n == 2 { e.infix(prog, manifest, app, shared, fns, " >> ", args) } else { return e.site_call(prog, manifest, app, shared, fns, core, args) }
+        .UnsignedBitShiftRight | .BitShiftRightZeroFill => if n == 2 { e.infix(prog, manifest, app, shared, fns, " >>> ", args) } else { return e.site_call(prog, manifest, app, shared, fns, core, args) }
+        .Array => {
+            e.output.push_byte('[')
+            e.arguments(prog, manifest, app, shared, fns, args)
+            e.output.push_byte(']')
+        }
+        .Identical => if n == 2 { e.infix(prog, manifest, app, shared, fns, " === ", args) } else { return e.site_call(prog, manifest, app, shared, fns, core, args) }
+        .IsNil => if n == 1 { e.wrapped(prog, manifest, app, shared, fns, "", args[0], " == null") } else { return e.site_call(prog, manifest, app, shared, fns, core, args) }
+        .IsSome => if n == 1 { e.wrapped(prog, manifest, app, shared, fns, "", args[0], " != null") } else { return e.site_call(prog, manifest, app, shared, fns, core, args) }
+        .IsTrue => if n == 1 { e.wrapped(prog, manifest, app, shared, fns, "", args[0], " === true") } else { return e.site_call(prog, manifest, app, shared, fns, core, args) }
+        .IsFalse => if n == 1 { e.wrapped(prog, manifest, app, shared, fns, "", args[0], " === false") } else { return e.site_call(prog, manifest, app, shared, fns, core, args) }
+        .ALength => if n == 1 { e.wrapped(prog, manifest, app, shared, fns, "(", args[0], ").length") } else { return e.site_call(prog, manifest, app, shared, fns, core, args) }
+        .IsZero => if n == 1 { e.wrapped(prog, manifest, app, shared, fns, "", args[0], " === 0") } else { return e.site_call(prog, manifest, app, shared, fns, core, args) }
+        .IsPositive => if n == 1 { e.wrapped(prog, manifest, app, shared, fns, "", args[0], " > 0") } else { return e.site_call(prog, manifest, app, shared, fns, core, args) }
+        .IsNegative => if n == 1 { e.wrapped(prog, manifest, app, shared, fns, "", args[0], " < 0") } else { return e.site_call(prog, manifest, app, shared, fns, core, args) }
+        .Not => {
+            if n == 1 && app.inference.value(args[0]).truth_is_js() {
+                e.wrapped(prog, manifest, app, shared, fns, "!", args[0], "")
+            } else {
+                return e.site_call(prog, manifest, app, shared, fns, core, args)
+            }
+        }
+        .Boolean => {
+            if n == 1 && light_cljs.core_operations.BOOLEAN.contains(app.inference.ty(args[0])) {
+                e.value(prog, manifest, app, shared, fns, args[0])
+            } else {
+                return e.site_call(prog, manifest, app, shared, fns, core, args)
+            }
+        }
+        .Equal | .NotEqual => {
+            if n == 2 { return e.equality(prog, manifest, app, shared, fns, args[0], args[1], core == .NotEqual) }
+            return e.site_call(prog, manifest, app, shared, fns, core, args)
+        }
+        .NumericEqual => {
+            if n == 2 && app.inference.facts().core_protocols_intact()
+                && light_cljs.core_operations.NUMBER.contains(app.inference.ty(args[0]))
+                && light_cljs.core_operations.NUMBER.contains(app.inference.ty(args[1])) {
+                e.infix(prog, manifest, app, shared, fns, " === ", args)
+            } else {
+                return e.site_call(prog, manifest, app, shared, fns, core, args)
+            }
+        }
+        .Apply => return e.literal_str_apply(prog, app, args)
+        .Str => return e.str_call(prog, manifest, app, shared, fns, args)
+        .Count => {
+            if n == 1 {
+                if e.count(prog, manifest, app, shared, fns, args[0]) { return true }
+            }
+            return e.site_call(prog, manifest, app, shared, fns, core, args)
+        }
+        .Nth => {
+            if n == 2 || n == 3 {
+                let has_nf = n == 3
+                let nf = if has_nf { args[2] } else { args[0] }
+                if e.nth(prog, manifest, app, shared, fns, args[0], args[1], has_nf, nf) { return true }
+            }
+            return e.site_call(prog, manifest, app, shared, fns, core, args)
+        }
+        .Get => {
+            if n == 2 {
+                if prog.exprs[args[1].index].kind is .Keyword(lit) {
+                    if e.field_read(prog, manifest, app, shared, fns, args[0], lit) { return true }
+                }
+            }
+            return e.site_call(prog, manifest, app, shared, fns, core, args)
+        }
+        _ => return e.lowered_core_call_rare(prog, manifest, app, shared, fns, core, args)
+    }
+    true
+}
+
+@cold
+priv fn Emitter.lowered_core_call_rare(
+    mut e: Emitter
+    prog: light_cljs.ir.Program
+    manifest: light_cljs.runtime_manifest.RuntimeManifest
+    app: Application
+    shared: SharedTables
+    fns: FunctionNames
+    core: light_cljs.core_fn_id.CoreFnId
+    args: [light_cljs.ir.ExprId]
+) -> bool {
+    let n = args.len()
+    match core {
+        .BitClear | .BitFlip | .BitSet | .BitTest => {
+            if n != 2 { return e.site_call(prog, manifest, app, shared, fns, core, args) }
+            let (bef, op, aft) = match core {
+                .BitClear => ("(", " & ~(1 << ", "))")
+                .BitFlip => ("(", " ^ (1 << ", "))")
+                .BitSet => ("(", " | (1 << ", "))")
+                _ => ("((", " & (1 << ", ")) !== 0)")
+            }
+            e.output.push_str(bef)
+            e.value(prog, manifest, app, shared, fns, args[0])
+            e.output.push_str(op)
+            e.value(prog, manifest, app, shared, fns, args[1])
+            e.output.push_str(aft)
+        }
+        .Atom => {
+            if n == 1 && !e.replaced(app, light_cljs.core_fn_id.CoreFnId.AtomType.runtime_name()) {
+                e.output.push_str("new ")
+                e.rt(manifest, app, light_cljs.runtime_slice.RuntimeName.core(light_cljs.core_fn_id.CoreFnId.AtomType.runtime_name()))
+                e.output.push_byte('(')
+                e.value(prog, manifest, app, shared, fns, args[0])
+                e.output.push_str(", null, null, null)")
+            } else {
+                return e.site_call(prog, manifest, app, shared, fns, core, args)
+            }
+        }
+        .AddMethod => {
+            if e.lean_multi {
+                e.rt(manifest, app, light_cljs.runtime_slice.RuntimeName.direct("addMethodDirect", .None))
+                e.output.push_byte('(')
+                e.arguments(prog, manifest, app, shared, fns, args)
+                e.output.push_byte(')')
+            } else {
+                return e.site_call(prog, manifest, app, shared, fns, core, args)
+            }
+        }
+        .WithMeta => {
+            if n == 2 && e.non_function_with_meta(prog, app, args[0]) {
+                e.write_runtime_read(manifest, app, light_cljs.runtime_slice.RuntimeName.direct("collectionWithMeta", .None), .Call)
+                e.output.push_byte('(')
+                e.value(prog, manifest, app, shared, fns, args[0])
+                e.output.push_str(", ")
+                e.value(prog, manifest, app, shared, fns, args[1])
+                e.output.push_byte(')')
+            } else {
+                return e.site_call(prog, manifest, app, shared, fns, core, args)
+            }
+        }
+        .Vec => {
+            if n == 1 && e.direct_vec(app) {
+                e.write_runtime_read(manifest, app, light_cljs.runtime_slice.RuntimeName.direct("vecDirect", .None), .Call)
+                e.output.push_byte('(')
+                e.value(prog, manifest, app, shared, fns, args[0])
+                e.output.push_byte(')')
+            } else {
+                return e.site_call(prog, manifest, app, shared, fns, core, args)
+            }
+        }
+        .Filter => {
+            if n == 2 && e.has_direct && !e.keeps_full_filter {
+                e.write_runtime_read(manifest, app, light_cljs.runtime_slice.RuntimeName.direct("filterSeq", .None), .Call)
+                e.output.push_byte('(')
+                e.value(prog, manifest, app, shared, fns, args[0])
+                e.output.push_str(", ")
+                e.value(prog, manifest, app, shared, fns, args[1])
+                e.output.push_byte(')')
+            } else {
+                return e.site_call(prog, manifest, app, shared, fns, core, args)
+            }
+        }
+        .Remove => {
+            if n == 2 && e.has_direct && !e.keeps_full_remove {
+                e.write_runtime_read(manifest, app, light_cljs.runtime_slice.RuntimeName.direct("removeSeq", .None), .Call)
+                e.output.push_byte('(')
+                e.value(prog, manifest, app, shared, fns, args[0])
+                e.output.push_str(", ")
+                e.value(prog, manifest, app, shared, fns, args[1])
+                e.output.push_byte(')')
+            } else {
+                return e.site_call(prog, manifest, app, shared, fns, core, args)
+            }
+        }
+        .Satisfies | .Implements => {
+            if n == 2 {
+                if prog.exprs[args[0].index].kind is .CoreFn(proto) {
+                    if !e.replaced(app, proto.runtime_name()) && app.inference.facts().core_predicate_mask_only(proto) {
+                        let entry = match proto {
+                            .ICollection => "isCollSite"
+                            .IList => "isListSite"
+                            .ISequential => "isSequentialSite"
+                            .IVector => "isVectorSite"
+                            .IMap => "isMapSite"
+                            .ISet => "isSetSite"
+                            .IRecord => "isRecordSite"
+                            .IDeref => "isDerefSite"
+                            .ISeq => "isSeqSite"
+                            _ => ""
+                        }
+                        if !entry.is_empty() {
+                            e.write_runtime_read(manifest, app, light_cljs.runtime_slice.RuntimeName.direct(entry, .None), .Call)
+                            e.output.push_byte('(')
+                            e.value(prog, manifest, app, shared, fns, args[1])
+                            e.output.push_byte(')')
+                            return true
+                        }
+                    }
+                }
+            }
+            return false
+        }
+        _ => return e.site_call(prog, manifest, app, shared, fns, core, args)
+    }
+    true
+}
+
+priv fn Emitter.site_call(
+    mut e: Emitter
+    prog: light_cljs.ir.Program
+    manifest: light_cljs.runtime_manifest.RuntimeManifest
+    app: Application
+    shared: SharedTables
+    fns: FunctionNames
+    core: light_cljs.core_fn_id.CoreFnId
+    args: [light_cljs.ir.ExprId]
+) -> bool {
+    let facts = app.inference.facts()
+    if !facts.core_slots_runtime_only() { return false }
+    let n = args.len()
+    let entry = match core {
+        .Distinct => if n <= 1 { "distinctKeys" } else { "" }
+        .RemoveWatch => if n == 2 && prog.exprs[args[0].index].kind is .Local(loc) && shared.local_watches.contains(loc) { "removeLocalWatch" } else { "" }
+        .Count => if n == 1 { "countSite" } else { "" }
+        .Nth => if n == 2 { "nthSite" } else if n == 3 { "nthSite3" } else { "" }
+        .NthProtocol => if n == 2 { "nthProtocolSite2" } else { "" }
+        .Get => if n == 2 { "getSite" } else if n == 3 { "getSite3" } else { "" }
+        .First => if n == 1 { "firstSite" } else { "" }
+        .Rest => if n == 1 { "restSite" } else { "" }
+        .Next => if n == 1 { "nextSite" } else { "" }
+        .Seq => if n == 1 { "seqSite" } else { "" }
+        .Peek => if n == 1 { "peekSite" } else { "" }
+        .Conj => if n == 2 { "conjSite" } else { "" }
+        .Assoc => if n == 3 { "assocSite" } else { "" }
+        .Update => if n == 3 { "updateSite3" } else if n == 4 { "updateSite4" } else { "" }
+        .Reduce => if n == 3 { "reduceSite3" } else { "" }
+        .Dissoc => if n == 2 { "dissocSite" } else { "" }
+        .Contains => if n == 2 { "containsSite" } else { "" }
+        .Deref => if n == 1 { "derefSite" } else { "" }
+        .IsColl => if n == 1 && facts.core_predicate_mask_only(.ICollection) { "isCollSite" } else { "" }
+        .IsSeq => if n == 1 && facts.core_predicate_mask_only(.ISeq) { "isSeqSite" } else { "" }
+        .IsList => if n == 1 && facts.core_predicate_mask_only(.IList) { "isListSite" } else { "" }
+        .IsSequential => if n == 1 && facts.core_predicate_mask_only(.ISequential) { "isSequentialSite" } else { "" }
+        .IsVector => if n == 1 && facts.core_predicate_mask_only(.IVector) { "isVectorSite" } else { "" }
+        .IsMap => if n == 1 && facts.core_predicate_mask_only(.IMap) { "isMapSite" } else { "" }
+        .IsSet => if n == 1 && facts.core_predicate_mask_only(.ISet) { "isSetSite" } else { "" }
+        .IsRecord => if n == 1 && facts.core_predicate_mask_only(.IRecord) { "isRecordSite" } else { "" }
+        _ => ""
+    }
+    if entry.is_empty() { return false }
+    e.write_runtime_read(manifest, app, light_cljs.runtime_slice.RuntimeName.direct(entry, .None), .Call)
+    e.output.push_byte('(')
+    e.arguments(prog, manifest, app, shared, fns, args)
+    e.output.push_byte(')')
+    true
+}
+
+priv fn Emitter.str_call(
+    mut e: Emitter
+    prog: light_cljs.ir.Program
+    manifest: light_cljs.runtime_manifest.RuntimeManifest
+    app: Application
+    shared: SharedTables
+    fns: FunctionNames
+    args: [light_cljs.ir.ExprId]
+) -> bool {
+    let own_text = light_cljs.core_operations.Type.union(
+        light_cljs.core_operations.Type.union(light_cljs.core_operations.STRING, light_cljs.core_operations.NUMBER),
+        light_cljs.core_operations.BOOLEAN
+    )
+    let scalars = light_cljs.core_operations.Type.union(own_text,
+        light_cljs.core_operations.Type.union(light_cljs.core_operations.NIL,
+            light_cljs.core_operations.Type.union(light_cljs.core_operations.KEYWORD, light_cljs.core_operations.SYMBOL)))
+    let first_coded: Option<u64> = for i in 0..args.len() {
+        let ty = app.inference.ty(args[i])
+        if ty.is_never() || !own_text.contains(ty) { break .Some(i) }
+    } else { .None }
+    if first_coded is .Some(fc) {
+        for i in (fc + 1)..args.len() {
+            if !e.pure_operand(prog, app, shared, args[i]) {
+                for j in 0..args.len() {
+                    let ty = app.inference.ty(args[j])
+                    if ty.is_never() || !scalars.contains(ty) { return false }
+                }
+                e.write_runtime_read(manifest, app, light_cljs.runtime_slice.RuntimeName.direct("strScalar", .None), .Call)
+                e.output.push_byte('(')
+                e.arguments(prog, manifest, app, shared, fns, args)
+                e.output.push_byte(')')
+                return true
+            }
+        }
+    }
+    if args.is_empty() {
+        e.output.push_str("\"\"")
+        return true
+    }
+    let joined = args.len() > 1
+    if joined { e.output.push_byte('(') }
+    for i in 0..args.len() {
+        if i > 0 { e.output.push_str(" + ") }
+        let ty = app.inference.ty(args[i])
+        if ty == light_cljs.core_operations.STRING {
+            e.value(prog, manifest, app, shared, fns, args[i])
+        } else if !ty.is_never() && own_text.contains(ty) {
+            e.output.push_str("`$${")
+            e.value(prog, manifest, app, shared, fns, args[i])
+            e.output.push_str("}`")
+        } else {
+            let op = if !ty.is_never() && scalars.contains(ty) { "strScalar" } else { "strOne" }
+            e.write_runtime_read(manifest, app, light_cljs.runtime_slice.RuntimeName.direct(op, .None), .Call)
+            e.output.push_byte('(')
+            e.value(prog, manifest, app, shared, fns, args[i])
+            e.output.push_byte(')')
+        }
+    }
+    if joined { e.output.push_byte(')') }
+    true
+}
+
+priv fn Emitter.equality(
+    mut e: Emitter
+    prog: light_cljs.ir.Program
+    manifest: light_cljs.runtime_manifest.RuntimeManifest
+    app: Application
+    shared: SharedTables
+    fns: FunctionNames
+    left: light_cljs.ir.ExprId
+    right: light_cljs.ir.ExprId
+    is_not: bool
+) -> bool {
+    let facts = app.inference.facts()
+    if !facts.core_protocols_intact() || facts.equiv_by_name() { return false }
+    let prim = light_cljs.core_operations.Type.union(
+        light_cljs.core_operations.Type.union(light_cljs.core_operations.BOOLEAN, light_cljs.core_operations.NUMBER),
+        light_cljs.core_operations.STRING
+    )
+    let ptypes = light_cljs.core_operations.Type.union(light_cljs.core_operations.RECORD, light_cljs.core_operations.OBJECT)
+    let lt = app.inference.ty(left)
+    let rt = app.inference.ty(right)
+    let plain_left = !facts.implements_equiv() || lt.intersection(ptypes).is_never()
+    if prim.contains(lt) || (prim.contains(rt) && plain_left) {
+        let pair: [light_cljs.ir.ExprId; 2] = [left, right]
+        e.infix(prog, manifest, app, shared, fns, if is_not { " !== " } else { " === " }, pair)
+        return true
+    }
+    let lkw: Option<light_cljs.ir.NamedLiteralId> = match prog.exprs[left.index].kind { .Keyword(l) => .Some(l), _ => .None }
+    let rkw: Option<light_cljs.ir.NamedLiteralId> = match prog.exprs[right.index].kind { .Keyword(l) => .Some(l), _ => .None }
+    let (val_id, lit): (light_cljs.ir.ExprId, light_cljs.ir.NamedLiteralId) = match rkw {
+        .Some(l) if plain_left => (left, l)
+        _ => match lkw {
+            .Some(l) => (right, l)
+            .None => return false
+        }
+    }
+    let sp = light_cljs.folding_eval.spelling(prog, lit)
+    if is_not { e.output.push_byte('!') }
+    e.output.push_byte('(')
+    if e.repeatable(prog, val_id) {
+        e.value(prog, manifest, app, shared, fns, val_id)
+        e.output.push_str(" === ")
+        e.named_literal(prog, manifest, app, lit, false)
+        e.output.push_str(" || ")
+    }
+    e.rt(manifest, app, light_cljs.runtime_slice.RuntimeName.export_name("keywordFqn"))
+    e.output.push_byte('(')
+    e.value(prog, manifest, app, shared, fns, val_id)
+    e.output.push_str(") === ")
+    e.string_units(sp.view_of())
+    e.output.push_byte(')')
+    true
+}
+
+priv fn Emitter.count(
+    mut e: Emitter
+    prog: light_cljs.ir.Program
+    manifest: light_cljs.runtime_manifest.RuntimeManifest
+    app: Application
+    shared: SharedTables
+    fns: FunctionNames
+    val: light_cljs.ir.ExprId
+) -> bool {
+    if !app.inference.facts().core_protocols_intact() { return false }
+    let inf = app.inference.value(val)
+    if light_cljs.core_operations.STRING.contains(inf.ty)
+        || (inf.known == .Array && light_cljs.core_operations.HOST.contains(inf.ty)) {
+        e.output.push_byte('(')
+        e.value(prog, manifest, app, shared, fns, val)
+        e.output.push_str(").length")
+        return true
+    }
+    if inf.known == .Vector && light_cljs.core_operations.VECTOR.contains(inf.ty) {
+        e.rt(manifest, app, light_cljs.runtime_slice.RuntimeName.export_name("vectorStore"))
+        e.output.push_byte('(')
+        e.value(prog, manifest, app, shared, fns, val)
+        e.output.push_str(").cnt$$LKEY")
+        return true
+    }
+    false
+}
+
+pub fn Emitter.membership(
+    e: Emitter
+    prog: light_cljs.ir.Program
+    app: Application
+    test_expr: light_cljs.ir.ExprId
+) -> Option<Membership> {
+    if !app.has_inference || !e.has_direct { return .None }
+    let facts = app.inference.facts()
+    if !facts.core_protocols_intact() || facts.implements_equiv() { return .None }
+    let .Call { callee, args: args_sp } = prog.exprs[test_expr.index].kind else { return .None }
+    let args = prog.expr_slice(args_sp)
+    let (set_id, val_id, contains): (light_cljs.ir.ExprId, light_cljs.ir.ExprId, bool) = match prog.exprs[callee.index].kind {
+        .CoreFn(core) => {
+            if (core == .Contains || core == .Get) && args.len() == 2 && !e.replaced(app, core.runtime_name()) {
+                (args[0], args[1], core == .Contains)
+            } else {
+                return .None
+            }
+        }
+        .Set(_) | .LiteralSet(_) => {
+            if args.len() == 1 { (callee, args[0], false) } else { return .None }
+        }
+        _ => return .None
+    }
+    let members: Vec<light_cljs.ir.ExprId> = match prog.exprs[set_id.index].kind {
+        .Set(ms) | .LiteralSet(ms) => clone_expr_ids(prog.expr_slice(ms))
+        _ => return .None
+    }
+    let .Some(mk) = light_cljs.folding_eval.members(prog, members.view_of()) else { return .None }
+    .Some(Membership { value: val_id, members: move members, keywords: mk == .Keywords, contains })
+}
+
+priv fn Emitter.membership_subject(
+    mut e: Emitter
+    prog: light_cljs.ir.Program
+    manifest: light_cljs.runtime_manifest.RuntimeManifest
+    app: Application
+    shared: SharedTables
+    fns: FunctionNames
+    mem: Membership
+) {
+    if mem.keywords {
+        e.rt(manifest, app, light_cljs.runtime_slice.RuntimeName.export_name("keywordFqn"))
+        e.output.push_byte('(')
+        e.value(prog, manifest, app, shared, fns, mem.value)
+        e.output.push_byte(')')
+    } else {
+        e.value(prog, manifest, app, shared, fns, mem.value)
+    }
+}
+
+priv fn Emitter.member_label(
+    mut e: Emitter
+    prog: light_cljs.ir.Program
+    manifest: light_cljs.runtime_manifest.RuntimeManifest
+    app: Application
+    shared: SharedTables
+    fns: FunctionNames
+    member: light_cljs.ir.ExprId
+    keywords: bool
+) {
+    if keywords {
+        if prog.exprs[member.index].kind is .Keyword(lit) {
+            let sp = light_cljs.folding_eval.spelling(prog, lit)
+            e.string_units(sp.view_of())
+            return
+        }
+    }
+    e.value(prog, manifest, app, shared, fns, member)
+}
+
+pub fn Emitter.membership_value(
+    mut e: Emitter
+    prog: light_cljs.ir.Program
+    manifest: light_cljs.runtime_manifest.RuntimeManifest
+    app: Application
+    shared: SharedTables
+    fns: FunctionNames
+    mem: Membership
+    is_bool: bool
+) {
+    let n = mem.members.len()
+    if n == 0 {
+        e.output.push_byte('(')
+        e.value(prog, manifest, app, shared, fns, mem.value)
+        e.output.push_str(if is_bool { ", false)" } else { ", null)" })
+        return
+    }
+    let is_inline = n == 1 || (!mem.keywords && e.repeatable(prog, mem.value))
+    e.output.push_str(if is_inline { "(" } else { "((caseValue) => " })
+    for i in 0..n {
+        if is_inline { e.membership_subject(prog, manifest, app, shared, fns, mem) }
+        else { e.output.push_str("caseValue") }
+        e.output.push_str(" === ")
+        e.member_label(prog, manifest, app, shared, fns, mem.members[i], mem.keywords)
+        if is_bool {
+            if i + 1 < n { e.output.push_str(" || ") }
+        } else {
+            e.output.push_str(" ? ")
+            e.value(prog, manifest, app, shared, fns, mem.members[i])
+            e.output.push_str(" : ")
+        }
+    }
+    if !is_bool { e.output.push_str("null") }
+    if !is_inline {
+        e.output.push_str(")(")
+        e.membership_subject(prog, manifest, app, shared, fns, mem)
+    }
+    e.output.push_byte(')')
+}
+
+pub fn Emitter.membership_switch(
+    mut e: Emitter
+    prog: light_cljs.ir.Program
+    manifest: light_cljs.runtime_manifest.RuntimeManifest
+    app: Application
+    shared: SharedTables
+    fns: FunctionNames
+    mem: Membership
+    yes: light_cljs.ir.ExprId
+    no: light_cljs.ir.ExprId
+    context: light_cljs.ir.ExprContext
+) {
+    let n = mem.members.len()
+    e.indentation()
+    e.output.push_str("switch (")
+    e.membership_subject(prog, manifest, app, shared, fns, mem)
+    e.output.push_str(") {\n")
+    e.indent += 1
+    for i in 0..n {
+        e.indentation()
+        e.output.push_str("case ")
+        e.member_label(prog, manifest, app, shared, fns, mem.members[i], mem.keywords)
+        e.output.push_str(if i + 1 == n { ": {\n" } else { ":\n" })
+    }
+    if n > 0 {
+        e.indent += 1
+        e.emit(prog, manifest, app, shared, fns, yes, context)
+        e.indentation()
+        e.output.push_str("break;\n")
+        e.indent -= 1
+        e.indentation()
+        e.output.push_str("}\n")
+    }
+    e.indentation()
+    e.output.push_str("default: {\n")
+    e.indent += 1
+    e.emit(prog, manifest, app, shared, fns, no, context)
+    e.indent -= 1
+    e.indentation()
+    e.output.push_str("}\n")
+    e.indent -= 1
+    e.indentation()
+    e.output.push_str("}\n")
+}
+
+priv fn Emitter.nth(
+    mut e: Emitter
+    prog: light_cljs.ir.Program
+    manifest: light_cljs.runtime_manifest.RuntimeManifest
+    app: Application
+    shared: SharedTables
+    fns: FunctionNames
+    vector: light_cljs.ir.ExprId
+    index: light_cljs.ir.ExprId
+    has_nf: bool
+    not_found: light_cljs.ir.ExprId
+) -> bool {
+    let inf = app.inference.value(vector)
+    if !app.inference.facts().core_protocols_intact()
+        || inf.known != .Vector
+        || !light_cljs.core_operations.VECTOR.contains(inf.ty)
+        || !light_cljs.core_operations.NUMBER.contains(app.inference.ty(index)) {
+        return false
+    }
+    e.rt(manifest, app, light_cljs.runtime_slice.RuntimeName.export_name("vectorNth"))
+    e.output.push_byte('(')
+    e.rt(manifest, app, light_cljs.runtime_slice.RuntimeName.export_name("vectorStore"))
+    e.output.push_byte('(')
+    e.value(prog, manifest, app, shared, fns, vector)
+    e.output.push_str("), ")
+    e.value(prog, manifest, app, shared, fns, index)
+    e.output.push_str(", ")
+    if has_nf { e.value(prog, manifest, app, shared, fns, not_found) }
+    else { e.rt(manifest, app, light_cljs.runtime_slice.RuntimeName.export_name("missing")) }
+    e.output.push_byte(')')
+    true
+}
+
+pub fn Emitter.keyword_get(
+    mut e: Emitter
+    prog: light_cljs.ir.Program
+    manifest: light_cljs.runtime_manifest.RuntimeManifest
+    app: Application
+    shared: SharedTables
+    fns: FunctionNames
+    keyword: light_cljs.ir.ExprId
+    receiver: light_cljs.ir.ExprId
+    has_nf: bool
+    not_found: light_cljs.ir.ExprId
+) {
+    let saved_site = e.site
+    e.site = .Some(keyword)
+    e.write_runtime_read(manifest, app, light_cljs.runtime_slice.RuntimeName.export_name("get"), .Call)
+    e.site = saved_site
+    e.output.push_byte('(')
+    e.value(prog, manifest, app, shared, fns, receiver)
+    e.output.push_str(", ")
+    e.value(prog, manifest, app, shared, fns, keyword)
+    if has_nf {
+        e.output.push_str(", ")
+        e.value(prog, manifest, app, shared, fns, not_found)
+    }
+    e.output.push_byte(')')
+}
+
+priv fn Emitter.field_read(
+    mut e: Emitter
+    prog: light_cljs.ir.Program
+    manifest: light_cljs.runtime_manifest.RuntimeManifest
+    app: Application
+    shared: SharedTables
+    fns: FunctionNames
+    receiver: light_cljs.ir.ExprId
+    lit: light_cljs.ir.NamedLiteralId
+) -> bool {
+    let inf = app.inference.value(receiver)
+    let facts = app.inference.facts()
+    let .Instance(gidx) = inf.known else { return false }
+    let g = light_cljs.ir.GlobalId { index: gidx.index }
+    if !light_cljs.core_operations.RECORD.contains(inf.ty)
+        || !facts.core_protocols_intact()
+        || facts.implements_lookup(g) {
+        return false
+    }
+    let .Some((def_id, true)) = facts.program_type(g) else { return false }
+    let .DefType(dtid) = prog.exprs[def_id.index].kind else { return false }
+    let layout = prog.def_type_data(dtid).layout
+    let nl = prog.named_literals[lit.index]
+    if nl.ns.is_some() { return false }
+    let .Some(spelling) = light_cljs.compiler_data.utf16_to_utf8_strict(nl.name) else { return false }
+    if !layout.view().fields.contains(spelling) { return false }
+    e.output.push_byte('(')
+    e.value(prog, manifest, app, shared, fns, receiver)
+    e.output.push_byte(')')
+    e.member(light_cljs.analyzer.munge_js_member(spelling))
+    true
+}
+
+pub fn Emitter.string_id(mut e: Emitter, prog: light_cljs.ir.Program, id: light_cljs.ir.StringId) {
+    e.string_units(prog.strings[id.index].view_of())
+}
+
+pub fn Emitter.string_units(mut e: Emitter, units: [u16]) {
+    write_string_units(mut e.output, units, true)
+}
+
+pub fn Emitter.property_name(mut e: Emitter, name: str) {
+    let keyed = light_cljs.analyzer.keyed_name(name)
+    write_string_str(mut e.output, name, !keyed)
+}

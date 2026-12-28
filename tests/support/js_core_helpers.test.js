@@ -2,7 +2,7 @@
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const path = require("node:path");
-const r = (0, eval)(fs.readFileSync(path.join(__dirname, "../../src/js_runtime.js"), "utf8"));
+const r = (0, eval)(fs.readFileSync(path.join(__dirname, "../../runtime/js_runtime.js"), "utf8"));
 const c = r.core;
 const equivalent = (actual, expected) => assert.equal(c.equal(actual, expected), true);
 

@@ -83,7 +83,7 @@
 
 (defn light-binary [args]
   (str (fs/absolutize (or (option args "--light" nil) (System/getenv "LIGHT_CLJS_BINARY")
-                          (fs/path repo "target/release/light-cljs")))))
+                          (fs/path repo "target/light-cljs")))))
 
 (defn sh! [opts & cmd]
   (let [r (apply process/sh (merge {:err :string :out :string} opts) (map str cmd))]

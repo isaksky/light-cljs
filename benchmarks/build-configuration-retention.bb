@@ -17,7 +17,7 @@
 ;;
 ;; Usage: bb benchmarks/build-configuration-retention.bb [FLAG ...]
 ;; Every FLAG is added to every run (for example --cache-retention 4).
-;; LIGHT_CLJS_BINARY selects the binary (target/release/light-cljs by default).
+;; LIGHT_CLJS_BINARY selects the binary (target/light-cljs by default).
 ;; The runs never see LIGHT_CLJS.
 ;; Exits 1 when the multi project's last run misses, or the baseline's does.
 (require '[babashka.fs :as fs]
@@ -29,7 +29,7 @@
 
 (def repo (fs/parent (fs/parent (fs/absolutize *file*))))
 (def binary (or (System/getenv "LIGHT_CLJS_BINARY")
-                (str (fs/path repo "target/release/light-cljs"))))
+                (str (fs/path repo "target/light-cljs"))))
 (def extra-flags (vec *command-line-args*))
 ;; Without LIGHT_CLJS, which would merge over the copied file and change
 ;; what is measured (its :cache-retention or :cache-root, say).

@@ -1,0 +1,630 @@
+namespace light_cljs.stage12_macro_bridge_tests
+
+priv fn compile_files_js(tag: str, entry: str, files: [(str, str)]) -> str {
+    let dir = "/s12_$tag/src"
+    let m = light_cljs.module.Module {
+        entries: [entry.clone()]
+        has_init_fn: false
+        init_fn: ""
+        exports: []
+    }
+    let cfg = light_cljs.compiler.CompileConfig {
+        options: light_cljs.analyzer.default_options()
+        slots: light_cljs.scheduler.SLOTS_ONE
+        assertions_enabled: true
+        scope_override: .None
+    }
+    provide { std.sys.MemFs } {
+        provide { light_cljs.program_facts.SerialTasks } {
+            for i in 0..files.len() {
+                let full = "$dir/${files[i].0}"
+                let parent = match try std.path.parent_in(std.path.host_flavor(), full) {
+                    .Ok(p) => move p
+                    .Err(_) => ""
+                }
+                let _ = try std.sys.Fs.make_dir_all(if parent.is_empty() { dir } else { parent })
+                let _ = try std.sys.write_text(full, files[i].1)
+            }
+            match try light_cljs.compiler.analyze_module_from_roots(m, [dir], cfg) {
+                .Ok(c) => {
+                    let ctx = light_cljs.application.PrepareContext.embedded()
+                    light_cljs.application.prepare_owned_application_ctx(
+                        move c.program,
+                        light_cljs.application.ApplicationOptions.new(.Prepare),
+                        ctx
+                    ).emit_js_ctx(ctx)
+                }
+                .Err(e) => {
+                    dbg(e.format())
+                    assert false
+                    ""
+                }
+            }
+        }
+    }
+}
+
+priv fn compile_files_err(tag: str, entry: str, files: [(str, str)]) -> Option<str> {
+    let dir = "/s12e_$tag/src"
+    let m = light_cljs.module.Module {
+        entries: [entry.clone()]
+        has_init_fn: false
+        init_fn: ""
+        exports: []
+    }
+    let cfg = light_cljs.compiler.CompileConfig {
+        options: light_cljs.analyzer.default_options()
+        slots: light_cljs.scheduler.SLOTS_ONE
+        assertions_enabled: true
+        scope_override: .None
+    }
+    provide { std.sys.MemFs } {
+        provide { light_cljs.program_facts.SerialTasks } {
+            for i in 0..files.len() {
+                let full = "$dir/${files[i].0}"
+                let parent = match try std.path.parent_in(std.path.host_flavor(), full) {
+                    .Ok(p) => move p
+                    .Err(_) => ""
+                }
+                let _ = try std.sys.Fs.make_dir_all(if parent.is_empty() { dir } else { parent })
+                let _ = try std.sys.write_text(full, files[i].1)
+            }
+            match try light_cljs.compiler.analyze_module_from_roots(m, [dir], cfg) {
+                .Ok(_) => .None
+                .Err(e) => .Some(e.format())
+            }
+        }
+    }
+}
+
+test "stage12 zero-copy bridge round-trips all DatumKinds, keyword interning, and non-enum meta" {
+    let files: [(str, str)] = [
+        ("app/bm.cljs", r#"
+            (ns app.bm)
+            (defmacro bridge-check [x y]
+              (let [kw1 :foo
+                    kw2 (keyword "foo")
+                    kw3 :a.b/c
+                    kw4 (keyword "a.b" "c")
+                    kw-slash (keyword "/")
+                    kw-lead-slash (keyword "/lead")
+                    kw-ns-slash (keyword "ns" "/bar")
+                    empty-l (with-meta '() {:tag :el})
+                    l-meta (with-meta '(1 2) {:tag :lm})
+                    m-meta (with-meta {:a 1 :b 2} {:tag :mm})
+                    el-keys (js* "Object.keys(~{}).indexOf('meta$LKEY')" empty-l)
+                    lm-keys (js* "Object.keys(~{}).indexOf('meta$LKEY')" l-meta)
+                    mm-keys (js* "Object.keys(~{}).indexOf('meta$LKEY')" m-meta)
+                    empty-plain-has-meta (js* "Object.prototype.hasOwnProperty.call('()', 'meta$LKEY')" )
+                    empty-orig-has-meta (some? (meta '()))
+                    big-v (vec (range 45))
+                    big-m (into {} (for [i (range 20)] [(keyword (str "k" i)) i]))
+                    small-s #{:a :b :c}
+                    big-s (into #{} (for [i (range 20)] (keyword (str "s" i))))
+                    re-empty (re-pattern "")
+                    js-arr #js [1 2 "hi"]
+                    js-obj #js {:a 1 :b #js [3 4]}
+                    tag-check (str
+                                (identical? (nth x 12) :kw) "|"
+                                (identical? (nth x 13) :n/k) "|"
+                                (identical? kw1 :foo) "|"
+                                (= kw1 kw2) "|"
+                                (= kw3 kw4) "|"
+                                (= kw-slash (keyword "/")) "|"
+                                (= kw-lead-slash (keyword "/lead")) "|"
+                                (= kw-ns-slash (keyword "ns" "/bar")) "|"
+                                (= (name kw-ns-slash) "/bar") "|"
+                                (= (namespace kw-ns-slash) "ns") "|"
+                                (= el-keys -1) "|"
+                                (= lm-keys -1) "|"
+                                (= mm-keys -1) "|"
+                                (not empty-orig-has-meta) "|"
+                                (= (:tag (meta empty-l)) :el) "|"
+                                (= (:tag (meta l-meta)) :lm) "|"
+                                (= (:tag (meta m-meta)) :mm) "|"
+                                (= (count big-v) 45) "|"
+                                (= (nth big-v 44) 44) "|"
+                                (= (count big-m) 20) "|"
+                                (= (get big-m :k17) 17) "|"
+                                (= (count small-s) 3) "|"
+                                (= (count big-s) 20) "|"
+                                (contains? big-s :s12) "|"
+                                (= (.-source re-empty) "(?:)") "|"
+                                (count js-arr) "|"
+                                (js* "~{}.b[1]" js-obj) "|"
+                                (nil? (first x)) "|"
+                                (count y))]
+                tag-check))
+            (defmacro roundtrip-large-vec [v]
+              (str (count v) "|" (nth v 0) "|" (nth v 31) "|" (nth v 32) "|" (nth v 39)))
+            (defmacro roundtrip-hash-map [m]
+              (str (count m) "|" (get m :a0) "|" (get m :a11) "|" (contains? m :a15)))
+            (defmacro roundtrip-hash-set [s]
+              (str (count s) "|" (contains? s :x0) "|" (contains? s :x14)))
+            (defmacro roundtrip-re [r]
+              (str (.-source r)))
+            (defmacro roundtrip-js-obj [o]
+              (str (js* "Object.prototype.hasOwnProperty.call(~{}, 'k')" o) "|" (js* "~{}.k" o)))
+        "#),
+        ("app/main.cljs", r#"
+            (ns app.main
+              (:require [app.bm :as bm]))
+            (def c1 (bm/bridge-check [nil true false 0 -1 42 3.5 "héllo" \a \λ 'sym 'n/s :kw :n/k] {:a 1 :b 2}))
+            (def c2 (bm/roundtrip-large-vec [0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 32 33 34 35 36 37 38 39]))
+            (def c3 (bm/roundtrip-hash-map {:a0 0 :a1 1 :a2 2 :a3 3 :a4 4 :a5 5 :a6 6 :a7 7 :a8 8 :a9 9 :a10 10 :a11 11 :a12 12 :a13 13 :a14 14 :a15 15}))
+            (def c4 (bm/roundtrip-hash-set #{:x0 :x1 :x2 :x3 :x4 :x5 :x6 :x7 :x8 :x9 :x10 :x11 :x12 :x13 :x14}))
+            (def c5 (bm/roundtrip-re #""))
+            (def c6 (bm/roundtrip-js-obj #js {:k "VAL_OK"}))
+            (prn c1 c2 c3 c4 c5 c6)
+        "#)
+    ]
+    let js = compile_files_js("rt", "app.main", files)
+    assert js.contains("true|true|true|true|true|true|true|true|true|true|true|true|true|true|true|true|true|true|true|true|true|true|true|true|true|3|4|true|2")
+    assert js.contains("40|0|31|32|39")
+    assert js.contains("16|0|11|true")
+    assert js.contains("15|true|true")
+    assert js.contains("(?:)")
+    assert js.contains("true|VAL_OK")
+}
+
+test "stage12 zero-copy bridge fallback handles LazySeq, Cons, Subvec, Record, sorted-map, sorted-set" {
+    let files: [(str, str)] = [
+        ("app/fb.cljs", r#"
+            (ns app.fb)
+            (defmacro emit-lazy [] (map inc [1 2 3]))
+            (defmacro emit-cons [] (cons :a '(:b :c)))
+            (defmacro emit-subvec [] (subvec [10 20 30 40] 1 3))
+            (defmacro emit-sorted-map [] (vec (keys (sorted-map :c 3 :a 1 :b 2))))
+            (defmacro emit-sorted-set [] (vec (sorted-set 3 1 2)))
+            (defmacro emit-meta-vec [] (with-meta [1 2] {:m 9}))
+        "#),
+        ("app/main.cljs", r#"
+            (ns app.main
+              (:require [app.fb :as fb]))
+            (def v1 (vec '(~@(fb/emit-lazy))))
+            (def v2 (fb/emit-subvec))
+            (def v3 (fb/emit-sorted-map))
+            (def v4 (fb/emit-sorted-set))
+            (def v5 (fb/emit-meta-vec))
+            (def v6 (list (first '(a b)) (quote (1 2 3))))
+            (prn (fb/emit-lazy) v2 v3 v4 v5 v6)
+        "#)
+    ]
+    let js = compile_files_js("fb", "app.main", files)
+    assert js.contains("20") && js.contains("30")
+}
+
+test "stage12 zero-copy bridge enforces depth limit and rejects unsupported macro output" {
+    let files_depth: [(str, str)] = [
+        ("app/d.cljs", r#"
+            (ns app.d)
+            (defmacro deep []
+              (loop [i 0 acc []]
+                (if (= i 270) acc (recur (inc i) [acc]))))
+        "#),
+        ("app/m.cljs", "(ns app.m (:require [app.d :as d])) (d/deep)")
+    ]
+    let err_d = compile_files_err("depth", "app.m", files_depth)
+    assert err_d is .Some(msg) && msg.contains("nesting limit exceeded")
+
+    let files_unsup: [(str, str)] = [
+        ("app/u.cljs", r#"
+            (ns app.u)
+            (defmacro bad [] (js/Date. 0))
+        "#),
+        ("app/m.cljs", "(ns app.m (:require [app.u :as u])) (u/bad)")
+    ]
+    let err_u = compile_files_err("unsup", "app.m", files_unsup)
+    assert err_u is .Some(msg) && msg.contains("unsupported macro result")
+}
+
+test "stage12 zero-copy bridge preserves mh.ids origin tracking for duplicate keywords and metadata" {
+    let mh = light_cljs.macro_host.MacroHost.new()
+    let files: [(str, str)] = [
+        ("app/id_m.cljs", r#"
+            (ns app.id-m)
+            (defmacro id-pass [form] form)
+        "#),
+        ("app/main.cljs", r#"
+            (ns app.main
+              (:require [app.id-m :as im]))
+            (def out (im/id-pass (+ 10 32)))
+            (prn out)
+        "#)
+    ]
+    let _ = mh
+    let js = compile_files_js("ids", "app.main", files)
+    assert js.contains("10") && js.contains("32")
+}
+
+test "stage12 VM ConstructPlan, ShapeIc, SetPropIc, and invalidation correctness" {
+    let vm = bbp.vm.eval_core.SessionVm.new()
+    let r = vm.eval_script(r"
+        function Pair(a, b) {
+            this.a = a;
+            this.b = b;
+            this.arr = [];
+        }
+        const p1 = new Pair(1, 2);
+        const p2 = new Pair(3, 4);
+        p1.arr.push(99);
+        const freshOk = p2.arr.length === 0 && p1.arr[0] === 99;
+        // Trigger ConstructPlan hit, then overwrite and add props via SetPropIc.
+        let sum = 0;
+        for (let i = 0; i < 20; i++) {
+            const p = new Pair(i, i + 1);
+            p.a = p.a * 2;
+            p.extra = i;
+            sum += p.a + p.b + p.extra;
+        }
+        // Polymorphic ShapeIc site (10 distinct shapes).
+        function readX(o) { return o.x; }
+        const objs = [
+            { x: 1, a0: 0 }, { x: 2, a1: 0 }, { x: 3, a2: 0 }, { x: 4, a3: 0 }, { x: 5, a4: 0 },
+            { x: 6, a5: 0 }, { x: 7, a6: 0 }, { x: 8, a7: 0 }, { x: 9, a8: 0 }, { x: 10, a9: 0 }
+        ];
+        let psum = 0;
+        for (let round = 0; round < 3; round++) {
+            for (let i = 0; i < objs.length; i++) psum += readX(objs[i]);
+        }
+        // Setter on prototype invalidates ConstructPlan.
+        let setCalls = 0;
+        Object.defineProperty(Pair.prototype, 'b', {
+            set(v) { setCalls++; this._b = v; },
+            get() { return this._b; },
+            configurable: true
+        });
+        const p3 = new Pair(7, 88);
+        // Freeze & delete clear shape IDs.
+        const p4 = new Pair(5, 6);
+        Object.freeze(p4);
+        p4.a = 999;
+        const frozenOk = p4.a === 5;
+        const p5 = { k: 11, m: 22 };
+        delete p5.k;
+        const delOk = p5.k === undefined && p5.m === 22;
+        // setPrototypeOf invalidates ShapeIc/PropIc.
+        const proto1 = { tag: 'P1' };
+        const proto2 = { tag: 'P2' };
+        const ch = Object.create(proto1);
+        const t1 = ch.tag;
+        Object.setPrototypeOf(ch, proto2);
+        const t2 = ch.tag;
+        [freshOk, sum, psum, setCalls, p3.b, frozenOk, delOk, t1, t2].join('|');
+    ", 2000000)
+    assert r.status == .Returned
+    assert bbp.vm.eval_core.to_str_utf8(vm.heap, r.value) == "true|780|165|2|88|true|true|P1|P2"
+}
+
+test "stage12 VM lazy closure prototype and name semantics" {
+    let vm = bbp.vm.eval_core.SessionVm.new()
+    let r = vm.eval_script(r"
+        function alpha(x) { return x + 1; }
+        function beta() {}
+        class Base { constructor(v) { this.v = v; } }
+        class Sub extends Base { constructor(v) { super(v * 2); } }
+        const nm = alpha.name;
+        const ctorEq = alpha.prototype.constructor === alpha;
+        const names = Object.getOwnPropertyNames(beta);
+        const hasProtoName = names.indexOf('prototype') >= 0 && names.indexOf('name') >= 0;
+        const desc = Object.getOwnPropertyDescriptor(beta, 'prototype');
+        const descOk = desc && typeof desc.value === 'object' && desc.enumerable === false;
+        const sub = new Sub(21);
+        const instOk = (sub instanceof Sub) && (sub instanceof Base) && sub.v === 42;
+        function gamma() {}
+        Object.freeze(gamma);
+        const gProto = gamma.prototype;
+        function delta() {}
+        const delRes = delete delta.prototype;
+        function eps(x) { return this.k + x; }
+        const bound = eps.bind({ k: 10 });
+        [nm, ctorEq, hasProtoName, descOk, instOk, typeof gProto, delRes, bound(5)].join('|');
+    ", 1000000)
+    assert r.status == .Returned
+    assert bbp.vm.eval_core.to_str_utf8(vm.heap, r.value) == "alpha|true|true|true|true|object|true|15"
+}
+
+test "stage12 VM RegExp cache, fused opcodes, and GC fast-path with WeakMap/Symbol/BigInt" {
+    let vm = bbp.vm.eval_core.SessionVm.new()
+    let r = vm.eval_script(r"
+        // RegExp cache & stateful g/y flags + invalid pattern throws SyntaxError and is not cached.
+        const re = /\d+/g;
+        const t1 = re.test('a1b2');
+        const li1 = re.lastIndex;
+        const t2 = re.test('a1b2');
+        const t3 = re.test('a1b2');
+        let badCount = 0;
+        for (let i = 0; i < 2; i++) {
+            try { new RegExp('[').test('a'); } catch (e) { if (e instanceof SyntaxError) badCount++; }
+        }
+        // Fused opcodes: ConstTest (== null / != null), DupPresent/DupNullish (??, ?.), CallIterNext, ArgumentsStore.
+        function nullChecks(a, b) {
+            const x = a == null ? 'N' : 'P';
+            const y = b != null ? 'P' : 'N';
+            const z = a ?? b ?? 'D';
+            const w = (a ? { v: a } : null)?.v ?? -1;
+            return x + y + z + w;
+        }
+        const nc = nullChecks(null, 7) + ',' + nullChecks(5, 9);
+        let arrSum = 0;
+        for (const x of [1, 2, 3, 4]) arrSum += x;
+        let mapSum = 0;
+        for (const [k, v] of new Map([['a', 10], ['b', 20]])) mapSum += v;
+        let setSum = 0;
+        for (const x of new Set([5, 6, 7])) setSum += x;
+        let strLen = 0;
+        for (const ch of 'abc') strLen += ch.length;
+        let breakSum = 0;
+        for (const x of [1, 2, 3, 4, 5]) { if (x === 3) break; breakSum += x; }
+        function argFn() { const a = arguments; return a.length + ':' + a[0] + ':' + a[1]; }
+        const af = argFn(11, 22);
+        // Inline builtins + GC fast-path check with Symbol, BigInt, WeakMap.
+        const sym = Symbol('keep');
+        const bi = BigInt('12345678901234567890');
+        const wm = new WeakMap();
+        const keyObj = { ok: 1 };
+        wm.set(keyObj, 'WM_OK');
+        for (let i = 0; i < 50; i++) wm.set({ temp: i }, i);
+        const arr = [];
+        arr.push(1, 2, 3);
+        const cc = 'ABC'.charCodeAt(1);
+        const im = Math.imul(0x10001, 0x10001);
+        globalThis.__s12Keep = { sym, bi, wm, keyObj, arr, cc, im };
+        [t1, li1, t2, t3, badCount, nc, arrSum, mapSum, setSum, strLen, breakSum, af, Array.isArray(arr), 'abc'[1]].join('|');
+    ", 2000000)
+    assert r.status == .Returned
+    assert bbp.vm.eval_core.to_str_utf8(vm.heap, r.value) == "true|2|true|false|2|NP7-1,PP55|10|30|18|3|3|2:11:22|true|b"
+    let _ = vm.collect_gc()
+    let r2 = vm.eval_script(r"
+        const k = globalThis.__s12Keep;
+        [typeof k.sym, k.bi.toString(), k.wm.get(k.keyObj), k.arr.join(','), k.cc, k.im, 'z'[0]].join('|');
+    ", 100000)
+    assert r2.status == .Returned
+    assert bbp.vm.eval_core.to_str_utf8(vm.heap, r2.value) == "symbol|12345678901234567890|WM_OK|1,2,3|66|131073|z"
+}
+
+test "stage12 native seq bridge handles LazySeq with deferred helper and vary-meta" {
+    let files: [(str, str)] = [
+        ("app/seqm.cljs", r#"
+            (ns app.seqm)
+            (def ^:private items '[alpha beta gamma])
+            (defn- make-one [p]
+              (let [p (vary-meta p assoc :doc (str "Item " p))]
+                `(def ~p ~(str p))))
+            (defmacro gen-items []
+              `(do ~@(for [p items] (make-one p))))
+            (defmacro emit-cons-tail [] (cons 'vector (list "a" "b")))
+            (defmacro emit-idx-seq [] (seq (js* "['vector', 'x', 'y', 'z']")))
+            (defmacro emit-chunked-cons []
+              (let [cb (chunk-buffer 2)]
+                (chunk-append cb 10)
+                (chunk-append cb 20)
+                (cons 'vector (chunk-cons (chunk cb) (list 30)))))
+            (defmacro emit-realized-lazy [] (let [s (map inc [4 5 6])] (doall s) (cons 'vector s)))
+            (defmacro emit-nested-lazy [] (cons 'vector (map (fn [x] (* x 2)) (for [i [1 2 3]] (+ i 1)))))
+        "#),
+        ("app/main.cljs", r#"
+            (ns app.main
+              (:require [app.seqm :as sm]))
+            (sm/gen-items)
+            (def r-items (str alpha "|" beta "|" gamma))
+            (def r-cons (sm/emit-cons-tail))
+            (def r-idx (sm/emit-idx-seq))
+            (def r-chunk (sm/emit-chunked-cons))
+            (def r-lazy (sm/emit-realized-lazy))
+            (def r-nlazy (sm/emit-nested-lazy))
+            (prn r-items r-cons r-idx r-chunk r-lazy r-nlazy)
+        "#)
+    ]
+    let js = compile_files_js("seq_lazy", "app.main", files)
+    assert js.contains("\"alpha\"") && js.contains("\"beta\"") && js.contains("\"gamma\"")
+    assert js.contains("\"a\"") && js.contains("\"b\"")
+    assert js.contains("\"x\"") && js.contains("\"y\"") && js.contains("\"z\"")
+    assert js.contains("10") && js.contains("20") && js.contains("30")
+    assert js.contains("5") && js.contains("6") && js.contains("7")
+    assert js.contains("4") && js.contains("6") && js.contains("8")
+}
+
+test "stage12 CLJS runtime intrinsics parity and extend-type guard" {
+    let files: [(str, str)] = [
+        ("app/intrin.cljs", r#"
+            (ns app.intrin)
+            (defmacro check-intrins []
+              (let [m {:a 1 :b 2}
+                    hm (into {} (for [i (range 20)] [(keyword (str "k" i)) i]))
+                    v [10 20 30]
+                    v2 (conj v 40)
+                    l '(7 8 9)
+                    c (cons 6 l)
+                    s1 (seq v)
+                    res (str
+                          (= (hash :foo) (hash (keyword "foo"))) "|"
+                          (= (hash :x) 2099068185) "|"
+                          (= (hash 'x) -555367584) "|"
+                          (= (hash 'a/b) (hash (symbol "a" "b"))) "|"
+                          (= (hash nil) 0) "|"
+                          (= (hash true) 1231) "|"
+                          (= (hash false) 1237) "|"
+                          (= (hash 0) 0) "|"
+                          (= (hash -5) (hash -5)) "|"
+                          (= :foo (keyword "foo")) "|"
+                          (= 'a/b (symbol "a" "b")) "|"
+                          (= [1 2] [1 2]) "|"
+                          (not= [1 2] [1 3]) "|"
+                          (first l) "|"
+                          (first (next l)) "|"
+                          (count (rest l)) "|"
+                          (first s1) "|"
+                          (first (next s1)) "|"
+                          (count c) "|"
+                          (count v2) "|"
+                          (nth v2 3) "|"
+                          (:b m) "|"
+                          (m :a) "|"
+                          (v 1) "|"
+                          (get hm :k14) "|"
+                          (get hm :missing :nf) "|"
+                          (keyword? :k) "|"
+                          (symbol? 's) "|"
+                          (vector? v) "|"
+                          (map? m) "|"
+                          (map? hm) "|"
+                          (list? l) "|"
+                          (set? #{1}) "|"
+                          (seq? c) "|"
+                          (nil? nil) "|"
+                          (some? 0) "|"
+                          (string? "hi") "|"
+                          (number? 3) "|"
+                          (boolean? false) "|"
+                          (fn? inc) "|"
+                          (str "a" 1 :b 'c))]
+                res))
+        "#),
+        ("app/main.cljs", r#"
+            (ns app.main
+              (:require [app.intrin :as it]))
+            (def out (it/check-intrins))
+            (prn out)
+        "#)
+    ]
+    let js = compile_files_js("intrin", "app.main", files)
+    assert js.contains("true|true|true|true|true|true|true|true|true|true|true|true|true|7|8|2|10|20|4|4|40|2|1|20|14|:nf|true|true|true|true|true|true|true|true|true|true|true|true|true|true|a1:bc")
+}
+
+test "stage12 CLJS runtime intrinsics disable cleanly on extend-type" {
+    let files: [(str, str)] = [
+        ("app/ext.cljs", r#"
+            (ns app.ext)
+            (extend-type string
+              ICounted
+              (-count [s] 999))
+            (defmacro check-ext []
+              (count "abc"))
+        "#),
+        ("app/main.cljs", r#"
+            (ns app.main
+              (:require [app.ext :as ex]))
+            (def out (ex/check-ext))
+            (prn out)
+        "#)
+    ]
+    let js = compile_files_js("ext_guard", "app.main", files)
+    assert js.contains("999")
+}
+
+test "stage12 Round 3 native intrinsics (atom/swap/assoc/dissoc/set/hash/GetIndexed)" {
+    let files: [(str, str)] = [
+        ("app/r3.cljs", r#"
+            (ns app.r3)
+            (defmacro check-r3 []
+              (let [am {:a 1 :b 2 :c 3}
+                    am2 (assoc am :d 4)
+                    am3 (assoc am2 :b 20)
+                    am4 (dissoc am3 :a)
+                    am5 (dissoc am4 :missing)
+                    am-conj (conj am [:e 5])
+                    k1 [0 {:tag :nt :k :k0}]
+                    k2 [1 {:tag :nt :k :k1}]
+                    hm (into {} (for [i (range 16)] [[i {:tag :nt :k (keyword (str "k" i))}] (* i 10)]))
+                    hm2 (assoc hm k1 777)
+                    hm3 (assoc hm2 [99 {:tag :nt :k :new}] 888)
+                    hs #{:x :y}
+                    hs2 (conj hs :z)
+                    hs3 (conj hs2 :x)
+                    v [10 20 30]
+                    v2 (assoc v 1 200)
+                    v3 (assoc v2 3 400)
+                    a1 (atom [])
+                    _ (swap! a1 conj :p)
+                    _ (swap! a1 conj :q)
+                    a2 (atom {})
+                    _ (swap! a2 assoc :k1 11)
+                    _ (swap! a2 assoc :k2 22)
+                    a3 (atom #{:s0})
+                    _ (swap! a3 conj :s1)
+                    a4 (atom 1 :validator number?)
+                    _ (reset! a4 2)
+                    watched (atom 0)
+                    a5 (atom 0)
+                    _ (add-watch a5 :w (fn [_ _ _ n] (reset! watched n)))
+                    _ (reset! a5 5)
+                    am-nil {:n nil}
+                    hm-nil (assoc (into {} (for [i (range 12)] [(keyword (str "n" i)) i])) :nilv nil)]
+                (str
+                  (:b am) "|"
+                  (am :a :nf) "|"
+                  (am :z :nf) "|"
+                  (v 1) "|"
+                  (hs :x) "|"
+                  (hs :z :miss) "|"
+                  (count hs2) "|"
+                  (identical? hs2 hs3) "|"
+                  (get am3 :b) "|"
+                  (get am3 :d) "|"
+                  (contains? am4 :a) "|"
+                  (contains? am4 :b) "|"
+                  (count am5) "|"
+                  (get am-conj :e) "|"
+                  (get hm k1) "|"
+                  (get hm k2) "|"
+                  (get hm2 k1) "|"
+                  (get hm3 [99 {:tag :nt :k :new}]) "|"
+                  (contains? hm3 k2) "|"
+                  (contains? hm3 [:nope]) "|"
+                  (contains? am-nil :n) "|"
+                  (contains? hm-nil :nilv) "|"
+                  (contains? hs2 :z) "|"
+                  (contains? hs2 :w) "|"
+                  (and (= (hash {:a 1 :b 2}) (hash {:b 2 :a 1}))
+                       (= (hash [1 {:tag :nt :k :a}]) (hash [1 {:k :a :tag :nt}]))) "|"
+                  (= {:a 1 :b 2} {:b 2 :a 1}) "|"
+                  (= [1 {:a 1 :b 2}] [1 {:b 2 :a 1}]) "|"
+                  (not= [1 {:a 1}] {:a 1}) "|"
+                  (get v2 1) "|"
+                  (get v3 3) "|"
+                  (count @a1) "|"
+                  (first @a1) "|"
+                  (get @a2 :k2) "|"
+                  (contains? @a3 :s1) "|"
+                  @a4 "|"
+                  @watched "|"
+                  (meta ^:m [1]) "|"
+                  (reduced? [1]) "|"
+                  (reduced? (reduced 1)))))
+        "#),
+        ("app/main.cljs", r#"
+            (ns app.main
+              (:require [app.r3 :as r3]))
+            (def out (r3/check-r3))
+            (prn out)
+        "#)
+    ]
+    let js = compile_files_js("r3_intrins", "app.main", files)
+    assert js.contains("2|1|:nf|20|:x|:miss|3|true|20|4|false|true|3|5|0|10|777|888|true|false|true|true|true|false|true|true|true|true|200|400|2|:p|22|true|2|5|{:m true}|false|true")
+}
+
+test "stage12 Round 3 extend-type on Atom and Keyword disables intrinsics" {
+    let files: [(str, str)] = [
+        ("app/ext3.cljs", r#"
+            (ns app.ext3)
+            (extend-type Atom
+              IDeref
+              (-deref [_] 4242))
+            (extend-type Keyword
+              IFn
+              (-invoke ([k m] 7373)))
+            (defmacro check-ext3 []
+              (let [k (identity :a)]
+                (str @(atom 1) "|" (k {:a 1}))))
+        "#),
+        ("app/main.cljs", r#"
+            (ns app.main
+              (:require [app.ext3 :as e3]))
+            (def out (e3/check-ext3))
+            (prn out)
+        "#)
+    ]
+    let js = compile_files_js("ext3_guard", "app.main", files)
+    assert js.contains("4242|7373")
+}

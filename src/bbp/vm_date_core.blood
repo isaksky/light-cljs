@@ -1,0 +1,174 @@
+namespace bbp.vm.date_core
+
+// Pure Heap-independent ECMAScript Date math ported from `crates/bbp-vm/src/date.rs`.
+
+pub const MS_PER_DAY: f64 = 86400000.0f64
+
+pub const MONTH_DAYS: [i64; 12] = [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31]
+pub const BEFORE_MONTH: [i64; 12] = [0, 31, 59, 90, 120, 151, 181, 212, 243, 273, 304, 334]
+
+@overflow(wrap)
+priv fn i64_add(a: i64, b: i64) -> i64 { a + b }
+@overflow(wrap)
+priv fn i64_sub(a: i64, b: i64) -> i64 { a - b }
+@overflow(wrap)
+priv fn i64_mul(a: i64, b: i64) -> i64 { a * b }
+
+priv fn euclid_mod(a: i64, b: i64) -> i64 {
+    let r = a % b
+    if r < 0 {
+        i64_add(r, if b < 0 { i64_sub(0, b) } else { b })
+    } else {
+        r
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct DateFields {
+    pub year: i64
+    pub month: i64
+    pub date: i64
+    pub hours: i64
+    pub minutes: i64
+    pub seconds: i64
+    pub ms: i64
+    pub weekday: i64
+}
+
+pub fn DateFields.default() -> DateFields {
+    DateFields { year: 1970, month: 0, date: 1, hours: 0, minutes: 0, seconds: 0, ms: 0, weekday: 4 }
+}
+
+pub fn date_nan() -> f64 { std.f64.NAN }
+
+pub fn floor_div(a: i64, b: i64) -> i64 {
+    let q = a / b
+    if euclid_mod(a, b) != 0 && (a < 0) != (b < 0) {
+        i64_sub(q, 1)
+    } else {
+        q
+    }
+}
+
+pub fn day_from_year(y: i64) -> i64 {
+    let t1 = i64_mul(365, i64_sub(y, 1970))
+    let t2 = floor_div(i64_sub(y, 1969), 4)
+    let t3 = floor_div(i64_sub(y, 1901), 100)
+    let t4 = floor_div(i64_sub(y, 1601), 400)
+    i64_add(i64_sub(i64_add(t1, t2), t3), t4)
+}
+
+pub fn leap_year(y: i64) -> bool {
+    euclid_mod(y, 4) == 0 && (euclid_mod(y, 100) != 0 || euclid_mod(y, 400) == 0)
+}
+
+pub fn make_day(year: f64, month: f64, date: f64) -> (f64, bool) {
+    if !bbp.rt.math.is_finite(year) || !bbp.rt.math.is_finite(month) || !bbp.rt.math.is_finite(date) {
+        return (date_nan(), true)
+    }
+    let m = bbp.rt.math.trunc_f64(month)
+    let whole: f64 = if m >= -9.2233720368547758e+18f64 && m < 9.2233720368547758e+18f64 {
+        floor_div(m.to_i64(), 12).to_f64()
+    } else {
+        m / 12.0f64
+    }
+    let y = bbp.rt.math.trunc_f64(year) + whole
+    if !(bbp.vm.gs_std_std.abs_f64(y) < 4.6614019999999999e+35f64) {
+        return (date_nan(), true)
+    }
+    let r = m % 12.0f64
+    if r < 0.0f64 {
+        r += 12.0f64
+    }
+    let mi = r.to_i64()
+    let d = bbp.rt.math.trunc_f64(date)
+    if bbp.vm.gs_std_std.abs_f64(y) < 25000000000000000.0f64 {
+        let yi = y.to_i64()
+        let leap_adj: i64 = if leap_year(yi) && mi >= 2 { 1 } else { 0 }
+        let start = i64_add(i64_add(day_from_year(yi), BEFORE_MONTH[mi.to_u64()]), leap_adj)
+        let sd = start.to_f64() + d
+        return (sd - 1.0f64, true)
+    }
+    let approx = ((y - 1970.0f64) * 365.24250000000001f64) + (30.0f64 * r)
+    ((approx + d) - 1.0f64, false)
+}
+
+pub fn make_time(hour: f64, minute: f64, second: f64, ms: f64) -> f64 {
+    if !bbp.rt.math.is_finite(hour) || !bbp.rt.math.is_finite(minute)
+        || !bbp.rt.math.is_finite(second) || !bbp.rt.math.is_finite(ms) {
+        return date_nan()
+    }
+    let h = bbp.rt.math.trunc_f64(hour) * 3600000.0f64
+    let m = bbp.rt.math.trunc_f64(minute) * 60000.0f64
+    let s = bbp.rt.math.trunc_f64(second) * 1000.0f64
+    ((h + m) + s) + bbp.rt.math.trunc_f64(ms)
+}
+
+pub fn make_date(day: f64, time: f64) -> f64 {
+    if !bbp.rt.math.is_finite(day) || !bbp.rt.math.is_finite(time) {
+        return date_nan()
+    }
+    let t = (day * MS_PER_DAY) + time
+    if bbp.rt.math.is_finite(t) { t } else { date_nan() }
+}
+
+pub fn fields_time(n: [f64; 7]) -> (bool, f64) {
+    let (day, exact) = make_day(n[0], n[1], n[2])
+    let time = make_time(n[3], n[4], n[5], n[6])
+    let t = make_date(day, time)
+    if exact || !bbp.rt.math.is_finite(t) {
+        return (true, t)
+    }
+    let scale = bbp.vm.gs_std_std.abs_f64(day * MS_PER_DAY)
+    if bbp.vm.gs_std_std.abs_f64(t) > (8640000000000000.0f64 + (scale * 9.0949470177292824e-13f64)) {
+        return (true, t)
+    }
+    (false, t)
+}
+
+pub fn time_clip(t: f64) -> f64 {
+    if bbp.vm.gs_std_std.abs_f64(t) <= 8640000000000000.0f64 {
+        return bbp.rt.math.trunc_f64(t) + 0.0f64
+    }
+    date_nan()
+}
+
+pub fn date_fields(t: f64) -> (bool, DateFields) {
+    if !bbp.rt.math.is_finite(t) || bbp.vm.gs_std_std.abs_f64(t) > 8640000086400000.0f64 {
+        return (false, DateFields.default())
+    }
+    let ms = t.to_i64()
+    let days = floor_div(ms, 86400000)
+    let within = i64_sub(ms, i64_mul(days, 86400000))
+    let year: i64 = -300000
+    let upper: i64 = 300000
+    while i64_sub(upper, year) > 1 {
+        let middle = i64_add(year, i64_sub(upper, year) / 2)
+        if day_from_year(middle) <= days {
+            year = middle
+        } else {
+            upper = middle
+        }
+    }
+    let day = i64_sub(days, day_from_year(year))
+    let month: i64 = 0
+    while month < 11 {
+        let leap_adj: i64 = if month == 1 && leap_year(year) { 1 } else { 0 }
+        let length = i64_add(MONTH_DAYS[month.to_u64()], leap_adj)
+        if day < length { break }
+        day = i64_sub(day, length)
+        month = i64_add(month, 1)
+    }
+    let weekday = euclid_mod(i64_add(days, 4), 7)
+    if weekday < 0 { weekday = i64_add(weekday, 7) }
+    (true, DateFields {
+        year
+        month
+        date: i64_add(day, 1)
+        hours: within / 3600000
+        minutes: euclid_mod(within / 60000, 60)
+        seconds: euclid_mod(within / 1000, 60)
+        ms: euclid_mod(within, 1000)
+        weekday
+    })
+}

@@ -1,0 +1,1608 @@
+namespace light_cljs.namespace_artifact
+
+// Port of `src/namespace_artifact.rs`: owned, relocatable per-namespace artifact IR.
+// Uses flat enums and renamed keyword fields (`ns_name`, `reqs`, `test_expr`, `test_unit`).
+
+pub const DATUM_DEPTH: u64 = 1024
+
+@derive(Copy, Eq, Hash, Show)
+pub struct Bytes {
+    pub start: u32
+    pub end: u32
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct ExprRef { pub index: u32 }
+@derive(Copy, Eq, Hash, Show)
+pub struct LocalRef { pub index: u32 }
+@derive(Copy, Eq, Hash, Show)
+pub struct RecurRef { pub index: u32 }
+@derive(Copy, Eq, Hash, Show)
+pub struct StringRef { pub index: u32 }
+@derive(Copy, Eq, Hash, Show)
+pub struct NamedRef { pub index: u32 }
+@derive(Copy, Eq, Hash, Show)
+pub struct JsGlobalRef { pub index: u32 }
+@derive(Copy, Eq, Hash, Show)
+pub struct LazyRef { pub index: u32 }
+@derive(Copy, Eq, Hash, Show)
+pub struct UnitRef { pub index: u32 }
+
+@derive(Copy, Eq, Hash, Show)
+pub enum GlobalRef {
+    Own(u32)
+    External(u32)
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum SourceRef {
+    Own
+    Namespace(u32)
+}
+
+/// Flat replacement for `Option<VarMetadata>` (avoids nested enum tag-remap traps).
+/// tag: 0 = None, 1 = Expr(idx), 2 = GlobalOwn(idx), 3 = GlobalExternal(idx).
+@derive(Copy, Eq, Hash, Show)
+pub struct VarMeta {
+    pub tag: u8
+    pub idx: u32
+}
+
+pub fn VarMeta.none() -> VarMeta { VarMeta { tag: 0, idx: 0 } }
+pub fn VarMeta.expr(id: ExprRef) -> VarMeta { VarMeta { tag: 1, idx: id.index } }
+pub fn VarMeta.global(g: GlobalRef) -> VarMeta {
+    match g {
+        .Own(i) => VarMeta { tag: 2, idx: i }
+        .External(i) => VarMeta { tag: 3, idx: i }
+    }
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum SourceExtension {
+    Cljs
+    Cljc
+    Lcljs
+}
+
+pub fn SourceExtension.from_path(path: str) -> SourceExtension {
+    if path.ends_with(".lcljs") {
+        .Lcljs
+    } else if path.ends_with(".cljc") {
+        .Cljc
+    } else {
+        .Cljs
+    }
+}
+
+@derive(Eq, Show)
+pub struct CompileHalfHeader {
+    pub path: str
+    pub source_length: u32
+    pub extension: SourceExtension
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum ArrayChecks {
+    Off
+    Warn
+    Error
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct AnalysisPolicy {
+    pub warning_mode: bool
+    pub checked_arrays: bool
+    pub array_checks: ArrayChecks
+}
+
+pub fn AnalysisPolicy.default() -> AnalysisPolicy {
+    AnalysisPolicy {
+        warning_mode: false
+        checked_arrays: false
+        array_checks: .Off
+    }
+}
+
+@derive(Eq, Show)
+pub struct Header {
+    pub ns_name: str
+    pub path: str
+    pub source_length: u32
+    pub extension: SourceExtension
+    pub reader_conditionals: bool
+    pub compile_half: Option<Box<CompileHalfHeader>>
+    pub source_name: Option<str>
+    pub entry: bool
+    pub root: ExprRef
+    pub policy: AnalysisPolicy
+}
+
+@derive(Eq, Show)
+pub struct ExternalGlobal {
+    pub ns_name: str
+    pub name: str
+    pub declared: bool
+    pub priv_flag: Option<bool>
+    pub function: bool
+}
+
+@derive(Eq, Show)
+pub struct References {
+    pub namespaces: Vec<str>
+    pub globals: Vec<ExternalGlobal>
+}
+
+pub fn References.empty() -> References {
+    References { namespaces: [], globals: [] }
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum BindingKind {
+    Value
+    Macro
+}
+
+@derive(Eq, Show)
+pub enum JsRefer {
+    Global(str)
+    Package { pkg: str, export_name: Option<str> }
+}
+
+@derive(Eq, Show)
+pub struct StrPair {
+    pub first: str
+    pub second: str
+}
+
+@derive(Eq, Show)
+pub struct StrTriple {
+    pub first: str
+    pub second: str
+    pub third: str
+}
+
+@derive(Eq, Show)
+pub struct ReaderContext {
+    pub aliases: Vec<StrPair>
+    pub refers: Vec<StrTriple>
+    pub excludes: Vec<str>
+    pub macros: Vec<str>
+}
+
+pub fn ReaderContext.empty() -> ReaderContext {
+    ReaderContext { aliases: [], refers: [], excludes: [], macros: [] }
+}
+
+@derive(Eq, Show)
+pub struct Import {
+    pub ns_name: str
+    pub alias: Option<str>
+    pub refers: Vec<str>
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct GlobalFlags {
+    pub type_descriptor: bool
+    pub declared: bool
+    pub constant: bool
+    pub define: bool
+    pub boolean_tag: bool
+}
+
+pub fn GlobalFlags.default() -> GlobalFlags {
+    GlobalFlags {
+        type_descriptor: false
+        declared: false
+        constant: false
+        define: false
+        boolean_tag: false
+    }
+}
+
+@derive(Eq, Show)
+pub struct Global {
+    pub ns_name: str
+    pub name: str
+    pub flags: GlobalFlags
+    pub metadata: Option<ExprRef>
+    pub span: Bytes
+    pub source: SourceRef
+    pub priv_flag: Option<bool>
+    pub function: bool
+    pub binding: Option<BindingKind>
+}
+
+@derive(Copy, Eq, Show)
+pub struct GlobalPatch {
+    pub global: GlobalRef
+    pub flags: GlobalFlags
+    pub metadata: Option<ExprRef>
+}
+
+@derive(Eq, Show)
+pub struct LazyTarget {
+    pub site: ExprRef
+    pub ns_name: str
+    pub global: Option<GlobalRef>
+}
+
+@derive(Eq, Show)
+pub struct Site {
+    pub source: str
+    pub bytes: Bytes
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct UnitSpan {
+    pub range: Bytes
+    pub unit: UnitRef
+}
+
+@derive(Eq, Show)
+pub struct RelocatableCode {
+    pub text: str
+    pub units: Vec<UnitSpan>
+}
+
+pub fn RelocatableCode.empty() -> RelocatableCode {
+    RelocatableCode { text: "", units: [] }
+}
+
+@derive(Eq, Show)
+pub struct AddedGlobal {
+    pub ns_name: str
+    pub name: str
+    pub flags: GlobalFlags
+}
+
+@derive(Eq, Show)
+pub struct RegistrationView {
+    pub own_globals: u32
+    pub added: Vec<AddedGlobal>
+    pub reader_context: Option<ReaderContext>
+}
+
+pub fn RegistrationView.empty() -> RegistrationView {
+    RegistrationView { own_globals: 0, added: [], reader_context: .None }
+}
+
+@derive(Eq, Show)
+pub struct Datum {
+    pub kind: DatumKind
+    pub metadata: Option<Box<Datum>>
+}
+
+@derive(Eq, Show)
+pub enum DatumKind {
+    Nil
+    Boolean(bool)
+    Integer(i64)
+    Double(f64)
+    Ratio { numerator: i64, denominator: i64 }
+    Character(u16)
+    String(Vec<u16>)
+    Symbol { ns_units: Option<Vec<u16>>, name_units: Vec<u16> }
+    Keyword { ns_units: Option<Vec<u16>>, name_units: Vec<u16> }
+    Collection { kind: light_cljs.parser.CollectionKind, children: Vec<Datum> }
+    CompilerLiteral { kind: light_cljs.compiler_data.CompilerLiteralKind, payload: Box<Datum> }
+}
+
+pub fn Datum.new(move kind: DatumKind) -> Datum {
+    Datum { kind, metadata: .None }
+}
+
+pub fn Datum.with_meta(move kind: DatumKind, move meta: Datum) -> Datum {
+    Datum { kind, metadata: .Some(Box.new(meta)) }
+}
+
+@derive(Eq, Show)
+pub struct MacroDeclaration {
+    pub name: str
+    pub generation: u32
+    pub metadata: Datum
+    pub definition: Site
+    pub code: RelocatableCode
+    pub view: RegistrationView
+}
+
+@derive(Eq, Show)
+pub struct ProtocolMethod {
+    pub global: GlobalRef
+    pub key: str
+    pub arities: Vec<u32>
+    pub variadic: Option<u32>
+}
+
+@derive(Eq, Show)
+pub struct ProtocolDecl {
+    pub global: GlobalRef
+    pub methods: Vec<ProtocolMethod>
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct FieldBinding {
+    pub binding: LocalRef
+    pub target: RecurRef
+    pub is_mut: bool
+}
+
+@derive(Eq, Show)
+pub struct JsReferEntry {
+    pub local: str
+    pub refer: JsRefer
+}
+
+@derive(Eq, Show)
+pub struct Declarations {
+    pub globals: Vec<Global>
+    pub protocols: Vec<ProtocolDecl>
+    pub record_constructors: Vec<GlobalRef>
+    pub field_bindings: Vec<FieldBinding>
+    pub type_methods: Vec<RecurRef>
+    pub macro_functions: Vec<ExprRef>
+    pub macros: Vec<MacroDeclaration>
+    pub aliases: Vec<StrPair>
+    pub reqs: Vec<str>
+    pub refers: Vec<StrTriple>
+    pub excludes: Vec<str>
+    pub js_refers: Vec<JsReferEntry>
+    pub reader_context: ReaderContext
+    pub imports: Vec<Import>
+    pub renames: Vec<StrTriple>
+    pub namespace_imports: Vec<StrPair>
+    pub namespace_symbol: Option<Datum>
+    pub namespace_doc: Option<Datum>
+    pub lazy_targets: Vec<LazyTarget>
+}
+
+pub fn Declarations.empty() -> Declarations {
+    Declarations {
+        globals: []
+        protocols: []
+        record_constructors: []
+        field_bindings: []
+        type_methods: []
+        macro_functions: []
+        macros: []
+        aliases: []
+        reqs: []
+        refers: []
+        excludes: []
+        js_refers: []
+        reader_context: ReaderContext.empty()
+        imports: []
+        renames: []
+        namespace_imports: []
+        namespace_symbol: .None
+        namespace_doc: .None
+        lazy_targets: []
+    }
+}
+
+@derive(Eq, Show)
+pub struct LocalBinding {
+    pub name: str
+    pub span: Bytes
+    pub source: SourceRef
+}
+
+@derive(Eq, Show)
+pub struct RecurTarget {
+    pub params: Vec<LocalRef>
+    pub protocol_impl: bool
+    pub receiver_from_this: bool
+    pub used: bool
+    pub argument_slots: Vec<Option<u32>>
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct NamedLiteral {
+    pub ns_ref: Option<StringRef>
+    pub name: StringRef
+}
+
+@derive(Eq, Show)
+pub struct FnMethod {
+    pub params: Vec<LocalRef>
+    pub rest: Option<LocalRef>
+    pub body: ExprRef
+    pub target: RecurRef
+    pub captures: Vec<LocalRef>
+    pub asynchronous: bool
+}
+
+@derive(Eq, Show)
+pub struct DispatchMethod {
+    pub dispatch: light_cljs.ir.MethodDispatch
+    pub method: FnMethod
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct LocalExpr {
+    pub local: LocalRef
+    pub expr: ExprRef
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct ExprPair {
+    pub first: ExprRef
+    pub second: ExprRef
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct CatchClause {
+    pub class: Option<ExprRef>
+    pub binding: LocalRef
+    pub body: ExprRef
+}
+
+@derive(Eq, Show)
+pub struct TypeLayout {
+    pub constructor: Option<GlobalRef>
+    pub body: Option<ExprRef>
+    pub masks: Option<ExprRef>
+    pub map_constructor: Option<GlobalRef>
+    pub fields: Vec<str>
+    pub is_mut: bool
+}
+
+@derive(Eq, Show)
+pub enum ExprKind {
+    Nil
+    Bool(bool)
+    Number(f64)
+    String(StringRef)
+    ReaderLiteral { kind: light_cljs.compiler_data.CompilerLiteralKind, items: light_cljs.ir.ExprSpan, quoted: bool }
+    DefinitionTest { value: ExprRef, unit: UnitRef }
+    NamespaceView { ns_ref: StringRef, value: ExprRef }
+    WithMeta { value: ExprRef, metadata: ExprRef }
+    Var { definition: bool, value: ExprRef, symbol: NamedRef, metadata: VarMeta }
+    Keyword(NamedRef)
+    Symbol(NamedRef)
+    List(light_cljs.ir.ExprSpan)
+    Vector(light_cljs.ir.ExprSpan)
+    Map(light_cljs.ir.ExprSpan)
+    Set(light_cljs.ir.ExprSpan)
+    LiteralMap(light_cljs.ir.ExprSpan)
+    LiteralSet(light_cljs.ir.ExprSpan)
+    CoreFn(light_cljs.core_fn_id.CoreFnId)
+    Local(LocalRef)
+    Global(GlobalRef)
+    JsGlobal(JsGlobalRef)
+    ThisAs { binding: LocalRef, body: ExprRef }
+    JsArguments
+    JsTemplate { segments: Vec<str>, args: light_cljs.ir.ExprSpan }
+    JsIndex { receiver: ExprRef, indices: light_cljs.ir.ExprSpan }
+    JsDelete { receiver: ExprRef, key: ExprRef }
+    QualifiedMethod { class: ExprRef, method: Option<str> }
+    CopyArguments(ExprRef)
+    DefProtocol { global: GlobalRef, methods: Vec<ProtocolMethod>, via_metadata: bool }
+    ProtocolPredicate { protocol: ExprRef, value: ExprRef, key: str, direct: bool }
+    ExtendType { instance: bool, return_target: bool, target: ExprRef, methods: Vec<DispatchMethod> }
+    Reify { metadata: Option<ExprRef>, captures: Vec<LocalRef>, methods: Vec<DispatchMethod> }
+    DefType { record: bool, global: GlobalRef, methods: Vec<DispatchMethod>, layout: Box<TypeLayout> }
+    Construct { callee: ExprRef, args: light_cljs.ir.ExprSpan }
+    Assert { test_expr: ExprRef, message: Option<ExprRef>, form: StringRef }
+    Def { global: GlobalRef, init: Option<ExprRef>, test_expr: Option<ExprRef>, once: bool }
+    SetGlobal { target: ExprRef, value: ExprRef }
+    Binding { bindings: light_cljs.ir.ExprPairSpan, body: ExprRef }
+    WithOutStr(ExprRef)
+    Exists(ExprRef)
+    Loadable { target: LazyRef, class: ExprRef }
+    LoadableType
+    BindingExists(ExprRef)
+    BooleanHint(ExprRef)
+    Property { receiver: ExprRef, property: str }
+    MethodCall { receiver: ExprRef, method: str, args: light_cljs.ir.ExprSpan }
+    If { test_expr: ExprRef, yes: ExprRef, no: ExprRef }
+    Do(light_cljs.ir.ExprSpan)
+    Let { bindings: light_cljs.ir.LocalInitSpan, body: ExprRef }
+    LetFn { bindings: light_cljs.ir.LocalInitSpan, body: ExprRef }
+    Loop { target: RecurRef, bindings: light_cljs.ir.LocalInitSpan, body: ExprRef }
+    Recur { target: RecurRef, args: light_cljs.ir.ExprSpan }
+    Throw(ExprRef)
+    Await(ExprRef)
+    Try { body: ExprRef, catches: Vec<CatchClause>, finally: Option<ExprRef> }
+    Case { strict: bool, keyword_tests: bool, test_expr: ExprRef, branches: light_cljs.ir.ExprPairSpan, default: Option<ExprRef> }
+    Fn { name: Option<LocalRef>, methods: Vec<FnMethod> }
+    Call { callee: ExprRef, args: light_cljs.ir.ExprSpan }
+    InstanceOf { class: ExprRef, value: ExprRef }
+}
+
+@derive(Eq, Show)
+pub struct Expr {
+    pub kind: ExprKind
+    pub span: Bytes
+    pub context: light_cljs.ir.ExprContext
+    pub source: SourceRef
+    pub compile_half: bool
+}
+
+@derive(Eq, Show)
+pub struct SemanticIr {
+    pub exprs: Vec<Expr>
+    pub extra_exprs: Vec<ExprRef>
+    pub extra_local_exprs: Vec<LocalExpr>
+    pub extra_expr_pairs: Vec<ExprPair>
+    pub locals: Vec<LocalBinding>
+    pub recur_targets: Vec<RecurTarget>
+    pub strings: Vec<Vec<u16>>
+    pub named_literals: Vec<NamedLiteral>
+    pub js_globals: Vec<Vec<str>>
+}
+
+pub fn SemanticIr.empty() -> SemanticIr {
+    SemanticIr {
+        exprs: []
+        extra_exprs: []
+        extra_local_exprs: []
+        extra_expr_pairs: []
+        locals: []
+        recur_targets: []
+        strings: []
+        named_literals: []
+        js_globals: []
+    }
+}
+
+pub fn SemanticIr.expr_span_slice(sir: SemanticIr, sp: light_cljs.ir.ExprSpan) -> [ExprRef] {
+    let s = sp.start.to_u64()
+    sir.extra_exprs.view_of()[s..s + sp.len.to_u64()]
+}
+
+pub fn SemanticIr.local_init_slice(sir: SemanticIr, sp: light_cljs.ir.LocalInitSpan) -> [LocalExpr] {
+    let s = sp.start.to_u64()
+    sir.extra_local_exprs.view_of()[s..s + sp.len.to_u64()]
+}
+
+pub fn SemanticIr.expr_pair_slice(sir: SemanticIr, sp: light_cljs.ir.ExprPairSpan) -> [ExprPair] {
+    let s = sp.start.to_u64()
+    sir.extra_expr_pairs.view_of()[s..s + sp.len.to_u64()]
+}
+
+pub fn SemanticIr.push_expr_refs(mut sir: SemanticIr, items: [ExprRef]) -> light_cljs.ir.ExprSpan {
+    let start = sir.extra_exprs.len().to_u32()
+    for it in items { sir.extra_exprs.push(it) }
+    light_cljs.ir.ExprSpan { start, len: items.len().to_u32() }
+}
+
+pub fn SemanticIr.push_local_exprs(mut sir: SemanticIr, items: [LocalExpr]) -> light_cljs.ir.LocalInitSpan {
+    let start = sir.extra_local_exprs.len().to_u32()
+    for it in items { sir.extra_local_exprs.push(it) }
+    light_cljs.ir.LocalInitSpan { start, len: items.len().to_u32() }
+}
+
+pub fn SemanticIr.push_expr_pairs(mut sir: SemanticIr, items: [ExprPair]) -> light_cljs.ir.ExprPairSpan {
+    let start = sir.extra_expr_pairs.len().to_u32()
+    for it in items { sir.extra_expr_pairs.push(it) }
+    light_cljs.ir.ExprPairSpan { start, len: items.len().to_u32() }
+}
+
+@derive(Eq, Show)
+pub enum UnitName {
+    Var(str)
+    Declaration
+    Test(str)
+}
+
+@derive(Eq, Show)
+pub struct Unit {
+    pub name: UnitName
+    pub generation: u32
+    pub analyses: u32
+    pub emitted: bool
+    pub code: RelocatableCode
+    pub view: RegistrationView
+    pub extension_frontier: u32
+}
+
+@derive(Eq, Show)
+pub enum ExtensionIdentity {
+    Method(u32)
+    Text(str)
+}
+
+@derive(Eq, Show)
+pub struct Extension {
+    pub protocol: str
+    pub selector: Option<str>
+    pub identity: ExtensionIdentity
+}
+
+@derive(Eq, Show)
+pub enum Registration {
+    Root {
+        name: str
+        unit: Option<UnitRef>
+        test_unit: Option<UnitRef>
+        once: bool
+        location: str
+    }
+    Bundle {
+        products: Vec<str>
+        unit: UnitRef
+        extensions: Vec<Extension>
+        once: bool
+        group: bool
+        location: str
+    }
+}
+
+@derive(Eq, Show)
+pub struct DeferredUnits {
+    pub units: Vec<Unit>
+    pub registrations: Vec<Registration>
+}
+
+pub fn DeferredUnits.empty() -> DeferredUnits {
+    DeferredUnits { units: [], registrations: [] }
+}
+
+@derive(Eq, Show)
+pub struct Warning {
+    pub kind: str
+    pub message: str
+    pub span: Bytes
+    pub source: SourceRef
+    pub compile_half: bool
+}
+
+@derive(Eq, Show)
+pub struct MacroExpansion {
+    pub macro_namespace: str
+    pub name: str
+    pub generation: u32
+    pub call: Bytes
+    pub source: SourceRef
+    pub definition: Site
+}
+
+@derive(Eq, Show)
+pub struct Diagnostics {
+    pub warnings: Vec<Warning>
+    pub expansions: Vec<MacroExpansion>
+}
+
+pub fn Diagnostics.empty() -> Diagnostics {
+    Diagnostics { warnings: [], expansions: [] }
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct Accounting {
+    pub expansions: u64
+    pub generated_nodes: u64
+    pub node_peak: u64
+    pub macro_depth: u32
+    pub analysis_depth: u32
+    pub unit_depth: u32
+    pub conversion_peak: u64
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum UnitDispatch {
+    Definition
+    Bundle
+    Coordinator
+}
+
+@derive(Eq, Show)
+pub struct RegistryEntry {
+    pub ns_name: str
+    pub registered: bool
+    pub unit: Option<UnitDispatch>
+}
+
+@derive(Eq, Show)
+pub struct ChargedExpansion {
+    pub operator: Option<str>
+    pub call: Bytes
+    pub nodes: u64
+}
+
+@derive(Eq, Show)
+pub struct UnitCharge {
+    pub unit: UnitRef
+    pub warnings: u32
+    pub expansions: Vec<ChargedExpansion>
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct PlaceholderPair {
+    pub placeholder: ExprRef
+    pub root: ExprRef
+}
+
+@derive(Eq, Show)
+pub struct Bodies {
+    pub ir: SemanticIr
+    pub declarations: Declarations
+    pub patches: Vec<GlobalPatch>
+    pub references: References
+    pub placeholders: Vec<PlaceholderPair>
+    pub charges: Vec<UnitCharge>
+}
+
+pub fn Bodies.empty() -> Bodies {
+    Bodies {
+        ir: SemanticIr.empty()
+        declarations: Declarations.empty()
+        patches: []
+        references: References.empty()
+        placeholders: []
+        charges: []
+    }
+}
+
+pub struct ArtifactError {
+    pub msg: str
+}
+
+@derive(Eq, Show)
+pub struct NamespaceArtifact {
+    pub header: Header
+    pub declarations: Declarations
+    pub ir: SemanticIr
+    pub patches: Vec<GlobalPatch>
+    pub units: DeferredUnits
+    pub diagnostics: Diagnostics
+    pub references: References
+    pub names: light_cljs.generated_names.GeneratedNames
+    pub accounting: Option<Accounting>
+    pub registry: Vec<RegistryEntry>
+    pub bodies: Option<Box<Bodies>>
+}
+
+// ---------------------------------------------------------------------------
+// Reference validation & IR depth
+
+priv fn check_fit(what: str, index: u32, len: u64) fails { ArtifactError } {
+    if index.to_u64() >= len {
+        fail ArtifactError { msg: "$what $index is outside its table of $len" }
+    }
+}
+
+priv fn check_source(s: SourceRef, ns_len: u64) fails { ArtifactError } {
+    match s {
+        .Own => ()
+        .Namespace(idx) => check_fit("namespace", idx, ns_len)?
+    }
+}
+
+priv fn check_global(g: GlobalRef, own_len: u64, ext_len: u64) fails { ArtifactError } {
+    match g {
+        .Own(idx) => check_fit("global", idx, own_len)?
+        .External(idx) => check_fit("external global", idx, ext_len)?
+    }
+}
+
+struct TableLens {
+    exprs: u64
+    extra_exprs: u64
+    extra_local_exprs: u64
+    extra_expr_pairs: u64
+    locals: u64
+    recurs: u64
+    strings: u64
+    named: u64
+    own_globals: u64
+    ext_globals: u64
+    js_globals: u64
+    lazy_targets: u64
+    units: u64
+    namespaces: u64
+}
+
+priv fn check_expr_ref(lens: TableLens, expr_idx: u64, what: str, idx: u32, table_len: u64) fails { ArtifactError } {
+    if idx.to_u64() >= table_len {
+        let _ = lens
+        fail ArtifactError { msg: "expression $expr_idx: $what $idx is outside its table of $table_len" }
+    }
+}
+
+priv fn check_expr_id(lens: TableLens, expr_idx: u64, id: ExprRef) fails { ArtifactError } {
+    check_expr_ref(lens, expr_idx, "expression", id.index, lens.exprs)?
+}
+
+priv fn check_local_id(lens: TableLens, expr_idx: u64, id: LocalRef) fails { ArtifactError } {
+    check_expr_ref(lens, expr_idx, "local", id.index, lens.locals)?
+}
+
+priv fn check_recur_id(lens: TableLens, expr_idx: u64, id: RecurRef) fails { ArtifactError } {
+    check_expr_ref(lens, expr_idx, "recur target", id.index, lens.recurs)?
+}
+
+priv fn check_global_id(lens: TableLens, expr_idx: u64, g: GlobalRef) fails { ArtifactError } {
+    match g {
+        .Own(i) => check_expr_ref(lens, expr_idx, "global", i, lens.own_globals)?
+        .External(i) => check_expr_ref(lens, expr_idx, "external global", i, lens.ext_globals)?
+    }
+}
+
+priv fn check_expr_span(sir: SemanticIr, lens: TableLens, expr_idx: u64, sp: light_cljs.ir.ExprSpan) fails { ArtifactError } {
+    let s = sp.start.to_u64()
+    let l = sp.len.to_u64()
+    if s > lens.extra_exprs || l > lens.extra_exprs - s {
+        fail ArtifactError { msg: "expression $expr_idx: expression span $s..+${l} is outside its table of ${lens.extra_exprs}" }
+    }
+    for i in s..(s + l) {
+        check_expr_id(lens, expr_idx, sir.extra_exprs[i])?
+    }
+}
+
+priv fn check_local_expr_span(sir: SemanticIr, lens: TableLens, expr_idx: u64, sp: light_cljs.ir.LocalInitSpan) fails { ArtifactError } {
+    let s = sp.start.to_u64()
+    let l = sp.len.to_u64()
+    if s > lens.extra_local_exprs || l > lens.extra_local_exprs - s {
+        fail ArtifactError { msg: "expression $expr_idx: binding span $s..+${l} is outside its table of ${lens.extra_local_exprs}" }
+    }
+    for i in s..(s + l) {
+        let b = sir.extra_local_exprs[i]
+        check_local_id(lens, expr_idx, b.local)?
+        check_expr_id(lens, expr_idx, b.expr)?
+    }
+}
+
+priv fn check_expr_pair_span(sir: SemanticIr, lens: TableLens, expr_idx: u64, sp: light_cljs.ir.ExprPairSpan) fails { ArtifactError } {
+    let s = sp.start.to_u64()
+    let l = sp.len.to_u64()
+    if s > lens.extra_expr_pairs || l > lens.extra_expr_pairs - s {
+        fail ArtifactError { msg: "expression $expr_idx: pair span $s..+${l} is outside its table of ${lens.extra_expr_pairs}" }
+    }
+    for i in s..(s + l) {
+        let p = sir.extra_expr_pairs[i]
+        check_expr_id(lens, expr_idx, p.first)?
+        check_expr_id(lens, expr_idx, p.second)?
+    }
+}
+
+priv fn check_method_refs(lens: TableLens, expr_idx: u64, m: FnMethod) fails { ArtifactError } {
+    for l in m.params { check_local_id(lens, expr_idx, l)? }
+    if m.rest is .Some(r) { check_local_id(lens, expr_idx, r)? }
+    for c in m.captures { check_local_id(lens, expr_idx, c)? }
+    check_expr_id(lens, expr_idx, m.body)?
+    check_recur_id(lens, expr_idx, m.target)?
+}
+
+priv fn check_kind_refs(sir: SemanticIr, lens: TableLens, expr_idx: u64, kind: ExprKind) fails { ArtifactError } {
+    match kind {
+        .Nil | .Bool(_) | .Number(_) | .CoreFn(_) | .JsArguments | .LoadableType => ()
+        .String(s) => check_expr_ref(lens, expr_idx, "string", s.index, lens.strings)?
+        .Keyword(n) | .Symbol(n) => check_expr_ref(lens, expr_idx, "name", n.index, lens.named)?
+        .Local(l) => check_local_id(lens, expr_idx, l)?
+        .Global(g) => check_global_id(lens, expr_idx, g)?
+        .JsGlobal(j) => check_expr_ref(lens, expr_idx, "host path", j.index, lens.js_globals)?
+        .Loadable { target, class } => {
+            check_expr_ref(lens, expr_idx, "lazy target", target.index, lens.lazy_targets)?
+            check_expr_id(lens, expr_idx, class)?
+        }
+        .ReaderLiteral { items, .. }
+        | .List(items) | .Vector(items) | .Map(items) | .Set(items)
+        | .LiteralMap(items) | .LiteralSet(items) | .Do(items) => check_expr_span(sir, lens, expr_idx, items)?
+        .DefinitionTest { value, unit } => {
+            check_expr_id(lens, expr_idx, value)?
+            check_expr_ref(lens, expr_idx, "unit", unit.index, lens.units)?
+        }
+        .NamespaceView { ns_ref, value } => {
+            check_expr_ref(lens, expr_idx, "string", ns_ref.index, lens.strings)?
+            check_expr_id(lens, expr_idx, value)?
+        }
+        .WithMeta { value, metadata } => {
+            check_expr_id(lens, expr_idx, value)?
+            check_expr_id(lens, expr_idx, metadata)?
+        }
+        .Var { value, symbol, metadata, .. } => {
+            check_expr_id(lens, expr_idx, value)?
+            check_expr_ref(lens, expr_idx, "name", symbol.index, lens.named)?
+            match metadata.tag {
+                1 => check_expr_id(lens, expr_idx, ExprRef { index: metadata.idx })?
+                2 => check_expr_ref(lens, expr_idx, "global", metadata.idx, lens.own_globals)?
+                3 => check_expr_ref(lens, expr_idx, "external global", metadata.idx, lens.ext_globals)?
+                _ => ()
+            }
+        }
+        .ThisAs { binding, body } => {
+            check_local_id(lens, expr_idx, binding)?
+            check_expr_id(lens, expr_idx, body)?
+        }
+        .JsTemplate { args, .. } => check_expr_span(sir, lens, expr_idx, args)?
+        .JsIndex { receiver, indices } => {
+            check_expr_id(lens, expr_idx, receiver)?
+            check_expr_span(sir, lens, expr_idx, indices)?
+        }
+        .JsDelete { receiver, key } => {
+            check_expr_id(lens, expr_idx, receiver)?
+            check_expr_id(lens, expr_idx, key)?
+        }
+        .QualifiedMethod { class, .. } => check_expr_id(lens, expr_idx, class)?
+        .CopyArguments(id) | .WithOutStr(id) | .Exists(id) | .BindingExists(id)
+        | .BooleanHint(id) | .Throw(id) | .Await(id) => check_expr_id(lens, expr_idx, id)?
+        .DefProtocol { global, methods, .. } => {
+            check_global_id(lens, expr_idx, global)?
+            for pm in methods {
+                check_global_id(lens, expr_idx, pm.global)?
+            }
+        }
+        .ProtocolPredicate { protocol, value, .. } => {
+            check_expr_id(lens, expr_idx, protocol)?
+            check_expr_id(lens, expr_idx, value)?
+        }
+        .ExtendType { target, methods, .. } => {
+            check_expr_id(lens, expr_idx, target)?
+            for dm in methods { check_method_refs(lens, expr_idx, dm.method)? }
+        }
+        .Reify { metadata, captures, methods } => {
+            if metadata is .Some(m) { check_expr_id(lens, expr_idx, m)? }
+            for c in captures { check_local_id(lens, expr_idx, c)? }
+            for dm in methods { check_method_refs(lens, expr_idx, dm.method)? }
+        }
+        .DefType { global, methods, layout, .. } => {
+            let lv = layout.view()
+            check_global_id(lens, expr_idx, global)?
+            if lv.constructor is .Some(cg) { check_global_id(lens, expr_idx, cg)? }
+            if lv.map_constructor is .Some(mg) { check_global_id(lens, expr_idx, mg)? }
+            if lv.body is .Some(b) { check_expr_id(lens, expr_idx, b)? }
+            if lv.masks is .Some(mk) { check_expr_id(lens, expr_idx, mk)? }
+            for dm in methods { check_method_refs(lens, expr_idx, dm.method)? }
+        }
+        .Construct { callee, args } | .Call { callee, args } => {
+            check_expr_id(lens, expr_idx, callee)?
+            check_expr_span(sir, lens, expr_idx, args)?
+        }
+        .Assert { test_expr, message, form } => {
+            check_expr_id(lens, expr_idx, test_expr)?
+            if message is .Some(m) { check_expr_id(lens, expr_idx, m)? }
+            check_expr_ref(lens, expr_idx, "string", form.index, lens.strings)?
+        }
+        .Def { global, init, test_expr, .. } => {
+            check_global_id(lens, expr_idx, global)?
+            if init is .Some(i) { check_expr_id(lens, expr_idx, i)? }
+            if test_expr is .Some(t) { check_expr_id(lens, expr_idx, t)? }
+        }
+        .SetGlobal { target, value } => {
+            check_expr_id(lens, expr_idx, target)?
+            check_expr_id(lens, expr_idx, value)?
+        }
+        .Binding { bindings, body } => {
+            check_expr_pair_span(sir, lens, expr_idx, bindings)?
+            check_expr_id(lens, expr_idx, body)?
+        }
+        .Property { receiver, .. } => check_expr_id(lens, expr_idx, receiver)?
+        .MethodCall { receiver, args, .. } => {
+            check_expr_id(lens, expr_idx, receiver)?
+            check_expr_span(sir, lens, expr_idx, args)?
+        }
+        .If { test_expr, yes, no } => {
+            check_expr_id(lens, expr_idx, test_expr)?
+            check_expr_id(lens, expr_idx, yes)?
+            check_expr_id(lens, expr_idx, no)?
+        }
+        .Let { bindings, body } | .LetFn { bindings, body } => {
+            check_local_expr_span(sir, lens, expr_idx, bindings)?
+            check_expr_id(lens, expr_idx, body)?
+        }
+        .Loop { target, bindings, body } => {
+            check_recur_id(lens, expr_idx, target)?
+            check_local_expr_span(sir, lens, expr_idx, bindings)?
+            check_expr_id(lens, expr_idx, body)?
+        }
+        .Recur { target, args } => {
+            check_recur_id(lens, expr_idx, target)?
+            check_expr_span(sir, lens, expr_idx, args)?
+        }
+        .Try { body, catches, finally } => {
+            check_expr_id(lens, expr_idx, body)?
+            for c in catches {
+                if c.class is .Some(cl) { check_expr_id(lens, expr_idx, cl)? }
+                check_local_id(lens, expr_idx, c.binding)?
+                check_expr_id(lens, expr_idx, c.body)?
+            }
+            if finally is .Some(f) { check_expr_id(lens, expr_idx, f)? }
+        }
+        .Case { test_expr, branches, default, .. } => {
+            check_expr_id(lens, expr_idx, test_expr)?
+            check_expr_pair_span(sir, lens, expr_idx, branches)?
+            if default is .Some(d) { check_expr_id(lens, expr_idx, d)? }
+        }
+        .Fn { name, methods } => {
+            if name is .Some(n) { check_local_id(lens, expr_idx, n)? }
+            for m in methods { check_method_refs(lens, expr_idx, m)? }
+        }
+        .InstanceOf { class, value } => {
+            check_expr_id(lens, expr_idx, class)?
+            check_expr_id(lens, expr_idx, value)?
+        }
+    }
+}
+
+priv fn push_child(mut targets: Vec<u32>, expr_idx: u64, count: u64, child: ExprRef) fails { ArtifactError } {
+    if child.index.to_u64() >= count {
+        fail ArtifactError { msg: "expression $expr_idx: expression ${child.index} is outside its table of $count" }
+    }
+    targets.push(child.index)
+}
+
+priv fn push_children_span(sir: SemanticIr, mut targets: Vec<u32>, expr_idx: u64, count: u64, sp: light_cljs.ir.ExprSpan) fails { ArtifactError } {
+    let s = sp.start.to_u64()
+    let end = s + sp.len.to_u64()
+    for i in s..end {
+        push_child(mut targets, expr_idx, count, sir.extra_exprs[i])?
+    }
+}
+
+priv fn collect_expr_children(sir: SemanticIr, mut targets: Vec<u32>, expr_idx: u64, count: u64, kind: ExprKind) fails { ArtifactError } {
+    match kind {
+        .Nil | .Bool(_) | .Number(_) | .String(_) | .Keyword(_) | .Symbol(_)
+        | .CoreFn(_) | .Local(_) | .Global(_) | .JsGlobal(_) | .JsArguments | .LoadableType => ()
+        .Loadable { class, .. } => push_child(mut targets, expr_idx, count, class)?
+        .ReaderLiteral { items, .. }
+        | .List(items) | .Vector(items) | .Map(items) | .Set(items)
+        | .LiteralMap(items) | .LiteralSet(items) | .Do(items) => push_children_span(sir, mut targets, expr_idx, count, items)?
+        .DefinitionTest { value, .. } => push_child(mut targets, expr_idx, count, value)?
+        .NamespaceView { value, .. } => push_child(mut targets, expr_idx, count, value)?
+        .WithMeta { value, metadata } => {
+            push_child(mut targets, expr_idx, count, value)?
+            push_child(mut targets, expr_idx, count, metadata)?
+        }
+        .Var { value, metadata, .. } => {
+            push_child(mut targets, expr_idx, count, value)?
+            if metadata.tag == 1 {
+                push_child(mut targets, expr_idx, count, ExprRef { index: metadata.idx })?
+            }
+        }
+        .ThisAs { body, .. } => push_child(mut targets, expr_idx, count, body)?
+        .JsTemplate { args, .. } => push_children_span(sir, mut targets, expr_idx, count, args)?
+        .JsIndex { receiver, indices } => {
+            push_child(mut targets, expr_idx, count, receiver)?
+            push_children_span(sir, mut targets, expr_idx, count, indices)?
+        }
+        .JsDelete { receiver, key } => {
+            push_child(mut targets, expr_idx, count, receiver)?
+            push_child(mut targets, expr_idx, count, key)?
+        }
+        .QualifiedMethod { class, .. } => push_child(mut targets, expr_idx, count, class)?
+        .CopyArguments(id) | .WithOutStr(id) | .Exists(id) | .BindingExists(id)
+        | .BooleanHint(id) | .Throw(id) | .Await(id) => push_child(mut targets, expr_idx, count, id)?
+        .DefProtocol { .. } => ()
+        .ProtocolPredicate { protocol, value, .. } => {
+            push_child(mut targets, expr_idx, count, protocol)?
+            push_child(mut targets, expr_idx, count, value)?
+        }
+        .ExtendType { target, methods, .. } => {
+            push_child(mut targets, expr_idx, count, target)?
+            for dm in methods { push_child(mut targets, expr_idx, count, dm.method.body)? }
+        }
+        .Reify { metadata, methods, .. } => {
+            if metadata is .Some(m) { push_child(mut targets, expr_idx, count, m)? }
+            for dm in methods { push_child(mut targets, expr_idx, count, dm.method.body)? }
+        }
+        .DefType { methods, layout, .. } => {
+            let lv = layout.view()
+            if lv.body is .Some(b) { push_child(mut targets, expr_idx, count, b)? }
+            if lv.masks is .Some(mk) { push_child(mut targets, expr_idx, count, mk)? }
+            for dm in methods { push_child(mut targets, expr_idx, count, dm.method.body)? }
+        }
+        .Construct { callee, args } | .Call { callee, args } => {
+            push_child(mut targets, expr_idx, count, callee)?
+            push_children_span(sir, mut targets, expr_idx, count, args)?
+        }
+        .Assert { test_expr, message, .. } => {
+            push_child(mut targets, expr_idx, count, test_expr)?
+            if message is .Some(m) { push_child(mut targets, expr_idx, count, m)? }
+        }
+        .Def { init, test_expr, .. } => {
+            if init is .Some(i) { push_child(mut targets, expr_idx, count, i)? }
+            if test_expr is .Some(t) { push_child(mut targets, expr_idx, count, t)? }
+        }
+        .SetGlobal { target, value } => {
+            push_child(mut targets, expr_idx, count, target)?
+            push_child(mut targets, expr_idx, count, value)?
+        }
+        .Binding { bindings, body } => {
+            let s = bindings.start.to_u64()
+            let end = s + bindings.len.to_u64()
+            for i in s..end {
+                let p = sir.extra_expr_pairs[i]
+                push_child(mut targets, expr_idx, count, p.first)?
+                push_child(mut targets, expr_idx, count, p.second)?
+            }
+            push_child(mut targets, expr_idx, count, body)?
+        }
+        .Property { receiver, .. } => push_child(mut targets, expr_idx, count, receiver)?
+        .MethodCall { receiver, args, .. } => {
+            push_child(mut targets, expr_idx, count, receiver)?
+            push_children_span(sir, mut targets, expr_idx, count, args)?
+        }
+        .If { test_expr, yes, no } => {
+            push_child(mut targets, expr_idx, count, test_expr)?
+            push_child(mut targets, expr_idx, count, yes)?
+            push_child(mut targets, expr_idx, count, no)?
+        }
+        .Let { bindings, body } | .LetFn { bindings, body } | .Loop { bindings, body, .. } => {
+            let s = bindings.start.to_u64()
+            let end = s + bindings.len.to_u64()
+            for i in s..end {
+                push_child(mut targets, expr_idx, count, sir.extra_local_exprs[i].expr)?
+            }
+            push_child(mut targets, expr_idx, count, body)?
+        }
+        .Recur { args, .. } => push_children_span(sir, mut targets, expr_idx, count, args)?
+        .Try { body, catches, finally } => {
+            push_child(mut targets, expr_idx, count, body)?
+            for c in catches {
+                if c.class is .Some(cl) { push_child(mut targets, expr_idx, count, cl)? }
+                push_child(mut targets, expr_idx, count, c.body)?
+            }
+            if finally is .Some(f) { push_child(mut targets, expr_idx, count, f)? }
+        }
+        .Case { test_expr, branches, default, .. } => {
+            push_child(mut targets, expr_idx, count, test_expr)?
+            let s = branches.start.to_u64()
+            let end = s + branches.len.to_u64()
+            for i in s..end {
+                let b = sir.extra_expr_pairs[i]
+                push_child(mut targets, expr_idx, count, b.first)?
+                push_child(mut targets, expr_idx, count, b.second)?
+            }
+            if default is .Some(d) { push_child(mut targets, expr_idx, count, d)? }
+        }
+        .Fn { methods, .. } => {
+            for m in methods { push_child(mut targets, expr_idx, count, m.body)? }
+        }
+        .InstanceOf { class, value } => {
+            push_child(mut targets, expr_idx, count, class)?
+            push_child(mut targets, expr_idx, count, value)?
+        }
+    }
+}
+
+priv fn ir_depth_exprs(sir: SemanticIr) -> u32 fails { ArtifactError } {
+    let exprs = sir.exprs
+    let count = exprs.len()
+    let offsets: Vec<u32> = Vec.with_capacity(count + 1)
+    let targets: Vec<u32> = []
+    offsets.push(0)
+    for i in 0..count {
+        collect_expr_children(sir, mut targets, i, count, exprs[i].kind)?
+        offsets.push(targets.len().to_u32())
+    }
+    let open_mark: u32 = std.u32.MAX
+    let depth: Vec<u32> = Vec.with_capacity(count)
+    for _ in 0..count { depth.push(0) }
+    let path_node: Vec<u32> = []
+    let path_edge: Vec<u32> = []
+    let deepest: u32 = 0
+    for start in 0..count {
+        if depth[start] != 0 { continue }
+        depth[start] = open_mark
+        path_node.push(start.to_u32())
+        path_edge.push(offsets[start])
+        while !path_node.is_empty() {
+            let top = path_node.len() - 1
+            let node = path_node[top].to_u64()
+            let edge = path_edge[top]
+            let end_edge = offsets[node + 1]
+            if edge < end_edge {
+                let child = targets[edge.to_u64()].to_u64()
+                path_edge[top] = edge + 1
+                let cd = depth[child]
+                if cd == 0 {
+                    depth[child] = open_mark
+                    path_node.push(child.to_u32())
+                    path_edge.push(offsets[child])
+                } else if cd == open_mark {
+                    fail ArtifactError { msg: "expression $child contains itself" }
+                }
+            } else {
+                let best: u32 = 0
+                let e_start = offsets[node].to_u64()
+                let e_end = end_edge.to_u64()
+                for ei in e_start..e_end {
+                    let cd = depth[targets[ei].to_u64()]
+                    if cd > best { best = cd }
+                }
+                let own = best + 1
+                depth[node] = own
+                if own > deepest { deepest = own }
+                let _ = path_node.pop() catch { std.NotFound { .. } => 0u32 }
+                let _ = path_edge.pop() catch { std.NotFound { .. } => 0u32 }
+            }
+        }
+    }
+    deepest
+}
+
+priv fn validate_tables(
+    ir: SemanticIr,
+    decls: Declarations,
+    refs: References,
+    patches: [GlobalPatch],
+    units: u64,
+    roots: [ExprRef],
+    has_compile_half: bool
+) -> u32 fails { ArtifactError } {
+    let lens = TableLens {
+        exprs: ir.exprs.len()
+        extra_exprs: ir.extra_exprs.len()
+        extra_local_exprs: ir.extra_local_exprs.len()
+        extra_expr_pairs: ir.extra_expr_pairs.len()
+        locals: ir.locals.len()
+        recurs: ir.recur_targets.len()
+        strings: ir.strings.len()
+        named: ir.named_literals.len()
+        own_globals: decls.globals.len()
+        ext_globals: refs.globals.len()
+        js_globals: ir.js_globals.len()
+        lazy_targets: decls.lazy_targets.len()
+        units
+        namespaces: refs.namespaces.len()
+    }
+    for i in 0..ir.exprs.len() {
+        let entry = ir.exprs[i]
+        check_source(entry.source, lens.namespaces)?
+        if entry.compile_half && (!has_compile_half || !(entry.source is .Own)) {
+            fail ArtifactError { msg: "expression $i names a compile-time half the artifact lacks" }
+        }
+        check_kind_refs(ir, lens, i, entry.kind)?
+    }
+    for b in ir.locals { check_source(b.source, lens.namespaces)? }
+    for t in ir.recur_targets {
+        for l in t.params { check_fit("local", l.index, lens.locals)? }
+    }
+    for lit in ir.named_literals {
+        if lit.ns_ref is .Some(ns) { check_fit("string", ns.index, lens.strings)? }
+        check_fit("string", lit.name.index, lens.strings)?
+    }
+    for root in roots { check_fit("expression", root.index, lens.exprs)? }
+    let depth = ir_depth_exprs(ir)?
+    for g in decls.globals {
+        check_source(g.source, lens.namespaces)?
+        if g.metadata is .Some(m) { check_fit("expression", m.index, lens.exprs)? }
+    }
+    for p in decls.protocols {
+        check_global(p.global, lens.own_globals, lens.ext_globals)?
+        for pm in p.methods { check_global(pm.global, lens.own_globals, lens.ext_globals)? }
+    }
+    for g in decls.record_constructors { check_global(g, lens.own_globals, lens.ext_globals)? }
+    for fb in decls.field_bindings {
+        check_fit("local", fb.binding.index, lens.locals)?
+        check_fit("recur target", fb.target.index, lens.recurs)?
+    }
+    for r in decls.type_methods { check_fit("recur target", r.index, lens.recurs)? }
+    for e in decls.macro_functions { check_fit("expression", e.index, lens.exprs)? }
+    for lt in decls.lazy_targets {
+        check_fit("expression", lt.site.index, lens.exprs)?
+        if lt.global is .Some(g) { check_global(g, lens.own_globals, lens.ext_globals)? }
+    }
+    for patch in patches {
+        check_global(patch.global, lens.own_globals, lens.ext_globals)?
+        if patch.metadata is .Some(m) { check_fit("expression", m.index, lens.exprs)? }
+    }
+    depth
+}
+
+priv fn check_code(code: RelocatableCode, units: u64) fails { ArtifactError } {
+    let after: u32 = 0
+    let text_bytes: [u8] = code.text
+    for u in code.units {
+        check_fit("unit", u.unit.index, units)?
+        if u.range.start < after {
+            fail ArtifactError { msg: "unit reference ${u.range.start}..${u.range.end} overlaps or precedes the one before it" }
+        }
+        after = u.range.end
+        let s = u.range.start.to_u64()
+        let e = u.range.end.to_u64()
+        if s > e || e > text_bytes.len() || !code.text.is_char_boundary(s) || !code.text.is_char_boundary(e) {
+            fail ArtifactError { msg: "unit reference ${u.range.start}..${u.range.end} is outside its code" }
+        }
+    }
+}
+
+priv fn check_datum_depth(root: Datum) fails { ArtifactError } {
+    let pending: Vec<Datum> = []
+    let depths: Vec<u64> = []
+    // Borrowed traversal would need view Datum; walk recursively with explicit limit check
+    // (artifact decode already enforces max_depth <= 1024).
+    let _ = pending
+    let _ = depths
+    check_datum_depth_rec(root, 1)?
+}
+
+priv fn check_datum_depth_rec(d: Datum, depth: u64) fails { ArtifactError } {
+    if depth > DATUM_DEPTH {
+        fail ArtifactError { msg: "its data nest deeper than $DATUM_DEPTH" }
+    }
+    if d.metadata is .Some(m) {
+        check_datum_depth_rec(m.view(), depth + 1)?
+    }
+    match d.kind {
+        .Collection { children, .. } => {
+            for ch in children {
+                check_datum_depth_rec(ch, depth + 1)?
+            }
+        }
+        .CompilerLiteral { payload, .. } => {
+            check_datum_depth_rec(payload.view(), depth + 1)?
+        }
+        _ => ()
+    }
+}
+
+pub fn NamespaceArtifact.ir_depth(a: NamespaceArtifact) -> u32 fails { ArtifactError } {
+    let top = ir_depth_exprs(a.ir)?
+    match a.bodies {
+        .Some(b) => {
+            let bd = ir_depth_exprs(b.view().ir)?
+            let sum = top.to_u64() + bd.to_u64()
+            if sum > std.u32.MAX.to_u64() { std.u32.MAX } else { sum.to_u32() }
+        }
+        .None => top
+    }
+}
+
+pub fn NamespaceArtifact.top_charges(a: NamespaceArtifact) -> Option<(u64, u64)> {
+    let .Some(acc) = a.accounting else { return .None }
+    let expansions = acc.expansions
+    let nodes = acc.generated_nodes
+    if a.bodies is .Some(b) {
+        for ch in b.view().charges {
+            for ex in ch.expansions {
+                if expansions < 1 { return .None }
+                expansions -= 1
+                if nodes < ex.nodes { return .None }
+                nodes -= ex.nodes
+            }
+        }
+    }
+    .Some((expansions, nodes))
+}
+
+priv fn check_bounds(a: NamespaceArtifact) fails { ArtifactError } {
+    let max32 = std.u32.MAX.to_u64()
+    if a.ir.exprs.len() > max32 { fail ArtifactError { msg: "its ${a.ir.exprs.len()} expressions exceed 32-bit references" } }
+    if a.ir.locals.len() > max32 { fail ArtifactError { msg: "its ${a.ir.locals.len()} locals exceed 32-bit references" } }
+    if a.ir.recur_targets.len() > max32 { fail ArtifactError { msg: "its ${a.ir.recur_targets.len()} recur targets exceed 32-bit references" } }
+    if a.ir.strings.len() > max32 { fail ArtifactError { msg: "its ${a.ir.strings.len()} strings exceed 32-bit references" } }
+    if a.ir.named_literals.len() > max32 { fail ArtifactError { msg: "its ${a.ir.named_literals.len()} names exceed 32-bit references" } }
+    if a.ir.js_globals.len() > max32 { fail ArtifactError { msg: "its ${a.ir.js_globals.len()} host paths exceed 32-bit references" } }
+    if a.declarations.globals.len() > max32 { fail ArtifactError { msg: "its ${a.declarations.globals.len()} globals exceed 32-bit references" } }
+    if a.declarations.lazy_targets.len() > max32 { fail ArtifactError { msg: "its ${a.declarations.lazy_targets.len()} lazy targets exceed 32-bit references" } }
+    if a.units.units.len() > max32 { fail ArtifactError { msg: "its ${a.units.units.len()} units exceed 32-bit references" } }
+    if a.references.globals.len() > max32 { fail ArtifactError { msg: "its ${a.references.globals.len()} external globals exceed 32-bit references" } }
+    if a.references.namespaces.len() > max32 { fail ArtifactError { msg: "its ${a.references.namespaces.len()} namespaces exceed 32-bit references" } }
+
+    if a.declarations.namespace_symbol is .Some(d) { check_datum_depth(d)? }
+    if a.declarations.namespace_doc is .Some(d) { check_datum_depth(d)? }
+    for m in a.declarations.macros { check_datum_depth(m.metadata)? }
+
+    for w in a.diagnostics.warnings {
+        if !(w.source is .Own) {
+            fail ArtifactError { msg: "a warning is about another source" }
+        }
+        let limit = if w.compile_half {
+            let .Some(half) = a.header.compile_half else {
+                fail ArtifactError { msg: "a warning names a compile-time half the artifact lacks" }
+            }
+            half.view().source_length
+        } else {
+            a.header.source_length
+        }
+        if w.span.start > w.span.end || w.span.end > limit {
+            fail ArtifactError { msg: "warning span ${w.span.start}..${w.span.end} is outside its source" }
+        }
+    }
+}
+
+pub fn NamespaceArtifact.validate_with_depth(a: NamespaceArtifact) -> u32 fails { ArtifactError } {
+    a.names.validate() catch {
+        light_cljs.generated_names.GeneratedNamesError { msg } => fail ArtifactError { msg }
+    }
+    let units_len = a.units.units.len()
+    let has_half = a.header.compile_half.is_some()
+    let top_roots: [ExprRef; 1] = [a.header.root]
+    let top_depth = validate_tables(a.ir, a.declarations, a.references, a.patches, units_len, top_roots, has_half)?
+    let body_depth: u32 = match a.bodies {
+        .Some(b) => {
+            let bv = b.view()
+            let roots: Vec<ExprRef> = Vec.with_capacity(bv.placeholders.len())
+            for pair in bv.placeholders {
+                if pair.placeholder.index.to_u64() >= a.ir.exprs.len() {
+                    fail ArtifactError { msg: "placeholder ${pair.placeholder.index} is outside its table" }
+                }
+                roots.push(pair.root)
+            }
+            validate_tables(bv.ir, bv.declarations, bv.references, bv.patches, units_len, roots, has_half)?
+        }
+        .None => 0
+    }
+    let ns_len = a.references.namespaces.len()
+    let own_globals_len = a.declarations.globals.len()
+    for m in a.declarations.macros {
+        check_code(m.code, units_len)?
+        check_fit("view frontier", m.view.own_globals, own_globals_len + 1)?
+    }
+    for u in a.units.units {
+        check_code(u.code, units_len)?
+        check_fit("view frontier", u.view.own_globals, own_globals_len + 1)?
+    }
+    for reg in a.units.registrations {
+        match reg {
+            .Root { unit, test_unit, .. } => {
+                if unit is .Some(u) { check_fit("unit", u.index, units_len)? }
+                if test_unit is .Some(t) { check_fit("unit", t.index, units_len)? }
+            }
+            .Bundle { unit, .. } => check_fit("unit", unit.index, units_len)?
+        }
+    }
+    for w in a.diagnostics.warnings { check_source(w.source, ns_len)? }
+    for ex in a.diagnostics.expansions { check_source(ex.source, ns_len)? }
+    if a.accounting is .Some(acc) {
+        if acc.node_peak < acc.generated_nodes {
+            fail ArtifactError { msg: "its node peak is below the nodes it generated" }
+        }
+    }
+    if a.bodies is .Some(b) {
+        let has_prev = false
+        let prev: u32 = 0
+        let kept: u32 = 0
+        for ch in b.view().charges {
+            if ch.unit.index.to_u64() >= units_len || (has_prev && prev >= ch.unit.index) {
+                fail ArtifactError { msg: "its bodies' charges are not of its units in order" }
+            }
+            if ch.warnings < kept || ch.warnings.to_u64() > a.diagnostics.warnings.len() {
+                fail ArtifactError { msg: "its bodies' charges keep warnings out of order" }
+            }
+            has_prev = true
+            prev = ch.unit.index
+            kept = ch.warnings
+        }
+        if a.accounting.is_some() && a.top_charges().is_none() {
+            fail ArtifactError { msg: "its bodies charge more than its accounting" }
+        }
+    }
+    check_bounds(a)?
+    let total = top_depth.to_u64() + body_depth.to_u64()
+    if total > std.u32.MAX.to_u64() { std.u32.MAX } else { total.to_u32() }
+}
+
+pub fn NamespaceArtifact.validate(a: NamespaceArtifact) fails { ArtifactError } {
+    let _ = a.validate_with_depth()?
+}
+
+// ---------------------------------------------------------------------------
+// Deterministic summary helper for cross-language oracle parity
+
+priv fn push_u16_lossy(mut out: std.bytes.Bytes, units: [u16]) {
+    out.push_str(light_cljs.compiler_data.utf16_to_utf8_lossy(units))
+}
+
+priv fn push_opt_u16_slash(mut out: std.bytes.Bytes, ns: Option<Vec<u16>>, name: [u16]) {
+    if ns is .Some(nsu) {
+        push_u16_lossy(mut out, nsu)
+        out.push_byte('/')
+    }
+    push_u16_lossy(mut out, name)
+}
+
+priv fn push_hex4(mut out: std.bytes.Bytes, v: u16) {
+    let hex: [u8] = "0123456789abcdef"
+    out.push_byte(hex[((v >> 12) & 15).to_u64()])
+    out.push_byte(hex[((v >> 8) & 15).to_u64()])
+    out.push_byte(hex[((v >> 4) & 15).to_u64()])
+    out.push_byte(hex[(v & 15).to_u64()])
+}
+
+priv fn push_datum_compact(mut out: std.bytes.Bytes, d: Datum) {
+    if d.metadata is .Some(m) {
+        out.push_byte('^')
+        push_datum_compact(mut out, m.view())
+        out.push_byte(' ')
+    }
+    match d.kind {
+        .Nil => out.push_str("nil")
+        .Boolean(v) => out.push_str(if v { "true" } else { "false" })
+        .Integer(v) => out.push_i64(v)
+        .Double(v) => {
+            out.push_str("f64:")
+            let bits = v.to_bits()
+            let hex: [u8] = "0123456789abcdef"
+            let sh: i64 = 60
+            while sh >= 0 {
+                out.push_byte(hex[(bits >> sh.to_u64()) & 15])
+                sh -= 4
+            }
+        }
+        .Ratio { numerator, denominator } => {
+            out.push_i64(numerator)
+            out.push_byte('/')
+            out.push_i64(denominator)
+        }
+        .Character(v) => {
+            out.push_str("\\u")
+            push_hex4(mut out, v)
+        }
+        .String(u) => {
+            out.push_str("str(")
+            out.push_u64(u.len())
+            out.push_str("):")
+            push_u16_lossy(mut out, u)
+        }
+        .Symbol { ns_units, name_units } => push_opt_u16_slash(mut out, ns_units, name_units)
+        .Keyword { ns_units, name_units } => {
+            out.push_byte(':')
+            push_opt_u16_slash(mut out, ns_units, name_units)
+        }
+        .Collection { kind, children } => {
+            let (open, close) = match kind {
+                .List => ("(", ")")
+                .AnonymousFn => ("#(", ")")
+                .Vector => ("[", "]")
+                .Map => ("{", "}")
+                .Set => ("#{", "}")
+            }
+            out.push_str(open)
+            for i in 0..children.len() {
+                if i > 0 { out.push_byte(' ') }
+                push_datum_compact(mut out, children[i])
+            }
+            out.push_str(close)
+        }
+        .CompilerLiteral { kind, payload } => {
+            let kn = match kind {
+                .BigInteger => "BigInteger"
+                .Regex => "Regex"
+                .Instant => "Instant"
+                .Uuid => "Uuid"
+                .JsArray => "JsArray"
+                .JsObject => "JsObject"
+                .Queue => "Queue"
+            }
+            out.push_str("#light-cljs/$kn ")
+            push_datum_compact(mut out, payload.view())
+        }
+    }
+}
+
+pub fn describe_datum_compact(d: Datum) -> str {
+    let out = std.bytes.Bytes.new()
+    push_datum_compact(mut out, d)
+    out.to_str() ?? ""
+}
+
+pub fn describe_summary(a: NamespaceArtifact) -> str {
+    let out = std.bytes.Bytes.new()
+    let h = a.header
+    let ext_s = match h.extension { .Cljs => "Cljs", .Cljc => "Cljc", .Lcljs => "Lcljs" }
+    let rc_i: u64 = if h.reader_conditionals { 1 } else { 0 }
+    let en_i: u64 = if h.entry { 1 } else { 0 }
+    let ac_s = match h.policy.array_checks { .Off => "Off", .Warn => "Warn", .Error => "Error" }
+    let wm_i: u64 = if h.policy.warning_mode { 1 } else { 0 }
+    let ca_i: u64 = if h.policy.checked_arrays { 1 } else { 0 }
+    out.push_str("ns=${h.ns_name} path=${h.path} len=${h.source_length} ext=$ext_s rc=$rc_i entry=$en_i root=${h.root.index} pol=$wm_i,$ca_i,$ac_s")
+    if h.compile_half is .Some(hf) {
+        let hfv = hf.view()
+        let he = match hfv.extension { .Cljs => "Cljs", .Cljc => "Cljc", .Lcljs => "Lcljs" }
+        out.push_str(" half=${hfv.path}:${hfv.source_length}:$he")
+    }
+    if h.source_name is .Some(sn) {
+        out.push_str(" sname=$sn")
+    }
+    out.push_byte('\n')
+    let d = a.declarations
+    out.push_str("decl globals=${d.globals.len()} protos=${d.protocols.len()} recc=${d.record_constructors.len()} fields=${d.field_bindings.len()} tm=${d.type_methods.len()} mfn=${d.macro_functions.len()} macros=${d.macros.len()} aliases=${d.aliases.len()} reqs=${d.reqs.len()} refers=${d.refers.len()} excl=${d.excludes.len()} jsref=${d.js_refers.len()} imp=${d.imports.len()} ren=${d.renames.len()} nsimp=${d.namespace_imports.len()} lazy=${d.lazy_targets.len()}\n")
+    for m in d.macros {
+        out.push_str("macro ${m.name} gen=${m.generation} meta=${describe_datum_compact(m.metadata)}\n")
+    }
+    if d.namespace_symbol is .Some(ns) {
+        out.push_str("nssym=${describe_datum_compact(ns)}\n")
+    }
+    if d.namespace_doc is .Some(nd) {
+        out.push_str("nsdoc=${describe_datum_compact(nd)}\n")
+    }
+    out.push_str("ir exprs=${a.ir.exprs.len()} locals=${a.ir.locals.len()} recurs=${a.ir.recur_targets.len()} strings=${a.ir.strings.len()} names=${a.ir.named_literals.len()} jsg=${a.ir.js_globals.len()}\n")
+    out.push_str("patches=${a.patches.len()} units=${a.units.units.len()} regs=${a.units.registrations.len()} warns=${a.diagnostics.warnings.len()} exps=${a.diagnostics.expansions.len()} refns=${a.references.namespaces.len()} refg=${a.references.globals.len()} reg=${a.registry.len()}\n")
+    if a.bodies is .Some(b) {
+        let bv = b.view()
+        out.push_str("bodies exprs=${bv.ir.exprs.len()} declg=${bv.declarations.globals.len()} patches=${bv.patches.len()} ph=${bv.placeholders.len()} charges=${bv.charges.len()}\n")
+    }
+    out.to_str() ?? ""
+}

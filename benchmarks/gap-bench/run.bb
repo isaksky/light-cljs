@@ -53,7 +53,7 @@
   (str/join
    "\n"
    ["Usage: bb benchmarks/gap-bench/run.bb [options]"
-    "  --light BINARY          light-cljs binary (LIGHT_CLJS_BINARY, else target/release/light-cljs)"
+    "  --light BINARY          light-cljs binary (LIGHT_CLJS_BINARY, else target/light-cljs)"
     "  --light-commit SHA      commit the binary was built from (parsed from light-cljs-SHA or git HEAD)"
     "  --only SLICES           comma-separated subset of compile,watch,size,runtime (all)"
     "  --fresh-shadow          run shadow-cljs fresh for selected slices and update shadow baseline"
@@ -345,7 +345,7 @@
 
 (defn resolve-light-binary [opts]
   (let [bin (or (:light opts) (System/getenv "LIGHT_CLJS_BINARY")
-                (str (fs/path repo "target/release/light-cljs")))]
+                (str (fs/path repo "target/light-cljs")))]
     (when-not (fs/executable? bin)
       (throw (ex-info (str "No executable light-cljs binary at " bin "; build one or pass --light BIN") {})))
     (abs-str bin)))

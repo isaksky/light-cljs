@@ -1,0 +1,54 @@
+namespace light_cljs.bbp_stage7s_tests
+
+priv fn run_js_out(src: str) -> Result<str, str> {
+    let vm = bbp.vm.eval_core.SessionVm.new()
+    let r = vm.eval_script("(() => { $src })()", 20000000)
+    let j = vm.run_jobs(20000000)
+    let out_b = vm.take_stdout()
+    let b = std.bytes.Bytes.with_capacity(out_b.len())
+    b.push_bytes(out_b.view_of())
+    let out = b.to_str() ?? ""
+    if r.status != .Returned { return .Err("script failed: ${r.fault}") }
+    if j.status != .Returned { return .Err("jobs failed: ${j.fault}") }
+    .Ok(move out)
+}
+
+test "stage7s async generators, queue, return, throw, yield*, and for-await" {
+    let r1 = run_js_out("async function* g() { yield await Promise.resolve(1); yield 2; yield await Promise.resolve(3); } const out = []; (async () => { for await (const x of g()) out.push(x); console.log(out.join(',')); })()")
+    assert r1 == .Ok("1,2,3\n")
+
+    let r2 = run_js_out("async function* g() { yield await Promise.resolve('a'); yield 'b'; } const it = g(); Promise.all([it.next(), it.next(), it.next()]).then(rs => console.log(rs.map(r => r.value + ':' + r.done).join(',')))")
+    assert r2 == .Ok("a:false,b:false,undefined:true\n")
+
+    let r3 = run_js_out("async function* g() { try { yield 1; yield 2; } finally { console.log('fin'); } } const it = g(); (async () => { const a = await it.next(); const b = await it.return(Promise.resolve(99)); const c = await it.next(); console.log(a.value, b.value, b.done, c.done); })()")
+    assert r3 == .Ok("fin\n1 99 true true\n")
+
+    let r4 = run_js_out("async function* g() { try { yield 1; } catch (e) { yield 'c:' + e; } } const it = g(); (async () => { const a = await it.next(); const b = await it.throw('boom'); const c = await it.next(); console.log(a.value, b.value, c.done); })()")
+    assert r4 == .Ok("1 c:boom true\n")
+
+    let r5 = run_js_out("async function* inner() { yield await Promise.resolve(10); yield 20; } async function* outer() { yield 1; yield* inner(); yield 2; } (async () => { const out = []; for await (const x of outer()) out.push(x); console.log(out.join(',')); })()")
+    assert r5 == .Ok("1,10,20,2\n")
+
+    let r6 = run_js_out("(async () => { const out = []; for await (const x of [Promise.resolve(4), 5, Promise.resolve(6)]) out.push(x); console.log(out.join(',')); })()")
+    assert r6 == .Ok("4,5,6\n")
+}
+
+test "stage7s stable merge sort, ES2023 Array methods, and Error.isError" {
+    let r1 = run_js_out("const a = [{k:2,i:0},{k:1,i:1},{k:2,i:2},{k:1,i:3},{k:2,i:4},{k:1,i:5}]; a.sort((x,y) => x.k - y.k); console.log(a.map(o => o.k + ':' + o.i).join(','));")
+    assert r1 == .Ok("1:1,1:3,1:5,2:0,2:2,2:4\n")
+
+    let r2 = run_js_out("const a = [3, undefined, 1, undefined, 2]; const calls = []; a.sort((x,y) => { calls.push(1); return x - y; }); console.log(a.map(String).join(','), calls.length > 0);")
+    assert r2 == .Ok("1,2,3,undefined,undefined true\n")
+
+    let r3 = run_js_out("const a = [3, 1, 2]; console.log(a.toSorted().join(','), a.toReversed().join(','), a.toSpliced(1, 1, 8, 9).join(','), a.with(-1, 7).join(','), a.join(','));")
+    assert r3 == .Ok("1,2,3 2,1,3 3,8,9,2 3,1,7 3,1,2\n")
+
+    let r4 = run_js_out("const a = [1, 2, 3, 4]; const b = [1, 2, 3, 4, 5]; b.copyWithin(2, 0, 3); console.log(a.findLast(x => x % 2 === 1), a.findLastIndex(x => x < 3), b.join(','), Array.prototype[Symbol.iterator] === Array.prototype.values);")
+    assert r4 == .Ok("3 1 1,2,1,2,3 true\n")
+
+    let r5 = run_js_out("console.log(Array.from(['x','y'].keys()).join(','), Array.from(['x','y'].values()).join(','), Array.from(['x','y'].entries()).map(p => p.join(':')).join(','));")
+    assert r5 == .Ok("0,1 x,y 0:x,1:y\n")
+
+    let r6 = run_js_out("console.log(Error.isError(new Error('x')), Error.isError(new TypeError('y')), Error.isError({}), Error.isError(null), Error.isError('err'));")
+    assert r6 == .Ok("true true false false false\n")
+}

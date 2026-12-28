@@ -1,0 +1,1813 @@
+namespace bbp.vm.service_image
+
+// Compact, checksummed binary snapshot image codec ("BBPS" v1) for
+// `bbp.vm.snapshot.VmSnapshot`, mirroring `crates/bbp-vm/src/service_image.rs`.
+// Header layout (16 B): "BBPS" (4 B) | format_version u32le (1) | fnv1a64 u64le.
+
+pub const FORMAT_VERSION: u32 = 2
+
+@overflow(wrap)
+priv fn fnv1a_bytes(data: [u8]) -> u64 {
+    let h: u64 = 14695981039346656037
+    for b in data {
+        h ^= b.to_u64()
+        h *= 1099511628211
+    }
+    h
+}
+
+priv fn push_bool(mut out: std.bytes.Bytes, v: bool) {
+    out.push_byte(if v { 1 } else { 0 })
+}
+
+priv fn push_str(mut out: std.bytes.Bytes, s: str) {
+    out.push_u32_le(s.len().to_u32())
+    out.push_str(s)
+}
+
+priv fn push_val(mut out: std.bytes.Bytes, v: bbp.vm.value.Value) {
+    out.push_u64_le(v.word)
+}
+
+@overflow(wrap)
+priv fn le_u16(data: [u8], at: u64) -> u16 {
+    data[at].to_u16() | (data[at + 1].to_u16() << 8)
+}
+
+@overflow(wrap)
+priv fn le_u32(data: [u8], at: u64) -> u32 {
+    data[at].to_u32()
+        | (data[at + 1].to_u32() << 8)
+        | (data[at + 2].to_u32() << 16)
+        | (data[at + 3].to_u32() << 24)
+}
+
+@overflow(wrap)
+priv fn le_u64(data: [u8], at: u64) -> u64 {
+    let lo = le_u32(data, at).to_u64()
+    let hi = le_u32(data, at + 4).to_u64()
+    lo | (hi << 32)
+}
+
+@overflow(wrap)
+priv fn read_u8(data: [u8], mut at: u64) -> Option<u8> {
+    if at >= data.len() { return .None }
+    let b = data[at]
+    at += 1
+    .Some(b)
+}
+
+priv fn read_bool(data: [u8], mut at: u64) -> Option<bool> {
+    let .Some(b) = read_u8(data, mut at) else { return .None }
+    if b > 1 { return .None }
+    .Some(b == 1)
+}
+
+@overflow(wrap)
+priv fn read_u16(data: [u8], mut at: u64) -> Option<u16> {
+    if at > data.len() || data.len() - at < 2 { return .None }
+    let v = le_u16(data, at)
+    at += 2
+    .Some(v)
+}
+
+priv fn read_i16(data: [u8], mut at: u64) -> Option<i16> {
+    let .Some(v) = read_u16(data, mut at) else { return .None }
+    .Some(v.to_i16())
+}
+
+@overflow(wrap)
+priv fn read_u32(data: [u8], mut at: u64) -> Option<u32> {
+    if at > data.len() || data.len() - at < 4 { return .None }
+    let v = le_u32(data, at)
+    at += 4
+    .Some(v)
+}
+
+priv fn read_i32(data: [u8], mut at: u64) -> Option<i32> {
+    let .Some(v) = read_u32(data, mut at) else { return .None }
+    .Some(v.to_i32())
+}
+
+@overflow(wrap)
+priv fn read_u64(data: [u8], mut at: u64) -> Option<u64> {
+    if at > data.len() || data.len() - at < 8 { return .None }
+    let v = le_u64(data, at)
+    at += 8
+    .Some(v)
+}
+
+priv fn read_i64(data: [u8], mut at: u64) -> Option<i64> {
+    let .Some(v) = read_u64(data, mut at) else { return .None }
+    .Some(v.to_i64())
+}
+
+priv fn read_val(data: [u8], mut at: u64) -> Option<bbp.vm.value.Value> {
+    let .Some(word) = read_u64(data, mut at) else { return .None }
+    .Some(bbp.vm.value.Value { word })
+}
+
+@overflow(wrap)
+priv fn read_str(data: [u8], mut at: u64) -> Option<str> {
+    let .Some(n32) = read_u32(data, mut at) else { return .None }
+    let n = n32.to_u64()
+    if n > data.len() - at { return .None }
+    let s = std.text.from_utf8_slice(data[at..(at + n)]) catch { std.Malformed { .. } => return .None }
+    at += n
+    .Some(move s)
+}
+
+priv fn obj_kind_tag(k: bbp.vm.eval_core.ObjKind) -> u8 {
+    match k {
+        .Plain => 0
+        .Array => 1
+        .Closure => 2
+        .Builtin => 3
+        .BoundFn => 4
+        .Cell => 5
+        .MappedCell => 6
+        .Arguments => 7
+        .ForInIter => 8
+        .ArrayIter => 9
+        .NativeIterNext => 10
+        .JsMap => 11
+        .JsSet => 12
+        .JsDate => 13
+        .JsRegExp => 14
+        .JsProxy => 15
+        .ProxyRevoke => 16
+        .JsArrayBuffer => 17
+        .JsDataView => 18
+        .JsTypedArray => 19
+        .JsPromise => 20
+        .PromiseClosure => 21
+        .JsGenerator => 22
+        .JsAsyncGenerator => 23
+        .Error => 24
+        .BoxedPrim => 25
+    }
+}
+
+priv fn tag_to_obj_kind(t: u8) -> Option<bbp.vm.eval_core.ObjKind> {
+    match t {
+        0 => .Some(.Plain)
+        1 => .Some(.Array)
+        2 => .Some(.Closure)
+        3 => .Some(.Builtin)
+        4 => .Some(.BoundFn)
+        5 => .Some(.Cell)
+        6 => .Some(.MappedCell)
+        7 => .Some(.Arguments)
+        8 => .Some(.ForInIter)
+        9 => .Some(.ArrayIter)
+        10 => .Some(.NativeIterNext)
+        11 => .Some(.JsMap)
+        12 => .Some(.JsSet)
+        13 => .Some(.JsDate)
+        14 => .Some(.JsRegExp)
+        15 => .Some(.JsProxy)
+        16 => .Some(.ProxyRevoke)
+        17 => .Some(.JsArrayBuffer)
+        18 => .Some(.JsDataView)
+        19 => .Some(.JsTypedArray)
+        20 => .Some(.JsPromise)
+        21 => .Some(.PromiseClosure)
+        22 => .Some(.JsGenerator)
+        23 => .Some(.JsAsyncGenerator)
+        24 => .Some(.Error)
+        25 => .Some(.BoxedPrim)
+        _ => .None
+    }
+}
+
+priv fn handler_kind_tag(k: bbp.vm.eval_core.HandlerKind) -> u8 {
+    match k {
+        .Catch => 0
+        .Finally => 1
+        .Normal => 2
+        .PendingReturn => 3
+        .PendingThrow => 4
+        .PendingJump => 5
+        .Async => 6
+        .Gen => 7
+        .AsyncGen => 8
+    }
+}
+
+priv fn tag_to_handler_kind(t: u8) -> Option<bbp.vm.eval_core.HandlerKind> {
+    match t {
+        0 => .Some(.Catch)
+        1 => .Some(.Finally)
+        2 => .Some(.Normal)
+        3 => .Some(.PendingReturn)
+        4 => .Some(.PendingThrow)
+        5 => .Some(.PendingJump)
+        6 => .Some(.Async)
+        7 => .Some(.Gen)
+        8 => .Some(.AsyncGen)
+        _ => .None
+    }
+}
+
+priv fn write_ins(mut out: std.bytes.Bytes, ins: bbp.vm.code.Ins) {
+    match ins {
+        .Const { k } => { out.push_byte(0); out.push_u16_le(k) }
+        .ConstTest { k, nullish } => { out.push_byte(1); out.push_u16_le(k); push_bool(mut out, nullish) }
+        .Undefined => out.push_byte(2)
+        .Load { slot } => { out.push_byte(3); out.push_u16_le(slot) }
+        .LoadGetNamed { slot, k } => { out.push_byte(4); out.push_u16_le(slot); out.push_u16_le(k) }
+        .LoadGetNamedStore { slot, dst, k } => { out.push_byte(5); out.push_byte(slot); out.push_byte(dst); out.push_u16_le(k) }
+        .LoadJumpUnless { slot, rel } => { out.push_byte(6); out.push_u16_le(slot); out.push_u16_le(rel.to_u16()) }
+        .LoadLoad { a, b } => { out.push_byte(7); out.push_u16_le(a); out.push_u16_le(b) }
+        .LoadConst { slot, k } => { out.push_byte(8); out.push_u16_le(slot); out.push_u16_le(k) }
+        .Store { slot } => { out.push_byte(9); out.push_u16_le(slot) }
+        .Pop => out.push_byte(10)
+        .Dup => out.push_byte(11)
+        .DupGetNamed { k } => { out.push_byte(12); out.push_u16_le(k) }
+        .DupGetNamedLoad { k, slot } => { out.push_byte(13); out.push_u16_le(k); out.push_u16_le(slot) }
+        .DupStorePop { slot } => { out.push_byte(14); out.push_u16_le(slot) }
+        .DupAnd { to } => { out.push_byte(15); out.push_u32_le(to) }
+        .DupOr { to } => { out.push_byte(16); out.push_u32_le(to) }
+        .DupPresent { to } => { out.push_byte(17); out.push_u32_le(to) }
+        .DupNullish { to } => { out.push_byte(18); out.push_u32_le(to) }
+        .Dup2 => out.push_byte(19)
+        .Dup3 => out.push_byte(20)
+        .Binary { op } => { out.push_byte(21); out.push_byte(op) }
+        .StrictEq => out.push_byte(22)
+        .StrictEqJumpUnless { to } => { out.push_byte(23); out.push_u32_le(to) }
+        .StrictEqNot => out.push_byte(24)
+        .StrictEqNotBranch { to } => { out.push_byte(25); out.push_u32_le(to) }
+        .Not => out.push_byte(26)
+        .NotBranch { to } => { out.push_byte(27); out.push_u32_le(to) }
+        .Jump { to } => { out.push_byte(28); out.push_u32_le(to) }
+        .JumpUnless { to } => { out.push_byte(29); out.push_u32_le(to) }
+        .Return => out.push_byte(30)
+        .NewObject { bare } => { out.push_byte(31); push_bool(mut out, bare) }
+        .NewArray => out.push_byte(32)
+        .Try { to } => { out.push_byte(33); out.push_u32_le(to) }
+        .Throw => out.push_byte(34)
+        .EndTry => out.push_byte(35)
+        .Unary { op } => { out.push_byte(36); out.push_byte(op) }
+        .Numeric2 => out.push_byte(37)
+        .Closure { child, home } => { out.push_byte(38); out.push_u16_le(child); push_bool(mut out, home) }
+        .Call { argc } => { out.push_byte(39); out.push_u16_le(argc) }
+        .CallMethod { argc } => { out.push_byte(40); out.push_u16_le(argc) }
+        .CallIterNext { done_to } => { out.push_byte(41); out.push_u32_le(done_to) }
+        .Arguments => out.push_byte(42)
+        .ArgumentsStore { slot } => { out.push_byte(43); out.push_u16_le(slot) }
+        .MappedArguments => out.push_byte(44)
+        .Rest { skip, forward } => { out.push_byte(45); out.push_u16_le(skip); push_bool(mut out, forward) }
+        .Callee => out.push_byte(46)
+        .Capture { slot } => { out.push_byte(47); out.push_u16_le(slot) }
+        .CaptureRead { slot } => { out.push_byte(48); out.push_u16_le(slot) }
+        .CaptureReadLoad { slot, local } => { out.push_byte(49); out.push_u16_le(slot); out.push_u16_le(local) }
+        .CaptureReadConst { slot, k } => { out.push_byte(50); out.push_u16_le(slot); out.push_u16_le(k) }
+        .CapturePair { a, b } => { out.push_byte(51); out.push_u16_le(a); out.push_u16_le(b) }
+        .NewCell { immutable, sealable } => { out.push_byte(52); push_bool(mut out, immutable); push_bool(mut out, sealable) }
+        .InitCell => out.push_byte(53)
+        .ReadCell => out.push_byte(54)
+        .WriteCell => out.push_byte(55)
+        .GetNamed { k } => { out.push_byte(56); out.push_u16_le(k) }
+        .GetIndexed => out.push_byte(57)
+        .SetNamed { k, strict } => { out.push_byte(58); out.push_u16_le(k); push_bool(mut out, strict) }
+        .DefineNamed { k, half } => { out.push_byte(59); out.push_u16_le(k); out.push_byte(half) }
+        .SetIndexed { strict } => { out.push_byte(60); push_bool(mut out, strict) }
+        .DefineIndexed { half } => { out.push_byte(61); out.push_byte(half) }
+        .SetProto => out.push_byte(62)
+        .Delete { strict } => { out.push_byte(63); push_bool(mut out, strict) }
+        .In => out.push_byte(64)
+        .Append => out.push_byte(65)
+        .ResolveThis => out.push_byte(66)
+        .This { sloppy } => { out.push_byte(67); push_bool(mut out, sloppy) }
+        .Global => out.push_byte(68)
+        .GetGlobal { k, throws } => { out.push_byte(69); out.push_u16_le(k); push_bool(mut out, throws) }
+        .Literal { kind, count } => { out.push_byte(70); out.push_byte(kind); out.push_u16_le(count) }
+        .Form { op } => { out.push_byte(71); out.push_u16_le(op) }
+        .ToString => out.push_byte(72)
+        .Unsupported { opcode, arg } => { out.push_byte(73); out.push_byte(opcode); out.push_u16_le(arg) }
+        .Construct { argc } => { out.push_byte(74); out.push_u16_le(argc) }
+        .NewTarget => out.push_byte(75)
+        .PushFinally { to } => { out.push_byte(76); out.push_u32_le(to) }
+        .PopFinally => out.push_byte(77)
+        .EndFinally => out.push_byte(78)
+        .CallFinally => out.push_byte(79)
+        .DropCompletion => out.push_byte(80)
+        .Pending { what } => { out.push_byte(81); out.push_byte(what) }
+        .ForInStart => out.push_byte(82)
+        .ForInNext => out.push_byte(83)
+        .OwnKeys => out.push_byte(84)
+        .IsEnumerable => out.push_byte(85)
+        .CopyData => out.push_byte(86)
+        .ToPropertyKey => out.push_byte(87)
+        .RequireCoercible => out.push_byte(88)
+        .TypeOf => out.push_byte(89)
+        .ToObject => out.push_byte(90)
+        .Instanceof => out.push_byte(91)
+        .GetIterator { asynchronous } => { out.push_byte(92); push_bool(mut out, asynchronous) }
+        .RequireObject => out.push_byte(93)
+        .AppendHole => out.push_byte(94)
+        .IsCell => out.push_byte(95)
+        .IsObject => out.push_byte(96)
+        .ComputedName { k } => { out.push_byte(97); out.push_u16_le(k) }
+        .GeneratorStart { asynchronous } => { out.push_byte(98); push_bool(mut out, asynchronous) }
+        .GeneratorInitialYield => out.push_byte(99)
+        .GeneratorYield { star } => { out.push_byte(100); push_bool(mut out, star) }
+        .AsyncStart => out.push_byte(101)
+        .Await => out.push_byte(102)
+        .DirectEval { argc, method, spread } => { out.push_byte(103); out.push_u16_le(argc); push_bool(mut out, method); push_bool(mut out, spread) }
+        .SloppyThis => out.push_byte(104)
+        .CheckSpread => out.push_byte(105)
+        .CallSpread { method } => { out.push_byte(106); push_bool(mut out, method) }
+        .ConstructSpread => out.push_byte(107)
+        .GlobalOp { op, k } => { out.push_byte(108); out.push_byte(op); out.push_u16_le(k) }
+        .ThrowError { kind } => { out.push_byte(109); out.push_byte(kind) }
+        .TemplateObject { count } => { out.push_byte(110); out.push_u16_le(count) }
+        .DefineClass { half } => { out.push_byte(111); out.push_byte(half) }
+        .CheckHeritage => out.push_byte(112)
+        .InitHeritage => out.push_byte(113)
+        .SuperConstructor => out.push_byte(114)
+        .ConstructSuper { argc, spread } => { out.push_byte(115); out.push_u16_le(argc); push_bool(mut out, spread) }
+        .BindThis => out.push_byte(116)
+        .SuperBase => out.push_byte(117)
+        .GetSuper => out.push_byte(118)
+        .SetSuper { strict } => { out.push_byte(119); push_bool(mut out, strict) }
+        .SuperKey => out.push_byte(120)
+        .NewPrivate { k } => { out.push_byte(121); out.push_u16_le(k) }
+        .GetPrivate => out.push_byte(122)
+        .PutPrivate => out.push_byte(123)
+        .PrivateIn => out.push_byte(124)
+        .DefinePrivate { op } => { out.push_byte(125); out.push_byte(op) }
+        .RegExpLiteral { k } => { out.push_byte(126); out.push_u16_le(k) }
+    }
+}
+
+priv fn write_header(mut out: std.bytes.Bytes, hd: bbp.vm.snapshot.SnapHeader) {
+    out.push_u64_le(hd.version.to_u64())
+    out.push_u64_le(hd.checkpoint.to_u64())
+    push_bool(mut out, hd.include_debug_code)
+    push_bool(mut out, hd.code_valid)
+    out.push_u64_le(hd.code_decoded.to_u64())
+    push_bool(mut out, hd.code_aot_enabled)
+    out.push_u64_le(hd.obj_count)
+    out.push_u64_le(hd.elem_count)
+    out.push_u64_le(hd.prop_count)
+    out.push_u64_le(hd.priv_prop_count)
+    out.push_u64_le(hd.string_count)
+    out.push_u64_le(hd.unit_count)
+    out.push_u64_le(hd.const_count)
+    out.push_u64_le(hd.capture_count)
+    out.push_u64_le(hd.fn_count)
+    out.push_u64_le(hd.ins_count)
+    out.push_u64_le(hd.code_unit_count)
+    out.push_u64_le(hd.child_count)
+    out.push_u64_le(hd.site_count)
+    out.push_u64_le(hd.site_src_count)
+    out.push_u64_le(hd.site_rec_count)
+    out.push_u64_le(hd.prng_state)
+    out.push_u64_le(hd.clock_ms_bits)
+    out.push_u64_le(hd.steps.to_u64())
+    out.push_u64_le(hd.microtask_head)
+    out.push_u32_le(hd.global_id)
+    out.push_u32_le(hd.obj_proto)
+    out.push_u32_le(hd.arr_proto)
+    out.push_u32_le(hd.fn_proto)
+    out.push_u32_le(hd.str_proto)
+    out.push_u32_le(hd.num_proto)
+    out.push_u32_le(hd.bool_proto)
+    out.push_u32_le(hd.sym_proto)
+    out.push_u32_le(hd.map_proto)
+    out.push_u32_le(hd.set_proto)
+    out.push_u32_le(hd.date_proto)
+    out.push_u32_le(hd.regexp_proto)
+    out.push_u32_le(hd.bigint_proto)
+    out.push_u32_le(hd.ab_proto)
+    out.push_u32_le(hd.dv_proto)
+    out.push_u32_le(hd.promise_proto)
+    out.push_u32_le(hd.gen_proto)
+    out.push_u32_le(hd.async_iter_proto)
+    out.push_u32_le(hd.async_gen_proto)
+    out.push_u32_le(hd.ta_proto)
+    out.push_u32_le(hd.err_proto)
+    out.push_u32_le(hd.type_err_proto)
+    out.push_u32_le(hd.range_err_proto)
+    out.push_u32_le(hd.syntax_err_proto)
+    out.push_u32_le(hd.ref_err_proto)
+    out.push_u32_le(hd.uri_err_proto)
+    out.push_u32_le(hd.eval_err_proto)
+    out.push_u32_le(hd.eval_fn_oid)
+}
+
+priv fn read_header(data: [u8], mut at: u64) -> Option<bbp.vm.snapshot.SnapHeader> {
+    let .Some(version) = read_i64(data, mut at) else { return .None }
+    let .Some(checkpoint) = read_i64(data, mut at) else { return .None }
+    let .Some(include_debug_code) = read_bool(data, mut at) else { return .None }
+    let .Some(code_valid) = read_bool(data, mut at) else { return .None }
+    let .Some(code_decoded) = read_i64(data, mut at) else { return .None }
+    let .Some(code_aot_enabled) = read_bool(data, mut at) else { return .None }
+    let .Some(obj_count) = read_u64(data, mut at) else { return .None }
+    let .Some(elem_count) = read_u64(data, mut at) else { return .None }
+    let .Some(prop_count) = read_u64(data, mut at) else { return .None }
+    let .Some(priv_prop_count) = read_u64(data, mut at) else { return .None }
+    let .Some(string_count) = read_u64(data, mut at) else { return .None }
+    let .Some(unit_count) = read_u64(data, mut at) else { return .None }
+    let .Some(const_count) = read_u64(data, mut at) else { return .None }
+    let .Some(capture_count) = read_u64(data, mut at) else { return .None }
+    let .Some(fn_count) = read_u64(data, mut at) else { return .None }
+    let .Some(ins_count) = read_u64(data, mut at) else { return .None }
+    let .Some(code_unit_count) = read_u64(data, mut at) else { return .None }
+    let .Some(child_count) = read_u64(data, mut at) else { return .None }
+    let .Some(site_count) = read_u64(data, mut at) else { return .None }
+    let .Some(site_src_count) = read_u64(data, mut at) else { return .None }
+    let .Some(site_rec_count) = read_u64(data, mut at) else { return .None }
+    let .Some(prng_state) = read_u64(data, mut at) else { return .None }
+    let .Some(clock_ms_bits) = read_u64(data, mut at) else { return .None }
+    let .Some(steps) = read_i64(data, mut at) else { return .None }
+    let .Some(microtask_head) = read_u64(data, mut at) else { return .None }
+    let .Some(global_id) = read_u32(data, mut at) else { return .None }
+    let .Some(obj_proto) = read_u32(data, mut at) else { return .None }
+    let .Some(arr_proto) = read_u32(data, mut at) else { return .None }
+    let .Some(fn_proto) = read_u32(data, mut at) else { return .None }
+    let .Some(str_proto) = read_u32(data, mut at) else { return .None }
+    let .Some(num_proto) = read_u32(data, mut at) else { return .None }
+    let .Some(bool_proto) = read_u32(data, mut at) else { return .None }
+    let .Some(sym_proto) = read_u32(data, mut at) else { return .None }
+    let .Some(map_proto) = read_u32(data, mut at) else { return .None }
+    let .Some(set_proto) = read_u32(data, mut at) else { return .None }
+    let .Some(date_proto) = read_u32(data, mut at) else { return .None }
+    let .Some(regexp_proto) = read_u32(data, mut at) else { return .None }
+    let .Some(bigint_proto) = read_u32(data, mut at) else { return .None }
+    let .Some(ab_proto) = read_u32(data, mut at) else { return .None }
+    let .Some(dv_proto) = read_u32(data, mut at) else { return .None }
+    let .Some(promise_proto) = read_u32(data, mut at) else { return .None }
+    let .Some(gen_proto) = read_u32(data, mut at) else { return .None }
+    let .Some(async_iter_proto) = read_u32(data, mut at) else { return .None }
+    let .Some(async_gen_proto) = read_u32(data, mut at) else { return .None }
+    let .Some(ta_proto) = read_u32(data, mut at) else { return .None }
+    let .Some(err_proto) = read_u32(data, mut at) else { return .None }
+    let .Some(type_err_proto) = read_u32(data, mut at) else { return .None }
+    let .Some(range_err_proto) = read_u32(data, mut at) else { return .None }
+    let .Some(syntax_err_proto) = read_u32(data, mut at) else { return .None }
+    let .Some(ref_err_proto) = read_u32(data, mut at) else { return .None }
+    let .Some(uri_err_proto) = read_u32(data, mut at) else { return .None }
+    let .Some(eval_err_proto) = read_u32(data, mut at) else { return .None }
+    let .Some(eval_fn_oid) = read_u32(data, mut at) else { return .None }
+    .Some(bbp.vm.snapshot.SnapHeader {
+        version, checkpoint, include_debug_code, code_valid, code_decoded, code_aot_enabled
+        obj_count, elem_count, prop_count, priv_prop_count
+        string_count, unit_count, const_count, capture_count
+        fn_count, ins_count, code_unit_count, child_count
+        site_count, site_src_count, site_rec_count
+        prng_state, clock_ms_bits, steps, microtask_head
+        global_id, obj_proto, arr_proto, fn_proto, str_proto, num_proto, bool_proto, sym_proto
+        map_proto, set_proto, date_proto, regexp_proto, bigint_proto, ab_proto, dv_proto
+        promise_proto, gen_proto, async_iter_proto, async_gen_proto, ta_proto
+        err_proto, type_err_proto, range_err_proto, syntax_err_proto, ref_err_proto
+        uri_err_proto, eval_err_proto, eval_fn_oid
+    })
+}
+
+priv fn write_props(mut out: std.bytes.Bytes, props: Vec<bbp.vm.eval_core.Prop>) {
+    out.push_u32_le(props.len().to_u32())
+    for p in props {
+        push_str(mut out, p.key)
+        out.push_u64_le(p.sym.to_u64())
+        push_val(mut out, p.value)
+        push_val(mut out, p.getter)
+        push_val(mut out, p.setter)
+        let flags: u8 = (if p.writable { 1 } else { 0 })
+            | (if p.enumerable { 2 } else { 0 })
+            | (if p.configurable { 4 } else { 0 })
+        out.push_byte(flags)
+    }
+}
+
+priv fn read_props(data: [u8], mut at: u64) -> Option<Vec<bbp.vm.eval_core.Prop>> {
+    let .Some(n32) = read_u32(data, mut at) else { return .None }
+    let n = n32.to_u64()
+    if n > 8388608 { return .None }
+    let out: Vec<bbp.vm.eval_core.Prop> = Vec.with_capacity(n)
+    for _ in 0..n {
+        let .Some(key) = read_str(data, mut at) else { return .None }
+        let .Some(sym) = read_i64(data, mut at) else { return .None }
+        let .Some(value) = read_val(data, mut at) else { return .None }
+        let .Some(getter) = read_val(data, mut at) else { return .None }
+        let .Some(setter) = read_val(data, mut at) else { return .None }
+        let .Some(flags) = read_u8(data, mut at) else { return .None }
+        if flags > 7 { return .None }
+        out.push(bbp.vm.eval_core.Prop {
+            key: move key
+            sym
+            value
+            getter
+            setter
+            writable: (flags & 1) != 0
+            enumerable: (flags & 2) != 0
+            configurable: (flags & 4) != 0
+        })
+    }
+    .Some(move out)
+}
+
+priv fn write_vals(mut out: std.bytes.Bytes, vs: Vec<bbp.vm.value.Value>) {
+    out.push_u32_le(vs.len().to_u32())
+    for v in vs { push_val(mut out, v) }
+}
+
+@overflow(wrap)
+priv fn read_vals(data: [u8], mut at: u64) -> Option<Vec<bbp.vm.value.Value>> {
+    let .Some(n32) = read_u32(data, mut at) else { return .None }
+    let n = n32.to_u64()
+    if n > (data.len() - at) / 8 { return .None }
+    let byte_len = n * 8
+    let s = data[at..(at + byte_len)]
+    let out: Vec<bbp.vm.value.Value> = Vec.with_capacity(n)
+    let off: u64 = 0
+    for _ in 0..n {
+        out.push(bbp.vm.value.Value { word: le_u64(s, off) })
+        off += 8
+    }
+    at += byte_len
+    .Some(move out)
+}
+
+priv fn write_u8s(mut out: std.bytes.Bytes, vs: Vec<u8>) {
+    out.push_u32_le(vs.len().to_u32())
+    out.push_bytes(vs)
+}
+
+@overflow(wrap)
+priv fn read_u8s(data: [u8], mut at: u64) -> Option<Vec<u8>> {
+    let .Some(n32) = read_u32(data, mut at) else { return .None }
+    let n = n32.to_u64()
+    if n > data.len() - at { return .None }
+    let s = data[at..(at + n)]
+    let out: Vec<u8> = Vec.with_capacity(n)
+    for b in s { out.push(b) }
+    at += n
+    .Some(move out)
+}
+
+priv fn write_u16s(mut out: std.bytes.Bytes, vs: Vec<u16>) {
+    out.push_u32_le(vs.len().to_u32())
+    for v in vs { out.push_u16_le(v) }
+}
+
+@overflow(wrap)
+priv fn read_u16s(data: [u8], mut at: u64) -> Option<Vec<u16>> {
+    let .Some(n32) = read_u32(data, mut at) else { return .None }
+    let n = n32.to_u64()
+    if n > (data.len() - at) / 2 { return .None }
+    let byte_len = n * 2
+    let s = data[at..(at + byte_len)]
+    let out: Vec<u16> = Vec.with_capacity(n)
+    let off: u64 = 0
+    for _ in 0..n {
+        out.push(le_u16(s, off))
+        off += 2
+    }
+    at += byte_len
+    .Some(move out)
+}
+
+priv fn write_u32s(mut out: std.bytes.Bytes, vs: Vec<u32>) {
+    out.push_u32_le(vs.len().to_u32())
+    for v in vs { out.push_u32_le(v) }
+}
+
+@overflow(wrap)
+priv fn read_u32s(data: [u8], mut at: u64) -> Option<Vec<u32>> {
+    let .Some(n32) = read_u32(data, mut at) else { return .None }
+    let n = n32.to_u64()
+    if n > (data.len() - at) / 4 { return .None }
+    let byte_len = n * 4
+    let s = data[at..(at + byte_len)]
+    let out: Vec<u32> = Vec.with_capacity(n)
+    let off: u64 = 0
+    for _ in 0..n {
+        out.push(le_u32(s, off))
+        off += 4
+    }
+    at += byte_len
+    .Some(move out)
+}
+
+priv fn write_u64s(mut out: std.bytes.Bytes, vs: Vec<u64>) {
+    out.push_u32_le(vs.len().to_u32())
+    for v in vs { out.push_u64_le(v) }
+}
+
+@overflow(wrap)
+priv fn read_u64s(data: [u8], mut at: u64) -> Option<Vec<u64>> {
+    let .Some(n32) = read_u32(data, mut at) else { return .None }
+    let n = n32.to_u64()
+    if n > (data.len() - at) / 8 { return .None }
+    let byte_len = n * 8
+    let s = data[at..(at + byte_len)]
+    let out: Vec<u64> = Vec.with_capacity(n)
+    let off: u64 = 0
+    for _ in 0..n {
+        out.push(le_u64(s, off))
+        off += 8
+    }
+    at += byte_len
+    .Some(move out)
+}
+
+priv fn write_strs(mut out: std.bytes.Bytes, vs: Vec<str>) {
+    out.push_u32_le(vs.len().to_u32())
+    for s in vs { push_str(mut out, s) }
+}
+
+priv fn read_strs(data: [u8], mut at: u64) -> Option<Vec<str>> {
+    let .Some(n32) = read_u32(data, mut at) else { return .None }
+    let n = n32.to_u64()
+    if n > 8388608 { return .None }
+    let out: Vec<str> = Vec.with_capacity(n)
+    for _ in 0..n {
+        let .Some(s) = read_str(data, mut at) else { return .None }
+        out.push(move s)
+    }
+    .Some(move out)
+}
+
+priv fn write_ranges(mut out: std.bytes.Bytes, vs: Vec<bbp.vm.snapshot.SnapRange>) {
+    out.push_u32_le(vs.len().to_u32())
+    for r in vs {
+        out.push_u32_le(r.start)
+        out.push_u32_le(r.len)
+    }
+}
+
+@overflow(wrap)
+priv fn read_ranges(data: [u8], mut at: u64) -> Option<Vec<bbp.vm.snapshot.SnapRange>> {
+    let .Some(n32) = read_u32(data, mut at) else { return .None }
+    let n = n32.to_u64()
+    if n > (data.len() - at) / 8 { return .None }
+    let byte_len = n * 8
+    let s = data[at..(at + byte_len)]
+    let out: Vec<bbp.vm.snapshot.SnapRange> = Vec.with_capacity(n)
+    let off: u64 = 0
+    for _ in 0..n {
+        let start = le_u32(s, off)
+        let len = le_u32(s, off + 4)
+        out.push(bbp.vm.snapshot.SnapRange { start, len })
+        off += 8
+    }
+    at += byte_len
+    .Some(move out)
+}
+
+priv fn write_call_frame(mut out: std.bytes.Bytes, f: bbp.vm.eval_core.CallFrame) {
+    out.push_u64_le(f.fid)
+    out.push_u64_le(f.pc)
+    out.push_u64_le(f.local_base)
+    out.push_u64_le(f.operand_base)
+    push_val(mut out, f.callee)
+    push_val(mut out, f.receiver)
+    out.push_u64_le(f.argc)
+    push_bool(mut out, f.constructing)
+    push_val(mut out, f.new_obj)
+    push_val(mut out, f.new_target)
+}
+
+priv fn read_call_frame(data: [u8], mut at: u64) -> Option<bbp.vm.eval_core.CallFrame> {
+    let .Some(fid) = read_u64(data, mut at) else { return .None }
+    let .Some(pc) = read_u64(data, mut at) else { return .None }
+    let .Some(local_base) = read_u64(data, mut at) else { return .None }
+    let .Some(operand_base) = read_u64(data, mut at) else { return .None }
+    let .Some(callee) = read_val(data, mut at) else { return .None }
+    let .Some(receiver) = read_val(data, mut at) else { return .None }
+    let .Some(argc) = read_u64(data, mut at) else { return .None }
+    let .Some(constructing) = read_bool(data, mut at) else { return .None }
+    let .Some(new_obj) = read_val(data, mut at) else { return .None }
+    let .Some(new_target) = read_val(data, mut at) else { return .None }
+    .Some(bbp.vm.eval_core.CallFrame {
+        fid, pc, local_base, operand_base, callee, receiver, argc, constructing, new_obj, new_target
+    })
+}
+
+priv fn write_handlers(mut out: std.bytes.Bytes, hs: Vec<bbp.vm.eval_core.ExHandler>) {
+    out.push_u32_le(hs.len().to_u32())
+    for hd in hs {
+        out.push_u64_le(hd.frame)
+        out.push_u64_le(hd.target_pc)
+        out.push_u64_le(hd.operand_base)
+        out.push_byte(handler_kind_tag(hd.kind))
+        push_val(mut out, hd.value)
+    }
+}
+
+priv fn read_handlers(data: [u8], mut at: u64) -> Option<Vec<bbp.vm.eval_core.ExHandler>> {
+    let .Some(n32) = read_u32(data, mut at) else { return .None }
+    let n = n32.to_u64()
+    if n > (data.len() - at) / 33 { return .None }
+    let out: Vec<bbp.vm.eval_core.ExHandler> = Vec.with_capacity(n)
+    for _ in 0..n {
+        let .Some(frame) = read_u64(data, mut at) else { return .None }
+        let .Some(target_pc) = read_u64(data, mut at) else { return .None }
+        let .Some(operand_base) = read_u64(data, mut at) else { return .None }
+        let .Some(kt) = read_u8(data, mut at) else { return .None }
+        let .Some(kind) = tag_to_handler_kind(kt) else { return .None }
+        let .Some(value) = read_val(data, mut at) else { return .None }
+        out.push(bbp.vm.eval_core.ExHandler { frame, target_pc, operand_base, kind, value })
+    }
+    .Some(move out)
+}
+
+priv fn write_reaction(mut out: std.bytes.Bytes, r: bbp.vm.eval_core.PromiseReaction) {
+    out.push_byte(r.mode)
+    out.push_u32_le(r.async_id)
+    out.push_u32_le(r.child_pid)
+    push_bool(mut out, r.has_child)
+    push_val(mut out, r.on_fulfilled)
+    push_val(mut out, r.on_rejected)
+}
+
+priv fn read_reaction(data: [u8], mut at: u64) -> Option<bbp.vm.eval_core.PromiseReaction> {
+    let .Some(mode) = read_u8(data, mut at) else { return .None }
+    let .Some(async_id) = read_u32(data, mut at) else { return .None }
+    let .Some(child_pid) = read_u32(data, mut at) else { return .None }
+    let .Some(has_child) = read_bool(data, mut at) else { return .None }
+    let .Some(on_fulfilled) = read_val(data, mut at) else { return .None }
+    let .Some(on_rejected) = read_val(data, mut at) else { return .None }
+    .Some(bbp.vm.eval_core.PromiseReaction { mode, async_id, child_pid, has_child, on_fulfilled, on_rejected })
+}
+
+priv fn write_debug_code(mut out: std.bytes.Bytes, snap: bbp.vm.snapshot.VmSnapshot) {
+    write_u8s(mut out, snap.source_bytes)
+    write_vals(mut out, snap.code_constants)
+    out.push_u32_le(snap.code_strings.len().to_u32())
+    for cs in snap.code_strings {
+        out.push_u32_le(cs.start)
+        out.push_u32_le(cs.len)
+        push_bool(mut out, cs.wide)
+        push_bool(mut out, cs.key)
+    }
+    write_u8s(mut out, snap.depths)
+    out.push_u32_le(snap.deep_depths.len().to_u32())
+    for dd in snap.deep_depths {
+        out.push_u32_le(dd.pc)
+        out.push_u32_le(dd.depth.to_u32())
+    }
+    write_u8s(mut out, snap.spans)
+    out.push_u32_le(snap.span_meta.len().to_u32())
+    for sm in snap.span_meta {
+        out.push_u32_le(sm.offset)
+        out.push_u32_le(sm.base)
+    }
+    write_u8s(mut out, snap.image)
+    write_u32s(mut out, snap.cold)
+    write_u32s(mut out, snap.heights)
+    out.push_u32_le(snap.patterns.len().to_u32())
+    for pat in snap.patterns {
+        out.push_u32_le(pat.op)
+        push_bool(mut out, pat.literal)
+        out.push_byte(pat.flags)
+        out.push_byte(pat.failure)
+        out.push_u32_le(pat.captures)
+        out.push_u32_le(pat.repeats)
+        out.push_u32_le(pat.start)
+        out.push_u32_le(pat.instructions)
+        out.push_u32_le(pat.members)
+        out.push_u32_le(pat.names)
+        out.push_u32_le(pat.units)
+        out.push_u32_le(pat.unit_count)
+    }
+    out.push_u32_le(snap.pattern_ops.len().to_u32())
+    for po in snap.pattern_ops {
+        out.push_byte(po.kind)
+        out.push_byte(po.flags)
+        out.push_u32_le(po.a)
+        out.push_u32_le(po.b)
+        out.push_u32_le(po.c)
+        out.push_u32_le(po.d)
+    }
+}
+
+pub fn encode(snap: bbp.vm.snapshot.VmSnapshot) -> Vec<u8> {
+    let est = bbp.vm.snapshot.footprint_bytes(snap)
+    let out = std.bytes.Bytes.with_capacity(if est > 16 { est } else { 64 })
+    // 16-byte preamble placeholder (magic + version + checksum)
+    out.push_str("BBPS")
+    out.push_u32_le(FORMAT_VERSION)
+    out.push_u64_le(0)
+
+    write_header(mut out, snap.header)
+    out.push_u32_le(snap.objs.len().to_u32())
+    for o in snap.objs {
+        out.push_byte(obj_kind_tag(o.kind))
+        out.push_byte(o.flags)
+        out.push_u32_le(o.proto)
+        out.push_u32_le(o.func_id)
+        out.push_u32_le(o.captures_start)
+        out.push_u32_le(o.captures_len)
+        out.push_u32_le(o.iter_idx)
+        out.push_u32_le(o.elems_start)
+        out.push_u32_le(o.elems_len)
+        out.push_u32_le(o.props_start)
+        out.push_u32_le(o.props_len)
+        out.push_u32_le(o.priv_start)
+        out.push_u32_le(o.priv_len)
+        push_val(mut out, o.cell_val)
+    }
+    write_vals(mut out, snap.elems)
+    write_props(mut out, snap.props)
+    write_props(mut out, snap.priv_props)
+    out.push_u32_le(snap.strings.len().to_u32())
+    for se in snap.strings {
+        out.push_u64_le(se.start)
+        out.push_u64_le(se.len)
+    }
+    write_u16s(mut out, snap.units)
+    write_vals(mut out, snap.consts)
+    write_vals(mut out, snap.captures)
+    write_strs(mut out, snap.symbols)
+    write_strs(mut out, snap.sym_for_keys)
+    write_u32s(mut out, snap.sym_for_vals)
+    write_ranges(mut out, snap.map_ranges)
+    out.push_u32_le(snap.map_pairs.len().to_u32())
+    for (k, v) in snap.map_pairs {
+        push_val(mut out, k)
+        push_val(mut out, v)
+    }
+    out.push_u32_le(snap.dates.len().to_u32())
+    for d in snap.dates { out.push_u64_le(d.to_bits()) }
+    out.push_u32_le(snap.regexps.len().to_u32())
+    for r in snap.regexps {
+        push_str(mut out, r.pattern)
+        push_str(mut out, r.flags)
+        let rf: u8 = (if r.global { 1 } else { 0 })
+            | (if r.ignore_case { 2 } else { 0 })
+            | (if r.multiline { 4 } else { 0 })
+            | (if r.dot_all { 8 } else { 0 })
+            | (if r.unicode { 16 } else { 0 })
+            | (if r.sticky { 32 } else { 0 })
+        out.push_byte(rf)
+        out.push_u64_le(r.last_index.to_u64())
+    }
+    out.push_u32_le(snap.bound_fns.len().to_u32())
+    for bf in snap.bound_fns {
+        push_val(mut out, bf.target)
+        push_val(mut out, bf.bound_this)
+        out.push_u32_le(bf.args_start)
+        out.push_u32_le(bf.args_len)
+    }
+    write_vals(mut out, snap.bound_args)
+    out.push_u32_le(snap.proxies.len().to_u32())
+    for px in snap.proxies {
+        push_val(mut out, px.target)
+        push_val(mut out, px.handler)
+        push_bool(mut out, px.revoked)
+    }
+    write_ranges(mut out, snap.buffer_ranges)
+    write_u8s(mut out, snap.buffer_bytes)
+    out.push_u32_le(snap.templates.len().to_u32())
+    for (k, oid) in snap.templates {
+        out.push_u64_le(k)
+        out.push_u32_le(oid)
+    }
+    out.push_u32_le(snap.promises.len().to_u32())
+    for pr in snap.promises {
+        out.push_byte(pr.state)
+        push_bool(mut out, pr.handled)
+        push_val(mut out, pr.result)
+        out.push_u32_le(pr.react_start)
+        out.push_u32_le(pr.react_len)
+    }
+    out.push_u32_le(snap.promise_reactions.len().to_u32())
+    for r in snap.promise_reactions { write_reaction(mut out, r) }
+    out.push_u32_le(snap.promise_closures.len().to_u32())
+    for pc in snap.promise_closures {
+        out.push_byte(pc.tag)
+        out.push_u32_le(pc.pid)
+        out.push_u32_le(pc.aux_oid)
+        out.push_u32_le(pc.idx)
+        out.push_u32_le(pc.counter_idx)
+        push_val(mut out, pc.val)
+    }
+    out.push_u32_le(snap.promise_settled_flags.len().to_u32())
+    for fl in snap.promise_settled_flags { push_bool(mut out, fl) }
+    write_u64s(mut out, snap.promise_counters)
+    out.push_u32_le(snap.microtasks.len().to_u32())
+    for mt in snap.microtasks {
+        out.push_byte(mt.kind)
+        push_bool(mut out, mt.is_rejected)
+        push_val(mut out, mt.value)
+        write_reaction(mut out, mt.reaction)
+        out.push_u32_le(mt.target_pid)
+        push_val(mut out, mt.fn_val)
+    }
+    out.push_u32_le(snap.suspended_asyncs.len().to_u32())
+    for sa in snap.suspended_asyncs {
+        out.push_u32_le(sa.promise_oid)
+        write_call_frame(mut out, sa.frame)
+        write_vals(mut out, sa.locals)
+        write_vals(mut out, sa.operands)
+        write_handlers(mut out, sa.handlers)
+        push_bool(mut out, sa.active)
+    }
+    out.push_u32_le(snap.generators.len().to_u32())
+    for g in snap.generators {
+        out.push_byte(g.state)
+        push_bool(mut out, g.delegated_yield)
+        write_call_frame(mut out, g.frame)
+        write_vals(mut out, g.locals)
+        write_vals(mut out, g.operands)
+        write_handlers(mut out, g.handlers)
+    }
+    out.push_u32_le(snap.async_gens.len().to_u32())
+    for ag in snap.async_gens {
+        out.push_byte(ag.state)
+        push_bool(mut out, ag.waiting_await)
+        write_call_frame(mut out, ag.frame)
+        write_vals(mut out, ag.locals)
+        write_vals(mut out, ag.operands)
+        write_handlers(mut out, ag.handlers)
+        out.push_u32_le(ag.queue.len().to_u32())
+        for req in ag.queue {
+            out.push_u32_le(req.promise_oid)
+            out.push_byte(req.kind)
+            push_val(mut out, req.arg)
+        }
+        out.push_u64_le(ag.queue_head)
+    }
+    out.push_u32_le(snap.typed_arrays.len().to_u32())
+    for ta in snap.typed_arrays {
+        out.push_byte(ta.elem_kind)
+        out.push_u32_le(ta.buf_oid)
+        out.push_u32_le(ta.buf_idx)
+        out.push_u64_le(ta.byte_offset)
+        out.push_u64_le(ta.length)
+    }
+    write_u32s(mut out, snap.ta_protos)
+
+    // Live execution Code tables
+    out.push_u32_le(snap.functions.len().to_u32())
+    for f in snap.functions {
+        out.push_u32_le(f.start)
+        out.push_u32_le(f.count)
+        out.push_u32_le(f.constants)
+        out.push_u32_le(f.children)
+        out.push_u32_le(f.params)
+        out.push_u32_le(f.locals)
+        out.push_u32_le(f.captures)
+        let ff: u8 = (if f.strict { 1 } else { 0 })
+            | (if f.generator { 2 } else { 0 })
+            | (if f.asynchronous { 4 } else { 0 })
+            | (if f.has_text { 8 } else { 0 })
+            | (if f.simple { 16 } else { 0 })
+            | (if f.eval { 32 } else { 0 })
+        out.push_byte(ff)
+        out.push_u64_le(f.kind.to_u64())
+        out.push_u32_le(f.name_start)
+        out.push_u32_le(f.name_len)
+        out.push_u32_le(f.length)
+        out.push_u32_le(f.text_start)
+        out.push_u32_le(f.text_end)
+    }
+    out.push_u32_le(snap.ins.len().to_u32())
+    let ins_bytes_len_pos = out.len()
+    out.push_u32_le(0)
+    let ins_data_start = out.len()
+    let ins_starts: Vec<u32> = Vec.with_capacity(snap.ins.len() + 1)
+    for ins in snap.ins {
+        ins_starts.push((out.len() - ins_data_start).to_u32())
+        write_ins(mut out, ins)
+    }
+    ins_starts.push((out.len() - ins_data_start).to_u32())
+    let ins_byte_len = (out.len() - ins_data_start).to_u32()
+    out.push_u32_le(snap.functions.len().to_u32())
+    for f in snap.functions {
+        let s_idx = f.start.to_u64()
+        let e_idx = s_idx + f.count.to_u64()
+        let off = ins_starts[s_idx]
+        let len = ins_starts[e_idx] - off
+        out.push_u32_le(off)
+        out.push_u32_le(len)
+    }
+    write_u32s(mut out, snap.children)
+    write_u16s(mut out, snap.code_units)
+    out.push_u32_le(snap.sites.len().to_u32())
+    for st in snap.sites {
+        out.push_u32_le(st.op)
+        out.push_u32_le(st.sources)
+        out.push_u32_le(st.count)
+        out.push_u32_le(st.record)
+        out.push_u32_le(st.length)
+    }
+    out.push_u32_le(snap.site_sources.len().to_u32())
+    for ss in snap.site_sources {
+        out.push_byte(ss.kind)
+        out.push_byte(ss.role)
+        push_bool(mut out, ss.cell)
+        out.push_u32_le(ss.index)
+    }
+    write_u8s(mut out, snap.site_records)
+    if snap.header.include_debug_code {
+        write_debug_code(mut out, snap)
+    }
+
+    let raw = out.into_vec()
+    raw.put_u32_le(ins_bytes_len_pos, ins_byte_len)
+    let csum = fnv1a_bytes(raw[16..raw.len()])
+    raw.put_u64_le(8, csum)
+    move raw
+}
+
+priv fn read_debug_code(data: [u8], mut at: u64, mut snap: bbp.vm.snapshot.VmSnapshot) -> bool {
+    let .Some(source_bytes) = read_u8s(data, mut at) else { return false }
+    let .Some(code_constants) = read_vals(data, mut at) else { return false }
+    let .Some(cs_n32) = read_u32(data, mut at) else { return false }
+    let cs_n = cs_n32.to_u64()
+    if cs_n > (data.len() - at) / 10 { return false }
+    let code_strings: Vec<bbp.vm.code.Str> = Vec.with_capacity(cs_n)
+    for _ in 0..cs_n {
+        let .Some(start) = read_u32(data, mut at) else { return false }
+        let .Some(len) = read_u32(data, mut at) else { return false }
+        let .Some(wide) = read_bool(data, mut at) else { return false }
+        let .Some(key) = read_bool(data, mut at) else { return false }
+        code_strings.push(bbp.vm.code.Str { start, len, wide, key })
+    }
+    let .Some(depths) = read_u8s(data, mut at) else { return false }
+    let .Some(dd_n32) = read_u32(data, mut at) else { return false }
+    let dd_n = dd_n32.to_u64()
+    if dd_n > (data.len() - at) / 8 { return false }
+    let deep_depths: Vec<bbp.vm.code.DeepDepth> = Vec.with_capacity(dd_n)
+    for _ in 0..dd_n {
+        let .Some(pc) = read_u32(data, mut at) else { return false }
+        let .Some(depth) = read_i32(data, mut at) else { return false }
+        deep_depths.push(bbp.vm.code.DeepDepth { pc, depth })
+    }
+    let .Some(spans) = read_u8s(data, mut at) else { return false }
+    let .Some(sm_n32) = read_u32(data, mut at) else { return false }
+    let sm_n = sm_n32.to_u64()
+    if sm_n > (data.len() - at) / 8 { return false }
+    let span_meta: Vec<bbp.vm.code.SpanMeta> = Vec.with_capacity(sm_n)
+    for _ in 0..sm_n {
+        let .Some(offset) = read_u32(data, mut at) else { return false }
+        let .Some(base) = read_u32(data, mut at) else { return false }
+        span_meta.push(bbp.vm.code.SpanMeta { offset, base })
+    }
+    let .Some(image) = read_u8s(data, mut at) else { return false }
+    let .Some(cold) = read_u32s(data, mut at) else { return false }
+    let .Some(heights) = read_u32s(data, mut at) else { return false }
+    let .Some(pn32) = read_u32(data, mut at) else { return false }
+    let pn = pn32.to_u64()
+    if pn > (data.len() - at) / 39 { return false }
+    let patterns: Vec<bbp.vm.program.Pattern> = Vec.with_capacity(pn)
+    for _ in 0..pn {
+        let .Some(op) = read_u32(data, mut at) else { return false }
+        let .Some(literal) = read_bool(data, mut at) else { return false }
+        let .Some(flags) = read_u8(data, mut at) else { return false }
+        let .Some(failure) = read_u8(data, mut at) else { return false }
+        let .Some(captures) = read_u32(data, mut at) else { return false }
+        let .Some(repeats) = read_u32(data, mut at) else { return false }
+        let .Some(start) = read_u32(data, mut at) else { return false }
+        let .Some(instructions) = read_u32(data, mut at) else { return false }
+        let .Some(members) = read_u32(data, mut at) else { return false }
+        let .Some(names) = read_u32(data, mut at) else { return false }
+        let .Some(units) = read_u32(data, mut at) else { return false }
+        let .Some(unit_count) = read_u32(data, mut at) else { return false }
+        patterns.push(bbp.vm.program.Pattern {
+            op, literal, flags, failure, captures, repeats, start, instructions, members, names, units, unit_count
+        })
+    }
+    let .Some(pon32) = read_u32(data, mut at) else { return false }
+    let pon = pon32.to_u64()
+    if pon > (data.len() - at) / 18 { return false }
+    let pattern_ops: Vec<bbp.vm.program.PatternOp> = Vec.with_capacity(pon)
+    for _ in 0..pon {
+        let .Some(kind) = read_u8(data, mut at) else { return false }
+        let .Some(flags) = read_u8(data, mut at) else { return false }
+        let .Some(a) = read_u32(data, mut at) else { return false }
+        let .Some(b) = read_u32(data, mut at) else { return false }
+        let .Some(c) = read_u32(data, mut at) else { return false }
+        let .Some(d) = read_u32(data, mut at) else { return false }
+        pattern_ops.push(bbp.vm.program.PatternOp { kind, flags, a, b, c, d })
+    }
+    snap.source_bytes = move source_bytes
+    snap.code_constants = move code_constants
+    snap.code_strings = move code_strings
+    snap.depths = move depths
+    snap.deep_depths = move deep_depths
+    snap.spans = move spans
+    snap.span_meta = move span_meta
+    snap.image = move image
+    snap.cold = move cold
+    snap.heights = move heights
+    snap.patterns = move patterns
+    snap.pattern_ops = move pattern_ops
+    true
+}
+
+@overflow(wrap)
+priv fn read_objs_vec(data: [u8], mut at: u64, mut ctrl: bbp.vm.snapshot.SnapControl) -> Option<Vec<bbp.vm.snapshot.SnapObj>> {
+    let .Some(obj_n32) = read_u32(data, mut at) else { return fail_ctrl_none(mut ctrl, .Length) }
+    let obj_n = obj_n32.to_u64()
+    if obj_n > (data.len() - at) / 54 { return fail_ctrl_none(mut ctrl, .Length) }
+    let byte_len = obj_n * 54
+    let s = data[at..(at + byte_len)]
+    let objs: Vec<bbp.vm.snapshot.SnapObj> = Vec.with_capacity(obj_n)
+    let off: u64 = 0
+    for _ in 0..obj_n {
+        let .Some(kind) = tag_to_obj_kind(s[off]) else { return fail_ctrl_none(mut ctrl, .Link) }
+        let flags = s[off + 1]
+        let proto = le_u32(s, off + 2)
+        let func_id = le_u32(s, off + 6)
+        let captures_start = le_u32(s, off + 10)
+        let captures_len = le_u32(s, off + 14)
+        let iter_idx = le_u32(s, off + 18)
+        let elems_start = le_u32(s, off + 22)
+        let elems_len = le_u32(s, off + 26)
+        let props_start = le_u32(s, off + 30)
+        let props_len = le_u32(s, off + 34)
+        let priv_start = le_u32(s, off + 38)
+        let priv_len = le_u32(s, off + 42)
+        let cell_val = bbp.vm.value.Value { word: le_u64(s, off + 46) }
+        objs.push(bbp.vm.snapshot.SnapObj {
+            kind, flags, proto, func_id, captures_start, captures_len, iter_idx
+            elems_start, elems_len, props_start, props_len, priv_start, priv_len, cell_val
+        })
+        off += 54
+    }
+    at += byte_len
+    .Some(move objs)
+}
+
+@overflow(wrap)
+priv fn read_strings_vec(data: [u8], mut at: u64) -> Option<Vec<bbp.vm.eval_core.StrEntry>> {
+    let .Some(sn32) = read_u32(data, mut at) else { return .None }
+    let sn = sn32.to_u64()
+    if sn > (data.len() - at) / 16 { return .None }
+    let byte_len = sn * 16
+    let s = data[at..(at + byte_len)]
+    let out: Vec<bbp.vm.eval_core.StrEntry> = Vec.with_capacity(sn)
+    let off: u64 = 0
+    for _ in 0..sn {
+        out.push(bbp.vm.eval_core.StrEntry { start: le_u64(s, off), len: le_u64(s, off + 8) })
+        off += 16
+    }
+    at += byte_len
+    .Some(move out)
+}
+
+@overflow(wrap)
+priv fn read_map_pairs_vec(data: [u8], mut at: u64) -> Option<Vec<(bbp.vm.value.Value, bbp.vm.value.Value)>> {
+    let .Some(n32) = read_u32(data, mut at) else { return .None }
+    let n = n32.to_u64()
+    if n > (data.len() - at) / 16 { return .None }
+    let byte_len = n * 16
+    let s = data[at..(at + byte_len)]
+    let out: Vec<(bbp.vm.value.Value, bbp.vm.value.Value)> = Vec.with_capacity(n)
+    let off: u64 = 0
+    for _ in 0..n {
+        out.push((bbp.vm.value.Value { word: le_u64(s, off) }, bbp.vm.value.Value { word: le_u64(s, off + 8) }))
+        off += 16
+    }
+    at += byte_len
+    .Some(move out)
+}
+
+@overflow(wrap)
+priv fn read_dates_vec(data: [u8], mut at: u64) -> Option<Vec<f64>> {
+    let .Some(n32) = read_u32(data, mut at) else { return .None }
+    let n = n32.to_u64()
+    if n > (data.len() - at) / 8 { return .None }
+    let byte_len = n * 8
+    let s = data[at..(at + byte_len)]
+    let out: Vec<f64> = Vec.with_capacity(n)
+    let off: u64 = 0
+    for _ in 0..n {
+        out.push(std.f64.from_bits(le_u64(s, off)))
+        off += 8
+    }
+    at += byte_len
+    .Some(move out)
+}
+
+priv fn read_regexps_vec(data: [u8], mut at: u64) -> Option<Vec<bbp.vm.eval_core.RegExpState>> {
+    let .Some(n32) = read_u32(data, mut at) else { return .None }
+    let n = n32.to_u64()
+    if n > 8388608 { return .None }
+    let out: Vec<bbp.vm.eval_core.RegExpState> = Vec.with_capacity(n)
+    for _ in 0..n {
+        let .Some(pattern) = read_str(data, mut at) else { return .None }
+        let .Some(flags) = read_str(data, mut at) else { return .None }
+        let .Some(rf) = read_u8(data, mut at) else { return .None }
+        if rf > 63 { return .None }
+        let .Some(last_index) = read_i64(data, mut at) else { return .None }
+        out.push(bbp.vm.eval_core.RegExpState {
+            pattern: move pattern
+            flags: move flags
+            global: (rf & 1) != 0
+            ignore_case: (rf & 2) != 0
+            multiline: (rf & 4) != 0
+            dot_all: (rf & 8) != 0
+            unicode: (rf & 16) != 0
+            sticky: (rf & 32) != 0
+            last_index
+        })
+    }
+    .Some(move out)
+}
+
+@overflow(wrap)
+priv fn read_bound_fns_vec(data: [u8], mut at: u64) -> Option<Vec<bbp.vm.snapshot.SnapBoundFn>> {
+    let .Some(n32) = read_u32(data, mut at) else { return .None }
+    let n = n32.to_u64()
+    if n > (data.len() - at) / 24 { return .None }
+    let byte_len = n * 24
+    let s = data[at..(at + byte_len)]
+    let out: Vec<bbp.vm.snapshot.SnapBoundFn> = Vec.with_capacity(n)
+    let off: u64 = 0
+    for _ in 0..n {
+        out.push(bbp.vm.snapshot.SnapBoundFn {
+            target: bbp.vm.value.Value { word: le_u64(s, off) }
+            bound_this: bbp.vm.value.Value { word: le_u64(s, off + 8) }
+            args_start: le_u32(s, off + 16)
+            args_len: le_u32(s, off + 20)
+        })
+        off += 24
+    }
+    at += byte_len
+    .Some(move out)
+}
+
+@overflow(wrap)
+priv fn read_proxies_vec(data: [u8], mut at: u64) -> Option<Vec<bbp.vm.eval_core.ProxyState>> {
+    let .Some(n32) = read_u32(data, mut at) else { return .None }
+    let n = n32.to_u64()
+    if n > (data.len() - at) / 17 { return .None }
+    let byte_len = n * 17
+    let s = data[at..(at + byte_len)]
+    let out: Vec<bbp.vm.eval_core.ProxyState> = Vec.with_capacity(n)
+    let off: u64 = 0
+    for _ in 0..n {
+        let rev = s[off + 16]
+        if rev > 1 { return .None }
+        out.push(bbp.vm.eval_core.ProxyState {
+            target: bbp.vm.value.Value { word: le_u64(s, off) }
+            handler: bbp.vm.value.Value { word: le_u64(s, off + 8) }
+            revoked: rev == 1
+        })
+        off += 17
+    }
+    at += byte_len
+    .Some(move out)
+}
+
+@overflow(wrap)
+priv fn read_templates_vec(data: [u8], mut at: u64) -> Option<Vec<(u64, u32)>> {
+    let .Some(n32) = read_u32(data, mut at) else { return .None }
+    let n = n32.to_u64()
+    if n > (data.len() - at) / 12 { return .None }
+    let byte_len = n * 12
+    let s = data[at..(at + byte_len)]
+    let out: Vec<(u64, u32)> = Vec.with_capacity(n)
+    let off: u64 = 0
+    for _ in 0..n {
+        out.push((le_u64(s, off), le_u32(s, off + 8)))
+        off += 12
+    }
+    at += byte_len
+    .Some(move out)
+}
+
+@overflow(wrap)
+priv fn read_promises_vec(data: [u8], mut at: u64) -> Option<Vec<bbp.vm.snapshot.SnapPromise>> {
+    let .Some(n32) = read_u32(data, mut at) else { return .None }
+    let n = n32.to_u64()
+    if n > (data.len() - at) / 18 { return .None }
+    let byte_len = n * 18
+    let s = data[at..(at + byte_len)]
+    let out: Vec<bbp.vm.snapshot.SnapPromise> = Vec.with_capacity(n)
+    let off: u64 = 0
+    for _ in 0..n {
+        let handled = s[off + 1]
+        if handled > 1 { return .None }
+        out.push(bbp.vm.snapshot.SnapPromise {
+            state: s[off]
+            handled: handled == 1
+            result: bbp.vm.value.Value { word: le_u64(s, off + 2) }
+            react_start: le_u32(s, off + 10)
+            react_len: le_u32(s, off + 14)
+        })
+        off += 18
+    }
+    at += byte_len
+    .Some(move out)
+}
+
+@overflow(wrap)
+priv fn read_reactions_vec(data: [u8], mut at: u64) -> Option<Vec<bbp.vm.eval_core.PromiseReaction>> {
+    let .Some(n32) = read_u32(data, mut at) else { return .None }
+    let n = n32.to_u64()
+    if n > (data.len() - at) / 26 { return .None }
+    let byte_len = n * 26
+    let s = data[at..(at + byte_len)]
+    let out: Vec<bbp.vm.eval_core.PromiseReaction> = Vec.with_capacity(n)
+    let off: u64 = 0
+    for _ in 0..n {
+        let has_child = s[off + 9]
+        if has_child > 1 { return .None }
+        out.push(bbp.vm.eval_core.PromiseReaction {
+            mode: s[off]
+            async_id: le_u32(s, off + 1)
+            child_pid: le_u32(s, off + 5)
+            has_child: has_child == 1
+            on_fulfilled: bbp.vm.value.Value { word: le_u64(s, off + 10) }
+            on_rejected: bbp.vm.value.Value { word: le_u64(s, off + 18) }
+        })
+        off += 26
+    }
+    at += byte_len
+    .Some(move out)
+}
+
+@overflow(wrap)
+priv fn read_promise_closures_vec(data: [u8], mut at: u64) -> Option<Vec<bbp.vm.eval_core.PromiseClosure>> {
+    let .Some(n32) = read_u32(data, mut at) else { return .None }
+    let n = n32.to_u64()
+    if n > (data.len() - at) / 25 { return .None }
+    let byte_len = n * 25
+    let s = data[at..(at + byte_len)]
+    let out: Vec<bbp.vm.eval_core.PromiseClosure> = Vec.with_capacity(n)
+    let off: u64 = 0
+    for _ in 0..n {
+        out.push(bbp.vm.eval_core.PromiseClosure {
+            tag: s[off]
+            pid: le_u32(s, off + 1)
+            aux_oid: le_u32(s, off + 5)
+            idx: le_u32(s, off + 9)
+            counter_idx: le_u32(s, off + 13)
+            val: bbp.vm.value.Value { word: le_u64(s, off + 17) }
+        })
+        off += 25
+    }
+    at += byte_len
+    .Some(move out)
+}
+
+@overflow(wrap)
+priv fn read_bools_vec(data: [u8], mut at: u64) -> Option<Vec<bool>> {
+    let .Some(n32) = read_u32(data, mut at) else { return .None }
+    let n = n32.to_u64()
+    if n > data.len() - at { return .None }
+    let s = data[at..(at + n)]
+    let out: Vec<bool> = Vec.with_capacity(n)
+    for b in s {
+        if b > 1 { return .None }
+        out.push(b == 1)
+    }
+    at += n
+    .Some(move out)
+}
+
+@overflow(wrap)
+priv fn read_microtasks_vec(data: [u8], mut at: u64) -> Option<Vec<bbp.vm.eval_core.Microtask>> {
+    let .Some(n32) = read_u32(data, mut at) else { return .None }
+    let n = n32.to_u64()
+    if n > (data.len() - at) / 48 { return .None }
+    let byte_len = n * 48
+    let s = data[at..(at + byte_len)]
+    let out: Vec<bbp.vm.eval_core.Microtask> = Vec.with_capacity(n)
+    let off: u64 = 0
+    for _ in 0..n {
+        let is_rej = s[off + 1]
+        let has_child = s[off + 19]
+        if is_rej > 1 || has_child > 1 { return .None }
+        let reaction = bbp.vm.eval_core.PromiseReaction {
+            mode: s[off + 10]
+            async_id: le_u32(s, off + 11)
+            child_pid: le_u32(s, off + 15)
+            has_child: has_child == 1
+            on_fulfilled: bbp.vm.value.Value { word: le_u64(s, off + 20) }
+            on_rejected: bbp.vm.value.Value { word: le_u64(s, off + 28) }
+        }
+        out.push(bbp.vm.eval_core.Microtask {
+            kind: s[off]
+            is_rejected: is_rej == 1
+            value: bbp.vm.value.Value { word: le_u64(s, off + 2) }
+            reaction
+            target_pid: le_u32(s, off + 36)
+            fn_val: bbp.vm.value.Value { word: le_u64(s, off + 40) }
+        })
+        off += 48
+    }
+    at += byte_len
+    .Some(move out)
+}
+
+priv fn read_suspended_asyncs_vec(data: [u8], mut at: u64) -> Option<Vec<bbp.vm.eval_core.SuspendedAsync>> {
+    let .Some(n32) = read_u32(data, mut at) else { return .None }
+    let n = n32.to_u64()
+    if n > 8388608 { return .None }
+    let out: Vec<bbp.vm.eval_core.SuspendedAsync> = Vec.with_capacity(n)
+    for _ in 0..n {
+        let .Some(promise_oid) = read_u32(data, mut at) else { return .None }
+        let .Some(frame) = read_call_frame(data, mut at) else { return .None }
+        let .Some(locals) = read_vals(data, mut at) else { return .None }
+        let .Some(operands) = read_vals(data, mut at) else { return .None }
+        let .Some(handlers) = read_handlers(data, mut at) else { return .None }
+        let .Some(active) = read_bool(data, mut at) else { return .None }
+        out.push(bbp.vm.eval_core.SuspendedAsync {
+            promise_oid, frame: move frame, locals: move locals, operands: move operands, handlers: move handlers, active
+        })
+    }
+    .Some(move out)
+}
+
+priv fn read_generators_vec(data: [u8], mut at: u64) -> Option<Vec<bbp.vm.eval_core.GeneratorState>> {
+    let .Some(n32) = read_u32(data, mut at) else { return .None }
+    let n = n32.to_u64()
+    if n > 8388608 { return .None }
+    let out: Vec<bbp.vm.eval_core.GeneratorState> = Vec.with_capacity(n)
+    for _ in 0..n {
+        let .Some(state) = read_u8(data, mut at) else { return .None }
+        let .Some(delegated_yield) = read_bool(data, mut at) else { return .None }
+        let .Some(frame) = read_call_frame(data, mut at) else { return .None }
+        let .Some(locals) = read_vals(data, mut at) else { return .None }
+        let .Some(operands) = read_vals(data, mut at) else { return .None }
+        let .Some(handlers) = read_handlers(data, mut at) else { return .None }
+        out.push(bbp.vm.eval_core.GeneratorState {
+            state, delegated_yield, frame: move frame, locals: move locals, operands: move operands, handlers: move handlers
+        })
+    }
+    .Some(move out)
+}
+
+priv fn read_async_gens_vec(data: [u8], mut at: u64) -> Option<Vec<bbp.vm.eval_core.AsyncGenState>> {
+    let .Some(n32) = read_u32(data, mut at) else { return .None }
+    let n = n32.to_u64()
+    if n > 8388608 { return .None }
+    let out: Vec<bbp.vm.eval_core.AsyncGenState> = Vec.with_capacity(n)
+    for _ in 0..n {
+        let .Some(state) = read_u8(data, mut at) else { return .None }
+        let .Some(waiting_await) = read_bool(data, mut at) else { return .None }
+        let .Some(frame) = read_call_frame(data, mut at) else { return .None }
+        let .Some(locals) = read_vals(data, mut at) else { return .None }
+        let .Some(operands) = read_vals(data, mut at) else { return .None }
+        let .Some(handlers) = read_handlers(data, mut at) else { return .None }
+        let .Some(qn32) = read_u32(data, mut at) else { return .None }
+        let qn = qn32.to_u64()
+        if qn > (data.len() - at) / 13 { return .None }
+        let queue: Vec<bbp.vm.eval_core.AsyncGenRequest> = Vec.with_capacity(qn)
+        for _ in 0..qn {
+            let .Some(promise_oid) = read_u32(data, mut at) else { return .None }
+            let .Some(kind) = read_u8(data, mut at) else { return .None }
+            let .Some(arg) = read_val(data, mut at) else { return .None }
+            queue.push(bbp.vm.eval_core.AsyncGenRequest { promise_oid, kind, arg })
+        }
+        let .Some(queue_head) = read_u64(data, mut at) else { return .None }
+        out.push(bbp.vm.eval_core.AsyncGenState {
+            state, waiting_await, frame: move frame, locals: move locals, operands: move operands, handlers: move handlers, queue: move queue, queue_head
+        })
+    }
+    .Some(move out)
+}
+
+@overflow(wrap)
+priv fn read_typed_arrays_vec(data: [u8], mut at: u64) -> Option<Vec<bbp.vm.eval_core.TypedArrayState>> {
+    let .Some(n32) = read_u32(data, mut at) else { return .None }
+    let n = n32.to_u64()
+    if n > (data.len() - at) / 25 { return .None }
+    let byte_len = n * 25
+    let s = data[at..(at + byte_len)]
+    let out: Vec<bbp.vm.eval_core.TypedArrayState> = Vec.with_capacity(n)
+    let off: u64 = 0
+    for _ in 0..n {
+        out.push(bbp.vm.eval_core.TypedArrayState {
+            elem_kind: s[off]
+            buf_oid: le_u32(s, off + 1)
+            buf_idx: le_u32(s, off + 5)
+            byte_offset: le_u64(s, off + 9)
+            length: le_u64(s, off + 17)
+        })
+        off += 25
+    }
+    at += byte_len
+    .Some(move out)
+}
+
+@overflow(wrap)
+priv fn read_functions_vec(data: [u8], mut at: u64) -> Option<Vec<bbp.vm.code.Function>> {
+    let .Some(n32) = read_u32(data, mut at) else { return .None }
+    let n = n32.to_u64()
+    if n > (data.len() - at) / 57 { return .None }
+    let byte_len = n * 57
+    let s = data[at..(at + byte_len)]
+    let out: Vec<bbp.vm.code.Function> = Vec.with_capacity(n)
+    let off: u64 = 0
+    for _ in 0..n {
+        let ff = s[off + 28]
+        if ff > 63 { return .None }
+        out.push(bbp.vm.code.Function {
+            start: le_u32(s, off)
+            count: le_u32(s, off + 4)
+            constants: le_u32(s, off + 8)
+            children: le_u32(s, off + 12)
+            params: le_u32(s, off + 16)
+            locals: le_u32(s, off + 20)
+            captures: le_u32(s, off + 24)
+            strict: (ff & 1) != 0
+            kind: le_u64(s, off + 29).to_i64()
+            generator: (ff & 2) != 0
+            asynchronous: (ff & 4) != 0
+            name_start: le_u32(s, off + 37)
+            name_len: le_u32(s, off + 41)
+            length: le_u32(s, off + 45)
+            has_text: (ff & 8) != 0
+            text_start: le_u32(s, off + 49)
+            text_end: le_u32(s, off + 53)
+            simple: (ff & 16) != 0
+            eval: (ff & 32) != 0
+        })
+        off += 57
+    }
+    at += byte_len
+    .Some(move out)
+}
+
+@overflow(wrap)
+priv fn read_ins_vec(data: [u8], mut at: u64, mut ctrl: bbp.vm.snapshot.SnapControl) -> Option<Vec<bbp.vm.code.Ins>> {
+    let .Some(in32) = read_u32(data, mut at) else { return fail_ctrl_none(mut ctrl, .Length) }
+    let .Some(byte_len32) = read_u32(data, mut at) else { return fail_ctrl_none(mut ctrl, .Length) }
+    let inn = in32.to_u64()
+    let byte_len = byte_len32.to_u64()
+    if byte_len > data.len() - at { return fail_ctrl_none(mut ctrl, .Length) }
+    let end_at = at + byte_len
+    let ins_slice = data[at..end_at]
+    let ins_at: u64 = 0
+    let ins: Vec<bbp.vm.code.Ins> = Vec.with_capacity(inn)
+    for _ in 0..inn {
+        let .Some(op) = bbp.vm.code.decode_cold_ins(ins_slice, mut ins_at) else { return fail_ctrl_none(mut ctrl, .Code) }
+        ins.push(op)
+    }
+    if ins_at != byte_len { return fail_ctrl_none(mut ctrl, .Length) }
+    at = end_at
+    let .Some(fn32) = read_u32(data, mut at) else { return fail_ctrl_none(mut ctrl, .Length) }
+    let fnn = fn32.to_u64()
+    if fnn > (data.len() - at) / 8 { return fail_ctrl_none(mut ctrl, .Length) }
+    at += fnn * 8
+    .Some(move ins)
+}
+
+@overflow(wrap)
+priv fn read_cold_ins_tables(
+    data: [u8],
+    mut at: u64,
+    expected_ins: u64,
+    expected_fns: u64,
+    mut ctrl: bbp.vm.snapshot.SnapControl
+) -> Option<(Vec<u8>, Vec<u32>, Vec<u32>)> {
+    let .Some(in32) = read_u32(data, mut at) else { return fail_ctrl_none(mut ctrl, .Length) }
+    let .Some(byte_len32) = read_u32(data, mut at) else { return fail_ctrl_none(mut ctrl, .Length) }
+    if in32.to_u64() != expected_ins { return fail_ctrl_none(mut ctrl, .Length) }
+    let byte_len = byte_len32.to_u64()
+    if byte_len > data.len() - at { return fail_ctrl_none(mut ctrl, .Length) }
+    let slice = data[at..(at + byte_len)]
+    let cold_bytes: Vec<u8> = Vec.with_capacity(byte_len)
+    for b in slice { cold_bytes.push(b) }
+    at += byte_len
+    let .Some(fn32) = read_u32(data, mut at) else { return fail_ctrl_none(mut ctrl, .Length) }
+    let fnn = fn32.to_u64()
+    if fnn != expected_fns || fnn > (data.len() - at) / 8 { return fail_ctrl_none(mut ctrl, .Length) }
+    let tab = data[at..(at + fnn * 8)]
+    let offs: Vec<u32> = Vec.with_capacity(fnn)
+    let lens: Vec<u32> = Vec.with_capacity(fnn)
+    let toff: u64 = 0
+    for _ in 0..fnn {
+        let co = le_u32(tab, toff)
+        let cl = le_u32(tab, toff + 4)
+        if co.to_u64() > byte_len || cl.to_u64() > byte_len - co.to_u64() {
+            return fail_ctrl_none(mut ctrl, .Code)
+        }
+        offs.push(co)
+        lens.push(cl)
+        toff += 8
+    }
+    at += fnn * 8
+    .Some((move cold_bytes, move offs, move lens))
+}
+
+@overflow(wrap)
+priv fn read_sites_vec(data: [u8], mut at: u64) -> Option<Vec<bbp.vm.code.Site>> {
+    let .Some(n32) = read_u32(data, mut at) else { return .None }
+    let n = n32.to_u64()
+    if n > (data.len() - at) / 20 { return .None }
+    let byte_len = n * 20
+    let s = data[at..(at + byte_len)]
+    let out: Vec<bbp.vm.code.Site> = Vec.with_capacity(n)
+    let off: u64 = 0
+    for _ in 0..n {
+        out.push(bbp.vm.code.Site {
+            op: le_u32(s, off)
+            sources: le_u32(s, off + 4)
+            count: le_u32(s, off + 8)
+            record: le_u32(s, off + 12)
+            length: le_u32(s, off + 16)
+        })
+        off += 20
+    }
+    at += byte_len
+    .Some(move out)
+}
+
+@overflow(wrap)
+priv fn read_site_sources_vec(data: [u8], mut at: u64) -> Option<Vec<bbp.vm.code.SiteSource>> {
+    let .Some(n32) = read_u32(data, mut at) else { return .None }
+    let n = n32.to_u64()
+    if n > (data.len() - at) / 7 { return .None }
+    let byte_len = n * 7
+    let s = data[at..(at + byte_len)]
+    let out: Vec<bbp.vm.code.SiteSource> = Vec.with_capacity(n)
+    let off: u64 = 0
+    for _ in 0..n {
+        let cell = s[off + 2]
+        if cell > 1 { return .None }
+        out.push(bbp.vm.code.SiteSource {
+            kind: s[off]
+            role: s[off + 1]
+            cell: cell == 1
+            index: le_u32(s, off + 3)
+        })
+        off += 7
+    }
+    at += byte_len
+    .Some(move out)
+}
+
+priv fn fail_ctrl(mut ctrl: bbp.vm.snapshot.SnapControl, err: bbp.vm.snapshot.SnapError) -> Option<bbp.vm.snapshot.VmSnapshot> {
+    if ctrl.error == .None {
+        ctrl.error = err
+    }
+    .None
+}
+
+priv fn fail_ctrl_none<T>(mut ctrl: bbp.vm.snapshot.SnapControl, err: bbp.vm.snapshot.SnapError) -> Option<T> {
+    if ctrl.error == .None {
+        ctrl.error = err
+    }
+    .None
+}
+
+pub fn decode(data: [u8], mut ctrl: bbp.vm.snapshot.SnapControl) -> Option<bbp.vm.snapshot.VmSnapshot> {
+    decode_mode(data, false, mut ctrl)
+}
+
+pub fn decode_lazy(data: [u8], mut ctrl: bbp.vm.snapshot.SnapControl) -> Option<bbp.vm.snapshot.VmSnapshot> {
+    decode_mode(data, true, mut ctrl)
+}
+
+priv fn decode_mode(data: [u8], lazy: bool, mut ctrl: bbp.vm.snapshot.SnapControl) -> Option<bbp.vm.snapshot.VmSnapshot> {
+    if data.len() < 16 { return fail_ctrl(mut ctrl, .Length) }
+    if data[0] != 'B' || data[1] != 'B' || data[2] != 'P' || data[3] != 'S' {
+        return fail_ctrl(mut ctrl, .Version)
+    }
+    let at: u64 = 4
+    let .Some(ver) = read_u32(data, mut at) else { return fail_ctrl(mut ctrl, .Length) }
+    if ver != FORMAT_VERSION { return fail_ctrl(mut ctrl, .Version) }
+    let .Some(want_sum) = read_u64(data, mut at) else { return fail_ctrl(mut ctrl, .Length) }
+    let got_sum = fnv1a_bytes(data[16..data.len()])
+    if got_sum != want_sum { return fail_ctrl(mut ctrl, .Checksum) }
+
+    let .Some(header) = read_header(data, mut at) else { return fail_ctrl(mut ctrl, .Length) }
+    let .Some(objs) = read_objs_vec(data, mut at, mut ctrl) else { return .None }
+    let .Some(elems) = read_vals(data, mut at) else { return fail_ctrl(mut ctrl, .Length) }
+    let .Some(props) = read_props(data, mut at) else { return fail_ctrl(mut ctrl, .Length) }
+    let .Some(priv_props) = read_props(data, mut at) else { return fail_ctrl(mut ctrl, .Length) }
+    let .Some(strings) = read_strings_vec(data, mut at) else { return fail_ctrl(mut ctrl, .Length) }
+    let .Some(units) = read_u16s(data, mut at) else { return fail_ctrl(mut ctrl, .Length) }
+    let .Some(consts) = read_vals(data, mut at) else { return fail_ctrl(mut ctrl, .Length) }
+    let .Some(captures) = read_vals(data, mut at) else { return fail_ctrl(mut ctrl, .Length) }
+    let .Some(symbols) = read_strs(data, mut at) else { return fail_ctrl(mut ctrl, .Length) }
+    let .Some(sym_for_keys) = read_strs(data, mut at) else { return fail_ctrl(mut ctrl, .Length) }
+    let .Some(sym_for_vals) = read_u32s(data, mut at) else { return fail_ctrl(mut ctrl, .Length) }
+    let .Some(map_ranges) = read_ranges(data, mut at) else { return fail_ctrl(mut ctrl, .Length) }
+    let .Some(map_pairs) = read_map_pairs_vec(data, mut at) else { return fail_ctrl(mut ctrl, .Length) }
+    let .Some(dates) = read_dates_vec(data, mut at) else { return fail_ctrl(mut ctrl, .Length) }
+    let .Some(regexps) = read_regexps_vec(data, mut at) else { return fail_ctrl(mut ctrl, .Length) }
+    let .Some(bound_fns) = read_bound_fns_vec(data, mut at) else { return fail_ctrl(mut ctrl, .Length) }
+    let .Some(bound_args) = read_vals(data, mut at) else { return fail_ctrl(mut ctrl, .Length) }
+    let .Some(proxies) = read_proxies_vec(data, mut at) else { return fail_ctrl(mut ctrl, .Length) }
+    let .Some(buffer_ranges) = read_ranges(data, mut at) else { return fail_ctrl(mut ctrl, .Length) }
+    let .Some(buffer_bytes) = read_u8s(data, mut at) else { return fail_ctrl(mut ctrl, .Length) }
+    let .Some(templates) = read_templates_vec(data, mut at) else { return fail_ctrl(mut ctrl, .Length) }
+    let .Some(promises) = read_promises_vec(data, mut at) else { return fail_ctrl(mut ctrl, .Length) }
+    let .Some(promise_reactions) = read_reactions_vec(data, mut at) else { return fail_ctrl(mut ctrl, .Length) }
+    let .Some(promise_closures) = read_promise_closures_vec(data, mut at) else { return fail_ctrl(mut ctrl, .Length) }
+    let .Some(promise_settled_flags) = read_bools_vec(data, mut at) else { return fail_ctrl(mut ctrl, .Length) }
+    let .Some(promise_counters) = read_u64s(data, mut at) else { return fail_ctrl(mut ctrl, .Length) }
+    let .Some(microtasks) = read_microtasks_vec(data, mut at) else { return fail_ctrl(mut ctrl, .Length) }
+    let .Some(suspended_asyncs) = read_suspended_asyncs_vec(data, mut at) else { return fail_ctrl(mut ctrl, .Length) }
+    let .Some(generators) = read_generators_vec(data, mut at) else { return fail_ctrl(mut ctrl, .Length) }
+    let .Some(async_gens) = read_async_gens_vec(data, mut at) else { return fail_ctrl(mut ctrl, .Length) }
+    let .Some(typed_arrays) = read_typed_arrays_vec(data, mut at) else { return fail_ctrl(mut ctrl, .Length) }
+    let .Some(ta_protos) = read_u32s(data, mut at) else { return fail_ctrl(mut ctrl, .Length) }
+    let .Some(functions) = read_functions_vec(data, mut at) else { return fail_ctrl(mut ctrl, .Length) }
+    let ins: Vec<bbp.vm.code.Ins> = []
+    let cold_ins_bytes: Vec<u8> = []
+    let cold_fn_offs: Vec<u32> = []
+    let cold_fn_lens: Vec<u32> = []
+    if lazy {
+        let .Some((cb, co, cl)) = read_cold_ins_tables(data, mut at, header.ins_count, functions.len(), mut ctrl) else { return .None }
+        cold_ins_bytes = move cb
+        cold_fn_offs = move co
+        cold_fn_lens = move cl
+    } else {
+        let .Some(decoded_ins) = read_ins_vec(data, mut at, mut ctrl) else { return .None }
+        ins = move decoded_ins
+    }
+    let .Some(children) = read_u32s(data, mut at) else { return fail_ctrl(mut ctrl, .Length) }
+    let .Some(code_units) = read_u16s(data, mut at) else { return fail_ctrl(mut ctrl, .Length) }
+    let .Some(sites) = read_sites_vec(data, mut at) else { return fail_ctrl(mut ctrl, .Length) }
+    let .Some(site_sources) = read_site_sources_vec(data, mut at) else { return fail_ctrl(mut ctrl, .Length) }
+    let .Some(site_records) = read_u8s(data, mut at) else { return fail_ctrl(mut ctrl, .Length) }
+
+    let include_dbg = header.include_debug_code
+    let snap = bbp.vm.snapshot.VmSnapshot {
+        header: move header
+        validated: false
+        objs: move objs
+        elems: move elems
+        props: move props
+        priv_props: move priv_props
+        strings: move strings
+        units: move units
+        consts: move consts
+        captures: move captures
+        symbols: move symbols
+        sym_for_keys: move sym_for_keys
+        sym_for_vals: move sym_for_vals
+        map_ranges: move map_ranges
+        map_pairs: move map_pairs
+        dates: move dates
+        regexps: move regexps
+        bound_fns: move bound_fns
+        bound_args: move bound_args
+        proxies: move proxies
+        buffer_ranges: move buffer_ranges
+        buffer_bytes: move buffer_bytes
+        templates: move templates
+        promises: move promises
+        promise_reactions: move promise_reactions
+        promise_closures: move promise_closures
+        promise_settled_flags: move promise_settled_flags
+        promise_counters: move promise_counters
+        microtasks: move microtasks
+        suspended_asyncs: move suspended_asyncs
+        generators: move generators
+        async_gens: move async_gens
+        typed_arrays: move typed_arrays
+        ta_protos: move ta_protos
+        functions: move functions
+        ins: move ins
+        children: move children
+        code_units: move code_units
+        sites: move sites
+        site_sources: move site_sources
+        site_records: move site_records
+        source_bytes: []
+        code_constants: []
+        code_strings: []
+        depths: []
+        deep_depths: []
+        spans: []
+        span_meta: []
+        image: []
+        cold: []
+        heights: []
+        patterns: []
+        pattern_ops: []
+        cold_ins_bytes: move cold_ins_bytes
+        cold_fn_offs: move cold_fn_offs
+        cold_fn_lens: move cold_fn_lens
+    }
+    if include_dbg && !read_debug_code(data, mut at, mut snap) {
+        return fail_ctrl(mut ctrl, .Length)
+    }
+    if at != data.len() {
+        return fail_ctrl(mut ctrl, .Length)
+    }
+    if !bbp.vm.snapshot.validate(snap, mut ctrl) {
+        return .None
+    }
+    snap.validated = true
+    .Some(move snap)
+}
+
+pub fn freeze_js(source: [u8], step_limit: i64, mut ctrl: bbp.vm.snapshot.SnapControl) -> Option<Vec<u8>> {
+    let s = bbp.vm.eval_core.SessionVm.new()
+    let res = s.eval_script(source, step_limit)
+    if res.status != .Returned {
+        let _ = fail_ctrl(mut ctrl, .Boundary)
+        return .None
+    }
+    let .Some(snap) = bbp.vm.snapshot.capture(s, mut ctrl) else { return .None }
+    .Some(encode(snap))
+}
+
+pub fn install_image(data: [u8], mut ctrl: bbp.vm.snapshot.SnapControl) -> Option<bbp.vm.eval_core.SessionVm> {
+    let .Some(snap) = decode_mode(data, true, mut ctrl) else { return .None }
+    bbp.vm.snapshot.into_session(move snap, mut ctrl)
+}

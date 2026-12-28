@@ -1,0 +1,2370 @@
+namespace light_cljs.js_syntax
+
+/// JavaScript token kinds matching `src/js_syntax.rs::Kind`.
+@derive(Copy, Eq, Hash, Show)
+pub enum Kind {
+    Name
+    Private
+    Punct
+    Number
+    Str
+    Template
+    TemplateHead
+    TemplateMiddle
+    TemplateTail
+    Regex
+}
+
+/// Sentinel value in a `partners` table for tokens without a matching bracket.
+pub const NO_PARTNER: u32 = 0xFFFFFFFF
+
+/// The parent of the top-level scope.
+pub const NO_SCOPE: u64 = 0xFFFFFFFFFFFFFFFF
+
+@derive(Copy, Eq, Hash, Show)
+pub struct Token {
+    pub kind: Kind
+    pub start: u32
+    pub end: u32
+    /// Whether a line terminator (or a comment holding one) precedes the token.
+    pub newline_before: bool
+}
+
+pub fn Token.text(tok: Token, source: str) -> str {
+    let s: view str = source[tok.start.to_u64()..tok.end.to_u64()]
+    s.to_owned()
+}
+
+pub fn Token.text_view(tok: Token, source: str) -> view str {
+    source[tok.start.to_u64()..tok.end.to_u64()]
+}
+
+@derive(Eq, Show)
+pub struct LexError {
+    pub offset: u64
+    pub message: str
+}
+
+@derive(Eq, Show)
+pub struct ParseError {
+    pub offset: u64
+    pub message: str
+}
+
+priv fn is_ascii_alpha(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+}
+
+priv fn is_ascii_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+priv fn is_ascii_alnum(b: u8) -> bool {
+    is_ascii_alpha(b) || is_ascii_digit(b)
+}
+
+pub fn identifier_start(byte: u8) -> bool {
+    is_ascii_alpha(byte) || byte == '_' || byte == '$' || byte >= 0x80
+}
+
+pub fn identifier_part(byte: u8) -> bool {
+    identifier_start(byte) || is_ascii_digit(byte)
+}
+
+priv fn punctuator_len(bytes: [u8], pos: u64, end: u64) -> u64 {
+    if pos >= end {
+        return 0
+    }
+    let b0 = bytes[pos]
+    let b1: u8 = if pos + 1 < end { bytes[pos + 1] } else { 0 }
+    let b2: u8 = if pos + 2 < end { bytes[pos + 2] } else { 0 }
+    match b0 {
+        '{' | '}' | '(' | ')' | '[' | ']' | ';' | ',' | '~' | ':' | '@' => 1
+        '=' => {
+            if b1 == '=' {
+                if b2 == '=' { 3 } else { 2 }
+            } else if b1 == '>' { 2 }
+            else { 1 }
+        }
+        '.' => {
+            if b1 == '.' && b2 == '.' { 3 } else { 1 }
+        }
+        '!' => {
+            if b1 == '=' {
+                if b2 == '=' { 3 } else { 2 }
+            } else { 1 }
+        }
+        '+' => {
+            if b1 == '+' || b1 == '=' { 2 } else { 1 }
+        }
+        '-' => {
+            if b1 == '-' || b1 == '=' { 2 } else { 1 }
+        }
+        '&' => {
+            if b1 == '&' {
+                if b2 == '=' { 3 } else { 2 }
+            } else if b1 == '=' { 2 }
+            else { 1 }
+        }
+        '|' => {
+            if b1 == '|' {
+                if b2 == '=' { 3 } else { 2 }
+            } else if b1 == '=' { 2 }
+            else { 1 }
+        }
+        '<' => {
+            if b1 == '<' {
+                if b2 == '=' { 3 } else { 2 }
+            } else if b1 == '=' { 2 }
+            else { 1 }
+        }
+        '>' => {
+            if b1 == '>' {
+                if b2 == '>' {
+                    if pos + 3 < end && bytes[pos + 3] == '=' { 4 } else { 3 }
+                } else if b2 == '=' { 3 }
+                else { 2 }
+            } else if b1 == '=' { 2 }
+            else { 1 }
+        }
+        '*' => {
+            if b1 == '*' {
+                if b2 == '=' { 3 } else { 2 }
+            } else if b1 == '=' { 2 }
+            else { 1 }
+        }
+        '?' => {
+            if b1 == '?' {
+                if b2 == '=' { 3 } else { 2 }
+            } else if b1 == '.' && !is_ascii_digit(b2) { 2 }
+            else { 1 }
+        }
+        '/' | '%' | '^' => {
+            if b1 == '=' { 2 } else { 1 }
+        }
+        _ => 0
+    }
+}
+
+priv fn eq_tok(bytes: [u8], tok: Token, s: str) -> bool {
+    let start = tok.start.to_u64()
+    let end = tok.end.to_u64()
+    let sb: [u8] = s
+    if end - start != sb.len() {
+        return false
+    }
+    for j in 0..sb.len() {
+        if bytes[start + j] != sb[j] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn regex_allowed(bytes: [u8], previous: Option<Token>, closed_control: bool) -> bool {
+    match previous {
+        .None => true
+        .Some(prev) => {
+            if prev.kind == .Punct && eq_tok(bytes, prev, ")") {
+                return closed_control
+            }
+            match prev.kind {
+                .Name => {
+                    let s = tok_view_bytes(bytes, prev)
+                    match s {
+                        "return" | "typeof" | "instanceof" | "in" | "of" | "new"
+                        | "delete" | "void" | "throw" | "case" | "do" | "else"
+                        | "yield" | "await" => true
+                        _ => false
+                    }
+                }
+                .Punct => {
+                    let s = tok_view_bytes(bytes, prev)
+                    match s {
+                        ")" | "]" | "}" | "++" | "--" => false
+                        _ => true
+                    }
+                }
+                .TemplateHead | .TemplateMiddle => true
+                _ => false
+            }
+        }
+    }
+}
+
+// Helper: slice string view safely via source when needed.
+priv fn tok_view_bytes(bytes: [u8], tok: Token) -> str {
+    let s = tok.start.to_u64()
+    let e = tok.end.to_u64()
+    std.text.from_utf8_slice(bytes[s..e]) ?? ""
+}
+
+priv fn scan_template(bytes: [u8], start: u64, end: u64) -> (u64, bool) fails { LexError } {
+    let i = start
+    while true {
+        if i >= end {
+            fail LexError { offset: i, message: "unterminated template literal" }
+        }
+        let b = bytes[i]
+        if b == 0 {
+            i += 1
+        } else if b == '\\' {
+            i += 2
+        } else if b == '`' {
+            return (i + 1, true)
+        } else if b == '$' && i + 1 < end && bytes[i + 1] == '{' {
+            return (i + 2, false)
+        } else {
+            i += 1
+        }
+    }
+    (i, true)
+}
+
+priv fn find_block_comment_end(bytes: [u8], start: u64, end: u64) -> (Option<u64>, bool) {
+    let i = start
+    let has_nl = false
+    while i + 1 < end {
+        let b = bytes[i]
+        if b == '\n' || b == '\r' {
+            has_nl = true
+        }
+        if b == '*' && bytes[i + 1] == '/' {
+            return (.Some(i), has_nl)
+        }
+        i += 1
+    }
+    (.None, has_nl)
+}
+
+priv fn byte_at(bytes: [u8], i: u64, end: u64) -> u8 {
+    if i < end { bytes[i] } else { 0 }
+}
+
+/// Tokens of a unit body, which must close every bracket it opens.
+pub fn lex(source: str, start: u64, end: u64) -> Vec<Token> fails { LexError } {
+    lex_section(source, start, end, true)?
+}
+
+/// Tokens of `start..end`. Unbalanced sections skip brace checks.
+pub fn lex_section(source: str, range_start: u64, range_end: u64, balanced: bool) -> Vec<Token> fails { LexError } {
+    if range_end >= 0xFFFFFFFF {
+        fail LexError { offset: range_start, message: "source exceeds u32::MAX - 1 byte offset limit" }
+    }
+    let bytes: [u8] = source
+    let end = range_end
+    let i = range_start
+    let tokens: Vec<Token> = []
+    let braces: Vec<bool> = []
+    let parens: Vec<bool> = []
+    let closed_control = false
+    let newline = false
+
+    while i < end {
+        let byte = bytes[i]
+        if byte == '\n' || byte == '\r' {
+            newline = true
+            i += 1
+            continue
+        }
+        if byte == ' ' || byte == '\t' || byte == 0x0b || byte == 0x0c {
+            i += 1
+            continue
+        }
+        if byte == '/' && byte_at(bytes, i + 1, end) == '/' {
+            while i < end && bytes[i] != '\n' && bytes[i] != '\r' {
+                i += 1
+            }
+            continue
+        }
+        if byte == '/' && byte_at(bytes, i + 1, end) == '*' {
+            let (close_opt, has_nl) = find_block_comment_end(bytes, i + 2, end)
+            match close_opt {
+                .None => fail LexError { offset: i, message: "unterminated block comment" }
+                .Some(close) => {
+                    if has_nl { newline = true }
+                    i = close + 2
+                    continue
+                }
+            }
+        }
+        let start = i
+        let kind: Kind = if byte == '`' {
+            let (next, ended) = scan_template(bytes, i + 1, end)?
+            i = next
+            if ended {
+                .Template
+            } else {
+                braces.push(true)
+                .TemplateHead
+            }
+        } else if byte == '}' && !braces.is_empty() && braces[braces.len() - 1] {
+            let _ = braces.pop() catch { std.NotFound { .. } => false }
+            let (next, ended) = scan_template(bytes, i + 1, end)?
+            i = next
+            if ended {
+                .TemplateTail
+            } else {
+                braces.push(true)
+                .TemplateMiddle
+            }
+        } else if byte == '"' || byte == '\'' {
+            i += 1
+            while true {
+                let c = byte_at(bytes, i, end)
+                if c == '\\' && byte_at(bytes, i + 1, end) == '\r' && byte_at(bytes, i + 2, end) == '\n' {
+                    i += 3
+                } else if c == '\\' {
+                    i += 2
+                } else if c == '\n' || c == '\r' || c == 0 {
+                    fail LexError { offset: start, message: "unterminated string literal" }
+                } else if c == byte {
+                    i += 1
+                    break
+                } else {
+                    i += 1
+                }
+            }
+            .Str
+        } else if is_ascii_digit(byte) || (byte == '.' && is_ascii_digit(byte_at(bytes, i + 1, end))) {
+            let next_b = byte_at(bytes, i + 1, end)
+            let radix = byte == '0' && (next_b == 'x' || next_b == 'X' || next_b == 'o' || next_b == 'O' || next_b == 'b' || next_b == 'B')
+            i += 1
+            while true {
+                let c = byte_at(bytes, i, end)
+                let prev_b = byte_at(bytes, i - 1, end)
+                if is_ascii_alnum(c) || c == '_' || c == '.'
+                    || ((c == '+' || c == '-') && !radix && (prev_b == 'e' || prev_b == 'E'))
+                {
+                    i += 1
+                } else {
+                    break
+                }
+            }
+            .Number
+        } else if byte == '#' && identifier_start(byte_at(bytes, i + 1, end)) {
+            i += 1
+            while i < end && identifier_part(bytes[i]) {
+                i += 1
+            }
+            .Private
+        } else if identifier_start(byte) {
+            i += 1
+            while i < end && identifier_part(bytes[i]) {
+                i += 1
+            }
+            .Name
+        } else if byte == '/' && regex_allowed(bytes, if tokens.is_empty() { .None } else { .Some(tokens[tokens.len() - 1]) }, closed_control) {
+            i += 1
+            let in_class = false
+            while true {
+                let c = byte_at(bytes, i, end)
+                if c == '\n' || c == '\r' || c == 0 {
+                    fail LexError { offset: start, message: "unterminated regular expression literal" }
+                } else if c == '\\' {
+                    i += 2
+                } else if c == '[' {
+                    in_class = true
+                    i += 1
+                } else if c == ']' {
+                    in_class = false
+                    i += 1
+                } else if c == '/' && !in_class {
+                    i += 1
+                    break
+                } else {
+                    i += 1
+                }
+            }
+            while identifier_part(byte_at(bytes, i, end)) {
+                i += 1
+            }
+            .Regex
+        } else {
+            let plen = punctuator_len(bytes, i, end)
+            if plen == 0 {
+                fail LexError { offset: i, message: "unexpected character" }
+            }
+            i += plen
+            if plen == 1 {
+                if byte == '(' {
+                    let is_ctrl = if !tokens.is_empty() {
+                        let lt = tokens[tokens.len() - 1]
+                        lt.kind == .Name && (eq_tok(bytes, lt, "if") || eq_tok(bytes, lt, "while") || eq_tok(bytes, lt, "for") || eq_tok(bytes, lt, "with"))
+                    } else {
+                        false
+                    }
+                    parens.push(is_ctrl)
+                } else if byte == ')' {
+                    closed_control = parens.pop() catch { std.NotFound { .. } => false }
+                } else if byte == '{' {
+                    braces.push(false)
+                } else if byte == '}' {
+                    let popped = try {
+                        let _ = braces.pop()?
+                        true
+                    } catch { std.NotFound { .. } => false }
+                    if !popped && balanced {
+                        fail LexError { offset: start, message: "unbalanced `}`" }
+                    }
+                }
+            }
+            .Punct
+        }
+        if i > end {
+            fail LexError { offset: start, message: "token runs past the end of its unit" }
+        }
+        tokens.push(Token {
+            kind
+            start: start.to_u32()
+            end: i.to_u32()
+            newline_before: newline
+        })
+        newline = false
+    }
+    let has_template_brace = for b in braces {
+        if b { break true }
+    } else { false }
+    if has_template_brace || (balanced && !braces.is_empty()) {
+        fail LexError { offset: end, message: "unclosed `{` or template literal" }
+    }
+    tokens
+}
+
+// ---------------------------------------------------------------------------
+// Keywords & Globals
+
+pub fn reserved(word: str) -> bool {
+    match word {
+        "break" | "case" | "catch" | "class" | "const" | "continue"
+        | "debugger" | "default" | "delete" | "do" | "else" | "enum"
+        | "export" | "extends" | "false" | "finally" | "for" | "function"
+        | "if" | "import" | "in" | "instanceof" | "let" | "new" | "null"
+        | "return" | "static" | "super" | "switch" | "this" | "throw"
+        | "true" | "try" | "typeof" | "var" | "void" | "while" | "with"
+        | "yield" | "await" | "implements" | "interface" | "package"
+        | "private" | "protected" | "public" => true
+        _ => false
+    }
+}
+
+priv fn ends_expression(word: str) -> bool {
+    match word {
+        "var" | "let" | "const" | "if" | "for" | "while" | "do"
+        | "return" | "throw" | "try" | "switch" | "break" | "continue"
+        | "debugger" | "case" | "default" | "else" | "catch" | "finally"
+        | "with" | "import" | "export" => true
+        _ => false
+    }
+}
+
+pub fn is_ecmascript_global(name: str) -> bool {
+    match name {
+        "AggregateError" | "Array" | "ArrayBuffer" | "Atomics" | "BigInt"
+        | "BigInt64Array" | "BigUint64Array" | "Boolean" | "DataView" | "Date"
+        | "Error" | "EvalError" | "FinalizationRegistry" | "Float16Array"
+        | "Float32Array" | "Float64Array" | "Function" | "Infinity"
+        | "Int16Array" | "Int32Array" | "Int8Array" | "Iterator" | "JSON"
+        | "Map" | "Math" | "NaN" | "Number" | "Object" | "Promise" | "Proxy"
+        | "RangeError" | "ReferenceError" | "Reflect" | "RegExp" | "Set"
+        | "SharedArrayBuffer" | "String" | "Symbol" | "SyntaxError"
+        | "TypeError" | "URIError" | "Uint16Array" | "Uint32Array"
+        | "Uint8Array" | "Uint8ClampedArray" | "WeakMap" | "WeakRef"
+        | "WeakSet" | "decodeURI" | "decodeURIComponent" | "encodeURI"
+        | "encodeURIComponent" | "eval" | "globalThis" | "isFinite" | "isNaN"
+        | "parseFloat" | "parseInt" | "undefined" => true
+        _ => false
+    }
+}
+
+pub fn unavailable(name: str) -> bool {
+    if reserved(name) {
+        return true
+    }
+    match name {
+        "let" | "yield" | "await" | "eval" | "arguments" | "async" | "of" | "get" | "set" => true
+        _ => is_ecmascript_global(name)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Scope analysis
+
+@derive(Eq, Show)
+pub struct Facts {
+    pub declares: Vec<str>
+    pub references: Vec<str>
+    pub load_time_calls: Vec<str>
+    pub load_time_runs: Vec<str>
+    pub assigns: Vec<str>
+    pub call_time_assigns: Vec<str>
+    pub load_time_appends: Vec<str>
+    pub has_effect_statements: bool
+}
+
+priv struct Scope {
+    parent: u64
+    function: bool
+    names: Vec<str>
+}
+
+@derive(Copy, Eq, Show)
+priv struct DeclEntry {
+    token: u64
+    scope: u64
+    lexical: u64
+    shorthand: bool
+}
+
+@derive(Copy, Eq, Show)
+priv struct StmtEntry {
+    keyword: u64
+    semi: u64
+}
+
+@derive(Eq, Show)
+priv struct VariableDeclarator {
+    start: u64
+    end: u64
+    bindings: Vec<u64>
+    initialized: bool
+}
+
+@derive(Eq, Show)
+priv struct VariableStatement {
+    keyword: u64
+    end: u64
+    enumeration: bool
+    declarators: Vec<VariableDeclarator>
+}
+
+@derive(Eq, Show)
+priv struct Reference {
+    name: str
+    scope: u64
+    call: bool
+    token: u64
+    shorthand: bool
+}
+
+@derive(Copy, Eq, Show)
+priv struct Stops {
+    comma: bool
+    for_head: bool
+}
+
+priv const SEQUENCE: Stops = Stops { comma: false, for_head: false }
+priv const ASSIGNMENT: Stops = Stops { comma: true, for_head: false }
+
+priv struct JsParser {
+    partners: Vec<u32>
+    pos: u64
+    scopes: Vec<Scope>
+    root_declared: Map<str, u64>
+    references: Vec<Reference>
+    declarations: Vec<DeclEntry>
+    statements: Vec<StmtEntry>
+    parameter_expressions: Vec<u64>
+    record_variables: bool
+    variable_statements: Vec<VariableStatement>
+    directive_end: u64
+    error: Option<ParseError>
+}
+
+priv fn JsParser.peek(p: JsParser, tokens: [Token]) -> Option<Token> {
+    if p.pos < tokens.len() { .Some(tokens[p.pos]) } else { .None }
+}
+
+priv fn JsParser.word_at(p: JsParser, source: str, tokens: [Token], idx: u64) -> Option<view str> {
+    if idx < tokens.len() && tokens[idx].kind == .Name {
+        .Some(tokens[idx].text_view(source))
+    } else {
+        .None
+    }
+}
+
+priv fn JsParser.word(p: JsParser, source: str, tokens: [Token]) -> Option<view str> {
+    p.word_at(source, tokens, p.pos)
+}
+
+priv fn JsParser.punct_at(p: JsParser, source: str, tokens: [Token], idx: u64) -> Option<view str> {
+    if idx < tokens.len() && tokens[idx].kind == .Punct {
+        .Some(tokens[idx].text_view(source))
+    } else {
+        .None
+    }
+}
+
+priv fn JsParser.punct(p: JsParser, source: str, tokens: [Token]) -> Option<view str> {
+    p.punct_at(source, tokens, p.pos)
+}
+
+priv fn JsParser.at_punct(p: JsParser, source: str, tokens: [Token], text: str) -> bool {
+    p.pos < tokens.len() && tokens[p.pos].kind == .Punct && tokens[p.pos].text_view(source) == text
+}
+
+priv fn JsParser.at_word(p: JsParser, source: str, tokens: [Token], text: str) -> bool {
+    p.pos < tokens.len() && tokens[p.pos].kind == .Name && tokens[p.pos].text_view(source) == text
+}
+
+priv fn JsParser.fail_msg(mut p: JsParser, tokens: [Token], msg: str) {
+    if p.error.is_none() {
+        let offset: u64 = if p.pos < tokens.len() {
+            tokens[p.pos].start.to_u64()
+        } else if !tokens.is_empty() {
+            tokens[tokens.len() - 1].start.to_u64()
+        } else {
+            0
+        }
+        p.error = .Some(ParseError { offset, message: msg.clone() })
+    }
+    p.pos = tokens.len()
+}
+
+priv fn JsParser.expect(mut p: JsParser, source: str, tokens: [Token], text: str) {
+    if p.at_punct(source, tokens, text) {
+        p.pos += 1
+    } else {
+        let found = match p.peek(tokens) {
+            .Some(t) => "`${t.text(source)}`"
+            .None => "the end of the unit"
+        }
+        p.fail_msg(tokens, "expected `$text`, found $found")
+    }
+}
+
+priv fn JsParser.eat(mut p: JsParser, source: str, tokens: [Token], text: str) -> bool {
+    let found = p.at_punct(source, tokens, text)
+    if found { p.pos += 1 }
+    found
+}
+
+priv fn JsParser.new_scope(mut p: JsParser, parent: u64, function: bool) -> u64 {
+    p.scopes.push(Scope { parent, function, names: [] })
+    p.scopes.len() - 1
+}
+
+priv fn JsParser.lookup_in_scope(p: JsParser, scope: u64, name: str) -> Option<u64> {
+    if scope == 0 {
+        return p.root_declared.lookup(name)
+    }
+    let n = p.scopes[scope].names.len()
+    for i in 0..n {
+        if p.scopes[scope].names[i] == name {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn JsParser.declare(mut p: JsParser, scope: u64, name: str) {
+    if p.lookup_in_scope(scope, name).is_some() {
+        return
+    }
+    let idx = p.scopes[scope].names.len()
+    let owned = name.clone()
+    if scope == 0 {
+        p.root_declared.insert(owned.clone(), idx)
+    }
+    p.scopes[scope].names.push(move owned)
+}
+
+priv fn JsParser.declare_token(mut p: JsParser, source: str, tokens: [Token], scope: u64, lexical: u64, token: u64, shorthand: bool) {
+    let name = tokens[token].text(source)
+    p.declare(scope, name)
+    p.declarations.push(DeclEntry { token, scope, lexical, shorthand })
+}
+
+priv fn JsParser.function_scope(p: JsParser, scope: u64) -> u64 {
+    let cur = scope
+    while !p.scopes[cur].function {
+        cur = p.scopes[cur].parent
+    }
+    cur
+}
+
+priv fn JsParser.record_ref(mut p: JsParser, source: str, tokens: [Token], name: str, scope: u64) {
+    let is_w = match p.word(source, tokens) {
+        .Some(w) => w == name
+        .None => false
+    }
+    let next_p = match p.punct_at(source, tokens, p.pos + 1) {
+        .Some(s) => s == "("
+        .None => false
+    }
+    p.references.push(Reference { name: name.clone(), scope, call: is_w && next_p, token: p.pos, shorthand: false })
+}
+
+priv fn JsParser.key_start(p: JsParser, source: str, tokens: [Token], idx: u64) -> bool {
+    if idx >= tokens.len() {
+        return false
+    }
+    let t = tokens[idx]
+    match t.kind {
+        .Name | .Str | .Number | .Private => true
+        .Punct => {
+            let s = t.text(source)
+            s == "[" || s == "*"
+        }
+        _ => false
+    }
+}
+
+priv fn JsParser.arrow_parameters_at(p: JsParser, source: str, tokens: [Token], idx: u64) -> bool {
+    let is_lp = match p.punct_at(source, tokens, idx) {
+        .Some(s) => s == "("
+        .None => false
+    }
+    if !is_lp { return false }
+    let partner = p.partners[idx]
+    if partner == NO_PARTNER { return false }
+    match p.punct_at(source, tokens, partner.to_u64() + 1) {
+        .Some(s) => s == "=>"
+        .None => false
+    }
+}
+
+priv fn JsParser.statements_until_brace(mut p: JsParser, source: str, tokens: [Token], scope: u64) {
+    while p.pos < tokens.len() && !p.at_punct(source, tokens, "}") {
+        p.statement_progressing(source, tokens, scope)
+    }
+    p.expect(source, tokens, "}")
+}
+
+priv fn JsParser.statement_progressing(mut p: JsParser, source: str, tokens: [Token], scope: u64) {
+    let start = p.pos
+    p.statement(source, tokens, scope)
+    if p.pos == start {
+        let text = match p.peek(tokens) {
+            .Some(t) => t.text(source)
+            .None => ""
+        }
+        p.fail_msg(tokens, "unexpected `$text`")
+    }
+}
+
+priv fn JsParser.block(mut p: JsParser, source: str, tokens: [Token], scope: u64) {
+    p.expect(source, tokens, "{")
+    let blk = p.new_scope(scope, false)
+    p.statements_until_brace(source, tokens, blk)
+}
+
+priv fn JsParser.parenthesized(mut p: JsParser, source: str, tokens: [Token], scope: u64) {
+    p.expect(source, tokens, "(")
+    p.expression(source, tokens, scope, SEQUENCE)
+    p.expect(source, tokens, ")")
+}
+
+priv fn JsParser.statement(mut p: JsParser, source: str, tokens: [Token], scope: u64) {
+    if p.at_punct(source, tokens, "{") {
+        p.pos += 1
+        let blk = p.new_scope(scope, false)
+        p.statements_until_brace(source, tokens, blk)
+        return
+    }
+    if p.eat(source, tokens, ";") {
+        return
+    }
+    let word = match p.word(source, tokens) {
+        .Some(w) => w
+        .None => {
+            p.expression(source, tokens, scope, SEQUENCE)
+            let _ = p.eat(source, tokens, ";")
+            return
+        }
+    }
+    match word {
+        "var" | "let" | "const" => {
+            let is_var = word == "var"
+            let keyword = p.pos
+            p.pos += 1
+            let target = if is_var { p.function_scope(scope) } else { scope }
+            p.parse_declarations(source, tokens, target, scope, false, keyword)
+            if p.eat(source, tokens, ";") {
+                p.statements.push(StmtEntry { keyword, semi: p.pos - 1 })
+            }
+        }
+        "function" => p.function_declaration(source, tokens, scope)
+        "async" => {
+            let next_is_fn = match p.word_at(source, tokens, p.pos + 1) {
+                .Some(w) => w == "function"
+                .None => false
+            }
+            if next_is_fn {
+                p.pos += 1
+                p.function_declaration(source, tokens, scope)
+            } else {
+                p.expression(source, tokens, scope, SEQUENCE)
+                let _ = p.eat(source, tokens, ";")
+            }
+        }
+        "class" => {
+            p.pos += 1
+            match p.word(source, tokens) {
+                .Some(name) if !reserved(name) => {
+                    p.pos += 1
+                    p.declare_token(source, tokens, scope, scope, p.pos - 1, false)
+                    p.class_tail(source, tokens, scope, .None)
+                }
+                _ => p.fail_msg(tokens, "expected a class name")
+            }
+        }
+        "if" => {
+            p.pos += 1
+            p.parenthesized(source, tokens, scope)
+            p.statement_progressing(source, tokens, scope)
+            if p.at_word(source, tokens, "else") {
+                p.pos += 1
+                p.statement_progressing(source, tokens, scope)
+            }
+        }
+        "for" => p.for_statement(source, tokens, scope)
+        "while" => {
+            p.pos += 1
+            p.parenthesized(source, tokens, scope)
+            p.statement_progressing(source, tokens, scope)
+        }
+        "do" => {
+            p.pos += 1
+            p.statement_progressing(source, tokens, scope)
+            if !p.at_word(source, tokens, "while") {
+                p.fail_msg(tokens, "expected `while` after a `do` body")
+                return
+            }
+            p.pos += 1
+            p.parenthesized(source, tokens, scope)
+            let _ = p.eat(source, tokens, ";")
+        }
+        "switch" => {
+            p.pos += 1
+            p.parenthesized(source, tokens, scope)
+            p.expect(source, tokens, "{")
+            let blk = p.new_scope(scope, false)
+            while p.pos < tokens.len() && !p.at_punct(source, tokens, "}") {
+                if p.at_word(source, tokens, "case") {
+                    p.pos += 1
+                    p.expression(source, tokens, blk, SEQUENCE)
+                    p.expect(source, tokens, ":")
+                } else if p.at_word(source, tokens, "default") {
+                    p.pos += 1
+                    p.expect(source, tokens, ":")
+                } else {
+                    p.statement_progressing(source, tokens, blk)
+                }
+            }
+            p.expect(source, tokens, "}")
+        }
+        "try" => {
+            p.pos += 1
+            p.block(source, tokens, scope)
+            if p.at_word(source, tokens, "catch") {
+                p.pos += 1
+                let catch_scope = p.new_scope(scope, false)
+                if p.eat(source, tokens, "(") {
+                    p.binding(source, tokens, catch_scope, catch_scope)
+                    p.expect(source, tokens, ")")
+                }
+                p.expect(source, tokens, "{")
+                p.statements_until_brace(source, tokens, catch_scope)
+            }
+            if p.at_word(source, tokens, "finally") {
+                p.pos += 1
+                p.block(source, tokens, scope)
+            }
+        }
+        "return" | "throw" => {
+            let is_ret = word == "return"
+            p.pos += 1
+            let ends = match p.peek(tokens) {
+                .None => true
+                .Some(t) => {
+                    let is_semi_or_brace = match p.punct(source, tokens) {
+                        .Some(s) => s == ";" || s == "}"
+                        .None => false
+                    }
+                    (is_ret && t.newline_before) || is_semi_or_brace
+                }
+            }
+            if !ends {
+                p.expression(source, tokens, scope, SEQUENCE)
+            }
+            let _ = p.eat(source, tokens, ";")
+        }
+        "break" | "continue" => {
+            p.pos += 1
+            if p.peek(tokens) is .Some(t) {
+                if t.kind == .Name && !t.newline_before {
+                    p.pos += 1
+                }
+            }
+            let _ = p.eat(source, tokens, ";")
+        }
+        "debugger" => {
+            p.pos += 1
+            let _ = p.eat(source, tokens, ";")
+        }
+        _ => {
+            let next_colon = match p.punct_at(source, tokens, p.pos + 1) {
+                .Some(s) => s == ":"
+                .None => false
+            }
+            if !reserved(word) && next_colon {
+                p.pos += 2
+                p.statement_progressing(source, tokens, scope)
+            } else {
+                p.expression(source, tokens, scope, SEQUENCE)
+                let _ = p.eat(source, tokens, ";")
+            }
+        }
+    }
+}
+
+priv fn JsParser.for_statement(mut p: JsParser, source: str, tokens: [Token], scope: u64) {
+    p.pos += 1
+    if p.at_word(source, tokens, "await") {
+        p.pos += 1
+    }
+    p.expect(source, tokens, "(")
+    let head = p.new_scope(scope, false)
+    let head_word = p.word(source, tokens)
+    match head_word {
+        .Some(w) if w == "var" || w == "let" || w == "const" => {
+            let is_var = w == "var"
+            let keyword = p.pos
+            p.pos += 1
+            let target = if is_var { p.function_scope(head) } else { head }
+            p.parse_declarations(source, tokens, target, head, true, keyword)
+        }
+        _ => {
+            if !p.at_punct(source, tokens, ";") {
+                p.expression(source, tokens, head, Stops { comma: false, for_head: true })
+            }
+        }
+    }
+    if p.at_word(source, tokens, "of") || p.at_word(source, tokens, "in") {
+        p.pos += 1
+        p.expression(source, tokens, head, SEQUENCE)
+    } else {
+        p.expect(source, tokens, ";")
+        if !p.at_punct(source, tokens, ";") {
+            p.expression(source, tokens, head, SEQUENCE)
+        }
+        p.expect(source, tokens, ";")
+        if !p.at_punct(source, tokens, ")") {
+            p.expression(source, tokens, head, SEQUENCE)
+        }
+    }
+    p.expect(source, tokens, ")")
+    p.statement_progressing(source, tokens, head)
+}
+
+priv fn JsParser.parse_declarations(mut p: JsParser, source: str, tokens: [Token], target: u64, scope: u64, for_head: bool, keyword: u64) {
+    let kw_is_var = match p.word_at(source, tokens, keyword) {
+        .Some(w) => w == "var"
+        .None => false
+    }
+    let record = p.record_variables && target == 0 && kw_is_var
+    let declarators: Vec<VariableDeclarator> = []
+    while true {
+        let start = p.pos
+        let first_binding = p.declarations.len()
+        p.binding(source, tokens, target, scope)
+        let bindings: Vec<u64> = []
+        if record {
+            for j in first_binding..p.declarations.len() {
+                let d = p.declarations[j]
+                if d.scope == target {
+                    bindings.push(d.token)
+                }
+            }
+        }
+        let initialized = p.eat(source, tokens, "=")
+        if initialized {
+            p.expression(source, tokens, scope, ASSIGNMENT)
+        }
+        if record {
+            declarators.push(VariableDeclarator {
+                start
+                end: p.pos
+                bindings
+                initialized
+            })
+        }
+        let enumeration = for_head && (p.at_word(source, tokens, "of") || p.at_word(source, tokens, "in"))
+        let end = p.pos
+        if enumeration || !p.eat(source, tokens, ",") {
+            if record {
+                p.variable_statements.push(VariableStatement {
+                    keyword
+                    end
+                    enumeration
+                    declarators
+                })
+            }
+            break
+        }
+    }
+}
+
+priv fn JsParser.binding(mut p: JsParser, source: str, tokens: [Token], target: u64, scope: u64) {
+    let tok = match p.peek(tokens) {
+        .Some(t) => t
+        .None => {
+            p.fail_msg(tokens, "expected a binding name or pattern")
+            return
+        }
+    }
+    match tok.kind {
+        .Name => {
+            let name = tok.text_view(source)
+            if !reserved(name) {
+                p.pos += 1
+                p.declare_token(source, tokens, target, scope, p.pos - 1, false)
+            } else {
+                p.fail_msg(tokens, "expected a binding name or pattern")
+            }
+        }
+        .Punct => {
+            let pt = tok.text_view(source)
+            if pt == "[" {
+                p.pos += 1
+                while p.pos < tokens.len() && !p.at_punct(source, tokens, "]") {
+                    if p.eat(source, tokens, ",") {
+                        continue
+                    }
+                    let _ = p.eat(source, tokens, "...")
+                    p.binding(source, tokens, target, scope)
+                    if p.eat(source, tokens, "=") {
+                        p.expression(source, tokens, scope, ASSIGNMENT)
+                    }
+                    if !p.at_punct(source, tokens, "]") {
+                        p.expect(source, tokens, ",")
+                    }
+                }
+                p.expect(source, tokens, "]")
+            } else if pt == "{" {
+                p.pos += 1
+                while p.pos < tokens.len() && !p.at_punct(source, tokens, "}") {
+                    if p.eat(source, tokens, "...") {
+                        p.binding(source, tokens, target, scope)
+                    } else if p.eat(source, tokens, "[") {
+                        p.expression(source, tokens, scope, SEQUENCE)
+                        p.expect(source, tokens, "]")
+                        p.expect(source, tokens, ":")
+                        p.binding(source, tokens, target, scope)
+                    } else {
+                        let key = match p.peek(tokens) {
+                            .Some(k) => k
+                            .None => break
+                        }
+                        let ok_key = match key.kind {
+                            .Name | .Str | .Number => true
+                            _ => false
+                        }
+                        if !ok_key {
+                            p.fail_msg(tokens, "expected a property name in an object pattern")
+                            return
+                        }
+                        p.pos += 1
+                        if p.eat(source, tokens, ":") {
+                            p.binding(source, tokens, target, scope)
+                        } else if key.kind == .Name && !reserved(key.text(source)) {
+                            p.declare_token(source, tokens, target, scope, p.pos - 1, true)
+                        } else {
+                            p.fail_msg(tokens, "expected `:` after a non-identifier pattern key")
+                            return
+                        }
+                    }
+                    if p.eat(source, tokens, "=") {
+                        p.expression(source, tokens, scope, ASSIGNMENT)
+                    }
+                    if !p.at_punct(source, tokens, "}") {
+                        p.expect(source, tokens, ",")
+                    }
+                }
+                p.expect(source, tokens, "}")
+            } else {
+                p.fail_msg(tokens, "expected a binding name or pattern")
+            }
+        }
+        _ => p.fail_msg(tokens, "expected a binding name or pattern")
+    }
+}
+
+priv fn JsParser.function_declaration(mut p: JsParser, source: str, tokens: [Token], scope: u64) {
+    p.pos += 1
+    let _ = p.eat(source, tokens, "*")
+    match p.word(source, tokens) {
+        .Some(name) if !reserved(name) => {
+            p.pos += 1
+            p.declare_token(source, tokens, scope, scope, p.pos - 1, false)
+            p.function_rest(source, tokens, scope, .None, true)
+        }
+        _ => p.fail_msg(tokens, "expected a function name")
+    }
+}
+
+priv fn JsParser.function_rest(mut p: JsParser, source: str, tokens: [Token], outer: u64, own_name: Option<u64>, has_arguments: bool) {
+    let fn_scope = p.new_scope(outer, true)
+    if own_name is .Some(token) {
+        p.declare_token(source, tokens, fn_scope, fn_scope, token, false)
+    }
+    if has_arguments {
+        p.declare(fn_scope, "arguments")
+    }
+    p.parameters(source, tokens, fn_scope)
+    p.expect(source, tokens, "{")
+    p.statements_until_brace(source, tokens, fn_scope)
+}
+
+priv fn JsParser.parameters(mut p: JsParser, source: str, tokens: [Token], fn_scope: u64) {
+    let open = p.pos
+    p.expect(source, tokens, "(")
+    while p.pos < tokens.len() && !p.at_punct(source, tokens, ")") {
+        let _ = p.eat(source, tokens, "...")
+        p.binding(source, tokens, fn_scope, fn_scope)
+        if p.eat(source, tokens, "=") {
+            p.expression(source, tokens, fn_scope, ASSIGNMENT)
+        }
+        if !p.at_punct(source, tokens, ")") {
+            p.expect(source, tokens, ",")
+        }
+    }
+    let lo = if open + 1 < p.pos { open + 1 } else { p.pos }
+    let names_only = for idx in lo..p.pos {
+        let t = tokens[idx]
+        if t.kind != .Name {
+            let txt = t.text(source)
+            if txt != "," && txt != "..." {
+                break false
+            }
+        }
+    } else { true }
+    if !names_only {
+        p.parameter_expressions.push(fn_scope)
+    }
+    p.expect(source, tokens, ")")
+}
+
+priv fn JsParser.arrow(mut p: JsParser, source: str, tokens: [Token], outer: u64) {
+    let fn_scope = p.new_scope(outer, true)
+    if p.at_punct(source, tokens, "(") {
+        p.parameters(source, tokens, fn_scope)
+    } else {
+        p.binding(source, tokens, fn_scope, fn_scope)
+    }
+    p.expect(source, tokens, "=>")
+    if p.eat(source, tokens, "{") {
+        p.statements_until_brace(source, tokens, fn_scope)
+    } else {
+        p.expression(source, tokens, fn_scope, ASSIGNMENT)
+    }
+}
+
+priv fn JsParser.class_tail(mut p: JsParser, source: str, tokens: [Token], scope: u64, name: Option<u64>) {
+    let cls = p.new_scope(scope, false)
+    if name is .Some(token) {
+        p.declare_token(source, tokens, cls, cls, token, false)
+    }
+    if p.at_word(source, tokens, "extends") {
+        p.pos += 1
+        while p.pos < tokens.len() && !p.at_punct(source, tokens, "{") {
+            if p.at_punct(source, tokens, "(") || p.at_punct(source, tokens, "[") {
+                let close = p.partners[p.pos].to_u64()
+                p.pos += 1
+                p.expression(source, tokens, scope, SEQUENCE)
+                if p.pos != close {
+                    p.fail_msg(tokens, "malformed class heritage")
+                    return
+                }
+                p.pos += 1
+            } else if p.at_punct(source, tokens, ".") || p.at_punct(source, tokens, "?.") {
+                p.pos += 2
+            } else if p.word(source, tokens) is .Some(word) {
+                if !reserved(word) {
+                    p.record_ref(source, tokens, word.to_owned(), scope)
+                }
+                p.pos += 1
+            } else {
+                p.pos += 1
+            }
+        }
+    }
+    p.expect(source, tokens, "{")
+    while p.pos < tokens.len() && !p.at_punct(source, tokens, "}") {
+        if p.eat(source, tokens, ";") {
+            continue
+        }
+        let next_is_brace = match p.punct_at(source, tokens, p.pos + 1) {
+            .Some(s) => s == "{"
+            .None => false
+        }
+        if p.at_word(source, tokens, "static") && next_is_brace {
+            p.pos += 2
+            let blk = p.new_scope(cls, true)
+            p.statements_until_brace(source, tokens, blk)
+            continue
+        }
+        let _ = p.member_key(source, tokens, cls)
+        if p.at_punct(source, tokens, "(") {
+            p.function_rest(source, tokens, cls, .None, true)
+        } else {
+            if p.eat(source, tokens, "=") {
+                let init_scope = p.new_scope(cls, true)
+                p.expression(source, tokens, init_scope, ASSIGNMENT)
+            }
+            if !p.at_punct(source, tokens, "}") {
+                p.expect(source, tokens, ";")
+            }
+        }
+    }
+    p.expect(source, tokens, "}")
+}
+
+priv fn JsParser.member_key(mut p: JsParser, source: str, tokens: [Token], scope: u64) -> Option<u64> {
+    let modified = false
+    while true {
+        match p.peek(tokens) {
+            .Some(t) if t.kind == .Name => {
+                let w = t.text_view(source)
+                if (w == "get" || w == "set" || w == "async" || w == "static") && p.key_start(source, tokens, p.pos + 1) {
+                    p.pos += 1
+                    modified = true
+                } else {
+                    break
+                }
+            }
+            .Some(t) if t.kind == .Punct && t.text_view(source) == "*" => {
+                p.pos += 1
+                modified = true
+            }
+            _ => break
+        }
+    }
+    match p.peek(tokens) {
+        .Some(t) if t.kind == .Punct && t.text_view(source) == "[" => {
+            p.pos += 1
+            p.expression(source, tokens, scope, SEQUENCE)
+            p.expect(source, tokens, "]")
+            .None
+        }
+        .Some(t) if t.kind == .Name || t.kind == .Str || t.kind == .Number || t.kind == .Private => {
+            let idx = p.pos
+            p.pos += 1
+            if t.kind == .Name && !modified { .Some(idx) } else { .None }
+        }
+        _ => {
+            p.fail_msg(tokens, "expected a property name")
+            .None
+        }
+    }
+}
+
+priv fn JsParser.object_literal(mut p: JsParser, source: str, tokens: [Token], scope: u64) {
+    p.pos += 1
+    while p.pos < tokens.len() && !p.at_punct(source, tokens, "}") {
+        if p.eat(source, tokens, "...") {
+            p.expression(source, tokens, scope, ASSIGNMENT)
+        } else {
+            let shorthand = p.member_key(source, tokens, scope)
+            if p.at_punct(source, tokens, "(") {
+                p.function_rest(source, tokens, scope, .None, true)
+            } else if p.eat(source, tokens, ":") {
+                p.expression(source, tokens, scope, ASSIGNMENT)
+            } else {
+                match shorthand {
+                    .Some(tok_idx) if !reserved(tokens[tok_idx].text_view(source)) => {
+                        p.references.push(Reference { name: tokens[tok_idx].text(source), scope, call: false, token: p.pos - 1, shorthand: true })
+                    }
+                    _ => {
+                        p.fail_msg(tokens, "expected `:` or `(` after a property name")
+                        return
+                    }
+                }
+                if p.eat(source, tokens, "=") {
+                    p.expression(source, tokens, scope, ASSIGNMENT)
+                }
+            }
+        }
+        if !p.at_punct(source, tokens, "}") {
+            p.expect(source, tokens, ",")
+        }
+    }
+    p.expect(source, tokens, "}")
+}
+
+priv fn JsParser.ends_operand(p: JsParser, source: str, tokens: [Token], idx: u64) -> bool {
+    let t = tokens[idx]
+    match t.kind {
+        .Name => {
+            let w = t.text_view(source)
+            !reserved(w) || w == "this" || w == "super" || w == "null" || w == "true" || w == "false"
+        }
+        .Punct => {
+            let s = t.text_view(source)
+            s == ")" || s == "]" || s == "}"
+        }
+        .TemplateHead | .TemplateMiddle => false
+        _ => true
+    }
+}
+
+priv fn JsParser.expression(mut p: JsParser, source: str, tokens: [Token], scope: u64, stops: Stops) {
+    let conditionals: u64 = 0
+    let start = p.pos
+    while p.peek(tokens) is .Some(token) {
+        let text = token.text_view(source)
+        let starts_operand = match token.kind {
+            .Name => text != "in" && text != "instanceof"
+            .Punct | .TemplateMiddle | .TemplateTail => false
+            _ => true
+        }
+        if token.newline_before && starts_operand && p.pos > start && p.ends_operand(source, tokens, p.pos - 1) {
+            return
+        }
+        match token.kind {
+            .Punct => {
+                if text == ")" || text == "]" || text == "}" || text == ";" {
+                    return
+                } else if stops.comma && text == "," {
+                    return
+                } else if text == ":" && conditionals == 0 {
+                    return
+                } else if text == ":" {
+                    conditionals -= 1
+                    p.pos += 1
+                } else if text == "?" {
+                    conditionals += 1
+                    p.pos += 1
+                } else if text == "." || text == "?." {
+                    p.pos += 1
+                    if p.peek(tokens) is .Some(nt) {
+                        if nt.kind == .Name || nt.kind == .Private {
+                            p.pos += 1
+                        }
+                    }
+                } else if text == "(" && p.arrow_parameters_at(source, tokens, p.pos) {
+                    p.arrow(source, tokens, scope)
+                } else if text == "(" || text == "[" {
+                    let close = p.partners[p.pos].to_u64()
+                    p.pos += 1
+                    p.expression(source, tokens, scope, SEQUENCE)
+                    if p.pos != close {
+                        let found = match p.peek(tokens) {
+                            .Some(nt) => nt.text(source)
+                            .None => ""
+                        }
+                        p.fail_msg(tokens, "unexpected `$found`")
+                        return
+                    }
+                    p.pos += 1
+                } else if text == "{" {
+                    p.object_literal(source, tokens, scope)
+                } else {
+                    p.pos += 1
+                }
+            }
+            .TemplateHead => {
+                p.pos += 1
+                while true {
+                    p.expression(source, tokens, scope, SEQUENCE)
+                    match p.peek(tokens) {
+                        .Some(nt) if nt.kind == .TemplateMiddle => p.pos += 1
+                        .Some(nt) if nt.kind == .TemplateTail => {
+                            p.pos += 1
+                            break
+                        }
+                        _ => {
+                            p.fail_msg(tokens, "malformed template literal substitution")
+                            return
+                        }
+                    }
+                }
+            }
+            .TemplateMiddle | .TemplateTail => return
+            .Name => {
+                if text == "function" {
+                    p.pos += 1
+                    let _ = p.eat(source, tokens, "*")
+                    let own: Option<u64> = match p.word(source, tokens) {
+                        .Some(w) if !reserved(w) => {
+                            let idx = p.pos
+                            p.pos += 1
+                            .Some(idx)
+                        }
+                        _ => .None
+                    }
+                    p.function_rest(source, tokens, scope, own, true)
+                } else if text == "async" && (match p.word_at(source, tokens, p.pos + 1) { .Some(w) => w == "function" && !tokens[p.pos + 1].newline_before, .None => false }) {
+                    p.pos += 1
+                } else if text == "async" && (p.arrow_parameters_at(source, tokens, p.pos + 1) || (p.word_at(source, tokens, p.pos + 1).is_some() && (match p.punct_at(source, tokens, p.pos + 2) { .Some(s) => s == "=>", .None => false }))) {
+                    p.pos += 1
+                    p.arrow(source, tokens, scope)
+                } else if text == "class" {
+                    p.pos += 1
+                    let own: Option<u64> = match p.word(source, tokens) {
+                        .Some(w) if !reserved(w) && w != "extends" => {
+                            let idx = p.pos
+                            p.pos += 1
+                            .Some(idx)
+                        }
+                        _ => .None
+                    }
+                    p.class_tail(source, tokens, scope, own)
+                } else if stops.for_head && (text == "of" || text == "in") {
+                    return
+                } else if ends_expression(text) {
+                    return
+                } else if reserved(text) {
+                    p.pos += 1
+                } else if (match p.punct_at(source, tokens, p.pos + 1) { .Some(s) => s == "=>", .None => false }) {
+                    p.arrow(source, tokens, scope)
+                } else {
+                    p.record_ref(source, tokens, text.to_owned(), scope)
+                    p.pos += 1
+                }
+            }
+            _ => p.pos += 1
+        }
+    }
+}
+
+priv fn compute_partners(source: str, tokens: [Token], check_balanced: bool) -> Vec<u32> fails { ParseError } {
+    if tokens.len() >= 0xFFFFFFFF {
+        fail ParseError { offset: 0, message: "token count exceeds u32::MAX - 1" }
+    }
+    let result: Vec<u32> = Vec.with_capacity(tokens.len())
+    for _ in 0..tokens.len() {
+        result.push(NO_PARTNER)
+    }
+    let open: Vec<u64> = []
+    let open_ch: Vec<u8> = []
+    for index in 0..tokens.len() {
+        let tok = tokens[index]
+        if tok.kind != .Punct || tok.end - tok.start != 1 {
+            continue
+        }
+        let b = source.byte(tok.start.to_u64())
+        if b == '(' || b == '[' || b == '{' {
+            open.push(index)
+            open_ch.push(b)
+        } else if b == ')' || b == ']' || b == '}' {
+            let expected: u8 = if b == ')' { '(' } else if b == ']' { '[' } else { '{' }
+            if !open.is_empty() && open_ch[open_ch.len() - 1] == expected {
+                let opener = open.pop() catch { std.NotFound { .. } => 0 }
+                let _ = open_ch.pop() catch { std.NotFound { .. } => 0 }
+                result[opener] = index.to_u32()
+                result[index] = opener.to_u32()
+            } else if check_balanced {
+                let text = tok.text(source)
+                fail ParseError { offset: tok.start.to_u64(), message: "unbalanced `$text`" }
+            }
+        }
+    }
+    if check_balanced && !open.is_empty() {
+        let opener = open[open.len() - 1]
+        let txt = tokens[opener].text(source)
+        fail ParseError { offset: tokens[opener].start.to_u64(), message: "unclosed `$txt`" }
+    }
+    result
+}
+
+priv fn parse_with_variables(source: str, tokens: [Token], record_variables: bool) -> (JsParser, bool) fails { ParseError } {
+    let part = compute_partners(source, tokens, true)?
+    let p = JsParser {
+        partners: part
+        pos: 0
+        scopes: [Scope { parent: NO_SCOPE, function: true, names: [] }]
+        root_declared: Map.new()
+        references: []
+        declarations: []
+        statements: []
+        parameter_expressions: []
+        record_variables
+        variable_statements: []
+        directive_end: 0
+        error: .None
+    }
+    let has_effect_statements = false
+    let prologue = true
+    while p.pos < tokens.len() && p.error.is_none() {
+        let start = p.pos
+        let declaration = match p.word(source, tokens) {
+            .Some(w) => {
+                if w == "var" || w == "let" || w == "const" || w == "function" || w == "class" {
+                    true
+                } else if w == "async" {
+                    match p.word_at(source, tokens, p.pos + 1) {
+                        .Some(nw) => nw == "function"
+                        .None => false
+                    }
+                } else {
+                    false
+                }
+            }
+            .None => match p.punct(source, tokens) {
+                .Some(s) => s == ";"
+                .None => false
+            }
+        }
+        if !declaration {
+            has_effect_statements = true
+        }
+        p.statement_progressing(source, tokens, 0)
+        if prologue && tokens[start].kind == .Str && (p.pos == start + 1 || (p.pos == start + 2 && tokens[start + 1].text_view(source) == ";")) {
+            p.directive_end = tokens[p.pos - 1].end.to_u64()
+        } else {
+            prologue = false
+        }
+    }
+    match p.error {
+        .Some(err) => fail err.clone()
+        .None => (p, has_effect_statements)
+    }
+}
+
+priv fn sort_dedup_strings(mut xs: Vec<str>) {
+    if xs.len() <= 1 {
+        return
+    }
+    xs.sort()
+    let write: u64 = 1
+    for i in 1..xs.len() {
+        if xs[i] != xs[write - 1] {
+            let v = xs[i].clone()
+            xs[write] = v
+            write += 1
+        }
+    }
+    while xs.len() > write {
+        let _ = xs.pop() catch { std.NotFound { .. } => break }
+    }
+}
+
+priv fn is_assign_punct(s: str) -> bool {
+    match s {
+        "=" | "+=" | "-=" | "*=" | "/=" | "%=" | "**=" | "<<=" | ">>="
+        | ">>>=" | "&=" | "|=" | "^=" | "&&=" | "||=" | "??=" | "++" | "--" => true
+        _ => false
+    }
+}
+
+/// The top-level bindings and free identifiers of a unit body.
+pub fn analyze(source: str, tokens: [Token]) -> Facts fails { ParseError } {
+    let (p, has_effect_statements) = parse_with_variables(source, tokens, false)?
+    let declares: Vec<str> = []
+    for n in p.scopes[0].names {
+        declares.push(n.clone())
+    }
+    let references: Vec<str> = []
+    let load_time_calls: Vec<str> = []
+    let load_time_runs: Vec<str> = []
+    let assigns: Vec<str> = []
+    let call_time_assigns: Vec<str> = []
+    let load_time_appends: Vec<str> = []
+
+    for ri in 0..p.references.len() {
+        let r_name = p.references[ri].name.clone()
+        let r_scope = p.references[ri].scope
+        let r_call = p.references[ri].call
+        let r_token = p.references[ri].token
+        let r_shorthand = p.references[ri].shorthand
+
+        let current = r_scope
+        let load_time = true
+        let local = false
+        while true {
+            let has = p.lookup_in_scope(current, r_name).is_some()
+            if current == 0 {
+                local = has
+                break
+            }
+            if has {
+                local = true
+                break
+            }
+            if p.scopes[current].function {
+                load_time = false
+            }
+            current = p.scopes[current].parent
+        }
+
+        let assigned = if r_shorthand {
+            false
+        } else {
+            let after = match p.punct_at(source, tokens, r_token + 1) {
+                .Some(s) => is_assign_punct(s)
+                .None => false
+            }
+            let before = if r_token > 0 {
+                match p.punct_at(source, tokens, r_token - 1) {
+                    .Some(s) => s == "++" || s == "--"
+                    .None => false
+                }
+            } else {
+                false
+            }
+            after || before
+        }
+
+        if !local {
+            references.push(r_name.clone())
+            if load_time && r_call {
+                load_time_calls.push(r_name.clone())
+            }
+            let method_call = {
+                let p1 = match p.punct_at(source, tokens, r_token + 1) {
+                    .Some(s) => s == "." || s == "?."
+                    .None => false
+                }
+                let p2 = r_token + 2 < tokens.len() && tokens[r_token + 2].kind == .Name
+                let p3 = match p.punct_at(source, tokens, r_token + 3) {
+                    .Some(s) => s == "("
+                    .None => false
+                }
+                p1 && p2 && p3
+            }
+            if load_time && !r_shorthand && (r_call || method_call) {
+                load_time_runs.push(r_name.clone())
+            }
+            if assigned {
+                assigns.push(r_name.clone())
+            }
+            let appended = {
+                let p1 = match p.punct_at(source, tokens, r_token + 1) {
+                    .Some(s) => s == "."
+                    .None => false
+                }
+                let p2 = if r_token + 2 < tokens.len() && tokens[r_token + 2].kind == .Name {
+                    let m = tokens[r_token + 2].text(source)
+                    m == "push" || m == "unshift"
+                } else {
+                    false
+                }
+                let p3 = match p.punct_at(source, tokens, r_token + 3) {
+                    .Some(s) => s == "("
+                    .None => false
+                }
+                p1 && p2 && p3
+            }
+            if load_time && !r_shorthand && appended {
+                load_time_appends.push(r_name.clone())
+            }
+        }
+        if assigned && !load_time && (!local || current == 0) {
+            call_time_assigns.push(r_name.clone())
+        }
+    }
+
+    sort_dedup_strings(mut references)
+    sort_dedup_strings(mut load_time_calls)
+    sort_dedup_strings(mut load_time_runs)
+    sort_dedup_strings(mut assigns)
+    sort_dedup_strings(mut call_time_assigns)
+    sort_dedup_strings(mut load_time_appends)
+
+    Facts {
+        declares
+        references
+        load_time_calls
+        load_time_runs
+        assigns
+        call_time_assigns
+        load_time_appends
+        has_effect_statements
+    }
+}
+
+@derive(Eq, Show)
+priv struct TextEdit {
+    start: u64
+    end: u64
+    text: str
+}
+
+priv fn cmp_u64(a: u64, b: u64) -> Ordering {
+    if a < b { .Less } else if a > b { .Greater } else { .Equal }
+}
+
+priv fn vec_contains_str(xs: [str], target: str) -> bool {
+    for x in xs {
+        if x == target { return true }
+    }
+    false
+}
+
+/// Lower `var` declarations of existing compiler locals to assignments.
+pub fn assign_existing_vars(source: str, locals: [str]) -> Option<str> {
+    let tokens = try lex(source, 0, source.len())
+    let toks = match tokens {
+        .Ok(t) => t
+        .Err(_) => return .None
+    }
+    let pres = try parse_with_variables(source, toks.view_of(), true)
+    let (p, _) = match pres {
+        .Ok(pair) => pair
+        .Err(_) => return .None
+    }
+    let edits: Vec<TextEdit> = []
+    let declared: Vec<str> = []
+    for si in 0..p.variable_statements.len() {
+        let st = p.variable_statements[si]
+        let hits = false
+        for di in 0..st.declarators.len() {
+            for bi in 0..st.declarators[di].bindings.len() {
+                let btok = st.declarators[di].bindings[bi]
+                let name = toks[btok].text(source)
+                if vec_contains_str(locals, name) {
+                    hits = true
+                }
+            }
+        }
+        if !hits {
+            continue
+        }
+        for di in 0..st.declarators.len() {
+            for bi in 0..st.declarators[di].bindings.len() {
+                let btok = st.declarators[di].bindings[bi]
+                let name = toks[btok].text(source)
+                if !vec_contains_str(locals, name) && !vec_contains_str(declared.view_of(), name) {
+                    declared.push(name)
+                }
+            }
+        }
+        let ktok = toks[st.keyword]
+        edits.push(TextEdit {
+            start: ktok.start.to_u64()
+            end: ktok.end.to_u64()
+            text: if st.enumeration { "" } else { "(" }
+        })
+        if !st.enumeration {
+            let etok = toks[st.end - 1]
+            let end_pos = etok.end.to_u64()
+            edits.push(TextEdit { start: end_pos, end: end_pos, text: ")" })
+            for di in 0..st.declarators.len() {
+                let d = st.declarators[di]
+                if !d.initialized {
+                    let ds = toks[d.start].start.to_u64()
+                    let de = toks[d.end - 1].end.to_u64()
+                    edits.push(TextEdit { start: ds, end: de, text: "void 0" })
+                }
+            }
+        }
+    }
+    if edits.is_empty() {
+        return .None
+    }
+    edits.sort_by({ a, b =>
+        let c = cmp_u64(a.start, b.start)
+        if c != .Equal { c } else { cmp_u64(a.end, b.end) }
+    })
+    let out = std.bytes.Bytes.with_capacity(source.len() + 32)
+    let previous: u64 = 0
+    if !declared.is_empty() {
+        let head: view str = source[..p.directive_end]
+        out.push_str(head.to_owned())
+        if p.directive_end > 0 {
+            out.push_str("; ")
+        }
+        out.push_str("var ")
+        for i in 0..declared.len() {
+            if i > 0 { out.push_str(", ") }
+            out.push_str(declared[i])
+        }
+        out.push_str("; ")
+        previous = p.directive_end
+    }
+    for ei in 0..edits.len() {
+        let ed = edits[ei]
+        let chunk: view str = source[previous..ed.start]
+        out.push_str(chunk.to_owned())
+        out.push_str(ed.text)
+        previous = ed.end
+    }
+    let tail: view str = source[previous..]
+    out.push_str(tail.to_owned())
+    .Some(out.to_str() ?? "")
+}
+
+// ---------------------------------------------------------------------------
+// Resolution
+
+@derive(Eq, Show)
+pub struct Declaration {
+    pub name: str
+    pub scope: u64
+    pub token: Option<u64>
+}
+
+@derive(Copy, Eq, Show)
+pub struct Occurrence {
+    pub declaration: Option<u64>
+    pub scope: u64
+    pub shorthand: bool
+}
+
+@derive(Copy, Eq, Show)
+pub struct StatementRange {
+    pub keyword: u64
+    pub semi: u64
+}
+
+@derive(Eq, Show)
+pub struct Resolution {
+    pub parents: Vec<u64>
+    pub declarations: Vec<Declaration>
+    pub occurrences: Vec<Option<Occurrence>>
+    pub statements: Vec<StatementRange>
+    pub parameter_expressions: Vec<u64>
+}
+
+/// Resolves every identifier of a body to its declaration.
+pub fn resolve(source: str, tokens: [Token]) -> Resolution fails { ParseError } {
+    let (p, _) = parse_with_variables(source, tokens, false)?
+    let declarations: Vec<Declaration> = []
+    let by_scope: Vec<u64> = Vec.with_capacity(p.scopes.len())
+    for si in 0..p.scopes.len() {
+        by_scope.push(declarations.len())
+        for ni in 0..p.scopes[si].names.len() {
+            declarations.push(Declaration {
+                name: p.scopes[si].names[ni].clone()
+                scope: si
+                token: .None
+            })
+        }
+    }
+    let occurrences: Vec<Option<Occurrence>> = Vec.with_capacity(tokens.len())
+    for _ in 0..tokens.len() {
+        occurrences.push(.None)
+    }
+    for di in 0..p.declarations.len() {
+        let de = p.declarations[di]
+        let name = tokens[de.token].text_view(source)
+        let pos_in_scope = p.lookup_in_scope(de.scope, name) ?? 0
+        let decl_idx = by_scope[de.scope] + pos_in_scope
+        if declarations[decl_idx].token.is_none() {
+            declarations[decl_idx].token = .Some(de.token)
+        }
+        occurrences[de.token] = .Some(Occurrence {
+            declaration: .Some(decl_idx)
+            scope: de.lexical
+            shorthand: de.shorthand
+        })
+    }
+    for ri in 0..p.references.len() {
+        let r_scope = p.references[ri].scope
+        let r_token = p.references[ri].token
+        let r_shorthand = p.references[ri].shorthand
+        let current = r_scope
+        let decl_opt: Option<u64> = .None
+        while true {
+            match p.lookup_in_scope(current, p.references[ri].name) {
+                .Some(pos_v) => {
+                    decl_opt = .Some(by_scope[current] + pos_v)
+                    break
+                }
+                .None => {}
+            }
+            if current == 0 {
+                break
+            }
+            current = p.scopes[current].parent
+        }
+        occurrences[r_token] = .Some(Occurrence {
+            declaration: decl_opt
+            scope: r_scope
+            shorthand: r_shorthand
+        })
+    }
+    let parents: Vec<u64> = Vec.with_capacity(p.scopes.len())
+    for si in 0..p.scopes.len() {
+        parents.push(p.scopes[si].parent)
+    }
+    let statements: Vec<StatementRange> = Vec.with_capacity(p.statements.len())
+    for si in 0..p.statements.len() {
+        statements.push(StatementRange { keyword: p.statements[si].keyword, semi: p.statements[si].semi })
+    }
+    Resolution {
+        parents
+        declarations
+        occurrences
+        statements
+        parameter_expressions: p.parameter_expressions
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum Join {
+    Keep
+    Comma
+    Drop
+}
+
+/// Joins adjacent `var`, `let`, or `const` statements of the same kind.
+pub fn joined_declarations(source: str, tokens: [Token], statements: [StatementRange]) -> Vec<Join> {
+    let joins: Vec<Join> = Vec.with_capacity(tokens.len())
+    for _ in 0..tokens.len() {
+        joins.push(.Keep)
+    }
+    if statements.len() < 2 {
+        return joins
+    }
+    let sorted: Vec<StatementRange> = Vec.with_capacity(statements.len())
+    for st in statements {
+        sorted.push(st)
+    }
+    sorted.sort_by({ a, b =>
+        let c = cmp_u64(a.keyword, b.keyword)
+        if c != .Equal { c } else { cmp_u64(a.semi, b.semi) }
+    })
+    for i in 0..(sorted.len() - 1) {
+        let first = sorted[i].keyword
+        let semi = sorted[i].semi
+        let second = sorted[i + 1].keyword
+        let keyword = tokens[first].text(source)
+        let listed = first == 0 || (tokens[first - 1].kind == .Punct && {
+            let pt = tokens[first - 1].text(source)
+            pt == ";" || pt == "{" || pt == "}"
+        })
+        if second == semi + 1 && tokens[second].text(source) == keyword && (keyword != "var" || listed) {
+            joins[semi] = .Comma
+            joins[second] = .Drop
+        }
+    }
+    joins
+}
+
+/// Short names for every declaration below the top level, matching `Resolution::local_names`.
+pub fn Resolution.local_names(res: Resolution, keep: (Declaration) -> bool, taken: (str) -> bool) -> Vec<Option<str>> {
+    let nscopes = res.parents.len()
+    let crossing: Vec<Vec<u64>> = Vec.with_capacity(nscopes)
+    for _ in 0..nscopes {
+        crossing.push([])
+    }
+    for oi in 0..res.occurrences.len() {
+        let occ = match res.occurrences[oi] {
+            .Some(o) => o
+            .None => continue
+        }
+        let decl_idx = match occ.declaration {
+            .Some(d) => d
+            .None => continue
+        }
+        let target = res.declarations[decl_idx].scope
+        if target == 0 {
+            continue
+        }
+        let current = occ.scope
+        while current != target && current != NO_SCOPE {
+            crossing[current].push(decl_idx)
+            current = res.parents[current]
+        }
+    }
+    let names: Vec<Option<str>> = Vec.with_capacity(res.declarations.len())
+    for _ in 0..res.declarations.len() {
+        names.push(.None)
+    }
+    let start: u64 = 0
+    for scope in 0..nscopes {
+        let end = start
+        while end < res.declarations.len() && res.declarations[end].scope == scope {
+            end += 1
+        }
+        if scope != 0 {
+            let used: Vec<str> = []
+            for ci in 0..crossing[scope].len() {
+                let outer = crossing[scope][ci]
+                let oname = match names[outer] {
+                    .Some(s) => s.clone()
+                    .None => res.declarations[outer].name.clone()
+                }
+                used.push(oname)
+            }
+            for di in start..end {
+                let decl = res.declarations[di]
+                if decl.token.is_none() || keep(decl) {
+                    used.push(decl.name.clone())
+                }
+            }
+            let gen = NameGenerator.new()
+            for di in start..end {
+                let decl = res.declarations[di]
+                if decl.token.is_none() || keep(decl) {
+                    continue
+                }
+                let candidate = ""
+                while true {
+                    let cand = gen.next()
+                    if !vec_contains_str(used.view_of(), cand) && !taken(cand) {
+                        candidate = cand
+                        break
+                    }
+                }
+                used.push(candidate.clone())
+                names[di] = .Some(candidate)
+            }
+        }
+        start = end
+    }
+    names
+}
+
+pub fn Resolution.visible_locals(res: Resolution, scope: u64, names: [Option<str>]) -> Vec<str> {
+    let visible: Vec<str> = []
+    let cur = scope
+    while cur != 0 && cur != NO_SCOPE {
+        for di in 0..res.declarations.len() {
+            if res.declarations[di].scope == cur {
+                let s = match names[di] {
+                    .Some(nm) => nm.clone()
+                    .None => res.declarations[di].name.clone()
+                }
+                visible.push(s)
+            }
+        }
+        cur = res.parents[cur]
+    }
+    visible
+}
+
+// ---------------------------------------------------------------------------
+// Name generator
+
+@derive(Copy)
+pub struct NameGenerator {
+    index: u64
+}
+
+pub fn NameGenerator.new() -> NameGenerator {
+    NameGenerator { index: 0 }
+}
+
+priv const FIRST_CHARS: str = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ$$"
+priv const OTHER_CHARS: str = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ_0123456789$$"
+
+priv fn spell_name(index: u64) -> str {
+    let fb: [u8] = FIRST_CHARS
+    let ob: [u8] = OTHER_CHARS
+    let fcount = fb.len()
+    let ocount = ob.len()
+    let idx = index
+    let count = fcount
+    let length: u64 = 1
+    while idx >= count {
+        idx -= count
+        count *= ocount
+        length += 1
+    }
+    let tail: Vec<u8> = Vec.with_capacity(length)
+    for _ in 1..length {
+        tail.push(ob[idx % ocount])
+        idx /= ocount
+    }
+    tail.push(fb[idx])
+    let out = std.bytes.Bytes.with_capacity(length)
+    let j = tail.len()
+    while j > 0 {
+        j -= 1
+        out.push_byte(tail[j])
+    }
+    out.to_str() ?? ""
+}
+
+pub fn NameGenerator.next(mut g: NameGenerator) -> str {
+    while true {
+        let name = spell_name(g.index)
+        g.index += 1
+        if !unavailable(name) {
+            return name
+        }
+    }
+    ""
+}
+
+// ---------------------------------------------------------------------------
+// Terse writing
+
+@derive(Eq, Show)
+pub struct Shape {
+    pub kind: Kind
+    pub text: str
+}
+
+@derive(Copy, Eq, Show)
+priv struct Previous {
+    ends_statement: bool
+    restricted: bool
+    last: u8
+    plain_number: bool
+    regex: bool
+    p0: u8
+    p1: u8
+}
+
+@derive(Copy, Eq, Show)
+pub struct WriterEnd {
+    prev: Option<Previous>
+    ends_with_newline: bool
+    ends_with_slash: bool
+}
+
+@derive(Eq, Show)
+pub struct FirstToken {
+    pub kind: Kind
+    pub text: str
+    pub is_comment: bool
+    pub newline_before: bool
+}
+
+pub struct TerseWriter {
+    pub out: std.bytes.Bytes
+    prev: Option<Previous>
+}
+
+pub fn TerseWriter.new() -> TerseWriter {
+    TerseWriter { out: std.bytes.Bytes.new(), prev: .None }
+}
+
+pub fn TerseWriter.with_capacity(cap: u64) -> TerseWriter {
+    TerseWriter { out: std.bytes.Bytes.with_capacity(cap), prev: .None }
+}
+
+priv fn word_byte(byte: u8) -> bool {
+    identifier_part(byte) || byte == '\\'
+}
+
+priv fn may_end_statement(kind: Kind, text: str) -> bool {
+    match kind {
+        .Name => {
+            !reserved(text)
+                || text == "this" || text == "super" || text == "null"
+                || text == "true" || text == "false" || text == "debugger"
+        }
+        .Punct => text == ")" || text == "]" || text == "}" || text == "++" || text == "--"
+        .TemplateHead | .TemplateMiddle => false
+        _ => true
+    }
+}
+
+priv fn may_start_statement(kind: Kind, text: str) -> bool {
+    match kind {
+        .Name => text != "in" && text != "instanceof" && text != "else" && text != "catch" && text != "finally"
+        .Punct => text == "{" || text == "!" || text == "~" || text == "++" || text == "--"
+        .TemplateMiddle | .TemplateTail => false
+        _ => true
+    }
+}
+
+priv fn token_separator(previous: Previous, ends_with_newline: bool, kind: Kind, text: str, newline_before: bool) -> str {
+    if ends_with_newline {
+        return ""
+    }
+    let tb: [u8] = text
+    let first = tb[0]
+    let line = newline_before
+        && ((previous.restricted && text != ";" && text != "}")
+            || (previous.ends_statement && may_start_statement(kind, text)))
+    if line {
+        return "\n"
+    }
+    let space = (word_byte(previous.last) && word_byte(first))
+        || (previous.last == '+' && first == '+')
+        || (previous.last == '-' && first == '-')
+        || (previous.last == '/' && (first == '/' || first == '*'))
+        || (previous.regex && word_byte(first))
+        || (previous.plain_number && first == '.')
+        || (previous.last == '<' && first == '!')
+        || (previous.p0 == '-' && previous.p1 == '-' && first == '>')
+    if space { " " } else { "" }
+}
+
+priv fn bytes_ends_with(b: std.bytes.Bytes, ch: u8) -> bool {
+    let n = b.len()
+    if n == 0 { return false }
+    let v = b.view_of()
+    v[n - 1] == ch
+}
+
+pub fn TerseWriter.end_state(w: TerseWriter) -> Option<WriterEnd> {
+    if w.out.is_empty() {
+        .None
+    } else {
+        .Some(WriterEnd {
+            prev: w.prev
+            ends_with_newline: bytes_ends_with(w.out, '\n')
+            ends_with_slash: bytes_ends_with(w.out, '/')
+        })
+    }
+}
+
+pub fn TerseWriter.boundary_separator(prev: WriterEnd, next: FirstToken) -> str {
+    if next.is_comment {
+        if next.newline_before && !prev.ends_with_newline {
+            "\n"
+        } else if prev.ends_with_slash {
+            " "
+        } else {
+            ""
+        }
+    } else {
+        match prev.prev {
+            .Some(previous) => token_separator(previous, prev.ends_with_newline, next.kind, next.text, true)
+            .None => ""
+        }
+    }
+}
+
+pub fn TerseWriter.write(mut w: TerseWriter, kind: Kind, shape_text: str, text: str, newline_before: bool) {
+    if w.prev is .Some(previous) {
+        let sep = token_separator(previous, bytes_ends_with(w.out, '\n'), kind, shape_text, newline_before)
+        if !sep.is_empty() {
+            w.out.push_str(sep)
+        }
+    }
+    w.out.push_str(text)
+    let decided: [u8] = shape_text
+    let dlen = decided.len()
+    let p0: u8 = ' '
+    let p1: u8 = ' '
+    if kind == .Punct && dlen <= 2 {
+        if dlen >= 1 { p0 = decided[0] }
+        if dlen >= 2 { p1 = decided[1] }
+    }
+    let all_digits = if kind == .Number {
+        for i in 0..dlen {
+            if !is_ascii_digit(decided[i]) { break false }
+        } else { true }
+    } else {
+        false
+    }
+    w.prev = .Some(Previous {
+        ends_statement: may_end_statement(kind, shape_text)
+        restricted: kind == .Name && (shape_text == "return" || shape_text == "throw" || shape_text == "break" || shape_text == "continue" || shape_text == "yield")
+        last: decided[dlen - 1]
+        plain_number: all_digits
+        regex: kind == .Regex
+        p0
+        p1
+    })
+}
+
+pub fn TerseWriter.comment(mut w: TerseWriter, text: str, newline_before: bool) {
+    if newline_before && !w.out.is_empty() && !bytes_ends_with(w.out, '\n') {
+        w.out.push_byte('\n')
+    } else if bytes_ends_with(w.out, '/') {
+        w.out.push_byte(' ')
+    }
+    w.out.push_str(text)
+    if text.starts_with("//") {
+        w.out.push_byte('\n')
+    }
+}
+
+pub fn TerseWriter.end_statements(mut w: TerseWriter) {
+    if w.prev is .Some(previous) {
+        if previous.ends_statement {
+            w.out.push_byte('\n')
+        }
+    }
+    w.prev = .None
+}
+
+pub fn TerseWriter.token(mut w: TerseWriter, source: str, tok: Token) {
+    let text = tok.text_view(source)
+    w.write(tok.kind, text, text, tok.newline_before)
+}
+
+pub fn TerseWriter.into_str(move w: TerseWriter) -> str {
+    w.out.to_str() ?? ""
+}
+
+pub fn partners(source: str, tokens: [Token]) -> Vec<u32> {
+    let res = try compute_partners(source, tokens, false)
+    match res {
+        .Ok(v) => v
+        .Err(_) => []
+    }
+}
+
+pub fn closes_control_head(source: str, tokens: [Token], part: [u32], close: u64) -> bool {
+    let open = part[close]
+    if open == NO_PARTNER || open == 0 {
+        return false
+    }
+    let prev = tokens[open.to_u64() - 1]
+    if prev.kind != .Name {
+        return false
+    }
+    let w = prev.text_view(source)
+    w == "if" || w == "for" || w == "while" || w == "with"
+}
+
+pub fn redundant_semicolons(source: str, tokens: [Token], part: [u32]) -> Vec<bool> {
+    let n = tokens.len()
+    let redundant: Vec<bool> = Vec.with_capacity(n)
+    for _ in 0..n {
+        redundant.push(false)
+    }
+    if n < 2 {
+        return redundant
+    }
+    for i in 1..(n - 1) {
+        let tok = tokens[i]
+        if tok.kind != .Punct || tok.text_view(source) != ";" {
+            continue
+        }
+        let nxt = tokens[i + 1]
+        if nxt.kind != .Punct || nxt.text_view(source) != "}" {
+            continue
+        }
+        let prev = tokens[i - 1]
+        let prev_text = prev.text_view(source)
+        let body = match prev.kind {
+            .Name => prev_text == "else" || prev_text == "do"
+            .Punct => prev_text == ":" || (prev_text == ")" && closes_control_head(source, tokens, part, i - 1))
+            _ => false
+        }
+        redundant[i] = !body
+    }
+    redundant
+}
+
+pub fn terse(source: str, tokens: [Token]) -> str {
+    let part = partners(source, tokens)
+    let redundant = redundant_semicolons(source, tokens, part.view_of())
+    let w = TerseWriter.with_capacity(source.len())
+    for i in 0..tokens.len() {
+        if !redundant[i] {
+            w.token(source, tokens[i])
+        }
+    }
+    w.into_str()
+}
+
+test "js_syntax lexer and terse basics" {
+    let src = "function f(x, y) { const z = x + y; return z; }"
+    let toks = lex(src, 0, src.len()) ?? []
+    assert toks.len() > 0
+    assert terse(src, toks.view_of()) == "function f(x,y){const z=x+y;return z}"
+    let res = try resolve(src, toks.view_of())
+    assert res.is_ok()
+    // Regex vs division
+    let re_src = "if (a) /foo/g; const b = (a) / 2;"
+    let re_toks = lex(re_src, 0, re_src.len()) ?? []
+    let saw_regex = for t in re_toks {
+        if t.kind == .Regex { break true }
+    } else { false }
+    assert saw_regex
+    // NameGenerator order
+    let g = NameGenerator.new()
+    assert g.next() == "a"
+    assert g.next() == "b"
+    // assign_existing_vars
+    let assigned = assign_existing_vars("var x = 1, y = 2;", ["x"])
+    assert assigned == .Some("var y; ( x = 1, y = 2);")
+    // analyze
+    let a_src = "const a = b(c); d.push(1); function f() { e = 2; }"
+    let a_toks = lex(a_src, 0, a_src.len()) ?? []
+    let facts = try analyze(a_src, a_toks.view_of())
+    assert facts.is_ok()
+}

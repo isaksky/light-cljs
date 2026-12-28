@@ -1,0 +1,443 @@
+namespace bbp.vm.js_eval
+
+pub const SITE_FLAG_FIXED: i64 = 512
+pub const SITE_FLAG_ESCAPED: i64 = 1024
+pub const SITE_FLAG_DIRECT: i64 = 16777216
+pub const SITE_FLAG_LEVEL_SHIFT: i64 = 11
+pub const SITE_FLAG_LEVEL_MASK: i64 = 2095104
+pub const SITE_FLAG_VARIABLES: i64 = 2097152
+pub const SITE_FLAG_LEXICAL: i64 = 4194304
+pub const SITE_FLAG_PRIVATE: i64 = 8388608
+
+priv fn eq_str(a: [u8], b: str) -> bool {
+    let bs: [u8] = b
+    bbp.vm.js_syntax.bytes_eq(a, bs)
+}
+
+pub fn bind(mut p: bbp.vm.js_syntax.Tree) -> bool {
+    if !bbp.vm.js_bind.build_scopes(mut p) {
+        return false
+    }
+    if p.mode == .DirectEval {
+        if !import_site(mut p) {
+            bbp.vm.js_syntax.fail_at(mut p, bbp.vm.js_lexer.Token.empty(), "Malformed direct eval site", true)
+            return false
+        }
+        eval_declarations(mut p)
+    }
+    let n_count = p.nodes.len()
+    for nu in 1..n_count {
+        let n = nu.to_i64()
+        let x_kind = p.nodes[nu].kind
+        let x_scope = p.nodes[nu].scope
+        let x_flags = p.nodes[nu].flags
+        let x_a = p.nodes[nu].a
+        if x_kind == .Super && x_scope != 0 {
+            let owner = p.scopes[x_scope.to_u64()].owner
+            bbp.vm.js_bind.bind_super(mut p, n, owner)
+        }
+        if x_kind == .Call && (x_flags & 512) == 0 && p.nodes[x_a.to_u64()].kind == .Name && eq_str(bbp.vm.js_syntax.spelling(p, x_a), "eval") {
+            prepare_site(mut p, n)
+        }
+    }
+    bbp.vm.js_bind.resolve_references(mut p)
+    p.message.len() == 0
+}
+
+priv fn import_site(mut p: bbp.vm.js_syntax.Tree) -> bool {
+    let scope = bbp.vm.js_bind.open_scope(mut p, 0, 0)
+    let f0_scope = p.functions[0].scope.to_u64()
+    p.scopes[f0_scope].parent = scope
+    let scopes: Vec<i64> = []
+    scopes.push(scope)
+    let at: i64 = 8
+    let receiver = false
+    let site_len = p.site.len().to_i64()
+    while at < site_len {
+        if at > site_len - 8 {
+            return false
+        }
+        let flags = bbp.vm.program.word(p.site.view_of(), at)
+        let size = bbp.vm.program.word(p.site.view_of(), at + 4)
+        at += 8
+        if size > site_len - at || (flags & -16777216) != 0 {
+            return false
+        }
+        let role = flags & 255
+        let kind: bbp.vm.js_syntax.BindingKind = .External
+        let level = (flags & 2095104) >> 11
+        while scopes.len().to_i64() <= level {
+            let outer = bbp.vm.js_bind.open_scope(mut p, 0, 0)
+            let last = scopes[scopes.len() - 1].to_u64()
+            p.scopes[last].parent = outer
+            scopes.push(outer)
+        }
+        let home = scopes[level.to_u64()]
+        if role == 1 {
+            kind = .Receiver
+            receiver = true
+        } else if role == 2 {
+            kind = .Target
+        } else if role == 4 {
+            kind = .Home
+        } else if role == 5 {
+            kind = .Internal
+        } else if role == 3 {
+            if p.scopes[home.to_u64()].environment != 0 || (flags & 256) != 0 {
+                return false
+            }
+            kind = .Internal
+        } else if role != 0 || size == 0 {
+            return false
+        }
+        if (flags & 8388608) != 0 {
+            if role != 0 {
+                return false
+            }
+            kind = .Private
+        }
+        let start = p.external.len().to_i64()
+        let at_u = at.to_u64()
+        let size_u = size.to_u64()
+        p.external.reserve(size_u)
+        for k in 0..size_u {
+            let b = p.site[at_u + k]
+            p.external.push(b)
+        }
+        at += size
+        let name = bbp.vm.js_lexer.Token {
+            kind: .Identifier
+            start
+            end: p.external.len().to_i64()
+            newline: false
+            escaped: (flags & 1024) != 0
+            external: true
+        }
+        let index = bbp.vm.js_bind.install_binding(mut p, bbp.vm.js_syntax.Binding {
+            kind
+            name
+            scope: home
+            owner: -1
+            slot: -1
+            next: 0
+            node: 0
+            cell: (flags & 256) != 0
+            fixed: (flags & 512) != 0
+            global: false
+            referenced: false
+            initialized: false
+            ready: 0
+            eval_target: 0
+            lexical: false
+            reassigned: false
+        })
+        if role == 3 {
+            p.scopes[home.to_u64()].environment = index
+            p.scopes[home.to_u64()].variables = (flags & 2097152) != 0
+        }
+        p.bindings[index.to_u64()].lexical = (flags & 4194304) != 0
+        if role == 1 {
+            p.functions[0].receiver = index
+        }
+        if role == 2 {
+            p.functions[0].target = index
+        }
+        if role == 4 {
+            p.functions[0].home = index
+        }
+        if role == 5 {
+            p.functions[0].fields = index
+        }
+        let _ = bbp.vm.js_bind.capture(mut p, 0, index)
+    }
+    receiver
+}
+
+priv fn eval_declarations(mut p: bbp.vm.js_syntax.Tree) {
+    if p.functions[0].strict {
+        return
+    }
+    let script_scope = p.functions[0].scope.to_u64()
+    let i = p.scopes[script_scope].head
+    while i != 0 {
+        let bu = i.to_u64()
+        let b_kind = p.bindings[bu].kind
+        let b_name = p.bindings[bu].name
+        let b_next = p.bindings[bu].next
+        if b_kind == .Var || b_kind == .Function {
+            let scope = p.scopes[script_scope].parent
+            let target: i64 = 0
+            while scope != 0 {
+                let prior = bbp.vm.js_bind.name_in(p, scope, b_name, false)
+                if prior != 0 && p.bindings[prior.to_u64()].lexical {
+                    bbp.vm.js_syntax.fail_at(mut p, b_name, "Eval declaration conflicts with lexical binding", false)
+                    return
+                }
+                let su = scope.to_u64()
+                if p.scopes[su].variables {
+                    target = if prior != 0 { prior } else { p.scopes[su].environment }
+                    break
+                }
+                scope = p.scopes[su].parent
+            }
+            if target == 0 {
+                p.bindings[bu].global = true
+            } else {
+                p.bindings[bu].eval_target = target
+            }
+        }
+        i = b_next
+    }
+}
+
+priv fn prepare_site(mut p: bbp.vm.js_syntax.Tree, n: i64) {
+    let x_scope = p.nodes[n.to_u64()].scope
+    let owner = p.scopes[x_scope.to_u64()].owner
+    let home = owner
+    while p.functions[home.to_u64()].arrow && p.functions[home.to_u64()].parent >= 0 {
+        home = p.functions[home.to_u64()].parent
+    }
+    let hu = home.to_u64()
+    let target_node_idx = p.functions[hu].node.to_u64()
+    let target_kind = p.nodes[target_node_idx].kind
+    let target_flags = p.nodes[target_node_idx].flags
+    let script = target_kind == .Script
+    if (target_flags & 4) != 0 && p.functions[hu].home == 0 {
+        let home_scope = p.functions[hu].scope
+        let id = bbp.vm.js_bind.install_binding(mut p, bbp.vm.js_syntax.Binding {
+            kind: .Home
+            name: bbp.vm.js_lexer.Token.empty()
+            scope: home_scope
+            owner: home
+            slot: -1
+            next: 0
+            node: 0
+            cell: false
+            fixed: false
+            global: false
+            referenced: false
+            initialized: false
+            ready: 0
+            eval_target: 0
+            lexical: false
+            reassigned: false
+        })
+        p.functions[hu].home = id
+    }
+    let cur_home = p.functions[hu].home
+    if cur_home != 0 {
+        let _ = bbp.vm.js_bind.capture(mut p, owner, cur_home)
+    }
+    let cur_fields = p.functions[hu].fields
+    if (script || (target_flags & 262144) != 0) && cur_fields != 0 {
+        let _ = bbp.vm.js_bind.capture(mut p, owner, cur_fields)
+    }
+    let ou = owner.to_u64()
+    let variable_scope = p.functions[ou].scope
+    if !p.functions[ou].strict && p.nodes[p.functions[ou].node.to_u64()].kind != .Script && p.scopes[variable_scope.to_u64()].environment == 0 {
+        let env = bbp.vm.js_bind.internal_binding(mut p, variable_scope, false)
+        p.scopes[variable_scope.to_u64()].environment = env
+        p.scopes[variable_scope.to_u64()].variables = true
+    }
+    let receiver = bbp.vm.js_bind.implicit(mut p, home, .Receiver, bbp.vm.js_lexer.Token.empty())
+    let _ = bbp.vm.js_bind.capture(mut p, owner, receiver)
+    if !script || p.functions[hu].target != 0 {
+        let target = bbp.vm.js_bind.implicit(mut p, home, .Target, bbp.vm.js_lexer.Token.empty())
+        let _ = bbp.vm.js_bind.capture(mut p, owner, target)
+    }
+    if !script && p.functions[hu].arguments == 0 {
+        let args = external_token(mut p, "arguments", false)
+        if bbp.vm.js_bind.name_in(p, p.functions[hu].scope, args, false) == 0 {
+            let _ = bbp.vm.js_bind.implicit(mut p, home, .Arguments, args)
+        }
+    }
+    let scope = x_scope
+    while scope > 0 {
+        let su = scope.to_u64()
+        let env = p.scopes[su].environment
+        if env != 0 {
+            let _ = bbp.vm.js_bind.capture(mut p, owner, env)
+        }
+        let i = p.scopes[su].head
+        while i != 0 {
+            let bu = i.to_u64()
+            let b_eval_target = p.bindings[bu].eval_target
+            let b_global = p.bindings[bu].global
+            let b_kind = p.bindings[bu].kind
+            let b_slot = p.bindings[bu].slot
+            let b_next = p.bindings[bu].next
+            if b_eval_target == 0 && !b_global && b_kind != .Receiver && b_kind != .Target && b_kind != .Internal && b_kind != .Home {
+                if b_slot >= 0 && b_kind != .Private {
+                    p.bindings[bu].cell = true
+                }
+                let _ = bbp.vm.js_bind.capture(mut p, owner, i)
+            }
+            i = b_next
+        }
+        scope = p.scopes[su].parent
+    }
+}
+
+priv fn external_token(mut p: bbp.vm.js_syntax.Tree, name: [u8], escaped: bool) -> bbp.vm.js_lexer.Token {
+    let start = p.external.len().to_i64()
+    p.external.reserve(name.len())
+    for b in name {
+        p.external.push(b)
+    }
+    bbp.vm.js_lexer.Token {
+        kind: .Identifier
+        start
+        end: p.external.len().to_i64()
+        newline: false
+        escaped
+        external: true
+    }
+}
+
+pub fn record_site(mut p: bbp.vm.js_syntax.Tree, mut o: bbp.vm.js_image.Output, scope: i64, instruction: i64) {
+    if instruction < 0 {
+        return
+    }
+    let first = (o.sources.len() / 3).to_i64()
+    let record = o.records.len().to_i64()
+    o.records.push(71) // 'G'
+    o.records.push(83) // 'S'
+    o.records.push(69) // 'E'
+    o.records.push(49) // '1'
+    bbp.vm.js_image.write_word(mut o.records, if o.strict { 1 } else { 0 })
+    let s = scope
+    let names: Vec<i64> = []
+    let environments: Vec<i64> = []
+    while s > 0 {
+        let su = s.to_u64()
+        let i = p.scopes[su].head
+        while i != 0 {
+            let bu = i.to_u64()
+            let b_eval_target = p.bindings[bu].eval_target
+            let b_kind = p.bindings[bu].kind
+            let b_name = p.bindings[bu].name
+            let b_global = p.bindings[bu].global
+            let b_next = p.bindings[bu].next
+            if b_eval_target == 0 && b_kind != .Receiver && b_kind != .Target && b_kind != .Internal && b_kind != .Home {
+                let hidden = for prev in names {
+                    let pu = prev.to_u64()
+                    let p_kind = p.bindings[pu].kind
+                    let p_name = p.bindings[pu].name
+                    if ((b_kind == .Private) == (p_kind == .Private)) && bbp.vm.js_bind.same_identifier(p, b_name, p_name) {
+                        break true
+                    }
+                } else {
+                    false
+                }
+                if !hidden {
+                    names.push(i)
+                    if !b_global {
+                        site_source(mut p, mut o, i, 0, environments.len().to_i64())
+                    }
+                }
+            }
+            i = b_next
+        }
+        let env = p.scopes[su].environment
+        if env != 0 {
+            environments.push(env)
+        }
+        s = p.scopes[su].parent
+    }
+    let owner = o.id
+    while p.functions[owner.to_u64()].arrow && p.functions[owner.to_u64()].parent >= 0 {
+        owner = p.functions[owner.to_u64()].parent
+    }
+    let ou = owner.to_u64()
+    let f_receiver = p.functions[ou].receiver
+    let f_target = p.functions[ou].target
+    let f_home = p.functions[ou].home
+    let f_fields = p.functions[ou].fields
+    let f_node = p.functions[ou].node
+    site_source(mut p, mut o, f_receiver, 1, 0)
+    if f_target != 0 {
+        site_source(mut p, mut o, f_target, 2, 0)
+    }
+    for i in 0..environments.len() {
+        site_source(mut p, mut o, environments[i], 3, i.to_i64())
+    }
+    if f_home != 0 {
+        site_source(mut p, mut o, f_home, 4, 0)
+    }
+    if f_fields != 0 && (p.nodes[f_node.to_u64()].kind == .Script || (p.nodes[f_node.to_u64()].flags & 262144) != 0) {
+        site_source(mut p, mut o, f_fields, 5, 0)
+    }
+    o.sites.push(instruction.to_u32())
+    o.sites.push(first.to_u32())
+    o.sites.push(((o.sources.len() / 3).to_i64() - first).to_u32())
+    o.sites.push(record.to_u32())
+    o.sites.push((o.records.len().to_i64() - record).to_u32())
+    o.ops[instruction.to_u64()].descriptor |= 16777216
+}
+
+priv fn site_source(mut p: bbp.vm.js_syntax.Tree, mut o: bbp.vm.js_image.Output, index: i64, role: i64, level: i64) {
+    let bu = index.to_u64()
+    let b_owner = p.bindings[bu].owner
+    let b_kind = p.bindings[bu].kind
+    let b_slot = p.bindings[bu].slot
+    let b_cell = p.bindings[bu].cell
+    let b_scope = p.bindings[bu].scope
+    let b_lexical = p.bindings[bu].lexical
+    let b_fixed = p.bindings[bu].fixed
+    let b_name = p.bindings[bu].name
+    let kind: i64 = 0
+    let slot: i64 = 0
+    if b_owner != o.id {
+        kind = 1
+        slot = bbp.vm.js_bind.capture_slot(p, o.id, index)
+    } else if b_kind == .Self_ || b_kind == .Home {
+        kind = 2
+    } else if b_kind == .Target {
+        kind = 5
+    } else if b_kind == .Receiver {
+        let f_node = p.functions[o.id.to_u64()].node
+        kind = if p.nodes[f_node.to_u64()].kind == .Script { 4 } else { 3 }
+    } else {
+        slot = b_slot
+    }
+    if slot < 0 {
+        let tok = o.token
+        bbp.vm.js_syntax.fail_at(mut p, tok, "Invalid direct eval capture", true)
+        return
+    }
+    let flags = role
+    if b_cell {
+        flags |= 256
+    }
+    o.sources.push(kind.to_u32())
+    o.sources.push(slot.to_u32())
+    o.sources.push(flags.to_u32())
+    if level > 1023 {
+        let tok = o.token
+        bbp.vm.js_syntax.fail_at(mut p, tok, "Too many nested object environments", true)
+        return
+    }
+    flags |= level << 11
+    if role == 3 && p.scopes[b_scope.to_u64()].variables {
+        flags |= 2097152
+    }
+    if b_lexical || b_kind == .Let || b_kind == .Const {
+        flags |= 4194304
+    }
+    if b_kind == .Private {
+        flags |= 8388608
+    }
+    if b_fixed {
+        flags |= 512
+    }
+    if b_name.escaped {
+        flags |= 1024
+    }
+    let name = bbp.vm.js_syntax.text(p, b_name)
+    bbp.vm.js_image.write_word(mut o.records, flags)
+    bbp.vm.js_image.write_word(mut o.records, name.len().to_i64())
+    o.records.reserve(name.len())
+    for b in name {
+        o.records.push(b)
+    }
+}

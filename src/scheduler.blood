@@ -1,0 +1,95 @@
+namespace light_cljs.scheduler
+
+// Work-slot scheduling surface matching `src/scheduler.rs::Slots`,
+// backed by Blood's `std.tasks.Tasks` (`PoolTasks`).
+
+@derive(Copy, Eq, Show)
+pub struct Slots {
+    pub count: u64
+}
+
+pub const SLOTS_ONE: Slots = Slots { count: 1 }
+
+pub fn Slots.new(count: u64) -> Option<Slots> {
+    if count == 0 {
+        .None
+    } else {
+        .Some(Slots { count })
+    }
+}
+
+pub fn Slots.get(s: Slots) -> u64 {
+    s.count
+}
+
+pub fn Slots.workers(s: Slots) -> u64 {
+    if s.count > 0 { s.count - 1 } else { 0 }
+}
+
+@inline
+@overflow(wrap)
+pub fn slice_count(slots: Slots, work_len: u64, min_chunk: u64, max_slices: u64) -> u64 {
+    if slots.count <= 1 || work_len <= min_chunk || max_slices <= 1 {
+        return 1
+    }
+    let cap = if slots.count < max_slices { slots.count } else { max_slices }
+    let mc = if min_chunk == 0 { 1 } else { min_chunk }
+    let by_work = (work_len + mc - 1) / mc
+    let n = if cap < by_work { cap } else { by_work }
+    if n == 0 { 1 } else { n }
+}
+
+@inline
+@overflow(wrap)
+pub fn par_chunk_size(slots: Slots, len: u64, min_chunk: u64) -> u64 {
+    if len == 0 {
+        return 1
+    }
+    let mc = if min_chunk == 0 { 1 } else { min_chunk }
+    let target_slices = if slots.count <= 1 { 1 } else { slots.count * 2 }
+    let by_slots = (len + target_slices - 1) / target_slices
+    if by_slots > mc { by_slots } else { mc }
+}
+
+/// Chunk size targeting `slots.count` (1x, not 2x) tasks for uniform linear passes.
+@inline
+@overflow(wrap)
+pub fn uniform_chunk_size(slots: Slots, len: u64, min_chunk: u64) -> u64 {
+    if len == 0 {
+        return 1
+    }
+    let mc = if min_chunk == 0 { 1 } else { min_chunk }
+    let target_slices = if slots.count <= 1 { 1 } else { slots.count }
+    let by_slots = (len + target_slices - 1) / target_slices
+    if by_slots > mc { by_slots } else { mc }
+}
+
+pub fn map_indexed<T: std.Shareable, U: std.Portable>(
+    items: [T]
+    slots: Slots
+    f: |T| -> U from {}
+) -> Vec<U> needs { std.tasks.Tasks } {
+    if slots.count <= 1 || items.len() <= 1 {
+        let out: Vec<U> = Vec.with_capacity(items.len())
+        for i in 0..items.len() {
+            out.push(f(items[i]))
+        }
+        return out
+    }
+    std.tasks.par_map_dynamic(items, 1, f)
+}
+
+test "scheduler map_indexed matches between 1 slot and 4 slots" {
+    provide { std.tasks.PoolTasks } {
+        let items: Vec<u64> = []
+        for i in 0..32 {
+            items.push(i + 1)
+        }
+        let s1 = map_indexed(items.view_of(), SLOTS_ONE) { x => x * x + 3 }
+        let s4 = map_indexed(items.view_of(), Slots { count: 4 }) { x => x * x + 3 }
+        assert s1.len() == s4.len()
+        for i in 0..s1.len() {
+            assert s1[i] == s4[i]
+        }
+    }
+}

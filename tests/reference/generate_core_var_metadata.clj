@@ -10,11 +10,10 @@
 (env/with-compiler-env (env/default-compiler-env)
   (ana/analyze-file (io/resource "cljs/core.cljs"))
   (let [defs (get-in @env/*compiler* [:cljs.analyzer/namespaces 'cljs.core :defs])
-        ;; Read every spelling in the resolver, including combined alias arms
-        ;; and arms whose Self expression is on the following line.
-        resolver (second (str/split (slurp "src/analyzer.rs") #"pub\(crate\) fn resolve\(name: &str\)" 2))
-        resolver (first (str/split resolver #"\n    }" 2))
-        names (map second (re-seq #"\"([^\"\n]+)\"" resolver))
+        ;; Read every spelling from runtime/tables/core_fn_id.tsv (col 2, space-separated).
+        names (->> (str/split-lines (slurp "runtime/tables/core_fn_id.tsv"))
+                   (remove #(or (str/blank? %) (str/starts-with? % ";;")))
+                   (mapcat #(remove str/blank? (str/split (nth (str/split % #"\t" -1) 1) #" "))))
         missing (set (remove #(contains? defs (symbol %)) names))
         boundaries (set (for [row (str/split-lines (slurp "tests/reference/core-var-metadata-boundaries.tsv"))
                              :when (not (str/starts-with? row ";;"))]
@@ -27,6 +26,6 @@
                        (select-keys v [:doc :line :column])
                        {:file "cljs/core.cljs" :arglists (let [a (:arglists v)] (or (if (= 'quote (first a)) (second a) a) '()))})) "\n"))))]
     (if (= ["--check"] *command-line-args*)
-      (assert (= result (slurp "src/core_var_metadata.tsv")) "Core metadata drift")
-      (spit "src/core_var_metadata.tsv" result))))
+      (assert (= result (slurp "runtime/tables/core_var_metadata.tsv")) "Core metadata drift")
+      (spit "runtime/tables/core_var_metadata.tsv" result))))
 (shutdown-agents)

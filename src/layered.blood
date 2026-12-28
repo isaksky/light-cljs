@@ -1,0 +1,173 @@
+namespace light_cljs.layered
+
+// Port of `src/layered.rs`: 3-tier (`base`/`mid`/`own`) map & set with tombstones
+// and exact cube-root compaction bounds.
+
+pub fn cube_root(n: u64) -> u64 {
+    let root = std.f64.cbrt(n.to_f64()).to_u64()
+    while root > 0 && root * root * root > n {
+        root -= 1
+    }
+    while (root + 1) * (root + 1) * (root + 1) <= n {
+        root += 1
+    }
+    root
+}
+
+pub struct Layered<K: std.Eq + std.Hash, V> {
+    base: Map<K, V>
+    mid: Map<K, Option<V>>
+    own: Map<K, Option<V>>
+    len: u64
+}
+
+pub fn Layered.new<K: std.Eq + std.Hash, V>() -> Layered<K, V> {
+    Layered {
+        base: Map.new()
+        mid: Map.new()
+        own: Map.new()
+        len: 0
+    }
+}
+
+pub fn Layered.len<K: std.Eq + std.Hash, V>(m: Layered<K, V>) -> u64 { m.len }
+pub fn Layered.is_empty<K: std.Eq + std.Hash, V>(m: Layered<K, V>) -> bool { m.len == 0 }
+
+pub fn Layered.bounds<K: std.Eq + std.Hash, V>(m: Layered<K, V>) -> (u64, u64) {
+    let own_bound = 32 + cube_root(m.len)
+    (own_bound, own_bound * own_bound)
+}
+
+pub fn Layered.tier_sizes<K: std.Eq + std.Hash, V>(m: Layered<K, V>) -> (u64, u64, u64) {
+    (m.base.len(), m.mid.len(), m.own.len())
+}
+
+priv fn lower_view<K: std.Eq + std.Hash, V>(m: Layered<K, V>, key: K) -> Option<view V> from { m } {
+    if !m.mid.is_empty() {
+        if m.mid.get_view(key) is .Some(mv) {
+            return match mv {
+                .Some(v) => .Some(v)
+                .None => .None
+            }
+        }
+    }
+    m.base.get_view(key)
+}
+
+pub fn Layered.get_view<K: std.Eq + std.Hash, V>(m: Layered<K, V>, key: K) -> Option<view V> from { m } {
+    if m.own.get_view(key) is .Some(ov) {
+        return match ov {
+            .Some(v) => .Some(v)
+            .None => .None
+        }
+    }
+    lower_view(m, key)
+}
+
+pub fn Layered.contains<K: std.Eq + std.Hash, V>(m: Layered<K, V>, key: K) -> bool {
+    m.get_view(key).is_some()
+}
+
+pub fn Layered.clear<K: std.Eq + std.Hash, V>(mut m: Layered<K, V>) {
+    m.base.clear()
+    m.mid.clear()
+    m.own.clear()
+    m.len = 0
+}
+
+priv fn compact<K: std.Eq + std.Hash + std.Clone, V: std.Clone>(mut m: Layered<K, V>) {
+    let (own_bound, mid_bound) = m.bounds()
+    if m.own.len() <= own_bound {
+        return
+    }
+    let own_entries = m.own.entries()
+    m.own.clear()
+    loop {
+        let (k, ov) = own_entries.pop() catch { std.NotFound { .. } => break }
+        match ov {
+            .Some(v) => {
+                m.mid.insert(move k, .Some(move v))
+            }
+            .None => {
+                if m.base.contains(k) {
+                    m.mid.insert(move k, .None)
+                } else {
+                    let _ = m.mid.remove(k)
+                }
+            }
+        }
+    }
+    if m.mid.len() <= mid_bound {
+        return
+    }
+    let mid_entries = m.mid.entries()
+    m.mid.clear()
+    loop {
+        let (k, mv) = mid_entries.pop() catch { std.NotFound { .. } => break }
+        match mv {
+            .Some(v) => {
+                m.base.insert(move k, move v)
+            }
+            .None => {
+                let _ = m.base.remove(k)
+            }
+        }
+    }
+}
+
+pub fn Layered.insert<K: std.Eq + std.Hash + std.Clone, V: std.Clone>(
+    mut m: Layered<K, V>,
+    move key: K,
+    move value: V
+) -> bool {
+    let had = m.contains(key)
+    m.own.insert(move key, .Some(move value))
+    if !had {
+        m.len += 1
+    }
+    compact(mut m)
+    !had
+}
+
+pub fn Layered.remove<K: std.Eq + std.Hash + std.Clone, V: std.Clone>(
+    mut m: Layered<K, V>,
+    move key: K
+) -> bool {
+    let had_lower = lower_view(m, key).is_some()
+    let had = if m.own.get_view(key) is .Some(ov) {
+        ov.is_some()
+    } else {
+        had_lower
+    }
+    if had_lower {
+        m.own.insert(move key, .None)
+    } else {
+        let _ = m.own.remove(key)
+    }
+    if had {
+        m.len -= 1
+    }
+    had
+}
+
+pub struct LayeredSet<K: std.Eq + std.Hash> {
+    inner: Layered<K, u8>
+}
+
+pub fn LayeredSet.new<K: std.Eq + std.Hash>() -> LayeredSet<K> {
+    LayeredSet { inner: Layered.new() }
+}
+
+pub fn LayeredSet.len<K: std.Eq + std.Hash>(s: LayeredSet<K>) -> u64 { s.inner.len() }
+pub fn LayeredSet.is_empty<K: std.Eq + std.Hash>(s: LayeredSet<K>) -> bool { s.inner.is_empty() }
+pub fn LayeredSet.contains<K: std.Eq + std.Hash>(s: LayeredSet<K>, key: K) -> bool { s.inner.contains(key) }
+pub fn LayeredSet.tier_sizes<K: std.Eq + std.Hash>(s: LayeredSet<K>) -> (u64, u64, u64) { s.inner.tier_sizes() }
+pub fn LayeredSet.clear<K: std.Eq + std.Hash>(mut s: LayeredSet<K>) { s.inner.clear() }
+
+pub fn LayeredSet.insert<K: std.Eq + std.Hash + std.Clone>(mut s: LayeredSet<K>, move key: K) -> bool {
+    s.inner.insert(move key, 0u8)
+}
+
+pub fn LayeredSet.remove<K: std.Eq + std.Hash + std.Clone>(mut s: LayeredSet<K>, move key: K) -> bool {
+    s.inner.remove(move key)
+}

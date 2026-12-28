@@ -1,0 +1,113 @@
+namespace bbp.vm.gs_std_math
+
+/// C `libm` transcendental functions for exact 0-ULP IEEE-754 parity with Rust `bbp_rt::externs`.
+/// Exact IEEE-754 ops (`trunc`, `floor`, `ceil`, `round`, `copysign`, `sqrt`, `mul_add`, `is_finite`)
+/// remain zero-effect pure Blood via `bbp.rt.math`.
+pub shareable extern service BbpLibm {
+    fn acos(x: f64) -> f64 = "acos";
+    fn asin(x: f64) -> f64 = "asin";
+    fn atan(x: f64) -> f64 = "atan";
+    fn atan2(y: f64, x: f64) -> f64 = "atan2";
+    fn cos(x: f64) -> f64 = "cos";
+    fn sin(x: f64) -> f64 = "sin";
+    fn tan(x: f64) -> f64 = "tan";
+    fn exp(x: f64) -> f64 = "exp";
+    fn exp2(x: f64) -> f64 = "exp2";
+    fn expm1(x: f64) -> f64 = "expm1";
+    fn log(x: f64) -> f64 = "log";
+    fn log2(x: f64) -> f64 = "log2";
+    fn log10(x: f64) -> f64 = "log10";
+    fn log1p(x: f64) -> f64 = "log1p";
+    fn pow(x: f64, y: f64) -> f64 = "pow";
+    fn hypot(x: f64, y: f64) -> f64 = "hypot";
+    fn cbrt(x: f64) -> f64 = "cbrt";
+    fn sinh(x: f64) -> f64 = "sinh";
+    fn cosh(x: f64) -> f64 = "cosh";
+    fn tanh(x: f64) -> f64 = "tanh";
+    fn acosf(x: f32) -> f32 = "acosf";
+    fn asinf(x: f32) -> f32 = "asinf";
+    fn atanf(x: f32) -> f32 = "atanf";
+    fn atan2f(y: f32, x: f32) -> f32 = "atan2f";
+    fn cosf(x: f32) -> f32 = "cosf";
+    fn sinf(x: f32) -> f32 = "sinf";
+    fn tanf(x: f32) -> f32 = "tanf";
+    fn expf(x: f32) -> f32 = "expf";
+    fn exp2f(x: f32) -> f32 = "exp2f";
+    fn expm1f(x: f32) -> f32 = "expm1f";
+    fn logf(x: f32) -> f32 = "logf";
+    fn log2f(x: f32) -> f32 = "log2f";
+    fn log10f(x: f32) -> f32 = "log10f";
+    fn log1pf(x: f32) -> f32 = "log1pf";
+    fn powf(x: f32, y: f32) -> f32 = "powf";
+    fn hypotf(x: f32, y: f32) -> f32 = "hypotf";
+    fn cbrtf(x: f32) -> f32 = "cbrtf";
+    fn sinhf(x: f32) -> f32 = "sinhf";
+    fn coshf(x: f32) -> f32 = "coshf";
+    fn tanhf(x: f32) -> f32 = "tanhf";
+}
+
+pub const PI: f64 = bbp.rt.math.PI
+pub const TAU: f64 = bbp.rt.math.TAU
+pub const E: f64 = bbp.rt.math.E
+pub const INF: f64 = std.f64.INFINITY
+pub const NAN: f64 = std.f64.NAN
+
+pub fn is_finite(x: f64) -> bool { bbp.rt.math.is_finite(x) }
+
+pub fn trunc_f64(x: f64) -> f64 { bbp.rt.math.trunc_f64(x) }
+pub fn floor_f64(x: f64) -> f64 { bbp.rt.math.floor_f64(x) }
+pub fn ceil_f64(x: f64) -> f64 { bbp.rt.math.ceil_f64(x) }
+pub fn round_f64(x: f64) -> f64 { bbp.rt.math.round_f64(x) }
+pub fn copysign_f64(x: f64, y: f64) -> f64 { bbp.rt.math.copysign_f64(x, y) }
+pub fn sqrt_f64(x: f64) -> f64 { bbp.rt.math.sqrt_f64(x) }
+pub fn mul_add_f64(x: f64, y: f64, z: f64) -> f64 { bbp.rt.math.mul_add_f64(x, y, z) }
+
+pub fn pow_f64(x: f64, y: f64) -> f64 needs { BbpLibm } { BbpLibm.pow(x, y) }
+pub fn atan2_f64(y: f64, x: f64) -> f64 needs { BbpLibm } { BbpLibm.atan2(y, x) }
+pub fn acos_f64(x: f64) -> f64 needs { BbpLibm } { BbpLibm.acos(x) }
+pub fn asin_f64(x: f64) -> f64 needs { BbpLibm } { BbpLibm.asin(x) }
+pub fn atan_f64(x: f64) -> f64 needs { BbpLibm } { BbpLibm.atan(x) }
+pub fn cos_f64(x: f64) -> f64 needs { BbpLibm } { BbpLibm.cos(x) }
+pub fn sin_f64(x: f64) -> f64 needs { BbpLibm } { BbpLibm.sin(x) }
+pub fn tan_f64(x: f64) -> f64 needs { BbpLibm } { BbpLibm.tan(x) }
+pub fn exp_f64(x: f64) -> f64 needs { BbpLibm } { BbpLibm.exp(x) }
+pub fn exp2_f64(x: f64) -> f64 needs { BbpLibm } { BbpLibm.exp2(x) }
+pub fn log_f64(x: f64) -> f64 needs { BbpLibm } { BbpLibm.log(x) }
+pub fn log2_f64(x: f64) -> f64 needs { BbpLibm } { BbpLibm.log2(x) }
+pub fn log10_f64(x: f64) -> f64 needs { BbpLibm } { BbpLibm.log10(x) }
+pub fn sinh_f64(x: f64) -> f64 needs { BbpLibm } { BbpLibm.sinh(x) }
+pub fn cosh_f64(x: f64) -> f64 needs { BbpLibm } { BbpLibm.cosh(x) }
+pub fn tanh_f64(x: f64) -> f64 needs { BbpLibm } { BbpLibm.tanh(x) }
+pub fn expm1_f64(x: f64) -> f64 needs { BbpLibm } { BbpLibm.expm1(x) }
+pub fn log1p_f64(x: f64) -> f64 needs { BbpLibm } { BbpLibm.log1p(x) }
+pub fn cbrt_f64(x: f64) -> f64 needs { BbpLibm } { BbpLibm.cbrt(x) }
+pub fn hypot_f64(x: f64, y: f64) -> f64 needs { BbpLibm } { BbpLibm.hypot(x, y) }
+
+pub fn trunc_f32(x: f32) -> f32 { bbp.rt.math.trunc_f32(x) }
+pub fn floor_f32(x: f32) -> f32 { bbp.rt.math.floor_f32(x) }
+pub fn ceil_f32(x: f32) -> f32 { bbp.rt.math.ceil_f32(x) }
+pub fn round_f32(x: f32) -> f32 { bbp.rt.math.round_f32(x) }
+pub fn copysign_f32(x: f32, y: f32) -> f32 { bbp.rt.math.copysign_f32(x, y) }
+pub fn sqrt_f32(x: f32) -> f32 { bbp.rt.math.sqrt_f32(x) }
+pub fn mul_add_f32(x: f32, y: f32, z: f32) -> f32 { bbp.rt.math.mul_add_f32(x, y, z) }
+
+pub fn pow_f32(x: f32, y: f32) -> f32 needs { BbpLibm } { BbpLibm.powf(x, y) }
+pub fn atan2_f32(y: f32, x: f32) -> f32 needs { BbpLibm } { BbpLibm.atan2f(y, x) }
+pub fn acos_f32(x: f32) -> f32 needs { BbpLibm } { BbpLibm.acosf(x) }
+pub fn asin_f32(x: f32) -> f32 needs { BbpLibm } { BbpLibm.asinf(x) }
+pub fn atan_f32(x: f32) -> f32 needs { BbpLibm } { BbpLibm.atanf(x) }
+pub fn cos_f32(x: f32) -> f32 needs { BbpLibm } { BbpLibm.cosf(x) }
+pub fn sin_f32(x: f32) -> f32 needs { BbpLibm } { BbpLibm.sinf(x) }
+pub fn tan_f32(x: f32) -> f32 needs { BbpLibm } { BbpLibm.tanf(x) }
+pub fn exp_f32(x: f32) -> f32 needs { BbpLibm } { BbpLibm.expf(x) }
+pub fn exp2_f32(x: f32) -> f32 needs { BbpLibm } { BbpLibm.exp2f(x) }
+pub fn log_f32(x: f32) -> f32 needs { BbpLibm } { BbpLibm.logf(x) }
+pub fn log2_f32(x: f32) -> f32 needs { BbpLibm } { BbpLibm.log2f(x) }
+pub fn log10_f32(x: f32) -> f32 needs { BbpLibm } { BbpLibm.log10f(x) }
+pub fn sinh_f32(x: f32) -> f32 needs { BbpLibm } { BbpLibm.sinhf(x) }
+pub fn cosh_f32(x: f32) -> f32 needs { BbpLibm } { BbpLibm.coshf(x) }
+pub fn tanh_f32(x: f32) -> f32 needs { BbpLibm } { BbpLibm.tanhf(x) }
+pub fn expm1_f32(x: f32) -> f32 needs { BbpLibm } { BbpLibm.expm1f(x) }
+pub fn log1p_f32(x: f32) -> f32 needs { BbpLibm } { BbpLibm.log1pf(x) }
+pub fn cbrt_f32(x: f32) -> f32 needs { BbpLibm } { BbpLibm.cbrtf(x) }
+pub fn hypot_f32(x: f32, y: f32) -> f32 needs { BbpLibm } { BbpLibm.hypotf(x, y) }

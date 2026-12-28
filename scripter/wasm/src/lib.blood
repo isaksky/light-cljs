@@ -1,0 +1,559 @@
+namespace light_cljs_scripter
+
+// WebAssembly scripter entry for light-cljs on `wasm32-unknown-unknown`.
+// Wraps an incremental `DevSession` inside a `std.hot` box so `serve_macro_host`
+// can re-enter `HostServeState` without lock conflicts.
+
+extern service WasmMem {
+    fn blood_alloc(size: std.ffi.CSize, align: std.ffi.CSize) -> std.ffi.MutPtr<u8> = "blood_alloc"
+    fn blood_free(ptr: std.ffi.MutPtr<u8>, size: std.ffi.CSize) = "blood_free"
+}
+
+extern service WasmHost {
+    fn now_ms() -> f64 = "light_cljs_wasm_now_ms"
+    fn engine(@ptr mut out_ptr: [u32], @ptr mut out_len: [u32]) -> i32 = "light_cljs_wasm_engine"
+    fn open(session: u64, services: [u8], @ptr mut err_ptr: [u32], @ptr mut err_len: [u32]) -> i32 = "light_cljs_wasm_open"
+    fn call(session: u64, name: [u8], args: [u8], @ptr mut out_ptr: [u32], @ptr mut out_len: [u32]) -> i32 = "light_cljs_wasm_call"
+    fn install(session: u64, name: [u8], index: u64, strings: i32, @ptr mut err_ptr: [u32], @ptr mut err_len: [u32]) -> i32 = "light_cljs_wasm_install"
+    fn close(session: u64) = "light_cljs_wasm_close"
+}
+
+priv fn take_wasm_str(ptr_val: u32, len_val: u32) -> str needs { WasmMem, std.Unsafe } {
+    if len_val == 0 || ptr_val == 0 {
+        if ptr_val != 0 {
+            WasmMem.blood_free(std.ffi.MutPtr.from_raw<u8>(ptr_val.to_u64()), std.ffi.CSize.from_u64(len_val.to_u64()))
+        }
+        return ""
+    }
+    let n = len_val.to_u64()
+    let raw_p = std.ffi.Ptr.from_raw<u8>(ptr_val.to_u64())
+    let out: Vec<u8> = Vec.with_capacity(n)
+    for i in 0..n {
+        out.push(std.ffi.Ptr.read(std.ffi.Ptr.add(raw_p, i)))
+    }
+    WasmMem.blood_free(std.ffi.MutPtr.from_raw<u8>(ptr_val.to_u64()), std.ffi.CSize.from_u64(n))
+    (try std.text.from_utf8(out)).ok() ?? ""
+}
+
+priv fn read_in_str(ptr_val: u32, len_val: u32) -> str needs { std.Unsafe } {
+    if len_val == 0 || ptr_val == 0 { return "" }
+    let n = len_val.to_u64()
+    let raw_p = std.ffi.Ptr.from_raw<u8>(ptr_val.to_u64())
+    let out: Vec<u8> = Vec.with_capacity(n)
+    for i in 0..n {
+        out.push(std.ffi.Ptr.read(std.ffi.Ptr.add(raw_p, i)))
+    }
+    (try std.text.from_utf8(out)).ok() ?? ""
+}
+
+priv fn write_out_str(s: str, out_ptr_raw: u32, out_len_raw: u32) needs { WasmMem, std.Unsafe } {
+    let bs: [u8] = s
+    let n = bs.len()
+    let op = std.ffi.MutPtr.from_raw<u32>(out_ptr_raw.to_u64())
+    let ol = std.ffi.MutPtr.from_raw<u32>(out_len_raw.to_u64())
+    if n == 0 {
+        std.ffi.MutPtr.write(op, 0)
+        std.ffi.MutPtr.write(ol, 0)
+        return
+    }
+    let dst = WasmMem.blood_alloc(std.ffi.CSize.from_u64(n), std.ffi.CSize.from_u64(16))
+    for i in 0..n {
+        std.ffi.MutPtr.write(std.ffi.MutPtr.add(dst, i), bs[i])
+    }
+    std.ffi.MutPtr.write(op, dst.raw().to_u32())
+    std.ffi.MutPtr.write(ol, n.to_u32())
+}
+
+layer BrowserScriptHost: light_cljs.host_evaluator.ScriptHost needs { WasmHost, WasmMem, std.Unsafe } {
+    fn engine() -> Option<str> {
+        let op: [u32; 1] = [0]
+        let ol: [u32; 1] = [0]
+        let st = WasmHost.engine(mut op, mut ol)
+        if st == 1 {
+            return .Some(take_wasm_str(op[0], ol[0]))
+        }
+        let _ = take_wasm_str(op[0], ol[0])
+        .None
+    }
+    fn open(session: u64, services: str) -> Result<(), str> {
+        let op: [u32; 1] = [0]
+        let ol: [u32; 1] = [0]
+        let sb: [u8] = services
+        let st = WasmHost.open(session, sb, mut op, mut ol)
+        if st == 0 {
+            let _ = take_wasm_str(op[0], ol[0])
+            return .Ok(())
+        }
+        .Err(take_wasm_str(op[0], ol[0]))
+    }
+    fn call(session: u64, name: str, arguments: str) -> Result<str, str> {
+        let op: [u32; 1] = [0]
+        let ol: [u32; 1] = [0]
+        let nb: [u8] = name
+        let ab: [u8] = arguments
+        let st = WasmHost.call(session, nb, ab, mut op, mut ol)
+        let text = take_wasm_str(op[0], ol[0])
+        if st == 0 { .Ok(move text) } else { .Err(move text) }
+    }
+    fn install(session: u64, name: str, index: u64, strings: bool) -> Result<(), str> {
+        let op: [u32; 1] = [0]
+        let ol: [u32; 1] = [0]
+        let nb: [u8] = name
+        let st = WasmHost.install(session, nb, index, if strings { 1 } else { 0 }, mut op, mut ol)
+        if st == 0 {
+            let _ = take_wasm_str(op[0], ol[0])
+            return .Ok(())
+        }
+        .Err(take_wasm_str(op[0], ol[0]))
+    }
+    fn close(session: u64) {
+        WasmHost.close(session)
+    }
+    fn now_ms() -> f64 {
+        WasmHost.now_ms()
+    }
+}
+
+struct ScripterState {
+    session: light_cljs.dev_session.DevSession
+    key: light_cljs.runtime_key.RuntimeKey
+    unit_key: light_cljs.runtime_key.RuntimeKey
+}
+
+priv fn push_diag_json(mut out: std.bytes.Bytes, d: light_cljs.eval_compiler.EvalDiagnostic) {
+    out.push_str("{\"message\":")
+    light_cljs.host_evaluator.write_json_str(mut out, d.format())
+    if d.file is .Some(f) {
+        out.push_str(",\"file\":")
+        light_cljs.host_evaluator.write_json_str(mut out, f)
+        out.push_str(",\"line\":")
+        out.push_u64(d.line ?? 1)
+        out.push_str(",\"column\":")
+        out.push_u64(d.column ?? 1)
+    } else {
+        out.push_str(",\"file\":null,\"line\":0,\"column\":0")
+    }
+    out.push_byte('}')
+}
+
+priv fn push_unit_json(
+    mut out: std.bytes.Bytes
+    unit: light_cljs.dev_session.Unit
+    unit_key: light_cljs.runtime_key.RuntimeKey
+) {
+    let (js, sm_opt) = unit.apply_key_with_source_map(unit_key)
+    let idx = light_cljs.parser.LineIndex.new(unit.source_text)
+    let (ln, col) = idx.line_column(unit.span_start) ?? (1, 1)
+    out.push_str("{\"namespace\":")
+    light_cljs.host_evaluator.write_json_str(mut out, unit.ns_name)
+    out.push_str(",\"js\":")
+    light_cljs.host_evaluator.write_json_str(mut out, js)
+    out.push_str(",\"file\":")
+    light_cljs.host_evaluator.write_json_str(mut out, unit.file)
+    out.push_str(",\"line\":")
+    out.push_u64(ln)
+    out.push_str(",\"column\":")
+    out.push_u64(col)
+    out.push_str(",\"sourceMap\":")
+    match sm_opt {
+        .Some(sm) => light_cljs.host_evaluator.write_json_str(mut out, sm)
+        .None => out.push_str("null")
+    }
+    out.push_byte('}')
+}
+
+priv fn encode_actions_json(
+    actions: [light_cljs.dev_session.Action]
+    unit_key: light_cljs.runtime_key.RuntimeKey
+    ns_name: str
+    terminal: bool
+    millis: f64
+) -> str {
+    let out = std.bytes.Bytes.with_capacity(512)
+    let err_opt: Option<light_cljs.eval_compiler.EvalDiagnostic> = .None
+    out.push_str("{\"actions\":[")
+    let first = true
+    for i in 0..actions.len() {
+        match actions[i] {
+            .Namespace(nm) => {
+                if !first { out.push_byte(',') }
+                first = false
+                out.push_str("{\"kind\":\"namespace\",\"name\":")
+                light_cljs.host_evaluator.write_json_str(mut out, nm)
+                out.push_byte('}')
+            }
+            .Load(units) => {
+                if !first { out.push_byte(',') }
+                first = false
+                out.push_str("{\"kind\":\"load\",\"units\":[")
+                for ui in 0..units.len() {
+                    if ui > 0 { out.push_byte(',') }
+                    push_unit_json(mut out, units[ui], unit_key)
+                }
+                out.push_str("]}")
+            }
+            .Invoke(unit) => {
+                if !first { out.push_byte(',') }
+                first = false
+                out.push_str("{\"kind\":\"invoke\",\"unit\":")
+                push_unit_json(mut out, unit, unit_key)
+                out.push_byte('}')
+            }
+            .Warnings(list) => {
+                if !first { out.push_byte(',') }
+                first = false
+                out.push_str("{\"kind\":\"warnings\",\"warnings\":[")
+                for wi in 0..list.len() {
+                    if wi > 0 { out.push_byte(',') }
+                    push_diag_json(mut out, list[wi])
+                }
+                out.push_str("]}")
+            }
+            .Error(e) => {
+                err_opt = .Some(e.clone_diag())
+            }
+        }
+    }
+    out.push_str("],\"error\":")
+    let ok = match err_opt {
+        .Some(e) => {
+            push_diag_json(mut out, e)
+            false
+        }
+        .None => {
+            out.push_str("null")
+            true
+        }
+    }
+    out.push_str(if ok { ",\"ok\":true" } else { ",\"ok\":false" })
+    out.push_str(if terminal { ",\"terminal\":true" } else { ",\"terminal\":false" })
+    out.push_str(",\"namespace\":")
+    light_cljs.host_evaluator.write_json_str(mut out, ns_name)
+    out.push_str(",\"millis\":")
+    let ms = if bbp.rt.math.is_finite(millis) { millis } else { 0.0f64 }
+    bbp.rt.fmt.fmt_f64(mut out, ms)
+    out.push_byte('}')
+    out.to_str() ?? "{}"
+}
+
+@export("scripter_version")
+pub fn scripter_version(out_ptr: u32, out_len: u32) {
+    provide { WasmMem } {
+        provide { std.Unsafe } {
+            write_out_str("0.1.0", out_ptr, out_len)
+        }
+    }
+}
+
+@export("serve_macro_host")
+pub fn serve_macro_host(
+    session: u64
+    index: u64
+    strings: i32
+    req_ptr: u32
+    req_len: u32
+    out_ptr: u32
+    out_len: u32
+) -> i32 {
+    provide { WasmMem } {
+        provide { std.Unsafe } {
+            let req = read_in_str(req_ptr, req_len)
+            match light_cljs.host_evaluator.serve(session, index, strings != 0, req) {
+                .Ok(ans) => {
+                    write_out_str(ans, out_ptr, out_len)
+                    0
+                }
+                .Err(msg) => {
+                    write_out_str(msg, out_ptr, out_len)
+                    1
+                }
+            }
+        }
+    }
+}
+
+@export("scripter_session_new")
+pub fn scripter_session_new(id_ptr: u32, id_len: u32, has_wm: i32, wm: i32) -> u64 {
+    provide { WasmMem } {
+        provide { std.Unsafe } {
+            let identity = read_in_str(id_ptr, id_len)
+            let opts = light_cljs.dev_session.DevSessionOptions.default_options()
+            opts.opaque_packages = true
+            if has_wm != 0 {
+                opts.warning_mode = wm != 0
+            }
+            let session = light_cljs.dev_session.DevSession.new(move opts)
+            session.enable_memory_provider()
+            session.set_macro_timeout_ms(.Some(30000.0f64))
+            let key = light_cljs.dev_build.dev_key(.Some("scripter"), identity)
+            let unit_key = key.units()
+            session.set_page_key(key.clone())
+            session.set_mark_ns_loaded(true)
+            let st = ScripterState { session: move session, key: move key, unit_key: move unit_key }
+            std.hot.box_new<ScripterState>(move st)
+        }
+    }
+}
+
+@export("scripter_runtime_js")
+pub fn scripter_runtime_js(handle: u64, out_ptr: u32, out_len: u32) {
+    provide { WasmMem } {
+        provide { std.Unsafe } {
+            let key = std.hot.box_key<ScripterState>()
+            let claim = std.hot.try_box_lease<ScripterState>(handle, key)
+            match move claim {
+                .Invalid | .Busy => write_out_str("", out_ptr, out_len)
+                .Claimed((lease, st)) => {
+                    let s = light_cljs.dev_build.runtime_file(st.key)
+                    std.hot.box_restore(move lease, move st)
+                    write_out_str(s, out_ptr, out_len)
+                }
+            }
+        }
+    }
+}
+
+@export("scripter_runtime_global")
+pub fn scripter_runtime_global(handle: u64, out_ptr: u32, out_len: u32) {
+    provide { WasmMem } {
+        provide { std.Unsafe } {
+            let key = std.hot.box_key<ScripterState>()
+            let claim = std.hot.try_box_lease<ScripterState>(handle, key)
+            match move claim {
+                .Invalid | .Busy => write_out_str("", out_ptr, out_len)
+                .Claimed((lease, st)) => {
+                    let b = std.bytes.Bytes.new()
+                    b.push_str("__lightRuntime")
+                    b.push_byte('$')
+                    b.push_str(st.key.raw_key())
+                    let s = b.to_str() ?? ""
+                    std.hot.box_restore(move lease, move st)
+                    write_out_str(s, out_ptr, out_len)
+                }
+            }
+        }
+    }
+}
+
+@export("scripter_roots_global")
+pub fn scripter_roots_global(handle: u64, out_ptr: u32, out_len: u32) {
+    provide { WasmMem } {
+        provide { std.Unsafe } {
+            let key = std.hot.box_key<ScripterState>()
+            let claim = std.hot.try_box_lease<ScripterState>(handle, key)
+            match move claim {
+                .Invalid | .Busy => write_out_str("", out_ptr, out_len)
+                .Claimed((lease, st)) => {
+                    let b = std.bytes.Bytes.new()
+                    b.push_str("__lightApplicationRoots")
+                    b.push_byte('$')
+                    b.push_str(st.key.raw_key())
+                    let s = b.to_str() ?? ""
+                    std.hot.box_restore(move lease, move st)
+                    write_out_str(s, out_ptr, out_len)
+                }
+            }
+        }
+    }
+}
+
+@export("scripter_namespace")
+pub fn scripter_namespace(handle: u64, out_ptr: u32, out_len: u32) {
+    provide { WasmMem } {
+        provide { std.Unsafe } {
+            let key = std.hot.box_key<ScripterState>()
+            let claim = std.hot.try_box_lease<ScripterState>(handle, key)
+            match move claim {
+                .Invalid | .Busy => write_out_str("", out_ptr, out_len)
+                .Claimed((lease, st)) => {
+                    let s = st.session.namespace()
+                    std.hot.box_restore(move lease, move st)
+                    write_out_str(s, out_ptr, out_len)
+                }
+            }
+        }
+    }
+}
+
+@export("scripter_set_namespace")
+pub fn scripter_set_namespace(handle: u64, ns_ptr: u32, ns_len: u32) {
+    provide { std.Unsafe } {
+        let ns_name = read_in_str(ns_ptr, ns_len)
+        let key = std.hot.box_key<ScripterState>()
+        let claim = std.hot.try_box_lease<ScripterState>(handle, key)
+        match move claim {
+            .Invalid | .Busy => ()
+            .Claimed((lease, st)) => {
+                st.session.set_namespace(ns_name)
+                std.hot.box_restore(move lease, move st)
+            }
+        }
+    }
+}
+
+@export("scripter_loaded")
+pub fn scripter_loaded(handle: u64, ns_ptr: u32, ns_len: u32) -> i32 {
+    provide { std.Unsafe } {
+        let ns_name = read_in_str(ns_ptr, ns_len)
+        let key = std.hot.box_key<ScripterState>()
+        let claim = std.hot.try_box_lease<ScripterState>(handle, key)
+        match move claim {
+            .Invalid | .Busy => 0
+            .Claimed((lease, st)) => {
+                let v: i32 = if st.session.loaded(ns_name) { 1 } else { 0 }
+                std.hot.box_restore(move lease, move st)
+                v
+            }
+        }
+    }
+}
+
+@export("scripter_is_terminal")
+pub fn scripter_is_terminal(handle: u64) -> i32 {
+    let key = std.hot.box_key<ScripterState>()
+    let claim = std.hot.try_box_lease<ScripterState>(handle, key)
+    match move claim {
+        .Invalid | .Busy => 1
+        .Claimed((lease, st)) => {
+            let v: i32 = if st.session.is_terminal() { 1 } else { 0 }
+            std.hot.box_restore(move lease, move st)
+            v
+        }
+    }
+}
+
+@export("scripter_warning_mode")
+pub fn scripter_warning_mode(handle: u64) -> i32 {
+    let key = std.hot.box_key<ScripterState>()
+    let claim = std.hot.try_box_lease<ScripterState>(handle, key)
+    match move claim {
+        .Invalid | .Busy => 0
+        .Claimed((lease, st)) => {
+            let v: i32 = if st.session.warning_mode() { 1 } else { 0 }
+            std.hot.box_restore(move lease, move st)
+            v
+        }
+    }
+}
+
+@export("scripter_set_warning_mode")
+pub fn scripter_set_warning_mode(handle: u64, on: i32) {
+    let key = std.hot.box_key<ScripterState>()
+    let claim = std.hot.try_box_lease<ScripterState>(handle, key)
+    match move claim {
+        .Invalid | .Busy => ()
+        .Claimed((lease, st)) => {
+            st.session.set_warning_mode(on != 0)
+            std.hot.box_restore(move lease, move st)
+        }
+    }
+}
+
+@export("scripter_register_file")
+pub fn scripter_register_file(
+    handle: u64
+    path_ptr: u32
+    path_len: u32
+    src_ptr: u32
+    src_len: u32
+    err_ptr: u32
+    err_len: u32
+) -> i32 {
+    provide { WasmMem } {
+        provide { std.Unsafe } {
+            let path = read_in_str(path_ptr, path_len)
+            let src = read_in_str(src_ptr, src_len)
+            let key = std.hot.box_key<ScripterState>()
+            let claim = std.hot.try_box_lease<ScripterState>(handle, key)
+            match move claim {
+                .Invalid | .Busy => {
+                    write_out_str("scripter session expired", err_ptr, err_len)
+                    1
+                }
+                .Claimed((lease, st)) => {
+                    let res = st.session.register_memory_file(path, src)
+                    std.hot.box_restore(move lease, move st)
+                    match move res {
+                        .Ok(_) => {
+                            write_out_str("", err_ptr, err_len)
+                            0
+                        }
+                        .Err(m) => {
+                            write_out_str(m, err_ptr, err_len)
+                            1
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@export("scripter_compile_source")
+pub fn scripter_compile_source(
+    handle: u64
+    file_ptr: u32
+    file_len: u32
+    src_ptr: u32
+    src_len: u32
+    mode_ptr: u32
+    mode_len: u32
+    out_ptr: u32
+    out_len: u32
+) {
+    provide { WasmHost } {
+        provide { WasmMem } {
+            provide { std.Unsafe } {
+                let file = read_in_str(file_ptr, file_len)
+                let src = read_in_str(src_ptr, src_len)
+                let mode = read_in_str(mode_ptr, mode_len)
+                let started = WasmHost.now_ms()
+                let key = std.hot.box_key<ScripterState>()
+                let claim = std.hot.try_box_lease<ScripterState>(handle, key)
+                let out_json: str = match move claim {
+                    .Invalid | .Busy => "{\"actions\":[],\"error\":{\"message\":\"scripter session expired\",\"file\":null,\"line\":0,\"column\":0},\"ok\":false,\"terminal\":true,\"namespace\":\"\",\"millis\":0}"
+                    .Claimed((lease, st)) => {
+                        let inp = light_cljs.source_provider.SourceInput.new(file, src)
+                        let actions = provide { std.sys.MemFs } {
+                            provide { BrowserScriptHost } {
+                                if mode == "load" {
+                                    st.session.load_file_script_host(inp)
+                                } else {
+                                    st.session.source_script_host(inp)
+                                }
+                            }
+                        }
+                        let ns_now = st.session.namespace()
+                        let term = st.session.is_terminal()
+                        let json = encode_actions_json(actions.view_of(), st.unit_key, ns_now, term, WasmHost.now_ms() - started)
+                        std.hot.box_restore(move lease, move st)
+                        move json
+                    }
+                }
+                write_out_str(out_json, out_ptr, out_len)
+            }
+        }
+    }
+}
+
+@export("scripter_session_free")
+pub fn scripter_session_free(handle: u64) {
+    provide { WasmHost } {
+        provide { WasmMem } {
+            provide { std.Unsafe } {
+                let key = std.hot.box_key<ScripterState>()
+                let claim = std.hot.try_box_lease<ScripterState>(handle, key)
+                match move claim {
+                    .Invalid | .Busy => ()
+                    .Claimed((lease, st)) => {
+                        provide { BrowserScriptHost } {
+                            st.session.close_script_host()
+                        }
+                        std.hot.box_restore(move lease, move st)
+                    }
+                }
+                let _ = std.hot.try_box_drop<ScripterState>(handle)
+            }
+        }
+    }
+}

@@ -1,5 +1,5 @@
 #!/usr/bin/env bb
-;; Run with bb site/check.bb target/release/light-cljs after cargo build --release.
+;; Run with bb site/check.bb target/light-cljs after blood build -o target/light-cljs.
 (ns check
   (:require [babashka.classpath :as cp]
             [babashka.fs :as fs]

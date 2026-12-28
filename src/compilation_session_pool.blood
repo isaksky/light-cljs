@@ -1,0 +1,2051 @@
+namespace light_cljs.compilation_session
+
+// Stage 6PAR-3 unified pool work/outcome types, macro-free deferred-unit
+// classifier, unified worker loop, and Track 1 BBPS v1 `MacroHost` fork hook.
+//
+// Track 1 BBPS v1 fork hook:
+// When Track 1 (`feat/blood-lexer-parser`) merges BBPS v1 snapshot/fork into
+// `macro_host.blood`, wire:
+//   1. `EngineWorkerCapabilities.bbps_fork_available = true`
+//   2. `EngineSnapshot.bbps_image` populated from `MacroHost.snapshot_bbps()`
+//   3. `EngineWorkerSlot.fork_from_snapshot` calling `MacroHost.fork_from_bbps(snap.bbps_image)`
+//   4. `CompilationSession.engine_worker_count()` feeding `ParallelTopLevel.admit_engine_workers`
+//   5. `run_pool_worker` routing `needs_engine` `.TopLevel` and macro-calling `.DeferredUnit`
+//      items onto the forked worker isolate instead of returning `.NeedsEngine` / `.None`.
+
+pub struct EngineSnapshot {
+    pub bbps_image: Vec<u8>
+    pub vm_snap: Option<light_cljs.macro_host.MacroHostSnapshot>
+    pub macro_version: u64
+    pub known_macros: Set<str>
+    pub config_entries: Vec<(str, str)>
+    pub resource_files: Vec<(str, str)>
+    pub uses_classify: bool
+    pub macro_dep_ns: Set<str>
+    pub prefix_cursor: u64
+    pub prefix_bundles: u64
+    pub prefix_env_bundles: u64
+    pub delta_ops: Vec<light_cljs.macro_host.MacroDeltaOp>
+    pub use_delta_mode: bool
+    pub has_macro_redef: bool
+    pub build_ctx: light_cljs.build_services.BuildContext
+    pub data_readers: Vec<(light_cljs.compiler_data.Name, str)>
+    pub default_data_reader: Option<str>
+}
+
+pub fn EngineSnapshot.empty(macro_version: u64) -> EngineSnapshot {
+    EngineSnapshot {
+        bbps_image: []
+        vm_snap: .None
+        macro_version
+        known_macros: Set.new()
+        config_entries: []
+        resource_files: []
+        uses_classify: false
+        macro_dep_ns: Set.new()
+        prefix_cursor: 0
+        prefix_bundles: 0
+        prefix_env_bundles: 0
+        delta_ops: []
+        use_delta_mode: false
+        has_macro_redef: false
+        build_ctx: light_cljs.build_services.BuildContext.new(.Absent, light_cljs.build_config.BuildConfiguration.new())
+        data_readers: []
+        default_data_reader: .None
+    }
+}
+
+pub fn EngineSnapshot.from_macro_host(
+    mut mh: light_cljs.macro_host.MacroHost
+    macro_version: u64
+    prefix_cursor: u64
+    prefix_bundles: u64
+    prefix_env_bundles: u64
+) -> Result<EngineSnapshot, str> {
+    let live_snap = mh.capture_live_snapshot()?
+    let known_macros = mh.clone_known_macros()
+    let config_entries = mh.config_pairs()
+    let resource_files = mh.resource_pairs()
+    let uses_classify = mh.uses_classify()
+    let macro_dep_ns = mh.clone_macro_dep_ns()
+    let build_ctx = mh.clone_build_ctx()
+    let data_readers = mh.data_reader_entries()
+    let default_data_reader = mh.default_data_reader_unit()
+    .Ok(EngineSnapshot {
+        bbps_image: []
+        vm_snap: .Some(move live_snap)
+        macro_version
+        known_macros: move known_macros
+        config_entries: move config_entries
+        resource_files: move resource_files
+        uses_classify
+        macro_dep_ns: move macro_dep_ns
+        prefix_cursor
+        prefix_bundles
+        prefix_env_bundles
+        delta_ops: []
+        use_delta_mode: false
+        has_macro_redef: false
+        build_ctx: move build_ctx
+        data_readers: move data_readers
+        default_data_reader: move default_data_reader
+    })
+}
+
+pub fn EngineSnapshot.from_macro_host_delta(
+    mut mh: light_cljs.macro_host.MacroHost
+    macro_version: u64
+    prefix_cursor: u64
+    prefix_bundles: u64
+    prefix_env_bundles: u64
+) -> Result<EngineSnapshot, str> {
+    let base_bbps = mh.ensure_base_bbps()?
+    mh.compile_delta_gsp()
+    let delta_ops = mh.clone_delta_log()
+    let known_macros = mh.clone_known_macros()
+    let uses_classify = mh.uses_classify()
+    let has_macro_redef = mh.has_macro_redef()
+    let macro_dep_ns = mh.clone_macro_dep_ns()
+    let build_ctx = mh.clone_build_ctx()
+    let data_readers = mh.data_reader_entries()
+    let default_data_reader = mh.default_data_reader_unit()
+    .Ok(EngineSnapshot {
+        bbps_image: move base_bbps
+        vm_snap: .None
+        macro_version
+        known_macros: move known_macros
+        config_entries: []
+        resource_files: []
+        uses_classify
+        macro_dep_ns: move macro_dep_ns
+        prefix_cursor
+        prefix_bundles
+        prefix_env_bundles
+        delta_ops: move delta_ops
+        use_delta_mode: true
+        has_macro_redef
+        build_ctx: move build_ctx
+        data_readers: move data_readers
+        default_data_reader: move default_data_reader
+    })
+}
+
+pub fn EngineSnapshot.from_macro_host_meta(
+    mh: light_cljs.macro_host.MacroHost
+    macro_version: u64
+    prefix_cursor: u64
+    prefix_bundles: u64
+    prefix_env_bundles: u64
+) -> EngineSnapshot {
+    let known_macros = mh.clone_known_macros()
+    let uses_classify = mh.uses_classify()
+    let has_macro_redef = mh.has_macro_redef()
+    let macro_dep_ns = mh.clone_macro_dep_ns()
+    let build_ctx = mh.clone_build_ctx()
+    let data_readers = mh.data_reader_entries()
+    let default_data_reader = mh.default_data_reader_unit()
+    EngineSnapshot {
+        bbps_image: []
+        vm_snap: .None
+        macro_version
+        known_macros: move known_macros
+        config_entries: []
+        resource_files: []
+        uses_classify
+        macro_dep_ns: move macro_dep_ns
+        prefix_cursor
+        prefix_bundles
+        prefix_env_bundles
+        delta_ops: []
+        use_delta_mode: true
+        has_macro_redef
+        build_ctx: move build_ctx
+        data_readers: move data_readers
+        default_data_reader: move default_data_reader
+    }
+}
+
+pub fn EngineSnapshot.from_macro_host_delta_light(
+    mut mh: light_cljs.macro_host.MacroHost
+    macro_version: u64
+    prefix_cursor: u64
+    prefix_bundles: u64
+    prefix_env_bundles: u64
+) -> Result<EngineSnapshot, str> {
+    mh.compile_delta_gsp()
+    let delta_ops = mh.clone_delta_log()
+    let known_macros = mh.clone_known_macros()
+    let uses_classify = mh.uses_classify()
+    let has_macro_redef = mh.has_macro_redef()
+    let macro_dep_ns = mh.clone_macro_dep_ns()
+    let build_ctx = mh.clone_build_ctx()
+    let data_readers = mh.data_reader_entries()
+    let default_data_reader = mh.default_data_reader_unit()
+    .Ok(EngineSnapshot {
+        bbps_image: []
+        vm_snap: .None
+        macro_version
+        known_macros: move known_macros
+        config_entries: []
+        resource_files: []
+        uses_classify
+        macro_dep_ns: move macro_dep_ns
+        prefix_cursor
+        prefix_bundles
+        prefix_env_bundles
+        delta_ops: move delta_ops
+        use_delta_mode: true
+        has_macro_redef
+        build_ctx: move build_ctx
+        data_readers: move data_readers
+        default_data_reader: move default_data_reader
+    })
+}
+
+@derive(Copy, Eq, Show)
+pub struct EngineWorkerCapabilities {
+    pub bbps_fork_available: bool
+    pub max_engine_workers: u64
+    pub memory_limit_bytes: u64
+    pub macro_memory_limit: Option<u64> = .None
+}
+
+pub fn EngineWorkerCapabilities.plain_only(policy: PoolPolicy) -> EngineWorkerCapabilities {
+    EngineWorkerCapabilities {
+        bbps_fork_available: false
+        max_engine_workers: 0
+        memory_limit_bytes: policy.memory_limit_bytes
+    }
+}
+
+pub fn EngineWorkerCapabilities.with_bbps_fork(policy: PoolPolicy, max_engine_workers: u64) -> EngineWorkerCapabilities {
+    EngineWorkerCapabilities {
+        bbps_fork_available: true
+        max_engine_workers
+        memory_limit_bytes: policy.memory_limit_bytes
+    }
+}
+
+pub struct EngineWorkerSlot {
+    pub slot_id: u64
+    pub active: bool
+    pub macro_version: u64
+    pub prefix_cursor: u64
+    pub delta_mode: bool
+    pub applied_deltas: u64
+    pub uses_classify: bool
+    pub has_macro_redef: bool
+    pub capabilities: EngineWorkerCapabilities
+    pub host: Option<light_cljs.macro_host.MacroHost>
+}
+
+pub fn EngineWorkerSlot.inactive(slot_id: u64, caps: EngineWorkerCapabilities) -> EngineWorkerSlot {
+    EngineWorkerSlot {
+        slot_id
+        active: false
+        macro_version: 0
+        prefix_cursor: 0
+        delta_mode: false
+        applied_deltas: 0
+        uses_classify: false
+        has_macro_redef: false
+        capabilities: caps
+        host: .None
+    }
+}
+
+/// Activate an engine worker isolate by forking a `MacroHost` from `snap.bbps_image`.
+/// Returns `false` cleanly while `!slot.capabilities.bbps_fork_available` or on invalid image.
+pub fn EngineWorkerSlot.fork_from_snapshot(mut slot: EngineWorkerSlot, snap: EngineSnapshot) -> bool {
+    provide { light_cljs.build_services.ResourceIo.Absent } {
+        slot.fork_from_snapshot_io(snap)
+    }
+}
+
+pub fn EngineWorkerSlot.fork_from_snapshot_io(mut slot: EngineWorkerSlot, snap: EngineSnapshot) -> bool {
+    slot.fork_from_snapshot_with_base_io(snap, [])
+}
+
+pub fn EngineWorkerSlot.fork_from_chunked_with_base_locked_io(
+    mut slot: EngineWorkerSlot
+    meta: EngineSnapshot
+    chunks: [std.sync.Shared<Vec<light_cljs.macro_host.MacroDeltaOp>>]
+    total_deltas: u64
+    base_bbps: [u8]
+    boot_lock: view std.sync.Shared<std.sync.Mutex<u8>>
+) -> bool {
+    if !slot.capabilities.bbps_fork_available {
+        return false
+    }
+    let need_boot = slot.host.is_none()
+        || !slot.delta_mode
+        || (slot.applied_deltas > total_deltas && (meta.uses_classify || meta.has_macro_redef))
+    if need_boot && meta.bbps_image.is_empty() && base_bbps.is_empty() {
+        return false
+    }
+    if !need_boot && slot.applied_deltas >= total_deltas {
+        if std.mem.replace(mut slot.host, .None) is .Some(h_cur) {
+            h_cur.set_build_ctx(meta.build_ctx.clone_ctx())
+            h_cur.set_uses_classify(meta.uses_classify || meta.macro_dep_ns.contains("light.build"))
+            slot.host = .Some(move h_cur)
+        }
+        slot.active = true
+        slot.uses_classify = meta.uses_classify
+        slot.has_macro_redef = meta.has_macro_redef
+        if slot.applied_deltas == total_deltas {
+            slot.macro_version = meta.macro_version
+            slot.prefix_cursor = meta.prefix_cursor
+        } else {
+            if meta.macro_version > slot.macro_version { slot.macro_version = meta.macro_version }
+            if meta.prefix_cursor > slot.prefix_cursor { slot.prefix_cursor = meta.prefix_cursor }
+        }
+        return true
+    }
+    if need_boot {
+        let img: [u8] = if !meta.bbps_image.is_empty() { meta.bbps_image } else { base_bbps }
+        let boot_res: Result<light_cljs.macro_host.MacroHost, str> = .Err("uninitialized")
+        std.sync.Shared.with_mutex(boot_lock) { _ =>
+            boot_res = light_cljs.macro_host.MacroHost.from_bbps_bytes(img)
+        }
+        let .Ok(host0) = boot_res else { return false }
+        host0.set_memory_limit(slot.capabilities.macro_memory_limit)
+        host0.set_record_deltas(false)
+        light_cljs.analyzer.install_scoped_gensym_shim_io(mut host0)
+        slot.host = .Some(move host0)
+        slot.delta_mode = true
+        slot.applied_deltas = 0
+    }
+    let .Some(host) = std.mem.replace(mut slot.host, .None) else {
+        return false
+    }
+    host.set_build_ctx(meta.build_ctx.clone_ctx())
+    for di in 0..meta.data_readers.len() {
+        host.register_compiler_data_reader_unit(meta.data_readers[di].0, meta.data_readers[di].1)
+    }
+    if meta.default_data_reader is .Some(du) {
+        host.register_compiler_default_data_reader_unit(du)
+    }
+    if slot.applied_deltas < total_deltas {
+        let off: u64 = 0
+        for ci in 0..chunks.len() {
+            let chunk_err = false
+            let c_len: u64 = 0
+            std.sync.Shared.with(chunks[ci]) { ops =>
+                c_len = ops.len()
+                let c_end = off + c_len
+                if c_end > slot.applied_deltas && off < total_deltas {
+                    let lo = if slot.applied_deltas > off { slot.applied_deltas - off } else { 0 }
+                    let hi = if total_deltas < c_end { total_deltas - off } else { c_len }
+                    if lo < hi {
+                        if host.apply_delta_slice_io(ops[lo..hi]) is .Err(_) {
+                            chunk_err = true
+                        }
+                    }
+                }
+            }
+            if chunk_err {
+                slot.retire()
+                return false
+            }
+            off += c_len
+        }
+        slot.applied_deltas = total_deltas
+    }
+    host.set_uses_classify(meta.uses_classify || meta.macro_dep_ns.contains("light.build"))
+    let dep_items = meta.macro_dep_ns.items_view()
+    for i in 0..dep_items.len() {
+        host.add_macro_dep_ns(dep_items[i])
+    }
+    slot.host = .Some(move host)
+    slot.active = true
+    slot.uses_classify = meta.uses_classify
+    slot.has_macro_redef = meta.has_macro_redef
+    slot.macro_version = meta.macro_version
+    slot.prefix_cursor = meta.prefix_cursor
+    true
+}
+
+pub fn EngineWorkerSlot.fork_from_chunked_with_base_io(
+    mut slot: EngineWorkerSlot
+    meta: EngineSnapshot
+    chunks: [std.sync.Shared<Vec<light_cljs.macro_host.MacroDeltaOp>>]
+    total_deltas: u64
+    base_bbps: [u8]
+) -> bool {
+    if !slot.capabilities.bbps_fork_available {
+        return false
+    }
+    let need_boot = slot.host.is_none()
+        || !slot.delta_mode
+        || (slot.applied_deltas > total_deltas && (meta.uses_classify || meta.has_macro_redef))
+    if need_boot && meta.bbps_image.is_empty() && base_bbps.is_empty() {
+        return false
+    }
+    if !need_boot && slot.applied_deltas >= total_deltas {
+        if std.mem.replace(mut slot.host, .None) is .Some(h_cur) {
+            h_cur.set_build_ctx(meta.build_ctx.clone_ctx())
+            h_cur.set_uses_classify(meta.uses_classify || meta.macro_dep_ns.contains("light.build"))
+            slot.host = .Some(move h_cur)
+        }
+        slot.active = true
+        slot.uses_classify = meta.uses_classify
+        slot.has_macro_redef = meta.has_macro_redef
+        if slot.applied_deltas == total_deltas {
+            slot.macro_version = meta.macro_version
+            slot.prefix_cursor = meta.prefix_cursor
+        } else {
+            if meta.macro_version > slot.macro_version { slot.macro_version = meta.macro_version }
+            if meta.prefix_cursor > slot.prefix_cursor { slot.prefix_cursor = meta.prefix_cursor }
+        }
+        return true
+    }
+    if need_boot {
+        let img: [u8] = if !meta.bbps_image.is_empty() { meta.bbps_image } else { base_bbps }
+        let .Ok(host0) = light_cljs.macro_host.MacroHost.from_bbps_bytes(img) else {
+            return false
+        }
+        host0.set_memory_limit(slot.capabilities.macro_memory_limit)
+        host0.set_record_deltas(false)
+        light_cljs.analyzer.install_scoped_gensym_shim_io(mut host0)
+        slot.host = .Some(move host0)
+        slot.delta_mode = true
+        slot.applied_deltas = 0
+    }
+    let .Some(host) = std.mem.replace(mut slot.host, .None) else {
+        return false
+    }
+    host.set_build_ctx(meta.build_ctx.clone_ctx())
+    for di in 0..meta.data_readers.len() {
+        host.register_compiler_data_reader_unit(meta.data_readers[di].0, meta.data_readers[di].1)
+    }
+    if meta.default_data_reader is .Some(du) {
+        host.register_compiler_default_data_reader_unit(du)
+    }
+    if slot.applied_deltas < total_deltas {
+        let off: u64 = 0
+        for ci in 0..chunks.len() {
+            let chunk_err = false
+            let c_len: u64 = 0
+            std.sync.Shared.with(chunks[ci]) { ops =>
+                c_len = ops.len()
+                let c_end = off + c_len
+                if c_end > slot.applied_deltas && off < total_deltas {
+                    let lo = if slot.applied_deltas > off { slot.applied_deltas - off } else { 0 }
+                    let hi = if total_deltas < c_end { total_deltas - off } else { c_len }
+                    if lo < hi {
+                        if host.apply_delta_slice_io(ops[lo..hi]) is .Err(_) {
+                            chunk_err = true
+                        }
+                    }
+                }
+            }
+            if chunk_err {
+                slot.retire()
+                return false
+            }
+            off += c_len
+        }
+        slot.applied_deltas = total_deltas
+    }
+    host.set_uses_classify(meta.uses_classify || meta.macro_dep_ns.contains("light.build"))
+    let dep_items = meta.macro_dep_ns.items_view()
+    for i in 0..dep_items.len() {
+        host.add_macro_dep_ns(dep_items[i])
+    }
+    slot.host = .Some(move host)
+    slot.active = true
+    slot.uses_classify = meta.uses_classify
+    slot.has_macro_redef = meta.has_macro_redef
+    slot.macro_version = meta.macro_version
+    slot.prefix_cursor = meta.prefix_cursor
+    true
+}
+
+pub fn EngineWorkerSlot.fork_from_snapshot_with_base_io(mut slot: EngineWorkerSlot, snap: EngineSnapshot, base_bbps: [u8]) -> bool {
+    if !slot.capabilities.bbps_fork_available {
+        return false
+    }
+    if snap.use_delta_mode {
+        let need_boot = slot.host.is_none()
+            || !slot.delta_mode
+            || (slot.applied_deltas > snap.delta_ops.len() && (snap.uses_classify || snap.has_macro_redef))
+        if need_boot && snap.bbps_image.is_empty() && base_bbps.is_empty() {
+            return false
+        }
+        if !need_boot && slot.applied_deltas >= snap.delta_ops.len() {
+            if std.mem.replace(mut slot.host, .None) is .Some(h_cur) {
+                h_cur.set_build_ctx(snap.build_ctx.clone_ctx())
+                h_cur.set_uses_classify(snap.uses_classify || snap.macro_dep_ns.contains("light.build"))
+                slot.host = .Some(move h_cur)
+            }
+            slot.active = true
+            slot.uses_classify = snap.uses_classify
+            slot.has_macro_redef = snap.has_macro_redef
+            if slot.applied_deltas == snap.delta_ops.len() {
+                slot.macro_version = snap.macro_version
+                slot.prefix_cursor = snap.prefix_cursor
+            } else {
+                if snap.macro_version > slot.macro_version { slot.macro_version = snap.macro_version }
+                if snap.prefix_cursor > slot.prefix_cursor { slot.prefix_cursor = snap.prefix_cursor }
+            }
+            return true
+        }
+        if need_boot {
+            let img: [u8] = if !snap.bbps_image.is_empty() { snap.bbps_image } else { base_bbps }
+            let .Ok(host0) = light_cljs.macro_host.MacroHost.from_bbps_bytes(img) else {
+                return false
+            }
+            host0.set_memory_limit(slot.capabilities.macro_memory_limit)
+            host0.set_record_deltas(false)
+            light_cljs.analyzer.install_scoped_gensym_shim_io(mut host0)
+            slot.host = .Some(move host0)
+            slot.delta_mode = true
+            slot.applied_deltas = 0
+        }
+        let .Some(host) = std.mem.replace(mut slot.host, .None) else {
+            return false
+        }
+        host.set_build_ctx(snap.build_ctx.clone_ctx())
+        for di in 0..snap.data_readers.len() {
+            host.register_compiler_data_reader_unit(snap.data_readers[di].0, snap.data_readers[di].1)
+        }
+        if snap.default_data_reader is .Some(du) {
+            host.register_compiler_default_data_reader_unit(du)
+        }
+        if slot.applied_deltas < snap.delta_ops.len() {
+            if host.apply_delta_slice_io(snap.delta_ops[slot.applied_deltas..snap.delta_ops.len()]) is .Err(_) {
+                slot.retire()
+                return false
+            }
+            slot.applied_deltas = snap.delta_ops.len()
+        }
+        host.set_uses_classify(snap.uses_classify || snap.macro_dep_ns.contains("light.build"))
+        let dep_items = snap.macro_dep_ns.items_view()
+        for i in 0..dep_items.len() {
+            host.add_macro_dep_ns(dep_items[i])
+        }
+        slot.host = .Some(move host)
+        slot.active = true
+        slot.uses_classify = snap.uses_classify
+        slot.has_macro_redef = snap.has_macro_redef
+        slot.macro_version = snap.macro_version
+        slot.prefix_cursor = snap.prefix_cursor
+        return true
+    }
+    let host_res: Result<light_cljs.macro_host.MacroHost, str> = match snap.vm_snap {
+        .Some(ms) => {
+            match std.mem.replace(mut slot.host, .None) {
+                .Some(existing) => {
+                    if existing.restore_from_snapshot(ms) is .Ok(_) {
+                        .Ok(move existing)
+                    } else {
+                        light_cljs.macro_host.MacroHost.fork_from_snapshot(ms)
+                    }
+                }
+                .None => light_cljs.macro_host.MacroHost.fork_from_snapshot(ms)
+            }
+        }
+        .None => {
+            if snap.bbps_image.is_empty() {
+                return false
+            }
+            light_cljs.macro_host.MacroHost.from_bbps_bytes(snap.bbps_image)
+        }
+    }
+    let .Ok(host) = host_res else {
+        return false
+    }
+    host.set_memory_limit(slot.capabilities.macro_memory_limit)
+    light_cljs.analyzer.install_scoped_gensym_shim_io(mut host)
+    host.set_build_ctx(snap.build_ctx.clone_ctx())
+    for i in 0..snap.config_entries.len() {
+        host.set_config(snap.config_entries[i].0, snap.config_entries[i].1)
+    }
+    for i in 0..snap.resource_files.len() {
+        host.set_resource(snap.resource_files[i].0, snap.resource_files[i].1)
+    }
+    for di in 0..snap.data_readers.len() {
+        host.register_compiler_data_reader_unit(snap.data_readers[di].0, snap.data_readers[di].1)
+    }
+    if snap.default_data_reader is .Some(du) {
+        host.register_compiler_default_data_reader_unit(du)
+    }
+    let items = snap.known_macros.items_view()
+    for i in 0..items.len() {
+        let _ = host.macros.insert(items[i].clone())
+    }
+    host.set_uses_classify(snap.uses_classify || snap.macro_dep_ns.contains("light.build"))
+    let dep_items = snap.macro_dep_ns.items_view()
+    for i in 0..dep_items.len() {
+        host.add_macro_dep_ns(dep_items[i])
+    }
+    slot.host = .Some(move host)
+    slot.active = true
+    slot.delta_mode = false
+    slot.applied_deltas = 0
+    slot.macro_version = snap.macro_version
+    slot.prefix_cursor = snap.prefix_cursor
+    true
+}
+
+pub fn EngineWorkerSlot.fork_from_snapshot_with_base_locked_io(
+    mut slot: EngineWorkerSlot
+    snap: EngineSnapshot
+    base_bbps: [u8]
+    boot_lock: view std.sync.Shared<std.sync.Mutex<u8>>
+) -> bool {
+    if slot.capabilities.bbps_fork_available && snap.use_delta_mode {
+        let need_boot = slot.host.is_none()
+            || !slot.delta_mode
+            || (slot.applied_deltas > snap.delta_ops.len() && (snap.uses_classify || snap.has_macro_redef))
+        if need_boot {
+            let img: [u8] = if !snap.bbps_image.is_empty() { snap.bbps_image } else { base_bbps }
+            if img.is_empty() { return false }
+            let old_host = std.mem.replace(mut slot.host, .None)
+            let _ = move old_host
+            let _ = boot_lock
+            let .Ok(host0) = light_cljs.macro_host.MacroHost.from_bbps_bytes(img) else {
+                return false
+            }
+            host0.set_memory_limit(slot.capabilities.macro_memory_limit)
+            host0.set_record_deltas(false)
+            light_cljs.analyzer.install_scoped_gensym_shim_io(mut host0)
+            slot.host = .Some(move host0)
+            slot.delta_mode = true
+            slot.applied_deltas = 0
+        }
+    }
+    slot.fork_from_snapshot_with_base_io(snap, base_bbps)
+}
+
+pub fn EngineWorkerSlot.can_run_engine(slot: EngineWorkerSlot) -> bool {
+    slot.active && slot.capabilities.bbps_fork_available
+}
+
+pub fn EngineWorkerSlot.retire(mut slot: EngineWorkerSlot) {
+    slot.host = .None
+    slot.active = false
+    slot.macro_version = 0
+    slot.prefix_cursor = 0
+    slot.delta_mode = false
+    slot.applied_deltas = 0
+    slot.uses_classify = false
+    slot.has_macro_redef = false
+}
+
+pub fn EngineWorkerSlot.retire_tracked(
+    mut slot: EngineWorkerSlot
+    live: std.sync.Shared<light_cljs.compile_stats.AtomicLiveCounters>
+) {
+    if slot.host is .Some(h) {
+        let lc = h.live_counts()
+        std.sync.Shared.with(live) { c =>
+            if lc.engines > 0 { c.sub_engines(lc.engines) }
+            if lc.engine_handles > 0 { c.sub_handles(lc.engine_handles) }
+        }
+    }
+    slot.retire()
+}
+
+pub linear enum PoolWorkItem {
+    TopLevel(light_cljs.parallel_top_level.TopLevelWorkItem)
+    DeferredUnit(light_cljs.analyzer.DeferredUnitJob)
+    DeferredUnitBatch(light_cljs.analyzer.DeferredUnitBatchJob)
+}
+
+pub fn PoolWorkItem.top_level(move tl: light_cljs.parallel_top_level.TopLevelWorkItem) -> PoolWorkItem {
+    .TopLevel(move tl)
+}
+
+pub fn PoolWorkItem.deferred_unit(move du: light_cljs.analyzer.DeferredUnitJob) -> PoolWorkItem {
+    .DeferredUnit(move du)
+}
+
+pub fn PoolWorkItem.deferred_unit_batch(move batch: light_cljs.analyzer.DeferredUnitBatchJob) -> PoolWorkItem {
+    .DeferredUnitBatch(move batch)
+}
+
+pub fn PoolWorkItem.release(move item: PoolWorkItem) {
+    match item {
+        .TopLevel(tl) => tl.release()
+        .DeferredUnit(du) => du.release()
+        .DeferredUnitBatch(b) => b.release()
+    }
+}
+
+pub enum PoolOutcome {
+    TopLevel(light_cljs.parallel_top_level.TopLevelResultMsg)
+    TopLevelTimed(light_cljs.parallel_top_level.TopLevelResultMsg, u64, u64, u64)
+    DeferredUnit(light_cljs.analyzer.DeferredUnitResult)
+    DeferredUnitBatch(light_cljs.analyzer.DeferredUnitBatchResult)
+}
+
+priv fn batch_bail_result(move batch: light_cljs.analyzer.DeferredUnitBatchJob, startup_ns: u64, inits: u64) -> light_cljs.analyzer.DeferredUnitBatchResult {
+    let pidx = batch.pending_index
+    let unit_count = batch.items.len()
+    let res: Vec<light_cljs.analyzer.DeferredUnitResult> = Vec.with_capacity(unit_count)
+    for item in mut batch.items {
+        let form = std.mem.replace(mut item.form, light_cljs.analyzer.empty_unit_form())
+        res.push(light_cljs.analyzer.DeferredUnitResult {
+            pending_index: pidx
+            unit_index: item.unit_index
+            publication: .None
+            orig_form: .Some(move form)
+        })
+    }
+    batch.release()
+    light_cljs.analyzer.DeferredUnitBatchResult {
+        pending_index: pidx
+        unit_count
+        results: move res
+        batch_pubs: []
+        elapsed_ns: 0
+        macro_free_ns: 0
+        macro_free_count: 0
+        engine_less_count: 0
+        isolate_startup_ns: startup_ns
+        isolate_inits: inits
+        poisoned: false
+    }
+}
+
+priv fn try_fork_with_shared_bbps_locked_io(
+    esnap: light_cljs.parallel_top_level.EngineSnapOpt
+    mut eng_slot: EngineWorkerSlot
+    base_bbps: std.sync.Shared<Vec<u8>>
+    boot_lock: view std.sync.Shared<std.sync.Mutex<u8>>
+) -> bool {
+    let ok = false
+    std.sync.Shared.with(base_bbps) { img =>
+        ok = esnap.try_fork_slot_with_base_locked_io(mut eng_slot, img.view_of(), boot_lock)
+    }
+    ok
+}
+
+priv fn try_fork_with_shared_bbps_io(
+    esnap: light_cljs.parallel_top_level.EngineSnapOpt
+    mut eng_slot: EngineWorkerSlot
+    base_bbps: std.sync.Shared<Vec<u8>>
+) -> bool {
+    let ok = false
+    std.sync.Shared.with(base_bbps) { img =>
+        ok = esnap.try_fork_slot_with_base_io(mut eng_slot, img.view_of())
+    }
+    ok
+}
+
+priv fn split_once_slash(s: str) -> Option<(str, str)> {
+    let bs: [u8] = s
+    for i in 0..bs.len() {
+        if bs[i] == '/' {
+            let l = std.text.from_utf8_slice(bs[0..i]) catch { std.Malformed { .. } => return .None }
+            let r = std.text.from_utf8_slice(bs[(i + 1)..bs.len()]) catch { std.Malformed { .. } => return .None }
+            return .Some((move l, move r))
+        }
+    }
+    .None
+}
+
+priv fn symbol_names_macro(
+    sym_ns: Option<str>
+    sym_name: str
+    known_macros: Set<str>
+    aliases: [light_cljs.analyzer.AliasPair]
+    refers: [light_cljs.analyzer.ReferEntry]
+    ns_name: str
+) -> bool {
+    match sym_ns {
+        .Some(prefix) => {
+            let target_ns: str = for ai in 0..aliases.len() {
+                if aliases[ai].alias == prefix { break aliases[ai].target.clone() }
+            } else { prefix }
+            known_macros.contains("$target_ns/$sym_name")
+        }
+        .None => {
+            for ri in 0..refers.len() {
+                let r = refers[ri]
+                if r.local == sym_name {
+                    return known_macros.contains("${r.ns}/${r.original}")
+                }
+            }
+            known_macros.contains("$ns_name/$sym_name")
+                || known_macros.contains("cljs.core/$sym_name")
+        }
+    }
+}
+
+// Reference implementation for checking both filtered walks. Resolve every
+// list head directly, without relying on the first-unit or length masks.
+priv fn is_deferred_unit_macro_free(
+    form: light_cljs.compiler_data.Form
+    known_macros: Set<str>
+    aliases: [light_cljs.analyzer.AliasPair]
+    refers: [light_cljs.analyzer.ReferEntry]
+    ns_name: str
+) -> bool {
+    if form.nodes.is_empty() { return true }
+    let has_known = !known_macros.is_empty()
+    let stack: Vec<light_cljs.compiler_data.FormId> = [form.root]
+    while !stack.is_empty() {
+        let fid = stack.pop() catch { std.NotFound { .. } => break }
+        if fid.index >= form.nodes.len() { continue }
+        let node = form.nodes[fid.index]
+        if node.metadata is .Some(m) {
+            stack.push(m)
+        }
+        if node.compiler_payload is .Some(p) {
+            stack.push(p)
+        }
+        match node.kind {
+            .Scalar => ()
+            .List(cs) => {
+                if !cs.is_empty() {
+                    let head_fid = cs[0]
+                    let did = form.data[head_fid.index]
+                    let skip_quoted = false
+                    if did.index < form.arena.entries.len() {
+                        if form.arena.entries[did.index].kind is .Symbol(nm) {
+                            let h_name = light_cljs.compiler_data.utf16_to_utf8_lossy(nm.name.view_of())
+                            let h_ns: Option<str> = match nm.ns {
+                                .Some(ns_u16) => .Some(light_cljs.compiler_data.utf16_to_utf8_lossy(ns_u16.view_of()))
+                                .None => .None
+                            }
+                            if h_name == "quote" && (h_ns.is_none() || h_ns == .Some("cljs.core") || h_ns == .Some("clojure.core")) {
+                                skip_quoted = true
+                            } else if h_name == "defmacro" && (h_ns.is_none() || h_ns == .Some("cljs.core") || h_ns == .Some("clojure.core")) {
+                                return false
+                            } else if has_known {
+                                if h_ns.is_none() && split_once_slash(h_name) is .Some((p, m)) {
+                                    if symbol_names_macro(.Some(p), m, known_macros, aliases, refers, ns_name) {
+                                        return false
+                                    }
+                                } else if symbol_names_macro(h_ns, h_name, known_macros, aliases, refers, ns_name) {
+                                    return false
+                                }
+                            }
+                        }
+                    }
+                    if !skip_quoted {
+                        for i in 0..cs.len() { stack.push(cs[i]) }
+                    }
+                }
+            }
+            .Vector(cs) | .Map(cs) | .Set(cs) => {
+                for i in 0..cs.len() { stack.push(cs[i]) }
+            }
+        }
+    }
+    true
+}
+
+pub struct NsMacroFilter {
+    pub has_known: bool
+    pub unqual_macros: Set<str>
+    pub qual_short_names: Set<str>
+    pub u_first_lo: u64
+    pub u_first_hi: u64
+    pub u_non_ascii: bool
+    pub u_len_mask: u64
+    pub u_any_long: bool
+    pub q_first_lo: u64
+    pub q_first_hi: u64
+    pub q_non_ascii: bool
+    pub q_len_mask: u64
+    pub q_any_long: bool
+}
+
+priv fn add_mask_entry(
+    s: str
+    mut first_lo: u64
+    mut first_hi: u64
+    mut non_ascii: bool
+    mut len_mask: u64
+    mut any_long: bool
+) {
+    let bs: [u8] = s
+    if bs.is_empty() { return }
+    // The first UTF-16 unit is the first byte for an ASCII prefix, even
+    // when a later character makes the UTF-8 byte length unusable.
+    let b0 = bs[0]
+    if b0 < 64 {
+        first_lo |= 1u64 << b0.to_u64()
+    } else if b0 < 128 {
+        first_hi |= 1u64 << (b0 - 64).to_u64()
+    } else {
+        non_ascii = true
+    }
+    for i in 0..bs.len() {
+        if bs[i] >= 128 {
+            len_mask = std.u64.MAX
+            any_long = true
+            return
+        }
+    }
+    if bs.len() < 64 {
+        len_mask = len_mask | (1u64 << bs.len())
+    } else {
+        any_long = true
+    }
+}
+
+priv fn matches_mask_u16(
+    units: [u16]
+    first_lo: u64
+    first_hi: u64
+    non_ascii: bool
+    len_mask: u64
+    any_long: bool
+) -> bool {
+    let n = units.len()
+    if n == 0 { return false }
+    if n < 64 {
+        if ((len_mask >> n) & 1u64) == 0 { return false }
+    } else if !any_long {
+        return false
+    }
+    let c0 = units[0]
+    if c0 >= 128 { return non_ascii }
+    if c0 < 64 {
+        ((first_lo >> c0.to_u64()) & 1u64) != 0
+    } else {
+        ((first_hi >> (c0 - 64).to_u64()) & 1u64) != 0
+    }
+}
+
+pub struct MacroFilterBase {
+    pub has_known: bool
+    pub qual_short_names: Set<str>
+    pub by_ns: Map<str, Vec<str>>
+    pub q_first_lo: u64
+    pub q_first_hi: u64
+    pub q_non_ascii: bool
+    pub q_len_mask: u64
+    pub q_any_long: bool
+}
+
+pub fn MacroFilterBase.clone_base(m: MacroFilterBase) -> MacroFilterBase {
+    let qsn: Set<str> = Set.new()
+    let q_items = m.qual_short_names.items_view()
+    for i in 0..q_items.len() {
+        let _ = qsn.insert(q_items[i].clone())
+    }
+    let bn: Map<str, Vec<str>> = Map.new()
+    let b_keys = m.by_ns.keys_view()
+    for i in 0..b_keys.len() {
+        let k = b_keys[i]
+        if m.by_ns.get_view(k) is .Some(vs) {
+            let vc: Vec<str> = Vec.with_capacity(vs.len())
+            for j in 0..vs.len() {
+                vc.push(vs[j].clone())
+            }
+            bn.insert(k.clone(), move vc)
+        }
+    }
+    MacroFilterBase {
+        has_known: m.has_known
+        qual_short_names: move qsn
+        by_ns: move bn
+        q_first_lo: m.q_first_lo
+        q_first_hi: m.q_first_hi
+        q_non_ascii: m.q_non_ascii
+        q_len_mask: m.q_len_mask
+        q_any_long: m.q_any_long
+    }
+}
+
+pub fn MacroFilterBase.build(known_macros: Set<str>) -> MacroFilterBase {
+    let has_known = !known_macros.is_empty()
+    let qual_short_names: Set<str> = Set.new()
+    let by_ns: Map<str, Vec<str>> = Map.new()
+    let q_first_lo: u64 = 0
+    let q_first_hi: u64 = 0
+    let q_non_ascii = false
+    let q_len_mask: u64 = 0
+    let q_any_long = false
+    add_mask_entry("quote", mut q_first_lo, mut q_first_hi, mut q_non_ascii, mut q_len_mask, mut q_any_long)
+    add_mask_entry("defmacro", mut q_first_lo, mut q_first_hi, mut q_non_ascii, mut q_len_mask, mut q_any_long)
+    if has_known {
+        let kms = known_macros.items_view()
+        for ki in 0..kms.len() {
+            if split_once_slash(kms[ki]) is .Some((k_ns, k_nm)) {
+                add_mask_entry(k_nm, mut q_first_lo, mut q_first_hi, mut q_non_ascii, mut q_len_mask, mut q_any_long)
+                let _ = qual_short_names.insert(k_nm.clone())
+                let list: Vec<str> = match by_ns.remove(k_ns) {
+                    .Some(v) => move v
+                    .None => []
+                }
+                list.push(move k_nm)
+                by_ns.insert(move k_ns, move list)
+            }
+        }
+    }
+    MacroFilterBase {
+        has_known
+        qual_short_names: move qual_short_names
+        by_ns: move by_ns
+        q_first_lo
+        q_first_hi
+        q_non_ascii
+        q_len_mask
+        q_any_long
+    }
+}
+
+pub fn NsMacroFilter.build_unqual_with_base(
+    base: MacroFilterBase
+    known_macros: Set<str>
+    refers: [light_cljs.analyzer.ReferEntry]
+    ns_name: str
+) -> (Set<str>, u64, u64, bool, u64, bool) {
+    let unqual_macros: Set<str> = Set.new()
+    let u_first_lo: u64 = 0
+    let u_first_hi: u64 = 0
+    let u_non_ascii = false
+    let u_len_mask: u64 = 0
+    let u_any_long = false
+    add_mask_entry("quote", mut u_first_lo, mut u_first_hi, mut u_non_ascii, mut u_len_mask, mut u_any_long)
+    add_mask_entry("defmacro", mut u_first_lo, mut u_first_hi, mut u_non_ascii, mut u_len_mask, mut u_any_long)
+    if base.has_known {
+        let referred_locals: Set<str> = Set.new()
+        for ri in 0..refers.len() {
+            let r = refers[ri]
+            if referred_locals.insert(r.local.clone()) {
+                if known_macros.contains("${r.ns}/${r.original}") {
+                    add_mask_entry(r.local, mut u_first_lo, mut u_first_hi, mut u_non_ascii, mut u_len_mask, mut u_any_long)
+                    let _ = unqual_macros.insert(r.local.clone())
+                }
+            }
+        }
+        if base.by_ns.get_view(ns_name) is .Some(own_list) {
+            for i in 0..own_list.len() {
+                let k_nm = own_list[i]
+                if !referred_locals.contains(k_nm) {
+                    add_mask_entry(k_nm, mut u_first_lo, mut u_first_hi, mut u_non_ascii, mut u_len_mask, mut u_any_long)
+                    let _ = unqual_macros.insert(k_nm.clone())
+                }
+            }
+        }
+        if ns_name != "cljs.core" {
+            if base.by_ns.get_view("cljs.core") is .Some(core_list) {
+                for i in 0..core_list.len() {
+                    let k_nm = core_list[i]
+                    if !referred_locals.contains(k_nm) {
+                        add_mask_entry(k_nm, mut u_first_lo, mut u_first_hi, mut u_non_ascii, mut u_len_mask, mut u_any_long)
+                        let _ = unqual_macros.insert(k_nm.clone())
+                    }
+                }
+            }
+        }
+    }
+    (move unqual_macros, u_first_lo, u_first_hi, u_non_ascii, u_len_mask, u_any_long)
+}
+
+@derive(Copy)
+pub struct UnqualMacroFlags {
+    pub non_ascii: bool
+    pub any_long: bool
+}
+
+pub fn is_deferred_unit_macro_free_with_base(
+    form: light_cljs.compiler_data.Form
+    base: MacroFilterBase
+    unqual_macros: Set<str>
+    u_first_lo: u64
+    u_first_hi: u64
+    u_flags: UnqualMacroFlags
+    u_len_mask: u64
+    known_macros: Set<str>
+    aliases: [light_cljs.analyzer.AliasPair]
+    refers: [light_cljs.analyzer.ReferEntry]
+    ns_name: str
+    mut stack: Vec<light_cljs.compiler_data.FormId>
+) -> bool {
+    if form.nodes.is_empty() { return true }
+    stack.clear()
+    stack.push(form.root)
+    while !stack.is_empty() {
+        let fid = stack.pop() catch { std.NotFound { .. } => break }
+        if fid.index >= form.nodes.len() { continue }
+        let node = form.nodes[fid.index]
+        if node.metadata is .Some(m) {
+            stack.push(m)
+        }
+        if node.compiler_payload is .Some(p) {
+            stack.push(p)
+        }
+        match node.kind {
+            .Scalar => ()
+            .List(cs) => {
+                if !cs.is_empty() {
+                    let head_fid = cs[0]
+                    let did = form.data[head_fid.index]
+                    let skip_quoted = false
+                    if did.index < form.arena.entries.len() {
+                        if form.arena.entries[did.index].kind is .Symbol(nm) {
+                            let units = nm.name.view_of()
+                            match nm.ns {
+                                .Some(ns_u16) => {
+                                    if matches_mask_u16(units, base.q_first_lo, base.q_first_hi, base.q_non_ascii, base.q_len_mask, base.q_any_long) {
+                                        let h_name = light_cljs.compiler_data.utf16_to_utf8_lossy(units)
+                                        if h_name == "quote" {
+                                            let h_ns = light_cljs.compiler_data.utf16_to_utf8_lossy(ns_u16.view_of())
+                                            if h_ns == "cljs.core" || h_ns == "clojure.core" {
+                                                skip_quoted = true
+                                            } else if base.has_known && base.qual_short_names.contains(h_name) {
+                                                if symbol_names_macro(.Some(h_ns), h_name, known_macros, aliases, refers, ns_name) {
+                                                    return false
+                                                }
+                                            }
+                                        } else if h_name == "defmacro" {
+                                            let h_ns = light_cljs.compiler_data.utf16_to_utf8_lossy(ns_u16.view_of())
+                                            if h_ns == "cljs.core" || h_ns == "clojure.core" {
+                                                return false
+                                            } else if base.has_known && base.qual_short_names.contains(h_name) {
+                                                if symbol_names_macro(.Some(h_ns), h_name, known_macros, aliases, refers, ns_name) {
+                                                    return false
+                                                }
+                                            }
+                                        } else if base.has_known && base.qual_short_names.contains(h_name) {
+                                            let h_ns = light_cljs.compiler_data.utf16_to_utf8_lossy(ns_u16.view_of())
+                                            if symbol_names_macro(.Some(h_ns), h_name, known_macros, aliases, refers, ns_name) {
+                                                return false
+                                            }
+                                        }
+                                    }
+                                }
+                                .None => {
+                                    let slash_pos: Option<u64> = .None
+                                    for ui in 0..units.len() {
+                                        if units[ui] == 47u16 {
+                                            slash_pos = .Some(ui)
+                                            break
+                                        }
+                                    }
+                                    match slash_pos {
+                                        .None => {
+                                            if matches_mask_u16(units, u_first_lo, u_first_hi, u_flags.non_ascii, u_len_mask, u_flags.any_long) {
+                                                let h_name = light_cljs.compiler_data.utf16_to_utf8_lossy(units)
+                                                if h_name == "quote" {
+                                                    skip_quoted = true
+                                                } else if h_name == "defmacro" {
+                                                    return false
+                                                } else if base.has_known && unqual_macros.contains(h_name) {
+                                                    return false
+                                                }
+                                            }
+                                        }
+                                        .Some(sp) => {
+                                            if base.has_known && matches_mask_u16(units[(sp + 1)..units.len()], base.q_first_lo, base.q_first_hi, base.q_non_ascii, base.q_len_mask, base.q_any_long) {
+                                                let h_name = light_cljs.compiler_data.utf16_to_utf8_lossy(units)
+                                                if split_once_slash(h_name) is .Some((p, m)) {
+                                                    if symbol_names_macro(.Some(p), m, known_macros, aliases, refers, ns_name) {
+                                                        return false
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if !skip_quoted {
+                        for i in 0..cs.len() { stack.push(cs[i]) }
+                    }
+                }
+            }
+            .Vector(cs) | .Map(cs) | .Set(cs) => {
+                for i in 0..cs.len() { stack.push(cs[i]) }
+            }
+        }
+    }
+    true
+}
+
+pub fn NsMacroFilter.build(
+    known_macros: Set<str>
+    refers: [light_cljs.analyzer.ReferEntry]
+    ns_name: str
+) -> NsMacroFilter {
+    let has_known = !known_macros.is_empty()
+    let unqual_macros: Set<str> = Set.new()
+    let qual_short_names: Set<str> = Set.new()
+    let u_first_lo: u64 = 0
+    let u_first_hi: u64 = 0
+    let u_non_ascii = false
+    let u_len_mask: u64 = 0
+    let u_any_long = false
+    let q_first_lo: u64 = 0
+    let q_first_hi: u64 = 0
+    let q_non_ascii = false
+    let q_len_mask: u64 = 0
+    let q_any_long = false
+    add_mask_entry("quote", mut u_first_lo, mut u_first_hi, mut u_non_ascii, mut u_len_mask, mut u_any_long)
+    add_mask_entry("defmacro", mut u_first_lo, mut u_first_hi, mut u_non_ascii, mut u_len_mask, mut u_any_long)
+    add_mask_entry("quote", mut q_first_lo, mut q_first_hi, mut q_non_ascii, mut q_len_mask, mut q_any_long)
+    add_mask_entry("defmacro", mut q_first_lo, mut q_first_hi, mut q_non_ascii, mut q_len_mask, mut q_any_long)
+    if has_known {
+        let referred_locals: Set<str> = Set.new()
+        for ri in 0..refers.len() {
+            let r = refers[ri]
+            if referred_locals.insert(r.local.clone()) {
+                if known_macros.contains("${r.ns}/${r.original}") {
+                    add_mask_entry(r.local, mut u_first_lo, mut u_first_hi, mut u_non_ascii, mut u_len_mask, mut u_any_long)
+                    let _ = unqual_macros.insert(r.local.clone())
+                }
+            }
+        }
+        let kms = known_macros.items_view()
+        for ki in 0..kms.len() {
+            if split_once_slash(kms[ki]) is .Some((k_ns, k_nm)) {
+                add_mask_entry(k_nm, mut q_first_lo, mut q_first_hi, mut q_non_ascii, mut q_len_mask, mut q_any_long)
+                let _ = qual_short_names.insert(k_nm.clone())
+                if (k_ns == ns_name || k_ns == "cljs.core") && !referred_locals.contains(k_nm) {
+                    add_mask_entry(k_nm, mut u_first_lo, mut u_first_hi, mut u_non_ascii, mut u_len_mask, mut u_any_long)
+                    let _ = unqual_macros.insert(k_nm.clone())
+                }
+            }
+        }
+    }
+    NsMacroFilter {
+        has_known
+        unqual_macros: move unqual_macros
+        qual_short_names: move qual_short_names
+        u_first_lo
+        u_first_hi
+        u_non_ascii
+        u_len_mask
+        u_any_long
+        q_first_lo
+        q_first_hi
+        q_non_ascii
+        q_len_mask
+        q_any_long
+    }
+}
+
+pub fn is_deferred_unit_macro_free_fast(
+    form: light_cljs.compiler_data.Form
+    filter: NsMacroFilter
+    known_macros: Set<str>
+    aliases: [light_cljs.analyzer.AliasPair]
+    refers: [light_cljs.analyzer.ReferEntry]
+    ns_name: str
+) -> bool {
+    if form.nodes.is_empty() { return true }
+    let stack: Vec<light_cljs.compiler_data.FormId> = [form.root]
+    while !stack.is_empty() {
+        let fid = stack.pop() catch { std.NotFound { .. } => break }
+        if fid.index >= form.nodes.len() { continue }
+        let node = form.nodes[fid.index]
+        if node.metadata is .Some(m) {
+            stack.push(m)
+        }
+        if node.compiler_payload is .Some(p) {
+            stack.push(p)
+        }
+        match node.kind {
+            .Scalar => ()
+            .List(cs) => {
+                if !cs.is_empty() {
+                    let head_fid = cs[0]
+                    let did = form.data[head_fid.index]
+                    let skip_quoted = false
+                    if did.index < form.arena.entries.len() {
+                        if form.arena.entries[did.index].kind is .Symbol(nm) {
+                            let units = nm.name.view_of()
+                            match nm.ns {
+                                .Some(ns_u16) => {
+                                    if matches_mask_u16(units, filter.q_first_lo, filter.q_first_hi, filter.q_non_ascii, filter.q_len_mask, filter.q_any_long) {
+                                        let h_name = light_cljs.compiler_data.utf16_to_utf8_lossy(units)
+                                        if h_name == "quote" {
+                                            let h_ns = light_cljs.compiler_data.utf16_to_utf8_lossy(ns_u16.view_of())
+                                            if h_ns == "cljs.core" || h_ns == "clojure.core" {
+                                                skip_quoted = true
+                                            } else if filter.has_known && filter.qual_short_names.contains(h_name) {
+                                                if symbol_names_macro(.Some(h_ns), h_name, known_macros, aliases, refers, ns_name) {
+                                                    return false
+                                                }
+                                            }
+                                        } else if h_name == "defmacro" {
+                                            let h_ns = light_cljs.compiler_data.utf16_to_utf8_lossy(ns_u16.view_of())
+                                            if h_ns == "cljs.core" || h_ns == "clojure.core" {
+                                                return false
+                                            } else if filter.has_known && filter.qual_short_names.contains(h_name) {
+                                                if symbol_names_macro(.Some(h_ns), h_name, known_macros, aliases, refers, ns_name) {
+                                                    return false
+                                                }
+                                            }
+                                        } else if filter.has_known && filter.qual_short_names.contains(h_name) {
+                                            let h_ns = light_cljs.compiler_data.utf16_to_utf8_lossy(ns_u16.view_of())
+                                            if symbol_names_macro(.Some(h_ns), h_name, known_macros, aliases, refers, ns_name) {
+                                                return false
+                                            }
+                                        }
+                                    }
+                                }
+                                .None => {
+                                    let slash_pos: Option<u64> = .None
+                                    for ui in 0..units.len() {
+                                        if units[ui] == 47u16 {
+                                            slash_pos = .Some(ui)
+                                            break
+                                        }
+                                    }
+                                    match slash_pos {
+                                        .None => {
+                                            if matches_mask_u16(units, filter.u_first_lo, filter.u_first_hi, filter.u_non_ascii, filter.u_len_mask, filter.u_any_long) {
+                                                let h_name = light_cljs.compiler_data.utf16_to_utf8_lossy(units)
+                                                if h_name == "quote" {
+                                                    skip_quoted = true
+                                                } else if h_name == "defmacro" {
+                                                    return false
+                                                } else if filter.has_known && filter.unqual_macros.contains(h_name) {
+                                                    return false
+                                                }
+                                            }
+                                        }
+                                        .Some(sp) => {
+                                            if filter.has_known && matches_mask_u16(units[(sp + 1)..units.len()], filter.q_first_lo, filter.q_first_hi, filter.q_non_ascii, filter.q_len_mask, filter.q_any_long) {
+                                                let h_name = light_cljs.compiler_data.utf16_to_utf8_lossy(units)
+                                                if split_once_slash(h_name) is .Some((p, m)) {
+                                                    if symbol_names_macro(.Some(p), m, known_macros, aliases, refers, ns_name) {
+                                                        return false
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if !skip_quoted {
+                        for i in 0..cs.len() { stack.push(cs[i]) }
+                    }
+                }
+            }
+            .Vector(cs) | .Map(cs) | .Set(cs) => {
+                for i in 0..cs.len() { stack.push(cs[i]) }
+            }
+        }
+    }
+    true
+}
+/// BBPS-isolated Engine namespaces plus zero-clone deferred-unit jobs.
+pub fn run_pool_worker(
+    slot_id: u64
+    caps: EngineWorkerCapabilities
+    work_ch: std.sync.Channel<PoolWorkItem>
+    done_ch: std.sync.Channel<PoolOutcome>
+) {
+    provide { light_cljs.build_services.ResourceIo.Absent } {
+        run_pool_worker_io(slot_id, caps, work_ch, done_ch)
+    }
+}
+
+pub fn run_pool_worker_io(
+    slot_id: u64
+    caps: EngineWorkerCapabilities
+    work_ch: std.sync.Channel<PoolWorkItem>
+    done_ch: std.sync.Channel<PoolOutcome>
+) needs { light_cljs.build_services.ResourceIo } {
+    let cb = light_cljs.compiler_reader.CoreBindings.new()
+    let eng_slot = EngineWorkerSlot.inactive(slot_id, caps)
+    let ws = light_cljs.analyzer.WorkerScratch.new()
+    loop {
+        let item = work_ch.recv() catch { std.sync.ChannelClosed { .. } => break }
+        match item {
+            .TopLevel(tl_item) => {
+                if tl_item.needs_engine {
+                    if !caps.bbps_fork_available || !tl_item.engine_snap.try_fork_slot_io(mut eng_slot) {
+                        let src_idx = tl_item.source_index
+                        tl_item.release()
+                        let _ = done_ch.send(.TopLevel(light_cljs.parallel_top_level.TopLevelResultMsg {
+                            source_index: src_idx
+                            outcome: .NeedsEngine
+                        }))
+                        continue
+                    }
+                    let .Some(mh) = std.mem.replace(mut eng_slot.host, .None) else {
+                        let src_idx = tl_item.source_index
+                        tl_item.release()
+                        let _ = done_ch.send(.TopLevel(light_cljs.parallel_top_level.TopLevelResultMsg {
+                            source_index: src_idx
+                            outcome: .NeedsEngine
+                        }))
+                        continue
+                    }
+                    let (msg, cb2, mh_back, poison) = light_cljs.parallel_top_level.execute_engine_top_level_work_io_with_scratch(move tl_item, move cb, move mh, mut ws)
+                    cb = move cb2
+                    if poison { eng_slot.retire() } else { eng_slot.host = .Some(move mh_back) }
+                    let _ = done_ch.send(.TopLevel(move msg))
+                } else {
+                    let (msg, cb2) = light_cljs.parallel_top_level.execute_plain_top_level_work_with_scratch(move tl_item, move cb, mut ws)
+                    cb = move cb2
+                    let _ = done_ch.send(.TopLevel(move msg))
+                }
+            }
+            .DeferredUnit(du_job) => {
+                let (dres, cb2) = light_cljs.analyzer.analyze_deferred_unit_job(move du_job, move cb)
+                cb = move cb2
+                let _ = done_ch.send(.DeferredUnit(move dres))
+            }
+            .DeferredUnitBatch(batch) => {
+                let (bres, cb2, _, _) = light_cljs.analyzer.analyze_deferred_batch_with_scratch(move batch, move cb, .None, mut ws)
+                cb = move cb2
+                let _ = done_ch.send(.DeferredUnitBatch(move bres))
+            }
+        }
+    }
+    eng_slot.retire()
+}
+
+pub fn run_pool_worker_io_tracked(
+    slot_id: u64
+    caps: EngineWorkerCapabilities
+    work_ch: std.sync.Channel<PoolWorkItem>
+    done_ch: std.sync.Channel<PoolOutcome>
+    move live: std.sync.Shared<light_cljs.compile_stats.AtomicLiveCounters>
+) needs { light_cljs.build_services.ResourceIo } {
+    run_pool_worker_io_tracked_with_base(slot_id, caps, work_ch, done_ch, move live, std.sync.Shared.new([]))
+}
+
+pub fn run_pool_worker_io_tracked_with_base(
+    slot_id: u64
+    caps: EngineWorkerCapabilities
+    work_ch: std.sync.Channel<PoolWorkItem>
+    done_ch: std.sync.Channel<PoolOutcome>
+    move live: std.sync.Shared<light_cljs.compile_stats.AtomicLiveCounters>
+    move base_bbps: std.sync.Shared<Vec<u8>>
+) needs { light_cljs.build_services.ResourceIo } {
+    let cb = light_cljs.compiler_reader.CoreBindings.new()
+    let eng_slot = EngineWorkerSlot.inactive(slot_id, caps)
+    let ws = light_cljs.analyzer.WorkerScratch.new()
+    loop {
+        let item = work_ch.recv() catch { std.sync.ChannelClosed { .. } => break }
+        match item {
+            .TopLevel(tl_item) => {
+                if tl_item.needs_engine {
+                    if !caps.bbps_fork_available {
+                        let src_idx = tl_item.source_index
+                        tl_item.release()
+                        let _ = done_ch.send(.TopLevel(light_cljs.parallel_top_level.TopLevelResultMsg {
+                            source_index: src_idx
+                            outcome: .NeedsEngine
+                        }))
+                        continue
+                    }
+                    let ready = eng_slot.can_run_engine()
+                        && ((eng_slot.delta_mode && !eng_slot.uses_classify && !eng_slot.has_macro_redef && eng_slot.applied_deltas >= tl_item.eng_cursor)
+                            || (eng_slot.macro_version == tl_item.snap_macro_version && eng_slot.prefix_cursor == tl_item.eng_cursor))
+                    if !ready {
+                        let had_host = eng_slot.host.is_some()
+                        let forked = try_fork_with_shared_bbps_io(tl_item.engine_snap, mut eng_slot, base_bbps)
+                        if !forked {
+                            if had_host && eng_slot.host.is_none() {
+                                std.sync.Shared.with(live) { c => c.sub_engines(1); c.sub_handles(5) }
+                            }
+                            let src_idx = tl_item.source_index
+                            tl_item.release()
+                            let _ = done_ch.send(.TopLevel(light_cljs.parallel_top_level.TopLevelResultMsg {
+                                source_index: src_idx
+                                outcome: .NeedsEngine
+                            }))
+                            continue
+                        }
+                        if !had_host && eng_slot.host.is_some() {
+                            std.sync.Shared.with(live) { c => c.add_engines(1); c.add_handles(5) }
+                        }
+                    }
+                    let .Some(mh) = std.mem.replace(mut eng_slot.host, .None) else {
+                        let src_idx = tl_item.source_index
+                        tl_item.release()
+                        let _ = done_ch.send(.TopLevel(light_cljs.parallel_top_level.TopLevelResultMsg {
+                            source_index: src_idx
+                            outcome: .NeedsEngine
+                        }))
+                        continue
+                    }
+                    let (msg, cb2, mh_back, poison) = light_cljs.parallel_top_level.execute_engine_top_level_work_io_with_scratch(
+                        move tl_item, move cb, move mh, mut ws
+                    )
+                    cb = move cb2
+                    if poison {
+                        std.sync.Shared.with(live) { c => c.sub_engines(1); c.sub_handles(5) }
+                        eng_slot.retire()
+                    } else {
+                        eng_slot.host = .Some(move mh_back)
+                    }
+                    let _ = done_ch.send(.TopLevel(move msg))
+                } else {
+                    let (msg, cb2) = light_cljs.parallel_top_level.execute_plain_top_level_work_with_scratch(move tl_item, move cb, mut ws)
+                    cb = move cb2
+                    let _ = done_ch.send(.TopLevel(move msg))
+                }
+            }
+            .DeferredUnit(du_job) => {
+                if du_job.needs_engine {
+                    if !caps.bbps_fork_available {
+                        let pidx = du_job.pending_index
+                        let uidx = du_job.unit_index
+                        du_job.release()
+                        let _ = done_ch.send(.DeferredUnit(light_cljs.analyzer.DeferredUnitResult {
+                            pending_index: pidx
+                            unit_index: uidx
+                            publication: .None
+                            orig_form: .None
+                        }))
+                        continue
+                    }
+                    let ready = eng_slot.can_run_engine()
+                        && ((eng_slot.delta_mode && !eng_slot.uses_classify && !eng_slot.has_macro_redef && eng_slot.applied_deltas >= du_job.eng_cursor)
+                            || (eng_slot.macro_version == du_job.snap_macro_version && eng_slot.prefix_cursor == du_job.eng_cursor))
+                    if !ready {
+                        let had_host = eng_slot.host.is_some()
+                        let forked = try_fork_with_shared_bbps_io(du_job.engine_snap, mut eng_slot, base_bbps)
+                        if !forked {
+                            if had_host && eng_slot.host.is_none() {
+                                std.sync.Shared.with(live) { c => c.sub_engines(1); c.sub_handles(5) }
+                            }
+                            let pidx = du_job.pending_index
+                            let uidx = du_job.unit_index
+                            du_job.release()
+                            let _ = done_ch.send(.DeferredUnit(light_cljs.analyzer.DeferredUnitResult {
+                                pending_index: pidx
+                                unit_index: uidx
+                                publication: .None
+                                orig_form: .None
+                            }))
+                            continue
+                        }
+                        if !had_host && eng_slot.host.is_some() {
+                            std.sync.Shared.with(live) { c => c.add_engines(1); c.add_handles(5) }
+                        }
+                    }
+                    let .Some(mh) = std.mem.replace(mut eng_slot.host, .None) else {
+                        let pidx = du_job.pending_index
+                        let uidx = du_job.unit_index
+                        du_job.release()
+                        let _ = done_ch.send(.DeferredUnit(light_cljs.analyzer.DeferredUnitResult {
+                            pending_index: pidx
+                            unit_index: uidx
+                            publication: .None
+                            orig_form: .None
+                        }))
+                        continue
+                    }
+                    let (dres, cb2, mh_back, poison) = light_cljs.analyzer.analyze_deferred_unit_job_with_host_io(
+                        move du_job, move cb, move mh
+                    )
+                    cb = move cb2
+                    if poison {
+                        std.sync.Shared.with(live) { c => c.sub_engines(1); c.sub_handles(5) }
+                        eng_slot.retire()
+                    } else {
+                        eng_slot.host = .Some(move mh_back)
+                    }
+                    let _ = done_ch.send(.DeferredUnit(move dres))
+                } else {
+                    let (dres, cb2) = light_cljs.analyzer.analyze_deferred_unit_job(move du_job, move cb)
+                    cb = move cb2
+                    let _ = done_ch.send(.DeferredUnit(move dres))
+                }
+            }
+            .DeferredUnitBatch(batch) => {
+                if batch.needs_engine {
+                    if !caps.bbps_fork_available {
+                        let _ = done_ch.send(.DeferredUnitBatch(batch_bail_result(move batch, 0, 0)))
+                        continue
+                    }
+                    let startup_ns: u64 = 0
+                    let inits: u64 = 0
+                    let ready = eng_slot.can_run_engine()
+                        && ((eng_slot.delta_mode && !eng_slot.uses_classify && !eng_slot.has_macro_redef && eng_slot.applied_deltas >= batch.eng_cursor)
+                            || (eng_slot.macro_version == batch.snap_macro_version && eng_slot.prefix_cursor == batch.eng_cursor))
+                    if !ready {
+                        let had_host = eng_slot.host.is_some()
+                        let ts0 = std.perf.now_ns()
+                        let forked = try_fork_with_shared_bbps_io(batch.engine_snap, mut eng_slot, base_bbps)
+                        if !forked {
+                            if had_host && eng_slot.host.is_none() {
+                                std.sync.Shared.with(live) { c => c.sub_engines(1); c.sub_handles(5) }
+                            }
+                            let _ = done_ch.send(.DeferredUnitBatch(batch_bail_result(move batch, 0, 0)))
+                            continue
+                        }
+                        if !had_host && eng_slot.host.is_some() {
+                            startup_ns = std.perf.now_ns() - ts0
+                            inits = 1
+                            std.sync.Shared.with(live) { c => c.add_engines(1); c.add_handles(5) }
+                        }
+                    }
+                    let .Some(mh) = std.mem.replace(mut eng_slot.host, .None) else {
+                        let _ = done_ch.send(.DeferredUnitBatch(batch_bail_result(move batch, startup_ns, inits)))
+                        continue
+                    }
+                    let (bres, cb2, mh_opt_back, poison) = light_cljs.analyzer.analyze_deferred_batch_with_scratch(
+                        move batch, move cb, .Some(move mh), mut ws
+                    )
+                    cb = move cb2
+                    bres.isolate_startup_ns = startup_ns
+                    bres.isolate_inits = inits
+                    if poison {
+                        std.sync.Shared.with(live) { c => c.sub_engines(1); c.sub_handles(5) }
+                        eng_slot.retire()
+                    } else if mh_opt_back is .Some(mh_back) {
+                        eng_slot.host = .Some(move mh_back)
+                    }
+                    let _ = done_ch.send(.DeferredUnitBatch(move bres))
+                } else {
+                    let (bres, cb2, _, _) = light_cljs.analyzer.analyze_deferred_batch_with_scratch(
+                        move batch, move cb, .None, mut ws
+                    )
+                    cb = move cb2
+                    let _ = done_ch.send(.DeferredUnitBatch(move bres))
+                }
+            }
+        }
+    }
+    eng_slot.retire_tracked(live)
+    std.sync.Shared.release(move base_bbps)
+    std.sync.Shared.release(move live)
+}
+
+@derive(Copy)
+pub struct PoolWakeState {
+    pub idle_eng: u64
+    pub idle_plain: u64
+    pub admitted_eng: u64
+    pub closed: bool
+}
+
+pub fn PoolWakeState.new() -> PoolWakeState {
+    PoolWakeState.with_admitted_eng(0xFFFF_FFFF_FFFF_FFFF)
+}
+
+pub fn PoolWakeState.with_admitted_eng(admitted_eng: u64) -> PoolWakeState {
+    PoolWakeState { idle_eng: 0, idle_plain: 0, admitted_eng, closed: false }
+}
+
+pub fn run_pool_worker_split_io_tracked_with_base(
+    slot_id: u64
+    caps: EngineWorkerCapabilities
+    has_plain_workers: bool
+    du_eng_ch: std.sync.Channel<light_cljs.analyzer.DeferredUnitBatchJob>
+    du_mfree_ch: std.sync.Channel<light_cljs.analyzer.DeferredUnitBatchJob>
+    tl_eng_ch: std.sync.Channel<light_cljs.parallel_top_level.TopLevelWorkItem>
+    tl_plain_ch: std.sync.Channel<light_cljs.parallel_top_level.TopLevelWorkItem>
+    eng_wake: std.sync.Channel<u8>
+    plain_wake: std.sync.Channel<u8>
+    move wake_state: std.sync.Shared<std.sync.Mutex<PoolWakeState>>
+    move boot_lock: std.sync.Shared<std.sync.Mutex<u8>>
+    done_ch: std.sync.Channel<PoolOutcome>
+    move live: std.sync.Shared<light_cljs.compile_stats.AtomicLiveCounters>
+    move base_bbps: std.sync.Shared<Vec<u8>>
+) needs { light_cljs.build_services.ResourceIo } {
+    run_pool_worker_split_io_tracked_with_base_preboot(
+        slot_id, caps,
+        PoolWorkerFlags { has_plain_workers, eager_preboot: false },
+        du_eng_ch, du_mfree_ch, tl_eng_ch, tl_plain_ch,
+        eng_wake, plain_wake, move wake_state, move boot_lock, done_ch, move live, move base_bbps
+    )
+}
+
+@derive(Copy)
+pub struct PoolWorkerFlags {
+    pub has_plain_workers: bool
+    pub eager_preboot: bool
+}
+
+pub fn run_pool_worker_split_io_tracked_with_base_preboot(
+    slot_id: u64
+    caps: EngineWorkerCapabilities
+    flags: PoolWorkerFlags
+    du_eng_ch: std.sync.Channel<light_cljs.analyzer.DeferredUnitBatchJob>
+    du_mfree_ch: std.sync.Channel<light_cljs.analyzer.DeferredUnitBatchJob>
+    tl_eng_ch: std.sync.Channel<light_cljs.parallel_top_level.TopLevelWorkItem>
+    tl_plain_ch: std.sync.Channel<light_cljs.parallel_top_level.TopLevelWorkItem>
+    eng_wake: std.sync.Channel<u8>
+    plain_wake: std.sync.Channel<u8>
+    move wake_state: std.sync.Shared<std.sync.Mutex<PoolWakeState>>
+    move boot_lock: std.sync.Shared<std.sync.Mutex<u8>>
+    done_ch: std.sync.Channel<PoolOutcome>
+    move live: std.sync.Shared<light_cljs.compile_stats.AtomicLiveCounters>
+    move base_bbps: std.sync.Shared<Vec<u8>>
+) needs { light_cljs.build_services.ResourceIo } {
+    let eligible_eng = caps.bbps_fork_available && slot_id < caps.max_engine_workers
+    let init_admitted = std.sync.Shared.with_mutex(wake_state) { st => st.admitted_eng }
+    let can_eng = eligible_eng && slot_id < init_admitted
+    let eng_first = can_eng && flags.has_plain_workers
+    let cb = light_cljs.compiler_reader.CoreBindings.new()
+    let eng_slot = EngineWorkerSlot.inactive(slot_id, caps)
+    let ws = light_cljs.analyzer.WorkerScratch.new()
+    let pending_startup_ns: u64 = 0
+    let pending_inits: u64 = 0
+    // A worker initially limited to plain jobs can preboot on promotion,
+    // overlapping base-image installation with the coordinator's parses.
+    let preboot_pending = flags.eager_preboot
+    loop {
+        if can_eng && preboot_pending {
+            preboot_pending = false
+            let ts0 = std.perf.now_ns()
+            let booted_opt: Option<light_cljs.macro_host.MacroHost> = .None
+            std.sync.Shared.with(base_bbps) { img =>
+                if !img.is_empty() {
+                    if light_cljs.macro_host.MacroHost.from_bbps_bytes(img.view_of()) is .Ok(h0) {
+                        booted_opt = .Some(move h0)
+                    }
+                }
+            }
+            if move booted_opt is .Some(h0) {
+                h0.set_memory_limit(caps.macro_memory_limit)
+                h0.set_record_deltas(false)
+                light_cljs.analyzer.install_scoped_gensym_shim_io(mut h0)
+                eng_slot.host = .Some(move h0)
+                eng_slot.delta_mode = true
+                eng_slot.applied_deltas = 0
+                pending_startup_ns = std.perf.now_ns() - ts0
+                pending_inits = 1
+                std.sync.Shared.with(live) { c => c.add_engines(1); c.add_handles(5) }
+            }
+        }
+        if can_eng && du_eng_ch.try_recv() is .Ok(batch) {
+            let startup_ns = pending_startup_ns
+            let inits = pending_inits
+            pending_startup_ns = 0
+            pending_inits = 0
+            let ready = eng_slot.can_run_engine()
+                && ((eng_slot.delta_mode && !eng_slot.uses_classify && !eng_slot.has_macro_redef && eng_slot.applied_deltas >= batch.eng_cursor)
+                    || (eng_slot.macro_version == batch.snap_macro_version && eng_slot.prefix_cursor == batch.eng_cursor))
+            if !ready {
+                let had_host = eng_slot.host.is_some()
+                let ts0 = std.perf.now_ns()
+                let forked = try_fork_with_shared_bbps_locked_io(batch.engine_snap, mut eng_slot, base_bbps, boot_lock)
+                if !forked {
+                    if had_host && eng_slot.host.is_none() {
+                        std.sync.Shared.with(live) { c => c.sub_engines(1); c.sub_handles(5) }
+                    }
+                    let _ = done_ch.send(.DeferredUnitBatch(batch_bail_result(move batch, startup_ns, inits)))
+                    continue
+                }
+                if !had_host && eng_slot.host.is_some() {
+                    startup_ns += std.perf.now_ns() - ts0
+                    inits += 1
+                    std.sync.Shared.with(live) { c => c.add_engines(1); c.add_handles(5) }
+                }
+            }
+            let .Some(mh) = std.mem.replace(mut eng_slot.host, .None) else {
+                let _ = done_ch.send(.DeferredUnitBatch(batch_bail_result(move batch, startup_ns, inits)))
+                continue
+            }
+            let (bres, cb2, mh_opt_back, poison) = light_cljs.analyzer.analyze_deferred_batch_with_scratch_slot(
+                move batch, move cb, .Some(move mh), mut ws, slot_id
+            )
+            cb = move cb2
+            bres.isolate_startup_ns = startup_ns
+            bres.isolate_inits = inits
+            if poison {
+                std.sync.Shared.with(live) { c => c.sub_engines(1); c.sub_handles(5) }
+                eng_slot.retire()
+            } else if mh_opt_back is .Some(mh_back) {
+                eng_slot.host = .Some(move mh_back)
+            }
+            let _ = done_ch.send(.DeferredUnitBatch(move bres))
+            continue
+        }
+        if can_eng && tl_eng_ch.try_recv() is .Ok(tl_item) {
+            let t0 = std.perf.now_ns()
+            let startup_ns = pending_startup_ns
+            let inits = pending_inits
+            pending_startup_ns = 0
+            pending_inits = 0
+            let ready = eng_slot.can_run_engine()
+                && ((eng_slot.delta_mode && !eng_slot.uses_classify && !eng_slot.has_macro_redef && eng_slot.applied_deltas >= tl_item.eng_cursor)
+                    || (eng_slot.macro_version == tl_item.snap_macro_version && eng_slot.prefix_cursor == tl_item.eng_cursor))
+            if !ready {
+                let had_host = eng_slot.host.is_some()
+                let ts0 = std.perf.now_ns()
+                let forked = try_fork_with_shared_bbps_locked_io(tl_item.engine_snap, mut eng_slot, base_bbps, boot_lock)
+                if !forked {
+                    if had_host && eng_slot.host.is_none() {
+                        std.sync.Shared.with(live) { c => c.sub_engines(1); c.sub_handles(5) }
+                    }
+                    let src_idx = tl_item.source_index
+                    tl_item.release()
+                    let _ = done_ch.send(.TopLevelTimed(light_cljs.parallel_top_level.TopLevelResultMsg {
+                        source_index: src_idx
+                        outcome: .NeedsEngine
+                    }, std.perf.now_ns() - t0, startup_ns, inits))
+                    continue
+                }
+                if !had_host && eng_slot.host.is_some() {
+                    startup_ns += std.perf.now_ns() - ts0
+                    inits += 1
+                    std.sync.Shared.with(live) { c => c.add_engines(1); c.add_handles(5) }
+                }
+            }
+            let .Some(mh) = std.mem.replace(mut eng_slot.host, .None) else {
+                let src_idx = tl_item.source_index
+                tl_item.release()
+                let _ = done_ch.send(.TopLevelTimed(light_cljs.parallel_top_level.TopLevelResultMsg {
+                    source_index: src_idx
+                    outcome: .NeedsEngine
+                }, std.perf.now_ns() - t0, startup_ns, inits))
+                continue
+            }
+            let (msg, cb2, mh_back, poison) = light_cljs.parallel_top_level.execute_engine_top_level_work_io_with_scratch(
+                move tl_item, move cb, move mh, mut ws
+            )
+            cb = move cb2
+            if poison {
+                std.sync.Shared.with(live) { c => c.sub_engines(1); c.sub_handles(5) }
+                eng_slot.retire()
+            } else {
+                eng_slot.host = .Some(move mh_back)
+            }
+            let _ = done_ch.send(.TopLevelTimed(move msg, std.perf.now_ns() - t0, startup_ns, inits))
+            continue
+        }
+        if !eng_first && du_mfree_ch.try_recv() is .Ok(batch) {
+            let (bres, cb2, _, _) = light_cljs.analyzer.analyze_deferred_batch_with_scratch_slot(
+                move batch, move cb, .None, mut ws, slot_id
+            )
+            cb = move cb2
+            let _ = done_ch.send(.DeferredUnitBatch(move bres))
+            continue
+        }
+        if !eng_first && tl_plain_ch.try_recv() is .Ok(tl_item) {
+            let t0 = std.perf.now_ns()
+            let (msg, cb2) = light_cljs.parallel_top_level.execute_plain_top_level_work_with_scratch(move tl_item, move cb, mut ws)
+            cb = move cb2
+            let _ = done_ch.send(.TopLevelTimed(move msg, std.perf.now_ns() - t0, 0, 0))
+            continue
+        }
+        if eng_first && du_mfree_ch.try_recv() is .Ok(batch) {
+            let (bres, cb2, _, _) = light_cljs.analyzer.analyze_deferred_batch_with_scratch_slot(
+                move batch, move cb, .None, mut ws, slot_id
+            )
+            cb = move cb2
+            let _ = done_ch.send(.DeferredUnitBatch(move bres))
+            continue
+        }
+        if eng_first && tl_plain_ch.try_recv() is .Ok(tl_item) {
+            let t0 = std.perf.now_ns()
+            let (msg, cb2) = light_cljs.parallel_top_level.execute_plain_top_level_work_with_scratch(move tl_item, move cb, mut ws)
+            cb = move cb2
+            let _ = done_ch.send(.TopLevelTimed(move msg, std.perf.now_ns() - t0, 0, 0))
+            continue
+        }
+        // Two-stage bounded hybrid spin before kernel park to eliminate ulock wake storms during bursts.
+        let woke_early = for _ in 0..16 {
+            if du_mfree_ch.len() > 0 || tl_plain_ch.len() > 0
+                || (can_eng && (du_eng_ch.len() > 0 || tl_eng_ch.len() > 0)) {
+                break true
+            }
+            if eng_wake.len() > 0 || plain_wake.len() > 0 { break false }
+            std.tasks.fiber_yield()
+        } else { false }
+        if !woke_early && eng_wake.len() == 0 && plain_wake.len() == 0 {
+            let spin_t0 = std.perf.now_ns()
+            let spin_limit_ns: u64 = if can_eng { 150000 } else { 20000 }
+            let spin_iters: u64 = 0
+            loop {
+                if du_mfree_ch.len() > 0 || tl_plain_ch.len() > 0
+                    || (can_eng && (du_eng_ch.len() > 0 || tl_eng_ch.len() > 0)) {
+                    woke_early = true
+                    break
+                }
+                if eng_wake.len() > 0 || plain_wake.len() > 0 {
+                    break
+                }
+                if (spin_iters & 7u64) == 0 && std.perf.now_ns() - spin_t0 >= spin_limit_ns {
+                    break
+                }
+                spin_iters += 1
+                std.tasks.fiber_yield()
+            }
+        }
+        if woke_early { continue }
+        let should_break = false
+        let parked = false
+        std.sync.Shared.with_mutex(wake_state) { st =>
+            // Admission and registration as a sleeper must be atomic.
+            if !can_eng && eligible_eng && slot_id < st.admitted_eng {
+                can_eng = true
+                eng_first = flags.has_plain_workers
+            }
+            let has_work = du_mfree_ch.len() > 0 || tl_plain_ch.len() > 0
+                || (can_eng && (du_eng_ch.len() > 0 || tl_eng_ch.len() > 0))
+            if has_work {
+                ()
+            } else if st.closed {
+                should_break = true
+            } else {
+                if can_eng { st.idle_eng += 1 } else { st.idle_plain += 1 }
+                parked = true
+            }
+        }
+        if should_break { break }
+        if parked {
+            if can_eng {
+                let _ = eng_wake.recv() catch { std.sync.ChannelClosed { .. } => break }
+            } else {
+                let _ = plain_wake.recv() catch { std.sync.ChannelClosed { .. } => break }
+                if !can_eng && eligible_eng {
+                    std.sync.Shared.with_mutex(wake_state) { st =>
+                        if slot_id < st.admitted_eng {
+                            can_eng = true
+                            eng_first = flags.has_plain_workers
+                        }
+                    }
+                }
+            }
+        }
+    }
+    eng_slot.retire_tracked(live)
+    std.sync.Shared.release_mutex(move boot_lock)
+    std.sync.Shared.release_mutex(move wake_state)
+    std.sync.Shared.release(move base_bbps)
+    std.sync.Shared.release(move live)
+}
+
+pub fn run_pool_worker_priority_io_tracked_with_base(
+    slot_id: u64
+    caps: EngineWorkerCapabilities
+    du_ch: std.sync.Channel<light_cljs.analyzer.DeferredUnitBatchJob>
+    tl_ch: std.sync.Channel<light_cljs.parallel_top_level.TopLevelWorkItem>
+    wake_ch: std.sync.Channel<u8>
+    done_ch: std.sync.Channel<PoolOutcome>
+    move live: std.sync.Shared<light_cljs.compile_stats.AtomicLiveCounters>
+    move base_bbps: std.sync.Shared<Vec<u8>>
+) needs { light_cljs.build_services.ResourceIo } {
+    let cb = light_cljs.compiler_reader.CoreBindings.new()
+    let eng_slot = EngineWorkerSlot.inactive(slot_id, caps)
+    let ws = light_cljs.analyzer.WorkerScratch.new()
+    loop {
+        let _ = wake_ch.recv() catch { std.sync.ChannelClosed { .. } => break }
+        if du_ch.try_recv() is .Ok(batch) {
+            if batch.needs_engine {
+                if !caps.bbps_fork_available {
+                    let _ = done_ch.send(.DeferredUnitBatch(batch_bail_result(move batch, 0, 0)))
+                    continue
+                }
+                let startup_ns: u64 = 0
+                let inits: u64 = 0
+                let ready = eng_slot.can_run_engine()
+                    && ((eng_slot.delta_mode && !eng_slot.uses_classify && !eng_slot.has_macro_redef && eng_slot.applied_deltas >= batch.eng_cursor)
+                        || (eng_slot.macro_version == batch.snap_macro_version && eng_slot.prefix_cursor == batch.eng_cursor))
+                if !ready {
+                    let had_host = eng_slot.host.is_some()
+                    let ts0 = std.perf.now_ns()
+                    let forked = try_fork_with_shared_bbps_io(batch.engine_snap, mut eng_slot, base_bbps)
+                    if !forked {
+                        if had_host && eng_slot.host.is_none() {
+                            std.sync.Shared.with(live) { c => c.sub_engines(1); c.sub_handles(5) }
+                        }
+                        let _ = done_ch.send(.DeferredUnitBatch(batch_bail_result(move batch, 0, 0)))
+                        continue
+                    }
+                    if !had_host && eng_slot.host.is_some() {
+                        startup_ns = std.perf.now_ns() - ts0
+                        inits = 1
+                        std.sync.Shared.with(live) { c => c.add_engines(1); c.add_handles(5) }
+                    }
+                }
+                let .Some(mh) = std.mem.replace(mut eng_slot.host, .None) else {
+                    let _ = done_ch.send(.DeferredUnitBatch(batch_bail_result(move batch, startup_ns, inits)))
+                    continue
+                }
+                let (bres, cb2, mh_opt_back, poison) = light_cljs.analyzer.analyze_deferred_batch_with_scratch_slot(
+                    move batch, move cb, .Some(move mh), mut ws, slot_id
+                )
+                cb = move cb2
+                bres.isolate_startup_ns = startup_ns
+                bres.isolate_inits = inits
+                if poison {
+                    std.sync.Shared.with(live) { c => c.sub_engines(1); c.sub_handles(5) }
+                    eng_slot.retire()
+                } else if mh_opt_back is .Some(mh_back) {
+                    eng_slot.host = .Some(move mh_back)
+                }
+                let _ = done_ch.send(.DeferredUnitBatch(move bres))
+            } else {
+                let (bres, cb2, _, _) = light_cljs.analyzer.analyze_deferred_batch_with_scratch_slot(
+                    move batch, move cb, .None, mut ws, slot_id
+                )
+                cb = move cb2
+                let _ = done_ch.send(.DeferredUnitBatch(move bres))
+            }
+            continue
+        }
+        if tl_ch.try_recv() is .Ok(tl_item) {
+            let t0 = std.perf.now_ns()
+            let startup_ns: u64 = 0
+            let inits: u64 = 0
+            if tl_item.needs_engine {
+                if !caps.bbps_fork_available {
+                    let src_idx = tl_item.source_index
+                    tl_item.release()
+                    let _ = done_ch.send(.TopLevelTimed(light_cljs.parallel_top_level.TopLevelResultMsg {
+                        source_index: src_idx
+                        outcome: .NeedsEngine
+                    }, std.perf.now_ns() - t0, 0, 0))
+                    continue
+                }
+                let ready = eng_slot.can_run_engine()
+                    && ((eng_slot.delta_mode && !eng_slot.uses_classify && !eng_slot.has_macro_redef && eng_slot.applied_deltas >= tl_item.eng_cursor)
+                        || (eng_slot.macro_version == tl_item.snap_macro_version && eng_slot.prefix_cursor == tl_item.eng_cursor))
+                if !ready {
+                    let had_host = eng_slot.host.is_some()
+                    let ts0 = std.perf.now_ns()
+                    let forked = try_fork_with_shared_bbps_io(tl_item.engine_snap, mut eng_slot, base_bbps)
+                    if !forked {
+                        if had_host && eng_slot.host.is_none() {
+                            std.sync.Shared.with(live) { c => c.sub_engines(1); c.sub_handles(5) }
+                        }
+                        let src_idx = tl_item.source_index
+                        tl_item.release()
+                        let _ = done_ch.send(.TopLevelTimed(light_cljs.parallel_top_level.TopLevelResultMsg {
+                            source_index: src_idx
+                            outcome: .NeedsEngine
+                        }, std.perf.now_ns() - t0, 0, 0))
+                        continue
+                    }
+                    if !had_host && eng_slot.host.is_some() {
+                        startup_ns = std.perf.now_ns() - ts0
+                        inits = 1
+                        std.sync.Shared.with(live) { c => c.add_engines(1); c.add_handles(5) }
+                    }
+                }
+                let .Some(mh) = std.mem.replace(mut eng_slot.host, .None) else {
+                    let src_idx = tl_item.source_index
+                    tl_item.release()
+                    let _ = done_ch.send(.TopLevelTimed(light_cljs.parallel_top_level.TopLevelResultMsg {
+                        source_index: src_idx
+                        outcome: .NeedsEngine
+                    }, std.perf.now_ns() - t0, startup_ns, inits))
+                    continue
+                }
+                let (msg, cb2, mh_back, poison) = light_cljs.parallel_top_level.execute_engine_top_level_work_io_with_scratch(
+                    move tl_item, move cb, move mh, mut ws
+                )
+                cb = move cb2
+                if poison {
+                    std.sync.Shared.with(live) { c => c.sub_engines(1); c.sub_handles(5) }
+                    eng_slot.retire()
+                } else {
+                    eng_slot.host = .Some(move mh_back)
+                }
+                let _ = done_ch.send(.TopLevelTimed(move msg, std.perf.now_ns() - t0, startup_ns, inits))
+            } else {
+                let (msg, cb2) = light_cljs.parallel_top_level.execute_plain_top_level_work_with_scratch(move tl_item, move cb, mut ws)
+                cb = move cb2
+                let _ = done_ch.send(.TopLevelTimed(move msg, std.perf.now_ns() - t0, 0, 0))
+            }
+        }
+    }
+    eng_slot.retire_tracked(live)
+    std.sync.Shared.release(move base_bbps)
+    std.sync.Shared.release(move live)
+}

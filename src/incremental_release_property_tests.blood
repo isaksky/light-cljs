@@ -1,0 +1,199 @@
+namespace light_cljs.stage13_inc_prep_tests
+
+// Generate valid edit histories by construction. Keep both kinds of hit and each
+// invalidation in every trial, even when verify shrinks a failing leaf streak.
+priv struct ReleaseEdit {
+    label: str
+    scale: u64
+    bias: u64
+    want_kind: u8
+    factor: u64 = 1
+    comment: bool = false
+    binary: bool = false
+    extra: bool = false
+    checks: bool = false
+}
+
+priv fn release_history(mut t: std.Tape) -> Vec<ReleaseEdit> {
+    let scale = t.uint_span(2, 9)
+    let bias = t.pick(10)
+    let edits: Vec<ReleaseEdit> = [
+        .{ label: "cold", scale, bias, want_kind: 0 },
+        .{ label: "comment", scale, bias, want_kind: 1, comment: true },
+    ]
+    let streak = t.uint_span(1, 3)
+    for i in 0..streak {
+        let changed = 100 * (i + 1) + t.pick(100)
+        let factor = if i == 0 { t.uint_span(2, 4) } else { t.uint_span(1, 4) }
+        edits.push(.{ label: "leaf", scale, bias: changed, factor, want_kind: 2 })
+        if i == 0 || t.bool() {
+            edits.push(.{ label: "unchanged", scale, bias: changed, factor, want_kind: 1 })
+        }
+    }
+    edits.push(.{ label: "revert", scale, bias, want_kind: 2 })
+    let new_scale = scale + t.uint_span(1, 9)
+    edits.push(.{ label: "prefix", scale: new_scale, bias, want_kind: 0 })
+    edits.push(.{ label: "arity", scale: new_scale, bias, want_kind: 0, binary: true })
+    edits.push(.{ label: "dependency", scale: new_scale, bias, want_kind: 0, binary: true, extra: true })
+    edits.push(.{ label: "assertions", scale: new_scale, bias, want_kind: 0, binary: true, extra: true, checks: true })
+    move edits
+}
+
+priv fn write_release_project(base: str, step: str, e: ReleaseEdit) -> Result<(str, str), str> needs { std.sys.Fs } {
+    let args = if e.binary { "[x y]" } else { "[x]" }
+    let term = if e.binary { "y" } else { "2" }
+    let call = if e.binary { "(lib/scale x 4)" } else { "(lib/scale x)" }
+    let lib = "(ns app.lib)\n(defn scale $args (+ (* x ${e.scale}) $term))\n(defn delta [x] (+ (* x 5) 7))\n"
+    // Reach the parallel form threshold with observable, ordered effects.
+    for n in 0..16u64 { lib.push("(js/observePrefix $n)\n") }
+    let dep = if e.extra { "[app.extra :as ext]" } else { "" }
+    let add = if e.extra { "(ext/extra x)" } else { "" }
+    let body = if e.factor == 1 { "(+ v ${e.bias})" } else { "(* ${e.factor} (+ v ${e.bias}))" }
+    let main = "(ns app.main (:require [app.lib :as lib] $dep))\n"
+    main.push("(defn compute [x] (+ $call (lib/delta x) $add))\n")
+    main.push("(defn main [x] (assert (>= x 0) \"negative\") (let [v (or (compute x) 0)] $body))\n")
+    if e.comment { main.push(";; unchanged semantics\n") }
+    let (src, cache) = write_project(base, lib, main)?
+    if e.extra {
+        std.sys.write_text("$src/app/extra.cljs", "(ns app.extra)\n(defn extra [x] (+ x 8))\n") catch {
+            std.sys.IoError { kind, .. } => return .Err("$step: ${kind.message()}")
+        }
+    }
+    .Ok((move src, move cache))
+}
+
+// No namespace cache, output cache, snapshot capture or prefix splicing on this side.
+priv fn fresh_release(src_dir: str, assertions_enabled: bool) -> Result<(str, str), str> needs { std.sys.Fs, std.tasks.Tasks } {
+    let slots = light_cljs.scheduler.SLOTS_ONE
+    let cfg = light_cljs.compiler.CompileConfig {
+        slots, assertions_enabled, options: light_cljs.analyzer.default_options(), scope_override: .None
+    }
+    let compiled = match try light_cljs.compiler.analyze_module_from_roots(make_module(), [src_dir.clone()], cfg) {
+        .Ok(c) => move c
+        .Err(e) => return .Err(e.format())
+    }
+    let ctx = light_cljs.application.PrepareContext.for_level_with_slots(.Advanced, false, slots)
+    let prepared = light_cljs.application.prepare_owned_application_with_slots(
+        move compiled.program, light_cljs.application.ApplicationOptions.new(.Advanced), ctx, slots
+    )
+    let (chunks, _) = prepared.emit_chunks_reported_with_slots(ctx, slots)
+    if chunks.files.len() != 1 { return .Err("expected a single fresh chunk") }
+    .Ok((chunks.files[0].source.clone(), chunks.manifest()))
+}
+
+// One Node process per history. Module names are unique so each import executes
+// its own prefix. Compare observed behavior, since local names can differ.
+priv fn release_oracle() -> str {
+    """
+    import assert from 'node:assert/strict';
+    import {readFileSync, statSync} from 'node:fs';
+    import {pathToFileURL} from 'node:url';
+    const inputs = [-2, 0, 1, 17];
+    const prefix = Array.from({length: 16}, (_, i) => i);
+    const seen = [];
+    globalThis.observePrefix = n => seen.push(n);
+    async function sample(stem, checks) {
+        const path = stem + '.mjs';
+        const meta = JSON.parse(readFileSync(stem + '.json', 'utf8'));
+        assert.equal(meta.chunks.length, 1, stem);
+        assert.equal(meta.chunks[0].file, meta.startup, stem);
+        assert.equal(meta.chunks[0].bytes, statSync(path).size, stem);
+        seen.length = 0;
+        const {default: main} = await import(pathToFileURL(path).href);
+        const values = inputs.map(x => {
+            if (checks && x < 0) {
+                assert.throws(() => main(x), /negative/, stem);
+                return null;
+            }
+            return main(x);
+        });
+        assert.deepEqual(seen, prefix, stem);
+        return values;
+    }
+    for (const arg of process.argv.slice(1)) {
+        const [step, slope, offset, checks] = arg.split(',');
+        const clean = await sample(step + '-fresh', checks === 'true');
+        const warm = await sample(step + '-warm', checks === 'true');
+        assert.deepEqual(clean, inputs.map(x =>
+            checks === 'true' && x < 0 ? null : x * Number(slope) + Number(offset)), arg);
+        assert.deepEqual(warm, clean, arg);
+    }
+    """
+}
+
+priv fn run_history(base: str, edits: [ReleaseEdit], job_phase: u64) -> Result<(), str> needs {
+    std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks
+} {
+    let cmd = std.sys.command("node")
+    cmd.cwd = base.clone()
+    cmd.timeout_ns = 10_000_000_000
+    std.sys.arg(mut cmd, "--input-type=module")
+    std.sys.arg(mut cmd, "-e")
+    std.sys.arg(mut cmd, release_oracle())
+    let previous = ""
+    for i in 0..edits.len() {
+        let e = edits[i]
+        let jobs = if (i + job_phase) % 2 == 0 { 2u64 } else { 4u64 }
+        let step = "$i-${e.label}-jobs$jobs"
+        let (src, cache) = write_release_project(base, step, e)?
+        let warm = match run_step_full(src, cache, [], e.checks, .None, .None, true, .{ count: jobs }) {
+            .Ok(w) => move w
+            .Err(err) => return .Err("$step warm: $err")
+        }
+        if warm.hit != (e.want_kind != 0) || warm.kind != e.want_kind {
+            return .Err("$step: wanted kind ${e.want_kind}, got hit=${warm.hit} kind=${warm.kind}")
+        }
+        if warm.kind == 1 && (warm.js != previous || warm.prepare_ns != 0) {
+            return .Err("$step: Fast Path A changed output or repeated preparation")
+        }
+        let fresh_result = provide { light_cljs.program_facts.SerialTasks } { fresh_release(src, e.checks) }
+        let (js, manifest) = match fresh_result {
+            .Ok(fresh) => move fresh
+            .Err(err) => return .Err("$step fresh: $err")
+        }
+        try {
+            std.sys.write_text("$base/$step-warm.mjs", warm.js)?
+            std.sys.write_text("$base/$step-warm.json", warm.chunks_json)?
+            std.sys.write_text("$base/$step-fresh.mjs", js)?
+            std.sys.write_text("$base/$step-fresh.json", manifest)?
+        } catch {
+            std.sys.IoError { kind, .. } => return .Err("$step: ${kind.message()}")
+        }
+        previous = move warm.js
+        let slope = e.scale + 5 + if e.extra { 1 } else { 0 }
+        let offset = e.bias + 7 + (if e.binary { 4 } else { 2 }) + (if e.extra { 8 } else { 0 })
+        std.sys.arg(mut cmd, "$step,${slope * e.factor},${offset * e.factor},${e.checks}")
+    }
+    let out = std.sys.run_bytes(cmd, 65536) catch {
+        std.sys.IoError { kind, .. } => return .Err("node: ${kind.message()}")
+    }
+    if out.spawn is .Some(err) { return .Err("node: ${err.kind.message()}") }
+    if out.timed_out { return .Err("Node oracle timed out") }
+    if out.status is .Code { code } && code == 0 { return .Ok(()) }
+    let stderr = std.text.from_utf8_slice(out.stderr.view_of()) ?? ""
+    .Err("Node oracle failed: $stderr")
+}
+
+priv fn check_release_history(edits: [ReleaseEdit], job_phase: u64) -> Result<(), str> needs {
+    std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks
+} {
+    let tmp = std.r#test.TempDir.with_prefix("s13-inc-history-") catch {
+        std.sys.IoError { kind, .. } => return .Err(kind.message())
+    }
+    let result = run_history(tmp.path(), edits, job_phase)
+    tmp.close_quiet()
+    move result
+}
+
+test "inc-prep generated release histories match fresh serial execution" {
+    // To replay the shrunk history, add replay: "<bt1_...>" to the options below.
+    verify.property(name: "incremental_release", seed: 1313, trials: 2, shrink_replays: 4) { mut t =>
+        let edits = release_history(mut t)
+        let job_phase = t.pick(2)
+        let res = provide { std.sys.Host, std.tasks.PoolTasks } { check_release_history(edits.view_of(), job_phase) }
+        match res {
+            .Ok(_) => true
+            .Err(reason) => { t.show("failure", reason); false }
+        }
+    }
+}

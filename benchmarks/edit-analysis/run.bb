@@ -43,7 +43,7 @@
    ["Usage: bb benchmarks/edit-analysis/run.bb [options]"
     ""
     "Options:"
-    "  --light BIN           light-cljs binary (default: target/release/light-cljs)"
+    "  --light BIN           light-cljs binary (default: target/light-cljs)"
     "  --baseline-bin BIN    Second binary for interleaved A/B comparison (A,B,B,A,...)"
     "  --compare FILE.edn    Compare this run against a saved baseline EDN file"
     "  --shapes LIST         Comma-separated shapes (default: all 7)"
@@ -669,7 +669,7 @@
     (.append sb "# Compare a new candidate build against the recorded baseline:\n")
     (.append sb "bb benchmarks/edit-analysis/run.bb --compare benchmarks/edit-analysis/baseline.edn --out /tmp/edit-analysis-cand\n")
     (.append sb "# Interleaved A/B comparison on the same host (eliminates load/thermal drift):\n")
-    (.append sb "bb benchmarks/edit-analysis/run.bb --baseline-bin /path/to/light-cljs-base --light target/release/light-cljs --out /tmp/edit-analysis-ab\n")
+    (.append sb "bb benchmarks/edit-analysis/run.bb --baseline-bin /path/to/light-cljs-base --light target/light-cljs --out /tmp/edit-analysis-ab\n")
     (.append sb "# Deterministic zero-noise work-accounting guards (unit tests):\n")
     (.append sb "cargo test --locked --lib edit_analysis_work\n")
     (.append sb "```\n")
@@ -710,7 +710,7 @@
           (throw (ex-info (str "Unknown flag: " flag) {:flag flag})))))))
 
 (defn run-suite! [repo opts]
-  (let [binary (fs/absolutize (or (:light opts) (fs/path repo "target/release/light-cljs")))
+  (let [binary (fs/absolutize (or (:light opts) (fs/path repo "target/light-cljs")))
         baseline-bin (when (:baseline-bin opts) (fs/absolutize (:baseline-bin opts)))
         out-prefix (or (:out opts) (str (fs/path repo "benchmarks/edit-analysis/baseline")))
         temp? (nil? (:work-dir opts))]

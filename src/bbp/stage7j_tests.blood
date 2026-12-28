@@ -1,0 +1,44 @@
+namespace bbp.stage7j_tests
+
+test "vm_eval_core arithmetic, closures, recursion, and try/finally" {
+    let (_h1, r1) = bbp.vm.eval_core.eval_js("1 + 2 * 3 - 4 / 2;", 100000)
+    assert r1.status == .Returned && bbp.vm.value.num(r1.value) == 5.0f64
+
+    let (_h2, r2) = bbp.vm.eval_core.eval_js("function fib(n) { return n < 2 ? n : fib(n - 1) + fib(n - 2); } fib(10);", 1000000)
+    assert r2.status == .Returned && bbp.vm.value.num(r2.value) == 55.0f64
+
+    let (_h3, r3) = bbp.vm.eval_core.eval_js("function make(n) { let c = n; return d => { c += d; return c; }; } let f = make(10); f(1) + f(2) + f(3);", 100000)
+    assert r3.status == .Returned && bbp.vm.value.num(r3.value) == 40.0f64
+
+    let (_h4, r4) = bbp.vm.eval_core.eval_js("function f() { let x = 1; try { x += 2; return x; } finally { x = 99; } } f();", 100000)
+    assert r4.status == .Returned && bbp.vm.value.num(r4.value) == 3.0f64
+}
+
+test "vm_eval_core objects, prototypes, arrays, strings, and bitwise" {
+    let (_h1, r1) = bbp.vm.eval_core.eval_js("function Pt(x, y) { this.x = x; this.y = y; } Pt.prototype.n = function() { return this.x * this.x + this.y * this.y; }; let p = new Pt(3, 4); (p instanceof Pt ? 100 : 0) + p.n();", 100000)
+    assert r1.status == .Returned && bbp.vm.value.num(r1.value) == 125.0f64
+
+    let (h2, r2) = bbp.vm.eval_core.eval_js("'hi' + ' ' + 42 + ' ' + true;", 100000)
+    assert r2.status == .Returned && h2.str_as_utf8(r2.value) == "hi 42 true"
+
+    assert bbp.vm.eval_core.to_int32(-1.0f64) == -1
+    assert bbp.vm.eval_core.to_uint32(-1.0f64) == 4294967295
+    assert bbp.vm.eval_core.signed32(2147483648) == -2147483648
+}
+
+test "vm_eval_core arguments, for-in, spread, abstract eq, and nested try/finally" {
+    let (_h1, r1) = bbp.vm.eval_core.eval_js("function f() { let s = 0; for (let i = 0; i < arguments.length; i++) s += arguments[i]; return s; } f(10, 20, 30);", 100000)
+    assert r1.status == .Returned && bbp.vm.value.num(r1.value) == 60.0f64
+
+    let (_h2, r2) = bbp.vm.eval_core.eval_js("function add(a, b, c) { return a * 100 + b * 10 + c; } let xs = [1, 2, 3]; add(...xs);", 100000)
+    assert r2.status == .Returned && bbp.vm.value.num(r2.value) == 123.0f64
+
+    let (_h3, r3) = bbp.vm.eval_core.eval_js("let o = { a: 1, b: 2, c: 3 }; let s = 0; for (let k in o) { s += o[k]; } s;", 100000)
+    assert r3.status == .Returned && bbp.vm.value.num(r3.value) == 6.0f64
+
+    let (_h4, r4) = bbp.vm.eval_core.eval_js("('' == 0) && (' 12 ' == 12) && !(null == 0);", 100000)
+    assert r4.status == .Returned && bbp.vm.value.is_bool(r4.value) && bbp.vm.value.flag(r4.value)
+
+    let (_h5, r5) = bbp.vm.eval_core.eval_js("function f() { let x = 1; try { x += 2; return x; } finally { x = 99; } } let g = 0; try { f(); g = 5; } finally { g += 10; } f() * 100 + g;", 100000)
+    assert r5.status == .Returned && bbp.vm.value.num(r5.value) == 315.0f64
+}

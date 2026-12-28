@@ -1,0 +1,1570 @@
+namespace light_cljs.library_manifest
+
+// Port of `src/library_manifest.rs` + `src/canonical_path.rs`.
+
+pub const FILE_NAME: str = "deps.edn"
+pub const DEFAULT_SOURCE_PATH: str = "src"
+
+pub struct ManifestMsg {
+    pub msg: str
+}
+
+/// `lstat`: does NOT follow symlinks.
+pub fn stat_lstat(path: str) -> Result<std.sys.Stat, std.sys.IoError> needs { std.sys.Fs } {
+    try std.sys.Fs.stat(path)
+}
+
+/// `metadata`: follows symlinks.
+pub fn stat_metadata(path: str) -> Result<std.sys.Stat, std.sys.IoError> needs { std.sys.Fs } {
+    let info = try std.sys.Fs.stat(path)
+    match info {
+        .Err(err) => .Err(move err)
+        .Ok(st) => {
+            if st.kind == .Symlink {
+                let resolved_res = try std.sys.Fs.resolve(path)
+                match resolved_res {
+                    .Err(err) => .Err(move err)
+                    .Ok(resolved) => try std.sys.Fs.stat(resolved)
+                }
+            } else {
+                .Ok(st)
+            }
+        }
+    }
+}
+
+/// Verifies `path` exists (following symlinks) BEFORE calling `Fs.resolve`,
+/// since `Fs.resolve` folds missing trailing components onto cwd.
+pub fn canonicalize_path(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let meta_res = stat_metadata(path)
+    match meta_res {
+        .Err(err) => fail err
+        .Ok(_) => {
+            let resolved = std.sys.Fs.resolve(path)?
+            if std.path.host_flavor() is .Windows {
+                light_cljs.canonical_path.simplify_windows(resolved)
+            } else {
+                move resolved
+            }
+        }
+    }
+}
+
+@derive(Copy, Eq, Hash)
+pub struct ManifestSpan {
+    pub start: u64
+    pub end: u64
+    pub line: u64
+    pub column: u64
+}
+
+pub fn ManifestSpan.line_column(s: ManifestSpan) -> (u64, u64) {
+    (s.line, s.column)
+}
+
+@derive(Eq, Hash)
+pub struct LibraryName {
+    pub group: str
+    pub artifact: str
+}
+
+priv fn contains_bad_lib_byte(s: str) -> bool {
+    let bs: [u8] = s
+    for i in 0..bs.len() {
+        let b = bs[i]
+        if b == '/' || b == '\\' || b == 0 { return true }
+    }
+    false
+}
+
+priv fn valid_library_segment(seg: str) -> bool {
+    !seg.is_empty() && seg != "." && seg != ".." && !contains_bad_lib_byte(seg)
+}
+
+priv fn split_once_char(s: str, ch: u8) -> Option<(str, str)> {
+    let bs: [u8] = s
+    for i in 0..bs.len() {
+        if bs[i] == ch {
+            let lr = try std.text.from_utf8_slice(bs[0..i])
+            let rr = try std.text.from_utf8_slice(bs[(i + 1)..bs.len()])
+            if lr is .Ok(l) {
+                if rr is .Ok(r) {
+                    return .Some((move l, move r))
+                }
+            }
+            return .None
+        }
+    }
+    .None
+}
+
+pub fn LibraryName.parse(symbol: str) -> Option<LibraryName> {
+    let .Some((group, artifact)) = split_once_char(symbol, '/') else { return .None }
+    if !valid_library_segment(group) || !valid_library_segment(artifact) {
+        return .None
+    }
+    .Some(LibraryName { group: move group, artifact: move artifact })
+}
+
+pub fn LibraryName.format(n: LibraryName) -> str {
+    "${n.group}/${n.artifact}"
+}
+
+pub fn LibraryName.clone_lib(n: LibraryName) -> LibraryName {
+    LibraryName { group: n.group.clone(), artifact: n.artifact.clone() }
+}
+
+pub fn cmp_library_name(a: LibraryName, b: LibraryName) -> Ordering {
+    let ord = light_cljs.build_config.cmp_str_bytes(a.group, b.group)
+    if ord != .Equal { return ord }
+    light_cljs.build_config.cmp_str_bytes(a.artifact, b.artifact)
+}
+
+pub fn cmp_option_str(a: Option<str>, b: Option<str>) -> Ordering {
+    match a {
+        .None => match b { .None => .Equal, .Some(_) => .Less }
+        .Some(sa) => match b {
+            .None => .Greater
+            .Some(sb) => light_cljs.build_config.cmp_str_bytes(sa, sb)
+        }
+    }
+}
+
+pub fn parse_alias_name(raw: str) -> str fails { ManifestMsg } {
+    if raw.is_empty() || raw == ":" {
+        fail ManifestMsg { msg: "alias name must be a non-empty keyword such as :dev or :test" }
+    }
+    if raw.starts_with("::") {
+        fail ManifestMsg { msg: "$raw: auto-resolved keywords are not valid alias names; write the namespace in full" }
+    }
+    let name = if raw.starts_with(":") {
+        let rb: [u8] = raw
+        let sr = try std.text.from_utf8_slice(rb[1..rb.len()])
+        if sr is .Ok(v) { move v } else { "" }
+    } else {
+        raw.clone()
+    }
+    let formatted = ":$name"
+    let dq = light_cljs.build_config.debug_quote(raw)
+    let p = light_cljs.parser.Parser.new()
+    let fbs: [u8] = formatted
+    let first_res = try p.read_form(fbs)
+    let .Ok(first_opt) = first_res else {
+        fail ManifestMsg { msg: "$dq is not a valid alias keyword such as :dev or :test" }
+    }
+    let .Some(first) = first_opt else {
+        fail ManifestMsg { msg: "$dq is not a valid alias keyword such as :dev or :test" }
+    }
+    let second_res = try p.read_form(fbs)
+    if second_res is .Ok(sec_opt) {
+        if sec_opt.is_none() {
+            let node = p.nodes[first.index]
+            if node.kind is .Keyword { auto_resolve } {
+                if !auto_resolve && node.span.start == 0 && node.span.end == formatted.len() {
+                    return name
+                }
+            }
+        }
+    }
+    fail ManifestMsg { msg: "$dq is not a valid alias keyword such as :dev or :test" }
+}
+
+pub fn normalize_alias_names(aliases: [str]) -> Vec<str> fails { ManifestMsg } {
+    let out: Vec<str> = []
+    let seen: Set<str> = Set.new()
+    for i in 0..aliases.len() {
+        let nm = parse_alias_name(aliases[i])?
+        if seen.insert(nm.clone()) {
+            out.push(move nm)
+        }
+    }
+    out
+}
+
+pub struct PathEntry {
+    pub path: str
+    pub span: Option<ManifestSpan>
+    pub alias: Option<str>
+}
+
+pub fn PathEntry.clone_entry(e: PathEntry) -> PathEntry {
+    PathEntry {
+        path: e.path.clone()
+        span: e.span
+        alias: match e.alias { .Some(a) => .Some(a.clone()), .None => .None }
+    }
+}
+
+priv fn is_ascii_control(cp: u32) -> bool {
+    cp < 0x20 || (cp >= 0x7f && cp <= 0x9f)
+}
+
+priv fn push_hex4(mut out: std.bytes.Bytes, v: u32) {
+    let digits = "0123456789abcdef"
+    let db: [u8] = digits
+    out.push_byte(db[((v >> 12) & 0xf).to_u64()])
+    out.push_byte(db[((v >> 8) & 0xf).to_u64()])
+    out.push_byte(db[((v >> 4) & 0xf).to_u64()])
+    out.push_byte(db[(v & 0xf).to_u64()])
+}
+
+priv fn print_char_into(cp: u32, mut out: std.bytes.Bytes) {
+    if cp == '"' { out.push_str("\\\"") }
+    else if cp == '\\' { out.push_str("\\\\") }
+    else if cp == '\n' { out.push_str("\\n") }
+    else if cp == '\t' { out.push_str("\\t") }
+    else if cp == '\r' { out.push_str("\\r") }
+    else if is_ascii_control(cp) {
+        out.push_str("\\u")
+        push_hex4(mut out, cp)
+    } else if cp < 0x80 {
+        out.push_byte(cp.to_u8())
+    } else if cp < 0x800 {
+        out.push_byte((0xc0 | (cp >> 6)).to_u8())
+        out.push_byte((0x80 | (cp & 0x3f)).to_u8())
+    } else if cp < 0x10000 {
+        out.push_byte((0xe0 | (cp >> 12)).to_u8())
+        out.push_byte((0x80 | ((cp >> 6) & 0x3f)).to_u8())
+        out.push_byte((0x80 | (cp & 0x3f)).to_u8())
+    } else {
+        out.push_byte((0xf0 | (cp >> 18)).to_u8())
+        out.push_byte((0x80 | ((cp >> 12) & 0x3f)).to_u8())
+        out.push_byte((0x80 | ((cp >> 6) & 0x3f)).to_u8())
+        out.push_byte((0x80 | (cp & 0x3f)).to_u8())
+    }
+}
+
+pub fn print_string_into(text: str, mut out: std.bytes.Bytes) {
+    out.push_byte('"')
+    let bs: [u8] = text
+    let i: u64 = 0
+    while i < bs.len() {
+        let (cp, blen) = light_cljs.tokenizer.decode_utf8(bs, i)
+        print_char_into(cp, mut out)
+        i += blen
+    }
+    out.push_byte('"')
+}
+
+@derive(Eq, Hash)
+pub struct LocalCoordinate {
+    pub root: str
+}
+
+pub fn LocalCoordinate.format(c: LocalCoordinate) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("{:local/root ")
+    print_string_into(c.root, mut b)
+    b.push_byte('}')
+    b.to_str() ?? "{}"
+}
+
+@derive(Eq, Hash)
+pub struct GitCoordinate {
+    pub url: str
+    pub sha: str
+    pub tag: Option<str>
+    pub deps_root: Option<str>
+}
+
+pub fn GitCoordinate.clone_git(c: GitCoordinate) -> GitCoordinate {
+    GitCoordinate {
+        url: c.url.clone()
+        sha: c.sha.clone()
+        tag: match c.tag { .Some(t) => .Some(t.clone()), .None => .None }
+        deps_root: match c.deps_root { .Some(d) => .Some(d.clone()), .None => .None }
+    }
+}
+
+pub fn GitCoordinate.format(c: GitCoordinate) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("{:git/url ")
+    print_string_into(c.url, mut b)
+    b.push_str(" :git/sha ")
+    print_string_into(c.sha, mut b)
+    if c.tag is .Some(t) {
+        b.push_str(" :git/tag ")
+        print_string_into(t, mut b)
+    }
+    if c.deps_root is .Some(d) {
+        b.push_str(" :deps/root ")
+        print_string_into(d, mut b)
+    }
+    b.push_byte('}')
+    b.to_str() ?? "{}"
+}
+
+pub fn cmp_git_coordinate(a: GitCoordinate, b: GitCoordinate) -> Ordering {
+    let o1 = light_cljs.build_config.cmp_str_bytes(a.url, b.url)
+    if o1 != .Equal { return o1 }
+    let o2 = light_cljs.build_config.cmp_str_bytes(a.sha, b.sha)
+    if o2 != .Equal { return o2 }
+    let o3 = cmp_option_str(a.tag, b.tag)
+    if o3 != .Equal { return o3 }
+    cmp_option_str(a.deps_root, b.deps_root)
+}
+
+@derive(Eq, Hash)
+pub struct MavenCoordinate {
+    pub version: str
+}
+
+pub fn MavenCoordinate.format(c: MavenCoordinate) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("{:mvn/version ")
+    print_string_into(c.version, mut b)
+    b.push_byte('}')
+    b.to_str() ?? "{}"
+}
+
+@derive(Eq, Hash)
+pub enum Coordinate {
+    Local(LocalCoordinate)
+    Git(GitCoordinate)
+    Maven(MavenCoordinate)
+}
+
+pub fn Coordinate.clone_coord(c: Coordinate) -> Coordinate {
+    match c {
+        .Local(l) => .Local(LocalCoordinate { root: l.root.clone() })
+        .Git(g) => .Git(g.clone_git())
+        .Maven(m) => .Maven(MavenCoordinate { version: m.version.clone() })
+    }
+}
+
+pub fn Coordinate.format(c: Coordinate) -> str {
+    match c {
+        .Local(l) => l.format()
+        .Git(g) => g.format()
+        .Maven(m) => m.format()
+    }
+}
+
+pub fn cmp_coordinate(a: Coordinate, b: Coordinate) -> Ordering {
+    match a {
+        .Local(la) => match b {
+            .Local(lb) => light_cljs.build_config.cmp_str_bytes(la.root, lb.root)
+            _ => .Less
+        }
+        .Git(ga) => match b {
+            .Local(_) => .Greater
+            .Git(gb) => cmp_git_coordinate(ga, gb)
+            .Maven(_) => .Less
+        }
+        .Maven(ma) => match b {
+            .Maven(mb) => light_cljs.build_config.cmp_str_bytes(ma.version, mb.version)
+            _ => .Greater
+        }
+    }
+}
+
+pub struct Exclusion {
+    pub library: LibraryName
+    pub span: ManifestSpan
+}
+
+pub fn Exclusion.clone_excl(e: Exclusion) -> Exclusion {
+    Exclusion { library: e.library.clone_lib(), span: e.span }
+}
+
+pub struct Dependency {
+    pub library: LibraryName
+    pub library_span: ManifestSpan
+    pub coordinate: Coordinate
+    pub coordinate_span: ManifestSpan
+    pub exclusions: Vec<Exclusion>
+}
+
+pub fn Dependency.clone_dep(d: Dependency) -> Dependency {
+    let ex: Vec<Exclusion> = Vec.with_capacity(d.exclusions.len())
+    for i in 0..d.exclusions.len() { ex.push(d.exclusions[i].clone_excl()) }
+    Dependency {
+        library: d.library.clone_lib()
+        library_span: d.library_span
+        coordinate: d.coordinate.clone_coord()
+        coordinate_span: d.coordinate_span
+        exclusions: move ex
+    }
+}
+
+pub struct ManifestError {
+    pub path: str
+    pub has_location: bool
+    pub line: u64
+    pub column: u64
+    pub message: str
+}
+
+pub fn ManifestError.format(e: ManifestError) -> str {
+    if e.has_location {
+        "${e.path}:${e.line}:${e.column}: ${e.message}"
+    } else {
+        "${e.path}: ${e.message}"
+    }
+}
+
+pub fn ManifestError.clone_err(e: ManifestError) -> ManifestError {
+    ManifestError {
+        path: e.path.clone()
+        has_location: e.has_location
+        line: e.line
+        column: e.column
+        message: e.message.clone()
+    }
+}
+
+pub struct LibraryManifest {
+    pub path: str
+    pub paths: Vec<PathEntry>
+    pub paths_defaulted: bool
+    pub paths_span: Option<ManifestSpan>
+    pub deps: Vec<Dependency>
+    pub deps_span: Option<ManifestSpan>
+    pub active_aliases: Vec<str>
+    pub override_deps: Vec<Dependency>
+}
+
+pub fn LibraryManifest.read(path: str) -> LibraryManifest needs { std.sys.Fs } fails { ManifestError } {
+    let empty: [str; 0] = []
+    LibraryManifest.read_with_aliases(path, empty)?
+}
+
+pub fn LibraryManifest.read_with_aliases(path: str, aliases: [str]) -> LibraryManifest needs { std.sys.Fs } fails { ManifestError } {
+    let source = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { kind, .. } => fail ManifestError {
+            path: path.clone(), has_location: false, line: 0, column: 0,
+            message: "cannot read manifest file: ${light_cljs.config_file.format_io_kind(kind)}"
+        }
+        std.Malformed { .. } => fail ManifestError {
+            path: path.clone(), has_location: false, line: 0, column: 0,
+            message: "cannot read manifest file: stream did not contain valid UTF-8"
+        }
+    }
+    LibraryManifest.from_source_with_aliases(path, source, aliases)?
+}
+
+priv fn LibraryManifest.from_source(path: str, source: str) -> LibraryManifest fails { ManifestError } {
+    let empty: [str; 0] = []
+    LibraryManifest.from_source_with_aliases(path, source, empty)?
+}
+
+pub fn LibraryManifest.from_source_with_aliases(path: str, source: str, aliases: [str]) -> LibraryManifest fails { ManifestError } {
+    let active_aliases = normalize_alias_names(aliases) catch {
+        err => fail ManifestError { path: path.clone(), has_location: false, line: 0, column: 0, message: err.msg }
+    }
+    let active_set: Set<str> = Set.new()
+    for i in 0..active_aliases.len() { active_set.insert(active_aliases[i].clone()) }
+    let lines = light_cljs.parser.LineIndex.new(source)
+    let doc_opt = read_document(source, lines, active_set) catch {
+        err => {
+            let (ln, col) = lines.line_column(err.span.start) ?? (1, 1)
+            fail ManifestError { path: path.clone(), has_location: true, line: ln, column: col, message: err.message }
+        }
+    }
+    let .Some(doc) = doc_opt else {
+        let (ln, col) = lines.line_column(0) ?? (1, 1)
+        fail ManifestError {
+            path: path.clone(), has_location: true, line: ln, column: col,
+            message: "the manifest file is empty; it must hold one EDN map, such as {:paths [\"src\"] :deps {...}}"
+        }
+    }
+    decode_manifest(path, lines, doc, move active_aliases) catch {
+        err => {
+            let (ln, col) = lines.line_column(err.span.start) ?? (1, 1)
+            fail ManifestError { path: path.clone(), has_location: true, line: ln, column: col, message: err.message }
+        }
+    }
+}
+
+pub fn LibraryManifest.error(m: LibraryManifest, sp: ManifestSpan, message: str) -> ManifestError {
+    ManifestError { path: m.path.clone(), has_location: true, line: sp.line, column: sp.column, message: message.clone() }
+}
+
+// ---------------------------------------------------------------------------
+// Internal EDN representation and reading
+
+struct Located {
+    span: light_cljs.tokenizer.Span
+    message: str
+}
+
+priv fn loc_at(span: light_cljs.tokenizer.Span, move message: str) -> Located {
+    Located { span, message }
+}
+
+priv fn make_span(lines: light_cljs.parser.LineIndex, span: light_cljs.tokenizer.Span) -> ManifestSpan {
+    let (ln, col) = lines.line_column(span.start) ?? (1, 1)
+    ManifestSpan { start: span.start, end: span.end, line: ln, column: col }
+}
+
+enum ValueKind {
+    Nil
+    Boolean(bool)
+    Number { kind: light_cljs.literals.NumberKind, text: str }
+    Symbolic(light_cljs.parser.SymbolicValue)
+    String(str)
+    Utf16String(Vec<u16>)
+    Keyword(str)
+    Symbol(str)
+    List(Vec<Value>)
+    Vector(Vec<Value>)
+    Set(Vec<Value>)
+    Map(Vec<(Value, Value)>)
+    Tagged { tag: str, value: Vec<Value> }
+    Other(str)
+}
+
+struct Value {
+    kind: ValueKind
+    span: light_cljs.tokenizer.Span
+}
+
+priv fn clone_value(v: Value) -> Value {
+    let kind: ValueKind = match v.kind {
+        .Nil => .Nil
+        .Boolean(b) => .Boolean(b)
+        .Number { kind, text } => .Number { kind, text: text.clone() }
+        .Symbolic(sv) => .Symbolic(sv)
+        .String(s) => .String(s.clone())
+        .Utf16String(us) => .Utf16String(us.clone())
+        .Keyword(k) => .Keyword(k.clone())
+        .Symbol(s) => .Symbol(s.clone())
+        .List(xs) => .List(clone_values(xs.view_of()))
+        .Vector(xs) => .Vector(clone_values(xs.view_of()))
+        .Set(xs) => .Set(clone_values(xs.view_of()))
+        .Map(es) => {
+            let out: Vec<(Value, Value)> = Vec.with_capacity(es.len())
+            for i in 0..es.len() { out.push((clone_value(es[i].0), clone_value(es[i].1))) }
+            .Map(move out)
+        }
+        .Tagged { tag, value } => .Tagged { tag: tag.clone(), value: [clone_value(value[0])] }
+        .Other(s) => .Other(s.clone())
+    }
+    Value { kind: move kind, span: v.span }
+}
+
+priv fn clone_values(vs: [Value]) -> Vec<Value> {
+    let out: Vec<Value> = Vec.with_capacity(vs.len())
+    for i in 0..vs.len() { out.push(clone_value(vs[i])) }
+    out
+}
+
+priv fn val_as_str(v: Value) -> Option<str> {
+    if v.kind is .String(s) { .Some(s.clone()) } else { .None }
+}
+
+priv fn val_as_keyword(v: Value) -> Option<str> {
+    if v.kind is .Keyword(s) { .Some(s.clone()) } else { .None }
+}
+
+priv fn val_as_symbol(v: Value) -> Option<str> {
+    if v.kind is .Symbol(s) { .Some(s.clone()) } else { .None }
+}
+
+priv fn val_to_edn(v: Value) -> str {
+    let out = std.bytes.Bytes.new()
+    print_kind_into(v.kind, mut out)
+    out.to_str() ?? ""
+}
+
+priv fn print_seq_into(open: str, close: u8, items: [Value], mut out: std.bytes.Bytes) {
+    out.push_str(open)
+    for i in 0..items.len() {
+        if i > 0 { out.push_byte(' ') }
+        print_kind_into(items[i].kind, mut out)
+    }
+    out.push_byte(close)
+}
+
+priv fn print_kind_into(kind: ValueKind, mut out: std.bytes.Bytes) {
+    match kind {
+        .Nil => out.push_str("nil")
+        .Boolean(b) => out.push_str(if b { "true" } else { "false" })
+        .Number { text, .. } => out.push_str(text)
+        .Symbolic(sv) => out.push_str(match sv {
+            .Infinity => "##Inf"
+            .NegativeInfinity => "##-Inf"
+            .NaN => "##NaN"
+        })
+        .String(s) => print_string_into(s, mut out)
+        .Utf16String(units) => {
+            out.push_byte('"')
+            let i: u64 = 0
+            while i < units.len() {
+                let u = units[i].to_u32()
+                if u >= 0xd800 && u <= 0xdbff && i + 1 < units.len() {
+                    let lo = units[i + 1].to_u32()
+                    if lo >= 0xdc00 && lo <= 0xdfff {
+                        let cp = 0x10000 + ((u - 0xd800) << 10) + (lo - 0xdc00)
+                        print_char_into(cp, mut out)
+                        i += 2
+                        continue
+                    }
+                }
+                if u >= 0xd800 && u <= 0xdfff {
+                    out.push_str("\\u")
+                    push_hex4(mut out, u)
+                } else {
+                    print_char_into(u, mut out)
+                }
+                i += 1
+            }
+            out.push_byte('"')
+        }
+        .Keyword(nm) => { out.push_byte(':'); out.push_str(nm) }
+        .Symbol(nm) | .Other(nm) => out.push_str(nm)
+        .List(xs) => print_seq_into("(", ')', xs.view_of(), mut out)
+        .Vector(xs) => print_seq_into("[", ']', xs.view_of(), mut out)
+        .Set(xs) => print_seq_into("#{", '}', xs.view_of(), mut out)
+        .Map(es) => {
+            out.push_byte('{')
+            for i in 0..es.len() {
+                if i > 0 { out.push_byte(' ') }
+                print_kind_into(es[i].0.kind, mut out)
+                out.push_byte(' ')
+                print_kind_into(es[i].1.kind, mut out)
+            }
+            out.push_byte('}')
+        }
+        .Tagged { tag, value } => {
+            out.push_byte('#')
+            out.push_str(tag)
+            out.push_byte(' ')
+            print_kind_into(value[0].kind, mut out)
+        }
+    }
+}
+
+priv fn format_int_float_no_exp(n: f64) -> str {
+    let s = light_cljs.build_config.rust_format_f64(n)
+    // `rust_format_f64` formats finite integral floats with `|n| < 1e21` as plain decimal digits
+    // without exponent or fractional part (matching `format!("{n:.0}")`).
+    s
+}
+
+priv fn val_identity(v: Value) -> str {
+    match v.kind {
+        .Number { kind, text } => {
+            if kind == .Integer || kind == .Float {
+                let pr = try std.num.parse_f64(text)
+                match pr {
+                    .Ok(n) => {
+                        if n == 0.0 {
+                            "0"
+                        } else if n.is_finite() {
+                            let an = if n < 0.0 { -n } else { n }
+                            if an < 1e21 && n == n.trunc() {
+                                format_int_float_no_exp(n)
+                            } else {
+                                light_cljs.build_config.rust_format_f64(n)
+                            }
+                        } else {
+                            text.clone()
+                        }
+                    }
+                    .Err(_) => text.clone()
+                }
+            } else {
+                val_to_edn(v)
+            }
+        }
+        .List(xs) | .Vector(xs) => {
+            let b = std.bytes.Bytes.new()
+            b.push_byte('[')
+            for i in 0..xs.len() {
+                if i > 0 { b.push_byte(' ') }
+                b.push_str(val_identity(xs[i]))
+            }
+            b.push_byte(']')
+            b.to_str() ?? "[]"
+        }
+        .Set(xs) => {
+            let parts: Vec<str> = Vec.with_capacity(xs.len())
+            for i in 0..xs.len() { parts.push(val_identity(xs[i])) }
+            parts.sort_by({ a, b => light_cljs.build_config.cmp_str_bytes(a, b) })
+            let b = std.bytes.Bytes.new()
+            b.push_str("#{")
+            for i in 0..parts.len() {
+                if i > 0 { b.push_byte(' ') }
+                b.push_str(parts[i])
+            }
+            b.push_byte('}')
+            b.to_str() ?? "#{}"
+        }
+        .Map(es) => {
+            let parts: Vec<str> = Vec.with_capacity(es.len())
+            for i in 0..es.len() {
+                parts.push("${val_identity(es[i].0)} ${val_identity(es[i].1)}")
+            }
+            parts.sort_by({ a, b => light_cljs.build_config.cmp_str_bytes(a, b) })
+            let b = std.bytes.Bytes.new()
+            b.push_byte('{')
+            for i in 0..parts.len() {
+                if i > 0 { b.push_byte(' ') }
+                b.push_str(parts[i])
+            }
+            b.push_byte('}')
+            b.to_str() ?? "{}"
+        }
+        .Tagged { tag, value } => "#$tag ${val_identity(value[0])}"
+        _ => val_to_edn(v)
+    }
+}
+
+struct Reader {
+    source: str
+    lines: light_cljs.parser.LineIndex
+    nodes: [light_cljs.parser.Node]
+    active_aliases: Set<str>
+}
+
+priv fn rd_slice(r: Reader, sp: light_cljs.tokenizer.Span) -> str {
+    let sb: [u8] = r.source
+    let sr = try std.text.from_utf8_slice(sb[sp.start..sp.end])
+    if sr is .Ok(v) { move v } else { "" }
+}
+
+priv fn rd_spelled(r: Reader, id: light_cljs.parser.NodeId) -> str {
+    rd_slice(r, r.nodes[id.index].span)
+}
+
+priv fn rd_pos(r: Reader, sp: light_cljs.tokenizer.Span) -> str {
+    let (ln, col) = r.lines.line_column(sp.start) ?? (1, 1)
+    "$ln:$col"
+}
+
+priv fn rd_distinct(r: Reader, values: [Value], what: str) fails { Located } {
+    let ids: Vec<(str, u64)> = Vec.with_capacity(values.len())
+    for i in 0..values.len() { ids.push((val_identity(values[i]), i)) }
+    ids.sort_by({ a, b =>
+        let o = light_cljs.build_config.cmp_str_bytes(a.0, b.0)
+        if o != .Equal { o } else if a.1 < b.1 { .Less } else if a.1 > b.1 { .Greater } else { .Equal }
+    })
+    let found = false
+    let best_start: u64 = 0
+    let best_first: u64 = 0
+    let best_second: u64 = 0
+    if ids.len() >= 2 {
+        for i in 0..(ids.len() - 1) {
+            if ids[i].0 == ids[i + 1].0 {
+                let s = values[ids[i + 1].1].span.start
+                if !found || s < best_start {
+                    found = true
+                    best_start = s
+                    best_first = ids[i].1
+                    best_second = ids[i + 1].1
+                }
+            }
+        }
+    }
+    if found {
+        let first = values[best_first]
+        let second = values[best_second]
+        fail loc_at(second.span, "duplicate $what ${val_to_edn(second)}, first given at ${rd_pos(r, first.span)}")
+    }
+}
+
+priv fn qualify_map_key(mut key: Value, ns: str) {
+    match key.kind {
+        .Keyword(nm) => {
+            match split_once_char(nm, '/') {
+                .Some((kns, local)) => {
+                    if kns == "_" { key.kind = .Keyword(move local) }
+                }
+                .None => { key.kind = .Keyword("$ns/$nm") }
+            }
+        }
+        .Symbol(nm) => {
+            match split_once_char(nm, '/') {
+                .Some((kns, local)) => {
+                    if kns == "_" { key.kind = .Symbol(move local) }
+                }
+                .None => { key.kind = .Symbol("$ns/$nm") }
+            }
+        }
+        _ => ()
+    }
+}
+
+priv fn push_utf8_cp(mut out: std.bytes.Bytes, cp: u32) {
+    if cp < 0x80 {
+        out.push_byte(cp.to_u8())
+    } else if cp < 0x800 {
+        out.push_byte((0xc0 | (cp >> 6)).to_u8())
+        out.push_byte((0x80 | (cp & 0x3f)).to_u8())
+    } else if cp < 0x10000 {
+        out.push_byte((0xe0 | (cp >> 12)).to_u8())
+        out.push_byte((0x80 | ((cp >> 6) & 0x3f)).to_u8())
+        out.push_byte((0x80 | (cp & 0x3f)).to_u8())
+    } else {
+        out.push_byte((0xf0 | (cp >> 18)).to_u8())
+        out.push_byte((0x80 | ((cp >> 12) & 0x3f)).to_u8())
+        out.push_byte((0x80 | ((cp >> 6) & 0x3f)).to_u8())
+        out.push_byte((0x80 | (cp & 0x3f)).to_u8())
+    }
+}
+
+priv fn rd_check_map_children(r: Reader, span: light_cljs.tokenizer.Span, children: [light_cljs.parser.NodeId]) fails { Located } {
+    for i in 0..children.len() {
+        let cn = r.nodes[children[i].index]
+        if cn.kind is .Conditional { splicing, .. } {
+            let prefix = if splicing { "#?@" } else { "#?" }
+            fail loc_at(cn.span, "$prefix: deps.edn is EDN, which has no reader conditionals")
+        }
+    }
+    if (children.len() % 2) != 0 {
+        fail loc_at(span, "map requires an even number of forms")
+    }
+}
+
+priv fn rd_top_value(r: Reader, id: light_cljs.parser.NodeId) -> Value fails { Located } {
+    let node = r.nodes[id.index]
+    match node.kind {
+        .Collection { kind, children } => {
+            if kind == .Map {
+                return rd_map(r, node.span, children.view_of(), .None, true, false)?
+            }
+        }
+        .NamespacedMap { auto_resolve, namespace_span, map } => {
+            if !auto_resolve {
+                let ns = rd_slice(r, namespace_span)
+                let mn = r.nodes[map.index]
+                if mn.kind is .Collection { kind, children } {
+                    if kind == .Map {
+                        return rd_map(r, node.span, children.view_of(), .Some(ns), true, false)?
+                    }
+                }
+                fail loc_at(node.span, "expected a map after namespaced map prefix")
+            }
+        }
+        _ => ()
+    }
+    rd_value(r, id, false)?
+}
+
+priv fn rd_aliases_value(r: Reader, id: light_cljs.parser.NodeId) -> Value fails { Located } {
+    if r.active_aliases.len() == 0 {
+        return rd_value(r, id, true)?
+    }
+    let node = r.nodes[id.index]
+    match node.kind {
+        .Collection { kind, children } => {
+            if kind == .Map {
+                return rd_aliases_map(r, node.span, children.view_of(), .None)?
+            }
+        }
+        .NamespacedMap { auto_resolve, namespace_span, map } => {
+            if !auto_resolve {
+                let ns = rd_slice(r, namespace_span)
+                let mn = r.nodes[map.index]
+                if mn.kind is .Collection { kind, children } {
+                    if kind == .Map {
+                        return rd_aliases_map(r, node.span, children.view_of(), .Some(ns))?
+                    }
+                }
+                fail loc_at(node.span, "expected a map after namespaced map prefix")
+            }
+        }
+        _ => ()
+    }
+    rd_value(r, id, false)?
+}
+
+priv fn rd_aliases_map(
+    r: Reader,
+    span: light_cljs.tokenizer.Span,
+    children: [light_cljs.parser.NodeId],
+    ns: Option<str>
+) -> Value fails { Located } {
+    rd_check_map_children(r, span, children)?
+    let pairs = children.len() / 2
+    let entries: Vec<(Value, Value)> = Vec.with_capacity(pairs)
+    let keys: Vec<Value> = Vec.with_capacity(pairs)
+    for i in 0..pairs {
+        let key = rd_value(r, children[i * 2], true)?
+        if ns is .Some(n) { qualify_map_key(mut key, n) }
+        let is_active = match val_as_keyword(key) {
+            .Some(kn) => r.active_aliases.contains(kn)
+            .None => false
+        }
+        let val = rd_value(r, children[i * 2 + 1], !is_active)?
+        keys.push(clone_value(key))
+        entries.push((move key, move val))
+    }
+    rd_distinct(r, keys.view_of(), "key")?
+    Value { kind: .Map(move entries), span }
+}
+
+priv fn rd_map(
+    r: Reader,
+    span: light_cljs.tokenizer.Span,
+    children: [light_cljs.parser.NodeId],
+    ns: Option<str>,
+    is_top_level: bool,
+    inactive: bool
+) -> Value fails { Located } {
+    rd_check_map_children(r, span, children)?
+    let pairs = children.len() / 2
+    let entries: Vec<(Value, Value)> = Vec.with_capacity(pairs)
+    let keys: Vec<Value> = Vec.with_capacity(pairs)
+    for i in 0..pairs {
+        let key = rd_value(r, children[i * 2], inactive)?
+        if ns is .Some(n) { qualify_map_key(mut key, n) }
+        let kw = val_as_keyword(key)
+        let val = if !inactive && is_top_level && kw == .Some("aliases") {
+            rd_aliases_value(r, children[i * 2 + 1])?
+        } else {
+            let val_inactive = inactive || (is_top_level && kw != .Some("paths") && kw != .Some("deps"))
+            rd_value(r, children[i * 2 + 1], val_inactive)?
+        }
+        keys.push(clone_value(key))
+        entries.push((move key, move val))
+    }
+    rd_distinct(r, keys.view_of(), "key")?
+    Value { kind: .Map(move entries), span }
+}
+
+priv fn rd_value(r: Reader, id: light_cljs.parser.NodeId, inactive: bool) -> Value fails { Located } {
+    let node = r.nodes[id.index]
+    let span = node.span
+    let spelled = rd_spelled(r, id)
+    let kind: ValueKind = match node.kind {
+        .Nil => .Nil
+        .Boolean(b) => .Boolean(b)
+        .Symbol => .Symbol(move spelled)
+        .Keyword { auto_resolve } => {
+            if auto_resolve {
+                fail loc_at(span, "$spelled: EDN has no auto-resolved keywords; write the namespace in full")
+            }
+            let sb: [u8] = spelled
+            let sr = try std.text.from_utf8_slice(sb[1..sb.len()])
+            let rest = if sr is .Ok(v) { move v } else { "" }
+            .Keyword(move rest)
+        }
+        .Number(nk) => .Number { kind: nk, text: move spelled }
+        .SymbolicValue(sv) => .Symbolic(sv)
+        .String(sv) => {
+            let sb: [u8] = r.source
+            let units = sv.to_utf16(sb)
+            let b = std.bytes.Bytes.new()
+            let i: u64 = 0
+            let has_lone = false
+            while i < units.len() {
+                let u = units[i].to_u32()
+                if u >= 0xd800 && u <= 0xdbff && i + 1 < units.len() {
+                    let lo = units[i + 1].to_u32()
+                    if lo >= 0xdc00 && lo <= 0xdfff {
+                        let cp = 0x10000 + ((u - 0xd800) << 10) + (lo - 0xdc00)
+                        push_utf8_cp(mut b, cp)
+                        i += 2
+                        continue
+                    }
+                }
+                if u >= 0xd800 && u <= 0xdfff {
+                    has_lone = true
+                    break
+                }
+                push_utf8_cp(mut b, u)
+                i += 1
+            }
+            if has_lone { .Utf16String(move units) } else { .String(b.to_str() ?? "") }
+        }
+        .Regex | .Character(_) | .Discard { .. } | .Argument { .. } => .Other(move spelled)
+        .Collection { kind, children } => {
+            if kind == .AnonymousFn {
+                fail loc_at(span, "#(...) is code; deps.edn holds EDN data")
+            }
+            if kind == .Map {
+                return rd_map(r, span, children.view_of(), .None, false, inactive)?
+            }
+            let values: Vec<Value> = Vec.with_capacity(children.len())
+            for i in 0..children.len() {
+                values.push(rd_value(r, children[i], inactive)?)
+            }
+            match kind {
+                .List => .List(move values)
+                .Vector => .Vector(move values)
+                _ => {
+                    rd_distinct(r, values.view_of(), "element")?
+                    .Set(move values)
+                }
+            }
+        }
+        .NamespacedMap { auto_resolve, namespace_span, map } => {
+            if auto_resolve {
+                fail loc_at(span, "EDN has no auto-resolved namespaced maps; write the namespace in full")
+            }
+            let ns = rd_slice(r, namespace_span)
+            let mn = r.nodes[map.index]
+            if mn.kind is .Collection { kind, children } {
+                if kind == .Map {
+                    return rd_map(r, span, children.view_of(), .Some(ns), false, inactive)?
+                }
+            }
+            fail loc_at(span, "expected a map after namespaced map prefix")
+        }
+        .Tagged { tag, form } => {
+            let tag_name = rd_spelled(r, tag)
+            if !inactive {
+                fail loc_at(span, "#$tag_name: tagged literals are not supported in active deps.edn sections")
+            }
+            let inner = rd_value(r, form, true)?
+            .Tagged { tag: move tag_name, value: [move inner] }
+        }
+        .Metadata { metadata, target } => {
+            if !inactive {
+                fail loc_at(span, "^: metadata is not supported in active deps.edn sections")
+            }
+            let _ = rd_value(r, metadata, true)?
+            return rd_value(r, target, true)?
+        }
+        .Conditional { splicing, .. } => {
+            let prefix = if splicing { "#?@" } else { "#?" }
+            fail loc_at(span, "$prefix: deps.edn is EDN, which has no reader conditionals")
+        }
+        .Prefix { kind, .. } => {
+            let nm = match kind {
+                .Quote => "quote"
+                .SyntaxQuote => "syntax quote"
+                .Unquote => "unquote"
+                .UnquoteSplicing => "unquote-splicing"
+                .Deref => "deref"
+                .VarQuote => "var"
+            }
+            fail loc_at(span, "deps.edn is EDN, which has no $nm form")
+        }
+        .ReadEval { .. } => {
+            fail loc_at(span, "#=: deps.edn is EDN, which has no reader evaluation")
+        }
+    }
+    Value { kind: move kind, span }
+}
+
+priv fn read_document(source: str, lines: light_cljs.parser.LineIndex, active_aliases: Set<str>) -> Option<Value> fails { Located } {
+    let p = light_cljs.parser.Parser.new()
+    let bs: [u8] = source
+    let roots: Vec<light_cljs.parser.NodeId> = []
+    loop {
+        let next = p.read_form(bs) catch {
+            err => fail loc_at(err.span, err.message().replace("ErrorKind.", ""))
+        }
+        match next {
+            .Some(id) => roots.push(id)
+            .None => break
+        }
+    }
+    let r = Reader {
+        source: source.clone()
+        lines: lines.clone()
+        nodes: p.nodes.view_of()
+        active_aliases: active_aliases.clone()
+    }
+    if roots.is_empty() {
+        .None
+    } else if roots.len() == 1 {
+        .Some(rd_top_value(r, roots[0])?)
+    } else {
+        fail loc_at(r.nodes[roots[1].index].span, "deps.edn holds one map; this is a second form")
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Manifest decoding and validation
+
+priv fn str_contains_nul(s: str) -> bool {
+    let bs: [u8] = s
+    for i in 0..bs.len() { if bs[i] == 0 { return true } }
+    false
+}
+
+priv fn str_contains_ctl_url(s: str) -> bool {
+    let bs: [u8] = s
+    for i in 0..bs.len() {
+        let b = bs[i]
+        if b == 0 || b == '\n' || b == '\r' { return true }
+    }
+    false
+}
+
+priv fn is_ascii_hex(b: u8) -> bool {
+    (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+}
+
+priv fn to_ascii_lower(s: str) -> str {
+    let bs: [u8] = s
+    let out = std.bytes.Bytes.with_capacity(bs.len())
+    for i in 0..bs.len() {
+        let b = bs[i]
+        out.push_byte(if b >= 'A' && b <= 'Z' { b + 32 } else { b })
+    }
+    out.to_str() ?? ""
+}
+
+priv fn ascii_eq_ignore_case(a: str, b: str) -> bool {
+    let ab: [u8] = a
+    let bb: [u8] = b
+    if ab.len() != bb.len() { return false }
+    for i in 0..ab.len() {
+        let ca = if ab[i] >= 'A' && ab[i] <= 'Z' { ab[i] + 32 } else { ab[i] }
+        let cb = if bb[i] >= 'A' && bb[i] <= 'Z' { bb[i] + 32 } else { bb[i] }
+        if ca != cb { return false }
+    }
+    true
+}
+
+priv fn is_ascii_alpha(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+}
+
+pub fn is_safe_relative_subpath(text: str) -> bool {
+    let tb: [u8] = text
+    if !tb.is_empty() && (tb[0] == '/' || tb[0] == '\\') { return false }
+    if tb.len() >= 2 && tb[1] == ':' && is_ascii_alpha(tb[0]) { return false }
+    let start: u64 = 0
+    for i in 0..tb.len() {
+        if tb[i] == '/' || tb[i] == '\\' {
+            if i - start == 2 && tb[start] == '.' && tb[start + 1] == '.' { return false }
+            start = i + 1
+        }
+    }
+    if tb.len() - start == 2 && tb[start] == '.' && tb[start + 1] == '.' { return false }
+    true
+}
+
+priv fn is_dynamic_maven_version(v: str) -> bool {
+    if ascii_eq_ignore_case(v, "RELEASE") || ascii_eq_ignore_case(v, "LATEST") || ascii_eq_ignore_case(v, "SNAPSHOT") {
+        return true
+    }
+    let vb: [u8] = v
+    if vb.len() >= 9 {
+        let sr = try std.text.from_utf8_slice(vb[(vb.len() - 9)..vb.len()])
+        if sr is .Ok(suf) {
+            if ascii_eq_ignore_case(suf, "-SNAPSHOT") { return true }
+        }
+    }
+    for i in 0..vb.len() {
+        let b = vb[i]
+        if b == '[' || b == ']' || b == '(' || b == ')' || b == ',' { return true }
+    }
+    false
+}
+
+priv fn has_bad_maven_char(v: str) -> bool {
+    let vb: [u8] = v
+    let i: u64 = 0
+    while i < vb.len() {
+        let (cp, blen) = light_cljs.tokenizer.decode_utf8(vb, i)
+        if cp == '/' || cp == '\\' || cp == 0 { return true }
+        if std.text.Char.check(cp) is .Some(ch) {
+            if std.text.is_whitespace(ch) { return true }
+        }
+        i += blen
+    }
+    false
+}
+
+priv fn decode_paths(lines: light_cljs.parser.LineIndex, value: Value, context: str, alias: Option<str>) -> Vec<PathEntry> fails { Located } {
+    let .Vector(items) = value.kind else {
+        fail loc_at(value.span, "$context must be a vector of path strings, got ${val_to_edn(value)}")
+    }
+    let out: Vec<PathEntry> = Vec.with_capacity(items.len())
+    for i in 0..items.len() {
+        let item = items[i]
+        let .Some(text) = val_as_str(item) else {
+            fail loc_at(item.span, "each entry in $context must be a non-empty path string, got ${val_to_edn(item)}")
+        }
+        if text.is_empty() || str_contains_nul(text) {
+            fail loc_at(item.span, "each entry in $context must be a non-empty path string, got ${val_to_edn(item)}")
+        }
+        out.push(PathEntry {
+            path: move text
+            span: .Some(make_span(lines, item.span))
+            alias: match alias { .Some(a) => .Some(a.clone()), .None => .None }
+        })
+    }
+    out
+}
+
+priv fn decode_library_name(value: Value, context: str) -> LibraryName fails { Located } {
+    let .Some(sym) = val_as_symbol(value) else {
+        fail loc_at(value.span, "dependency name in $context must be a qualified symbol such as group/name, got ${val_to_edn(value)}")
+    }
+    match LibraryName.parse(sym) {
+        .Some(lib) => lib
+        .None => fail loc_at(value.span, "dependency name $sym in $context must be a qualified symbol such as group/name")
+    }
+}
+
+priv fn decode_exclusions(lines: light_cljs.parser.LineIndex, lib_s: str, value: Value) -> Vec<Exclusion> fails { Located } {
+    let .Vector(items) = value.kind else {
+        fail loc_at(value.span, ":exclusions for $lib_s must be a vector of qualified library symbols, got ${val_to_edn(value)}")
+    }
+    let out: Vec<Exclusion> = Vec.with_capacity(items.len())
+    for i in 0..items.len() {
+        let item = items[i]
+        let .Some(sym) = val_as_symbol(item) else {
+            fail loc_at(item.span, "each entry in :exclusions for $lib_s must be a qualified symbol such as group/name, got ${val_to_edn(item)}")
+        }
+        let .Some(ex_lib) = LibraryName.parse(sym) else {
+            fail loc_at(item.span, "each entry in :exclusions for $lib_s must be a qualified symbol such as group/name, got $sym")
+        }
+        out.push(Exclusion { library: move ex_lib, span: make_span(lines, item.span) })
+    }
+    out
+}
+
+@derive(Copy, Eq)
+enum CoordFamily {
+    None
+    Local
+    Git
+    Maven
+}
+
+priv fn CoordFamily.label(f: CoordFamily) -> str {
+    match f {
+        .Local => "local"
+        .Git => "Git"
+        .Maven => "Maven"
+        .None => ""
+    }
+}
+
+priv fn claim_coord_family(
+    mut family: CoordFamily,
+    mut family_key: str,
+    next: CoordFamily,
+    key_name: str,
+    key_span: light_cljs.tokenizer.Span,
+    lib_s: str
+) fails { Located } {
+    if family == .None {
+        family = next
+        family_key = key_name.clone()
+    } else if family != next {
+        fail loc_at(key_span, "dependency $lib_s mixes ${family.label()} (:$family_key) and ${next.label()} (:$key_name) coordinates; specify only one coordinate type")
+    }
+}
+
+priv fn decode_coordinate(lines: light_cljs.parser.LineIndex, library: LibraryName, value: Value) -> (Coordinate, Vec<Exclusion>) fails { Located } {
+    let lib_s = library.format()
+    let .Map(entries) = value.kind else {
+        fail loc_at(value.span, "coordinate for $lib_s must be a map, got ${val_to_edn(value)}")
+    }
+    if entries.is_empty() {
+        fail loc_at(value.span, "coordinate for $lib_s is empty; expected :local/root, :git/url with :git/sha, or :mvn/version")
+    }
+    let family: CoordFamily = .None
+    let family_key = ""
+    let local_root: Option<str> = .None
+    let git_url: Option<str> = .None
+    let git_sha: Option<str> = .None
+    let git_tag: Option<str> = .None
+    let deps_root: Option<str> = .None
+    let mvn_version: Option<str> = .None
+    let exclusions: Vec<Exclusion> = []
+
+    for i in 0..entries.len() {
+        let k = entries[i].0
+        let fv = entries[i].1
+        let .Some(kn) = val_as_keyword(k) else {
+            fail loc_at(k.span, "coordinate keys for $lib_s must be keywords, got ${val_to_edn(k)}")
+        }
+        if kn == "local/root" {
+            claim_coord_family(mut family, mut family_key, .Local, "local/root", k.span, lib_s)?
+            let .Some(text) = val_as_str(fv) else {
+                fail loc_at(fv.span, ":local/root for $lib_s must be a non-empty path string, got ${val_to_edn(fv)}")
+            }
+            if text.is_empty() || str_contains_nul(text) {
+                fail loc_at(fv.span, ":local/root for $lib_s must be a non-empty path string, got ${val_to_edn(fv)}")
+            }
+            local_root = .Some(move text)
+        } else if kn == "git/url" {
+            claim_coord_family(mut family, mut family_key, .Git, "git/url", k.span, lib_s)?
+            let .Some(text) = val_as_str(fv) else {
+                fail loc_at(fv.span, ":git/url for $lib_s must be a non-empty URL string, got ${val_to_edn(fv)}")
+            }
+            if text.trim().is_empty() || str_contains_ctl_url(text) {
+                fail loc_at(fv.span, ":git/url for $lib_s must be a non-empty URL string, got ${val_to_edn(fv)}")
+            }
+            git_url = .Some(move text)
+        } else if kn == "git/sha" {
+            claim_coord_family(mut family, mut family_key, .Git, "git/sha", k.span, lib_s)?
+            let .Some(text) = val_as_str(fv) else {
+                fail loc_at(fv.span, ":git/sha for $lib_s must be a pinned hexadecimal commit SHA (7-40 or 64 hex characters), got ${val_to_edn(fv)}")
+            }
+            let tb: [u8] = text
+            let valid_len = (tb.len() >= 7 && tb.len() <= 40) || tb.len() == 64
+            let all_hex = for hi in 0..tb.len() {
+                if !is_ascii_hex(tb[hi]) { break false }
+            } else { true }
+            if !valid_len || !all_hex {
+                fail loc_at(fv.span, ":git/sha for $lib_s must be a pinned hexadecimal commit SHA (7-40 or 64 hex characters), got ${val_to_edn(fv)}")
+            }
+            git_sha = .Some(to_ascii_lower(text))
+        } else if kn == "git/tag" {
+            claim_coord_family(mut family, mut family_key, .Git, "git/tag", k.span, lib_s)?
+            let .Some(text) = val_as_str(fv) else {
+                fail loc_at(fv.span, ":git/tag for $lib_s must be a non-empty tag string, got ${val_to_edn(fv)}")
+            }
+            if text.trim().is_empty() || str_contains_ctl_url(text) {
+                fail loc_at(fv.span, ":git/tag for $lib_s must be a non-empty tag string, got ${val_to_edn(fv)}")
+            }
+            git_tag = .Some(move text)
+        } else if kn == "deps/root" {
+            claim_coord_family(mut family, mut family_key, .Git, "deps/root", k.span, lib_s)?
+            let .Some(text) = val_as_str(fv) else {
+                fail loc_at(fv.span, ":deps/root for $lib_s must be a non-empty relative path string, got ${val_to_edn(fv)}")
+            }
+            if text.is_empty() || str_contains_nul(text) {
+                fail loc_at(fv.span, ":deps/root for $lib_s must be a non-empty relative path string, got ${val_to_edn(fv)}")
+            }
+            if !is_safe_relative_subpath(text) {
+                fail loc_at(fv.span, ":deps/root for $lib_s must stay within the repository (relative path without ..), got ${val_to_edn(fv)}")
+            }
+            deps_root = .Some(move text)
+        } else if kn == "mvn/version" {
+            claim_coord_family(mut family, mut family_key, .Maven, "mvn/version", k.span, lib_s)?
+            let .Some(text) = val_as_str(fv) else {
+                fail loc_at(fv.span, ":mvn/version for $lib_s must be an exact version string, got ${val_to_edn(fv)}")
+            }
+            if text.is_empty() {
+                fail loc_at(fv.span, ":mvn/version for $lib_s must be an exact version string, got ${val_to_edn(fv)}")
+            }
+            if is_dynamic_maven_version(text) {
+                fail loc_at(fv.span, ":mvn/version for $lib_s must be an exact version; dynamic version ${val_to_edn(fv)} is not supported")
+            }
+            if text == "." || text == ".." || has_bad_maven_char(text) {
+                fail loc_at(fv.span, ":mvn/version for $lib_s is not a valid Maven version: ${val_to_edn(fv)}")
+            }
+            mvn_version = .Some(move text)
+        } else if kn == "exclusions" {
+            exclusions = decode_exclusions(lines, lib_s, fv)?
+        } else if kn == "sha" {
+            fail loc_at(k.span, "unsupported key :sha in coordinate for $lib_s; use :git/sha")
+        } else if kn == "tag" {
+            fail loc_at(k.span, "unsupported key :tag in coordinate for $lib_s; use :git/tag")
+        } else {
+            fail loc_at(k.span, "unsupported key :$kn in coordinate for $lib_s")
+        }
+    }
+
+    let coord: Coordinate = match family {
+        .Local => {
+            let .Some(root) = local_root else { fail loc_at(value.span, "missing :local/root") }
+            .Local(LocalCoordinate { root: move root })
+        }
+        .Git => {
+            match git_url {
+                .Some(url) => match git_sha {
+                    .Some(sha) => .Git(GitCoordinate { url: move url, sha: move sha, tag: move git_tag, deps_root: move deps_root })
+                    .None => fail loc_at(value.span, "Git dependency $lib_s is missing required :git/sha")
+                }
+                .None => match git_sha {
+                    .Some(_) => fail loc_at(value.span, "Git dependency $lib_s is missing required :git/url (implicit Git host URLs are not supported)")
+                    .None => fail loc_at(value.span, "Git dependency $lib_s requires both :git/url and :git/sha")
+                }
+            }
+        }
+        .Maven => {
+            let .Some(ver) = mvn_version else { fail loc_at(value.span, "missing :mvn/version") }
+            .Maven(MavenCoordinate { version: move ver })
+        }
+        .None => fail loc_at(value.span, "coordinate for $lib_s must specify :local/root, :git/url with :git/sha, or :mvn/version")
+    }
+    (move coord, move exclusions)
+}
+
+priv fn decode_deps(lines: light_cljs.parser.LineIndex, value: Value, context: str) -> Vec<Dependency> fails { Located } {
+    let .Map(entries) = value.kind else {
+        fail loc_at(value.span, "$context must be a map of library symbols to coordinates, got ${val_to_edn(value)}")
+    }
+    let out: Vec<Dependency> = Vec.with_capacity(entries.len())
+    for i in 0..entries.len() {
+        let lv = entries[i].0
+        let cv = entries[i].1
+        let lib = decode_library_name(lv, context)?
+        let (coord, excl) = decode_coordinate(lines, lib.clone_lib(), cv)?
+        out.push(Dependency {
+            library: move lib
+            library_span: make_span(lines, lv.span)
+            coordinate: move coord
+            coordinate_span: make_span(lines, cv.span)
+            exclusions: move excl
+        })
+    }
+    out
+}
+
+priv fn merge_dependencies(mut target: Vec<Dependency>, move additions: Vec<Dependency>) {
+    for i in 0..additions.len() {
+        let dep = additions[i]
+        let found: Option<u64> = for j in 0..target.len() {
+            if target[j].library == dep.library { break .Some(j) }
+        } else { .None }
+        match found {
+            .Some(j) => { target[j] = dep.clone_dep() }
+            .None => target.push(dep.clone_dep())
+        }
+    }
+}
+
+struct DecodedAlias {
+    extra_paths: Vec<PathEntry>
+    extra_deps: Vec<Dependency>
+    override_deps: Vec<Dependency>
+}
+
+priv fn decode_alias(lines: light_cljs.parser.LineIndex, alias_name: str, value: Value) -> DecodedAlias fails { Located } {
+    let .Map(entries) = value.kind else {
+        fail loc_at(value.span, "selected alias :$alias_name must be a map, got ${val_to_edn(value)}")
+    }
+    let extra_paths: Vec<PathEntry> = []
+    let extra_deps: Vec<Dependency> = []
+    let override_deps: Vec<Dependency> = []
+    for i in 0..entries.len() {
+        let k = entries[i].0
+        let fv = entries[i].1
+        let .Some(kn) = val_as_keyword(k) else {
+            fail loc_at(k.span, "keys in selected alias :$alias_name must be keywords, got ${val_to_edn(k)}")
+        }
+        if kn == "extra-paths" {
+            extra_paths = decode_paths(lines, fv, ":extra-paths in alias :$alias_name", .Some(alias_name.clone()))?
+        } else if kn == "extra-deps" {
+            extra_deps = decode_deps(lines, fv, ":extra-deps in alias :$alias_name")?
+        } else if kn == "override-deps" {
+            override_deps = decode_deps(lines, fv, ":override-deps in alias :$alias_name")?
+        } else {
+            fail loc_at(k.span, "unsupported key :$kn in selected alias :$alias_name; supported alias keys are :extra-paths, :extra-deps, and :override-deps")
+        }
+    }
+    DecodedAlias { extra_paths: move extra_paths, extra_deps: move extra_deps, override_deps: move override_deps }
+}
+
+priv fn decode_manifest(
+    path: str,
+    lines: light_cljs.parser.LineIndex,
+    document: Value,
+    move active_aliases: Vec<str>
+) -> LibraryManifest fails { Located } {
+    let .Map(entries) = document.kind else {
+        fail loc_at(document.span, "deps.edn must be an EDN map, got ${val_to_edn(document)}")
+    }
+    let has_explicit_paths = false
+    let explicit_paths: Vec<PathEntry> = []
+    let explicit_paths_span = ManifestSpan { start: 0, end: 0, line: 1, column: 1 }
+    let deps: Vec<Dependency> = []
+    let deps_span: Option<ManifestSpan> = .None
+    let aliases_idx: Option<u64> = .None
+
+    for i in 0..entries.len() {
+        let k = entries[i].0
+        let v = entries[i].1
+        let .Some(kn) = val_as_keyword(k) else {
+            fail loc_at(k.span, "top-level keys in deps.edn must be keywords, got ${val_to_edn(k)}")
+        }
+        if kn == "paths" {
+            explicit_paths = decode_paths(lines, v, ":paths", .None)?
+            explicit_paths_span = make_span(lines, v.span)
+            has_explicit_paths = true
+        } else if kn == "deps" {
+            deps = decode_deps(lines, v, ":deps")?
+            deps_span = .Some(make_span(lines, v.span))
+        } else if kn == "aliases" {
+            if !(v.kind is .Map(_)) {
+                fail loc_at(v.span, ":aliases must be a map of alias keywords to alias maps, got ${val_to_edn(v)}")
+            }
+            aliases_idx = .Some(i)
+        } else if kn == "deps/prep-lib" {
+            fail loc_at(k.span, ":deps/prep-lib is not supported: light-cljs runs no dependency build hooks")
+        } else if kn == "extra-deps" || kn == "override-deps" || kn == "replace-deps" || kn == "default-deps" || kn == "extra-paths" || kn == "replace-paths" || kn == "classpath-overrides" {
+            fail loc_at(k.span, ":$kn belongs inside an alias under :aliases, not at the top level of deps.edn")
+        } else if kn == "dependencies" {
+            fail loc_at(k.span, ":dependencies is not a deps.edn key; use :deps")
+        } else if kn == "source-paths" {
+            fail loc_at(k.span, ":source-paths belongs in light-cljs.edn; use :paths in deps.edn")
+        } else if kn == "dep" {
+            fail loc_at(k.span, "unknown top-level key :dep in deps.edn; did you mean :deps?")
+        } else if kn == "path" {
+            fail loc_at(k.span, "unknown top-level key :path in deps.edn; did you mean :paths?")
+        } else if kn == "alias" {
+            fail loc_at(k.span, "unknown top-level key :alias in deps.edn; did you mean :aliases?")
+        }
+    }
+
+    let paths: Vec<PathEntry> = if has_explicit_paths {
+        move explicit_paths
+    } else {
+        [PathEntry { path: DEFAULT_SOURCE_PATH, span: .None, alias: .None }]
+    }
+    let paths_defaulted = !has_explicit_paths
+    let paths_span: Option<ManifestSpan> = if has_explicit_paths { .Some(explicit_paths_span) } else { .None }
+
+    let override_deps: Vec<Dependency> = []
+    if !active_aliases.is_empty() {
+        let .Some(aidx) = aliases_idx else {
+            fail loc_at(document.span, "selected alias :${active_aliases[0]} is not defined in deps.edn (no :aliases map)")
+        }
+        let aliases_val = entries[aidx].1
+        let .Map(alias_entries) = aliases_val.kind else {
+            assert false
+            fail loc_at(aliases_val.span, ":aliases must be a map")
+        }
+        for ai in 0..active_aliases.len() {
+            let alias_name = active_aliases[ai]
+            let body_idx: Option<u64> = for j in 0..alias_entries.len() {
+                if val_as_keyword(alias_entries[j].0) == .Some(alias_name.clone()) { break .Some(j) }
+            } else { .None }
+            let .Some(bi) = body_idx else {
+                let defined: Vec<str> = []
+                for j in 0..alias_entries.len() {
+                    if val_as_keyword(alias_entries[j].0) is .Some(an) {
+                        defined.push(":$an")
+                    }
+                }
+                defined.sort_by({ a, b => light_cljs.build_config.cmp_str_bytes(a, b) })
+                let summary = if defined.is_empty() { "none" } else { std.text.join(defined, ", ") }
+                fail loc_at(aliases_val.span, "selected alias :$alias_name is not defined in :aliases (defined aliases: $summary)")
+            }
+            let decoded = decode_alias(lines, alias_name, alias_entries[bi].1)?
+            for pi in 0..decoded.extra_paths.len() {
+                paths.push(decoded.extra_paths[pi].clone_entry())
+            }
+            merge_dependencies(mut deps, move decoded.extra_deps)
+            merge_dependencies(mut override_deps, move decoded.override_deps)
+        }
+    }
+
+    LibraryManifest {
+        path: path.clone()
+        paths: move paths
+        paths_defaulted
+        paths_span
+        deps: move deps
+        deps_span
+        active_aliases: active_aliases.clone()
+        override_deps: move override_deps
+    }
+}
+
+test "library_manifest parses paths, deps, aliases, and coordinates" {
+    let src = "{:paths [\"src\"] :deps {foo/bar {:local/root \"../bar\"} org.x/y {:mvn/version \"1.2.3\" :exclusions [a/b]}} :aliases {:dev {:extra-paths [\"dev\"] :extra-deps {g/h {:git/url \"https://example.com/r.git\" :git/sha \"ABCDEF1234\"}} :override-deps {org.x/y {:mvn/version \"2.0.0\"}}} :jvm {:extra-deps ^:replace {z/w {:mvn/version \"1\"}}}}}"
+    let aliases: [str; 1] = [":dev"]
+    let m = LibraryManifest.from_source_with_aliases("deps.edn", src, aliases)?
+    assert m.paths.len() == 2
+    assert m.paths[0].path == "src"
+    assert m.paths[1].path == "dev"
+    assert m.paths[1].alias == .Some("dev")
+    assert m.deps.len() == 3
+    assert m.override_deps.len() == 1
+    assert m.deps[2].coordinate.format() == "{:git/url \"https://example.com/r.git\" :git/sha \"abcdef1234\"}"
+}
+
+test "library_manifest rejects invalid keys and odd maps" {
+    let r1 = try LibraryManifest.from_source("deps.edn", "{:a 1 :b}")
+    assert r1.is_err()
+    let r2 = try LibraryManifest.from_source("deps.edn", "{:dependencies []}")
+    assert r2.is_err()
+    let r3 = try LibraryManifest.from_source("deps.edn", "{:deps {a/b {:local/root \"x\" :mvn/version \"1\"}}}")
+    assert r3.is_err()
+}

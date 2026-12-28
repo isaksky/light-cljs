@@ -1,0 +1,1196 @@
+namespace light_cljs.runtime_slice
+
+pub const TYPE_STATICS_UNIT: str = "typeStatics"
+pub const MULTI_TABLES_UNIT: str = "multiTables"
+
+pub fn registry_cells() -> Vec<str> {
+    ["currentNs"]
+}
+
+pub fn record_kit_units() -> Vec<str> {
+    ["recordMethods.equiv", "recordMethods.hash", "recordMethods.lookup", "recordMethods.assoc"]
+}
+
+pub fn record_equiv_uses() -> Vec<str> {
+    ["equal", "entryIndex", "hashNodeFind", "equivProtocol"]
+}
+
+pub fn record_lookup_uses() -> Vec<str> {
+    [
+        "getSite", "getSite3", "lookupProtocol", "getIn", "assocIn", "updatePath",
+        "update", "find", "selectKeys", "mergeMaps", "requiredGet", "groupBy",
+        "frequencies", "recordFromMap", "haltWhen", "isaIn", "keywordCore", "symbolCore"
+    ]
+}
+
+pub fn type_statics() -> Vec<str> {
+    ["EMPTY", "HASHMAP_THRESHOLD", "fromArray", "fromArrays"]
+}
+
+pub fn protocol_roots() -> Vec<str> {
+    ["IChunkedSeq", "ISeqable", "ISequential"]
+}
+
+pub fn multi_tables() -> Vec<str> {
+    ["cached_hierarchy", "default_dispatch_val", "hierarchy", "method_cache", "method_table", "prefer_table"]
+}
+
+pub fn member_unit(name: str) -> Option<str> {
+    light_cljs.rta_tables.member_unit(name)
+}
+
+@derive(Copy, Eq, Show)
+pub struct RecordKits {
+    pub equiv: bool
+    pub hash: bool
+    pub lookup: bool
+    pub assoc: bool
+}
+
+pub fn RecordKits.any(rk: RecordKits) -> bool {
+    rk.equiv || rk.hash || rk.lookup || rk.assoc
+}
+
+@derive(Eq, Hash, Show)
+pub struct RuntimeName {
+    pub binding: str
+    pub member: Option<str>
+    pub direct: bool
+}
+
+pub fn RuntimeName.export_name(name: str) -> RuntimeName {
+    RuntimeName { binding: name.clone(), member: .None, direct: false }
+}
+
+pub fn RuntimeName.core(member: str) -> RuntimeName {
+    RuntimeName { binding: "core", member: .Some(member.clone()), direct: false }
+}
+
+pub fn RuntimeName.compiler_forms(member: str) -> RuntimeName {
+    RuntimeName { binding: "compilerForms", member: .Some(member.clone()), direct: false }
+}
+
+pub fn RuntimeName.direct(binding: str, member: Option<str>) -> RuntimeName {
+    RuntimeName { binding: binding.clone(), member: member.clone(), direct: true }
+}
+
+pub fn RuntimeName.format(rn: RuntimeName) -> str {
+    let sep = if rn.direct { "$$" } else { "." }
+    match rn.member {
+        .Some(m) => "rt$sep${rn.binding}.$m"
+        .None => "rt$sep${rn.binding}"
+    }
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum NameUse {
+    Value
+    Call
+    Keep
+    Extend
+}
+
+pub fn NameUse.join(a: NameUse, b: NameUse) -> NameUse {
+    if a == b { a } else { .Value }
+}
+
+priv fn root_use(rn: RuntimeName, used: NameUse) -> light_cljs.runtime_manifest.RootUse {
+    if rn.member.is_some() {
+        return .Value
+    }
+    match used {
+        .Call => .Call
+        .Extend => .Extend
+        .Value | .Keep => .Value
+    }
+}
+
+@derive(Eq, Show)
+pub struct RootEntry {
+    pub name: RuntimeName
+    pub site: Option<light_cljs.ir.ExprId>
+    pub used: NameUse
+}
+
+pub struct RuntimeRoots {
+    pub names: Vec<RootEntry>
+    seen: Map<RuntimeName, u64>
+}
+
+pub fn RuntimeRoots.new() -> RuntimeRoots {
+    RuntimeRoots { names: [], seen: Map.new() }
+}
+
+pub fn RuntimeRoots.record(mut rr: RuntimeRoots, name: RuntimeName, site: Option<light_cljs.ir.ExprId>, used: NameUse) {
+    match rr.seen.lookup(name) {
+        .Some(idx) => {
+            rr.names[idx].used = rr.names[idx].used.join(used)
+        }
+        .None => {
+            let idx = rr.names.len()
+            rr.seen.insert(name.clone(), idx)
+            rr.names.push(RootEntry { name: name.clone(), site, used })
+        }
+    }
+}
+
+pub fn RuntimeRoots.is_empty(rr: RuntimeRoots) -> bool {
+    rr.names.is_empty()
+}
+
+pub fn RuntimeRoots.extend(mut rr: RuntimeRoots, other: RuntimeRoots) {
+    for entry in other.names {
+        rr.record(entry.name, entry.site, entry.used)
+    }
+}
+
+pub fn RuntimeRoots.contains(rr: RuntimeRoots, binding: str, member: Option<str>) -> bool {
+    for e in rr.names {
+        if !e.name.direct && e.name.binding == binding && e.name.member == member {
+            return true
+        }
+    }
+    false
+}
+
+pub fn RuntimeRoots.contains_direct(rr: RuntimeRoots, binding: str) -> bool {
+    for e in rr.names {
+        if e.name.direct && e.name.binding == binding && e.used != .Keep {
+            return true
+        }
+    }
+    false
+}
+
+pub fn RuntimeRoots.direct_bindings(rr: RuntimeRoots) -> Vec<str> {
+    let out: Vec<str> = []
+    for e in rr.names {
+        if e.name.direct && e.used != .Keep {
+            let dup = for b in out {
+                if b == e.name.binding { break true }
+            } else { false }
+            if !dup { out.push(e.name.binding.clone()) }
+        }
+    }
+    out
+}
+
+pub fn RuntimeRoots.units(rr: RuntimeRoots, manifest: light_cljs.runtime_manifest.RuntimeManifest) -> Vec<light_cljs.runtime_manifest.RootDemand> {
+    let out: Vec<light_cljs.runtime_manifest.RootDemand> = Vec.with_capacity(rr.names.len())
+    for e in rr.names {
+        let cell_opt: Option<light_cljs.runtime_manifest.UnitId> = match e.name.member {
+            .Some(mem) if e.name.binding == light_cljs.runtime_manifest.CORE_CELLS => {
+                manifest.unit_named("${light_cljs.runtime_manifest.CORE_CELLS}.$mem")
+            }
+            _ => .None
+        }
+        let unit = match cell_opt {
+            .Some(u) => u
+            .None => manifest.unit_of(e.name.binding) ?? light_cljs.runtime_manifest.UnitId { index: 0 }
+        }
+        out.push(light_cljs.runtime_manifest.RootDemand { unit, root_use: root_use(e.name, e.used) })
+    }
+    out
+}
+
+pub fn RuntimeRoots.reach_reflection(rr: RuntimeRoots, manifest: light_cljs.runtime_manifest.RuntimeManifest) -> bool {
+    for e in rr.names {
+        if e.name.binding == light_cljs.runtime_manifest.CORE_CELLS {
+            if e.name.member is .Some(m) {
+                if m == "currentNs" { return true }
+            }
+        }
+    }
+    let first = manifest.reached_by_uses(rr.units(manifest).view_of())
+    for i in 0..manifest.units.len() {
+        if first[i].is_some() && manifest.units[i].compile_time {
+            return true
+        }
+    }
+    false
+}
+
+priv fn unit_is_kept(manifest: light_cljs.runtime_manifest.RuntimeManifest, first: [Option<u64>], nm: str) -> bool {
+    match manifest.unit_named(nm) {
+        .Some(uid) => first[uid.index].is_some()
+        .None => false
+    }
+}
+
+pub fn RuntimeRoots.record_kits(rr: RuntimeRoots, manifest: light_cljs.runtime_manifest.RuntimeManifest) -> RecordKits {
+    let first = manifest.reached_by_uses(rr.units(manifest).view_of())
+    let eq = unit_is_kept(manifest, first.view_of(), "recordMethods.equiv")
+    let hs = unit_is_kept(manifest, first.view_of(), "recordMethods.hash")
+    let lk = unit_is_kept(manifest, first.view_of(), "recordMethods.lookup")
+    let ac = unit_is_kept(manifest, first.view_of(), "recordMethods.assoc")
+    let eq_use = for nm in record_equiv_uses() {
+        if unit_is_kept(manifest, first.view_of(), nm) { break true }
+    } else { false }
+    let lk_use = for nm in record_lookup_uses() {
+        if unit_is_kept(manifest, first.view_of(), nm) { break true }
+    } else { false }
+    let lk_root = for e in rr.names {
+        if e.name.binding == "get" || e.name.binding == "getOf" { break true }
+    } else { false }
+    RecordKits { equiv: eq && eq_use, hash: hs, lookup: lk && (lk_use || lk_root), assoc: ac }
+}
+
+pub fn written_unit_bytes(tr: light_cljs.terse.TerseRuntime, move bytes: Vec<u64>) -> Vec<u64> {
+    for i in 0..tr.units.len() {
+        if i < bytes.len() && bytes[i] > 0 {
+            bytes[i] += light_cljs.runtime_key.growth(tr.units[i].text)
+        }
+    }
+    bytes
+}
+
+pub fn shortened_bytes(
+    tr: light_cljs.terse.TerseRuntime
+    whole: u64
+    mut unit_bytes: Vec<u64>
+    key: light_cljs.runtime_key.RuntimeKey
+) -> u64 {
+    let total: i64 = 0
+    for i in 0..tr.units.len() {
+        if i < unit_bytes.len() && unit_bytes[i] > 0 && tr.units[i].text.contains("$$L") {
+            let change = key.written_growth(tr.units[i].text) - light_cljs.runtime_key.growth(tr.units[i].text).cast_signed()
+            let updated = unit_bytes[i].cast_signed() + change
+            unit_bytes[i] = if updated > 0 { updated.cast_unsigned() } else { 0 }
+            total += change
+        }
+    }
+    let nw = whole.cast_signed() + total
+    if nw > 0 { nw.cast_unsigned() } else { 0 }
+}
+
+@derive(Copy, Eq, Show)
+pub enum RuntimeEmbedding {
+    None
+    Whole
+    Slice
+}
+
+@derive(Copy, Eq, Show)
+pub struct ConstantPool {
+    pub entries: u64
+    pub composites: u64
+    pub functions: u64
+    pub lazy: u64
+    pub bytes: u64
+}
+
+pub fn ConstantPool.empty() -> ConstantPool {
+    ConstantPool { entries: 0, composites: 0, functions: 0, lazy: 0, bytes: 0 }
+}
+
+pub struct EmittedRuntime {
+    pub roots: RuntimeRoots
+    pub embedding: RuntimeEmbedding
+    pub bytes: u64
+    pub has_unit_bytes: bool
+    pub unit_bytes: Vec<u64>
+    pub constants: ConstantPool
+}
+
+pub fn sliced_units(manifest: light_cljs.runtime_manifest.RuntimeManifest, roots: RuntimeRoots) -> Vec<bool> {
+    let first = manifest.reached_by_uses(roots.units(manifest).view_of())
+    let out: Vec<bool> = Vec.with_capacity(first.len())
+    for opt in first { out.push(opt.is_some()) }
+    out
+}
+
+pub fn sliced_runtime(
+    manifest: light_cljs.runtime_manifest.RuntimeManifest
+    tr: light_cljs.terse.TerseRuntime
+    roots: RuntimeRoots
+    terse_mode: bool
+) -> (str, Vec<str>, Option<Vec<u64>>) {
+    let kept = sliced_units(manifest, roots)
+    let bindings = roots.direct_bindings()
+    if terse_mode {
+        let (txt, ub) = light_cljs.terse.terse_slice(tr, manifest, kept.view_of(), bindings.view_of())
+        (txt, bindings, .Some(ub))
+    } else {
+        (manifest.sliced_bindings_text(kept.view_of(), bindings.view_of()), bindings, .None)
+    }
+}
+
+pub fn unit_signatures(
+    manifest: light_cljs.runtime_manifest.RuntimeManifest
+    demands: [(RuntimeRoots, Vec<u64>)]
+    words: u64
+) -> Vec<Vec<u64>> {
+    let sig_demands: Vec<light_cljs.runtime_manifest.SignatureDemand> = []
+    for (roots, sig) in demands {
+        for rd in roots.units(manifest) {
+            sig_demands.push(light_cljs.runtime_manifest.SignatureDemand {
+                unit: rd.unit
+                root_use: rd.root_use
+                roots: sig.clone()
+            })
+        }
+    }
+    manifest.signatures(sig_demands.view_of(), words)
+}
+
+@derive(Eq, Show)
+priv struct ParamEntry {
+    owner: u64
+    binding: str
+}
+
+priv fn cmp_str(a: str, b: str) -> Ordering {
+    let ab: [u8] = a
+    let bb: [u8] = b
+    let min_len = if ab.len() < bb.len() { ab.len() } else { bb.len() }
+    for i in 0..min_len {
+        if ab[i] < bb[i] { return .Less }
+        if ab[i] > bb[i] { return .Greater }
+    }
+    if ab.len() < bb.len() { .Less } else if ab.len() > bb.len() { .Greater } else { .Equal }
+}
+
+pub fn factory_parameters(manifest: light_cljs.runtime_manifest.RuntimeManifest, kept: [bool]) -> Vec<str> {
+    let ps: Vec<ParamEntry> = []
+    for i in 0..manifest.units.len() {
+        if !kept[i] { continue }
+        for b in manifest.units[i].req_bindings {
+            if manifest.unit_of(b) is .Some(owner) {
+                if !kept[owner.index] {
+                    ps.push(ParamEntry { owner: owner.index, binding: b.clone() })
+                }
+            }
+        }
+    }
+    ps.sort_by({ a, b =>
+        if a.owner < b.owner { .Less }
+        else if a.owner > b.owner { .Greater }
+        else { cmp_str(a.binding, b.binding) }
+    })
+    let out: Vec<str> = []
+    for p in ps {
+        if out.is_empty() || out[out.len() - 1] != p.binding {
+            out.push(p.binding.clone())
+        }
+    }
+    out
+}
+
+pub struct ChunkSlice {
+    pub kept: Vec<bool>
+    pub parameters: Vec<str>
+    pub returned: Vec<str>
+}
+
+pub fn chunk_factories(
+    manifest: light_cljs.runtime_manifest.RuntimeManifest
+    tr: light_cljs.terse.TerseRuntime
+    slices: [ChunkSlice]
+    terse_mode: bool
+) -> Vec<(str, Option<Vec<u64>>)> {
+    let out: Vec<(str, Option<Vec<u64>>)> = []
+    if !terse_mode {
+        for i in 0..slices.len() {
+            let sl = slices[i]
+            let txt = if i == 0 {
+                manifest.sliced_bindings_text(sl.kept.view_of(), sl.returned.view_of())
+            } else {
+                manifest.chunk_factory_text(sl.kept.view_of(), sl.parameters.view_of(), sl.returned.view_of())
+            }
+            out.push((txt, .None))
+        }
+        return out
+    }
+    let all_kept: Vec<bool> = Vec.with_capacity(manifest.units.len())
+    for _ in 0..manifest.units.len() { all_kept.push(false) }
+    let mentioned: Vec<str> = []
+    for sl in slices {
+        for i in 0..manifest.units.len() {
+            if sl.kept[i] { all_kept[i] = true }
+        }
+        for r in sl.returned { mentioned.push(r.clone()) }
+        for p in sl.parameters { mentioned.push(p.clone()) }
+    }
+    let sn = light_cljs.terse.slice_names(tr, all_kept.view_of(), mentioned.view_of())
+    for i in 0..slices.len() {
+        let sl = slices[i]
+        let (txt, ub) = if i == 0 {
+            light_cljs.terse.terse_startup_factory(tr, manifest, sn, sl.kept.view_of(), sl.returned.view_of())
+        } else {
+            light_cljs.terse.terse_chunk_factory(tr, manifest, sn, sl.kept.view_of(), sl.parameters.view_of(), sl.returned.view_of())
+        }
+        out.push((txt, .Some(ub)))
+    }
+    out
+}
+
+@derive(Copy, Eq, Show)
+pub enum Demand {
+    Expression {
+        expr: light_cljs.ir.ExprId
+        source_index: u64
+        span: light_cljs.tokenizer.Span
+    }
+    NamespaceRegistration
+}
+
+@derive(Eq, Show)
+pub struct RuntimeRoot {
+    pub name: RuntimeName
+    pub unit: light_cljs.runtime_manifest.UnitId
+    pub demand: Demand
+    pub used: NameUse
+}
+
+@derive(Eq, Show)
+pub struct RetainedUnit {
+    pub unit: light_cljs.runtime_manifest.UnitId
+    pub name: str
+    pub bytes: u64
+    pub root: Option<u64>
+}
+
+pub struct RetentionReport {
+    pub level: light_cljs.opt_level.OptimizationLevel
+    pub embedding: RuntimeEmbedding
+    pub roots: Vec<RuntimeRoot>
+    pub units: Vec<RetainedUnit>
+    pub total_units: u64
+    pub runtime_bytes: u64
+    pub constants: ConstantPool
+}
+
+pub fn RetentionReport.unit_bytes(rep: RetentionReport) -> u64 {
+    let total: u64 = 0
+    for u in rep.units { total += u.bytes }
+    total
+}
+
+priv fn written_body(manifest: light_cljs.runtime_manifest.RuntimeManifest, br: light_cljs.runtime_manifest.ByteRange) -> u64 {
+    let body_v: view str = manifest.source[br.start..br.end]
+    light_cljs.runtime_key.written_len(body_v.to_owned())
+}
+
+pub fn RetentionReport.new(
+    manifest: light_cljs.runtime_manifest.RuntimeManifest
+    program: light_cljs.ir.Program
+    level: light_cljs.opt_level.OptimizationLevel
+    emitted: EmittedRuntime
+) -> RetentionReport {
+    let embedded = emitted.embedding != .None
+    let root_units: Vec<light_cljs.runtime_manifest.RootDemand> = if embedded {
+        emitted.roots.units(manifest)
+    } else {
+        []
+    }
+    let first = manifest.reached_by_uses(root_units.view_of())
+    let roots = report_roots(program, emitted.roots, root_units.view_of())
+    let units: Vec<RetainedUnit> = []
+    for i in 0..manifest.units.len() {
+        let keep = match emitted.embedding {
+            .None => false
+            .Whole => true
+            .Slice => first[i].is_some()
+        }
+        if !keep {
+            continue
+        }
+        let u = manifest.units[i]
+        let bytes = if emitted.has_unit_bytes && i < emitted.unit_bytes.len() {
+            emitted.unit_bytes[i]
+        } else {
+            written_body(manifest, u.body_range)
+        }
+        units.push(RetainedUnit {
+            unit: light_cljs.runtime_manifest.UnitId { index: i }
+            name: u.name.clone()
+            bytes
+            root: first[i]
+        })
+    }
+    RetentionReport {
+        level
+        embedding: emitted.embedding
+        roots
+        units
+        total_units: manifest.units.len()
+        runtime_bytes: emitted.bytes
+        constants: emitted.constants
+    }
+}
+
+pub fn Demand.format(d: Demand) -> str {
+    match d {
+        .Expression { source_index, span, .. } => "source $source_index, bytes ${span.start}..${span.end}"
+        .NamespaceRegistration => "namespace registration"
+    }
+}
+
+pub fn RuntimeRoot.label(r: RuntimeRoot) -> str {
+    match r.used {
+        .Value => r.name.format()
+        .Call => "${r.name.format()}(...)"
+        .Keep => "(${r.name.format()})"
+        .Extend => "${r.name.format()} (extended)"
+    }
+}
+
+priv fn expr_source_idx(program: light_cljs.ir.Program, data: light_cljs.ir.Expr) -> u64 {
+    if data.compile_half && data.source_index < program.compile_half_sources.len() {
+        program.compile_half_sources[data.source_index] ?? data.source_index
+    } else {
+        data.source_index
+    }
+}
+
+priv fn report_roots(
+    program: light_cljs.ir.Program
+    roots: RuntimeRoots
+    units: [light_cljs.runtime_manifest.RootDemand]
+) -> Vec<RuntimeRoot> {
+    let out: Vec<RuntimeRoot> = Vec.with_capacity(roots.names.len())
+    for i in 0..roots.names.len() {
+        let entry = roots.names[i]
+        let rd = units[i]
+        let demand: Demand = match entry.site {
+            .None => .NamespaceRegistration
+            .Some(expr_id) => {
+                let ed = program.exprs[expr_id.index]
+                .Expression {
+                    expr: expr_id
+                    source_index: expr_source_idx(program, ed)
+                    span: ed.span
+                }
+            }
+        }
+        out.push(RuntimeRoot {
+            name: entry.name.clone()
+            unit: rd.unit
+            demand
+            used: entry.used
+        })
+    }
+    out
+}
+
+pub struct ChunkRuntime {
+    pub roots: RuntimeRoots
+    pub kept: Vec<bool>
+    pub bytes: u64
+    pub has_unit_bytes: bool
+    pub unit_bytes: Vec<u64>
+}
+
+pub fn ChunkRuntime.empty() -> ChunkRuntime {
+    ChunkRuntime {
+        roots: RuntimeRoots.new()
+        kept: []
+        bytes: 0
+        has_unit_bytes: false
+        unit_bytes: []
+    }
+}
+
+pub struct ChunkConstantInput {
+    pub label: str
+    pub has_first: bool
+    pub first_chunk: light_cljs.chunks.ChunkId
+    pub has_first_site: bool
+    pub first_site: light_cljs.ir.ExprId
+}
+
+pub struct ChunkInput {
+    pub file: str
+    pub bytes: u64
+    pub runtime: ChunkRuntime
+    pub constants: Vec<ChunkConstantInput>
+}
+
+pub struct ChunkConstantReport {
+    pub label: str
+    pub has_first: bool
+    pub first_root: str
+    pub first_chunk: u64
+    pub has_first_demand: bool
+    pub first_demand: Demand
+}
+
+pub struct ChunkDefinition {
+    pub name: str
+    pub root: str
+    pub demand_chunk: u64
+    pub demand: Demand
+    pub moved: bool
+}
+
+pub struct ChunkUnit {
+    pub unit: light_cljs.runtime_manifest.UnitId
+    pub name: str
+    pub bytes: u64
+    pub has_root: bool
+    pub root_chunk: u64
+    pub root_index: u64
+}
+
+pub struct ChunkRetention {
+    pub file: str
+    pub bytes: u64
+    pub definitions: Vec<ChunkDefinition>
+    pub constants: Vec<ChunkConstantReport>
+    pub roots: Vec<RuntimeRoot>
+    pub units: Vec<ChunkUnit>
+    pub runtime_bytes: u64
+}
+
+pub struct ChunkedRetention {
+    pub level: light_cljs.opt_level.OptimizationLevel
+    pub chunks: Vec<ChunkRetention>
+    pub total_units: u64
+}
+
+priv fn expression_demand(program: light_cljs.ir.Program, expr: light_cljs.ir.ExprId) -> Demand {
+    let data = program.exprs[expr.index]
+    .Expression {
+        expr
+        source_index: expr_source_idx(program, data)
+        span: data.span
+    }
+}
+
+priv fn first_references(program: light_cljs.ir.Program, form: light_cljs.ir.ExprId) -> Map<light_cljs.ir.GlobalId, light_cljs.ir.ExprId> {
+    let pending: Vec<light_cljs.ir.ExprId> = [form]
+    let visited: Set<light_cljs.ir.ExprId> = Set.new()
+    let first: Map<light_cljs.ir.GlobalId, light_cljs.ir.ExprId> = Map.new()
+    while !pending.is_empty() {
+        let id = pending.pop() catch { std.NotFound { .. } => break }
+        if !visited.insert(id) { continue }
+        let kind = program.exprs[id.index].kind
+        if kind is .Global(read_g) {
+            match first.lookup(read_g) {
+                .None => first.insert(read_g, id)
+                .Some(prev) => {
+                    let cd = program.exprs[id.index]
+                    let pd = program.exprs[prev.index]
+                    if cd.source_index < pd.source_index || (cd.source_index == pd.source_index && cd.span.start < pd.span.start) {
+                        first.insert(read_g, id)
+                    }
+                }
+            }
+        }
+        light_cljs.ir.push_children(program, kind, mut pending)
+    }
+    first
+}
+
+priv fn is_report_def(kind: light_cljs.ir.ExprKind) -> bool {
+    match kind {
+        .Def { init, .. } => init.is_some()
+        .DefProtocol(_) | .DefType(_) => true
+        _ => false
+    }
+}
+
+priv fn first_sig_root(sig: light_cljs.chunks.Signature) -> u64 {
+    let rs = sig.roots()
+    if rs.is_empty() { light_cljs.chunks.STARTUP_ROOT } else { rs[0] }
+}
+
+pub fn ChunkedRetention.new(
+    manifest: light_cljs.runtime_manifest.RuntimeManifest
+    program: light_cljs.ir.Program
+    level: light_cljs.opt_level.OptimizationLevel
+    plan: light_cljs.chunks.ChunkPlan
+    chunks: [ChunkInput]
+) -> ChunkedRetention {
+    let units_per_chunk: Vec<Vec<light_cljs.runtime_manifest.RootDemand>> = Vec.with_capacity(chunks.len())
+    let all_uses: Vec<light_cljs.runtime_manifest.RootDemand> = []
+    let positions: Vec<(u64, u64)> = []
+    for ci in 0..chunks.len() {
+        let us = chunks[ci].runtime.roots.units(manifest)
+        for ui in 0..us.len() {
+            all_uses.push(us[ui])
+            positions.push((ci, ui))
+        }
+        units_per_chunk.push(move us)
+    }
+    let first_unit = manifest.reached_by_uses(all_uses.view_of())
+    let references: Map<light_cljs.ir.ExprId, Map<light_cljs.ir.GlobalId, light_cljs.ir.ExprId>> = Map.new()
+    let reports: Vec<ChunkRetention> = Vec.with_capacity(chunks.len())
+    for ci in 0..chunks.len() {
+        let input = chunks[ci]
+        let plan_ch = plan.chunks[ci]
+        let defs: Vec<ChunkDefinition> = []
+        for ii in 0..plan_ch.items.len() {
+            let item = plan.items[plan_ch.items[ii]]
+            let kind = program.exprs[item.expr.index].kind
+            if !is_report_def(kind) { continue }
+            let defined: Vec<light_cljs.ir.GlobalId> = []
+            light_cljs.ir.push_globals(program, kind, mut defined)
+            if defined.is_empty() { assert false; continue }
+            let g = program.globals[defined[0].index]
+            let root_idx: u64 = 0
+            let dem_chunk: u64 = 0
+            let dem: Demand = .NamespaceRegistration
+            if item.has_reached {
+                root_idx = item.reached_root
+                let reader = plan.items[item.reached_reader]
+                let first_map = match references.get_view(reader.expr) {
+                    .Some(existing) => existing
+                    .None => {
+                        let built = first_references(program, reader.expr)
+                        references.insert(reader.expr, move built)
+                        match references.get_view(reader.expr) {
+                            .Some(v) => v
+                            .None => { assert false; continue }
+                        }
+                    }
+                }
+                let has_at = false
+                let at_id = reader.expr
+                for di in 0..defined.len() {
+                    if first_map.lookup(defined[di]) is .Some(fid) {
+                        let cd = program.exprs[fid.index]
+                        let bd = program.exprs[at_id.index]
+                        let replace = !has_at || cd.source_index < bd.source_index || (cd.source_index == bd.source_index && cd.span.start < bd.span.start)
+                        if replace {
+                            has_at = true
+                            at_id = fid
+                        }
+                    }
+                }
+                dem_chunk = reader.chunk.index
+                dem = expression_demand(program, at_id)
+            } else {
+                root_idx = first_sig_root(plan.namespace_signatures[item.ns])
+                dem_chunk = item.chunk.index
+                dem = expression_demand(program, item.expr)
+            }
+            defs.push(ChunkDefinition {
+                name: "${g.ns}/${g.name}"
+                root: program.namespaces[plan.roots[root_idx].ns].clone()
+                demand_chunk: dem_chunk
+                demand: dem
+                moved: item.has_reached
+            })
+        }
+        let consts: Vec<ChunkConstantReport> = Vec.with_capacity(input.constants.len())
+        for ki in 0..input.constants.len() {
+            let c = input.constants[ki]
+            if c.has_first {
+                let froot_i = first_sig_root(plan.chunks[c.first_chunk.index].signature)
+                let froot = program.namespaces[plan.roots[froot_i].ns].clone()
+                consts.push(ChunkConstantReport {
+                    label: c.label.clone()
+                    has_first: true
+                    first_root: move froot
+                    first_chunk: c.first_chunk.index
+                    has_first_demand: c.has_first_site
+                    first_demand: if c.has_first_site { expression_demand(program, c.first_site) } else { .NamespaceRegistration }
+                })
+            } else {
+                consts.push(ChunkConstantReport {
+                    label: c.label.clone()
+                    has_first: false
+                    first_root: ""
+                    first_chunk: 0
+                    has_first_demand: false
+                    first_demand: .NamespaceRegistration
+                })
+            }
+        }
+        let r_roots = report_roots(program, input.runtime.roots, units_per_chunk[ci].view_of())
+        let c_units: Vec<ChunkUnit> = []
+        for ui in 0..manifest.units.len() {
+            let is_kept = ui < input.runtime.kept.len() && input.runtime.kept[ui]
+            if !is_kept { continue }
+            let u = manifest.units[ui]
+            let ubytes = if input.runtime.has_unit_bytes && ui < input.runtime.unit_bytes.len() {
+                input.runtime.unit_bytes[ui]
+            } else {
+                written_body(manifest, u.body_range)
+            }
+            match first_unit[ui] {
+                .Some(pos_i) => {
+                    let (rc, ri) = positions[pos_i]
+                    c_units.push(ChunkUnit {
+                        unit: light_cljs.runtime_manifest.UnitId { index: ui }
+                        name: u.name.clone()
+                        bytes: ubytes
+                        has_root: true
+                        root_chunk: rc
+                        root_index: ri
+                    })
+                }
+                .None => c_units.push(ChunkUnit {
+                    unit: light_cljs.runtime_manifest.UnitId { index: ui }
+                    name: u.name.clone()
+                    bytes: ubytes
+                    has_root: false
+                    root_chunk: 0
+                    root_index: 0
+                })
+            }
+        }
+        reports.push(ChunkRetention {
+            file: input.file.clone()
+            bytes: input.bytes
+            definitions: move defs
+            constants: move consts
+            roots: move r_roots
+            units: move c_units
+            runtime_bytes: input.runtime.bytes
+        })
+    }
+    ChunkedRetention {
+        level
+        chunks: move reports
+        total_units: manifest.units.len()
+    }
+}
+
+pub fn thousands(n: u64) -> str {
+    let digits = std.text.show(n)
+    let db: [u8] = digits
+    let out = std.bytes.Bytes.with_capacity(db.len() + db.len() / 3)
+    for i in 0..db.len() {
+        if i > 0 && (db.len() - i) % 3 == 0 {
+            out.push_byte(',')
+        }
+        out.push_byte(db[i])
+    }
+    out.to_str() ?? digits
+}
+
+priv fn push_pad_right(mut out: std.bytes.Bytes, s: str, width: u64) {
+    out.push_str(s)
+    if s.len() < width {
+        for _ in 0..(width - s.len()) { out.push_byte(' ') }
+    }
+}
+
+priv fn push_pad_left(mut out: std.bytes.Bytes, s: str, width: u64) {
+    if s.len() < width {
+        for _ in 0..(width - s.len()) { out.push_byte(' ') }
+    }
+    out.push_str(s)
+}
+
+priv fn write_chunk_table(mut out: std.bytes.Bytes, header: str, rows: [(str, str, str)]) {
+    let nw = header.len()
+    let rw: u64 = 4
+    for i in 0..rows.len() {
+        if rows[i].0.len() > nw { nw = rows[i].0.len() }
+        if rows[i].1.len() > rw { rw = rows[i].1.len() }
+    }
+    out.push_byte('\n')
+    push_pad_right(mut out, header, nw)
+    out.push_str("  ")
+    push_pad_right(mut out, "root", rw)
+    out.push_str("  first demanded by\n")
+    for i in 0..rows.len() {
+        push_pad_right(mut out, rows[i].0, nw)
+        out.push_str("  ")
+        push_pad_right(mut out, rows[i].1, rw)
+        out.push_str("  ")
+        out.push_str(rows[i].2)
+        out.push_byte('\n')
+    }
+}
+
+priv fn level_display(lvl: light_cljs.opt_level.OptimizationLevel) -> str {
+    match lvl {
+        .None => "none"
+        .Prepare => "prepare"
+        .Advanced => "advanced"
+    }
+}
+
+pub fn ChunkedRetention.format(cr: ChunkedRetention) -> str {
+    let out = std.bytes.Bytes.new()
+    let total_bytes: u64 = 0
+    let total_kept: u64 = 0
+    let total_ubytes: u64 = 0
+    let total_rbytes: u64 = 0
+    let total_consts: u64 = 0
+    let total_defs: u64 = 0
+    for ci in 0..cr.chunks.len() {
+        let ch = cr.chunks[ci]
+        total_bytes += ch.bytes
+        total_kept += ch.units.len()
+        for ui in 0..ch.units.len() { total_ubytes += ch.units[ui].bytes }
+        total_rbytes += ch.runtime_bytes
+        total_consts += ch.constants.len()
+        total_defs += ch.definitions.len()
+    }
+    out.push_str("${level_display(cr.level)}: ${cr.chunks.len()} chunks, ${thousands(total_bytes)} bytes, $total_kept of ${cr.total_units} units, ${thousands(total_ubytes)} unit bytes, ${thousands(total_rbytes)} runtime bytes, ${thousands(total_consts)} constants, ${thousands(total_defs)} definitions\n")
+    for ci in 0..cr.chunks.len() {
+        let ch = cr.chunks[ci]
+        let ch_ubytes: u64 = 0
+        for ui in 0..ch.units.len() { ch_ubytes += ch.units[ui].bytes }
+        out.push_byte('\n')
+        out.push_str("${ch.file}: ${thousands(ch.bytes)} bytes, ${ch.units.len()} units, ${thousands(ch_ubytes)} unit bytes, ${thousands(ch.runtime_bytes)} runtime bytes, ${thousands(ch.constants.len())} constants, ${thousands(ch.definitions.len())} definitions\n")
+        if !ch.definitions.is_empty() {
+            let rows: Vec<(str, str, str)> = Vec.with_capacity(ch.definitions.len())
+            for di in 0..ch.definitions.len() {
+                let d = ch.definitions[di]
+                let loc = if d.demand_chunk == ci {
+                    d.demand.format()
+                } else {
+                    "${cr.chunks[d.demand_chunk].file}, ${d.demand.format()}"
+                }
+                let dem_s = if d.moved { loc } else { "its namespace, $loc" }
+                rows.push((d.name.clone(), d.root.clone(), move dem_s))
+            }
+            write_chunk_table(mut out, "definition", rows.view_of())
+        }
+        if !ch.constants.is_empty() {
+            let rows: Vec<(str, str, str)> = Vec.with_capacity(ch.constants.len())
+            for ki in 0..ch.constants.len() {
+                let c = ch.constants[ki]
+                if c.has_first {
+                    if c.has_first_demand {
+                        let loc = if c.first_chunk == ci {
+                            c.first_demand.format()
+                        } else {
+                            "${cr.chunks[c.first_chunk].file}, ${c.first_demand.format()}"
+                        }
+                        rows.push((c.label.clone(), c.first_root.clone(), move loc))
+                    } else {
+                        rows.push((c.label.clone(), c.first_root.clone(), cr.chunks[c.first_chunk].file.clone()))
+                    }
+                } else {
+                    rows.push((c.label.clone(), "-", "-"))
+                }
+            }
+            write_chunk_table(mut out, "constant", rows.view_of())
+        }
+        let listed: Vec<(u64, u64)> = Vec.with_capacity(ch.roots.len())
+        for ri in 0..ch.roots.len() { listed.push((ci, ri)) }
+        for ui in 0..ch.units.len() {
+            let u = ch.units[ui]
+            if u.has_root {
+                let pair = (u.root_chunk, u.root_index)
+                let found = for li in 0..listed.len() {
+                    if listed[li].0 == pair.0 && listed[li].1 == pair.1 { break true }
+                } else { false }
+                if !found { listed.push(pair) }
+            }
+        }
+        let added_cnt: Vec<u64> = Vec.with_capacity(listed.len())
+        let added_bytes: Vec<u64> = Vec.with_capacity(listed.len())
+        for _ in 0..listed.len() {
+            added_cnt.push(0)
+            added_bytes.push(0)
+        }
+        for ui in 0..ch.units.len() {
+            let u = ch.units[ui]
+            if u.has_root {
+                for li in 0..listed.len() {
+                    if listed[li].0 == u.root_chunk && listed[li].1 == u.root_index {
+                        added_cnt[li] += 1
+                        added_bytes[li] += u.bytes
+                        break
+                    }
+                }
+            }
+        }
+        let names: Vec<str> = Vec.with_capacity(listed.len())
+        let name_width: u64 = 4
+        for li in 0..listed.len() {
+            let (rc, ri) = listed[li]
+            let lbl = cr.chunks[rc].roots[ri].label()
+            if lbl.len() > name_width { name_width = lbl.len() }
+            names.push(move lbl)
+        }
+        if !listed.is_empty() {
+            out.push_byte('\n')
+            push_pad_right(mut out, "root", name_width)
+            out.push_str("  units      bytes  first demanded by\n")
+            for li in 0..listed.len() {
+                let (rc, ri) = listed[li]
+                let ds = cr.chunks[rc].roots[ri].demand.format()
+                let dem = if rc == ci { ds } else { "${cr.chunks[rc].file}, $ds" }
+                push_pad_right(mut out, names[li], name_width)
+                out.push_str("  ")
+                push_pad_left(mut out, std.text.show(added_cnt[li]), 5)
+                out.push_str("  ")
+                push_pad_left(mut out, thousands(added_bytes[li]), 9)
+                out.push_str("  ")
+                out.push_str(dem)
+                out.push_byte('\n')
+            }
+        }
+        if !ch.units.is_empty() {
+            let uw: u64 = 4
+            for ui in 0..ch.units.len() {
+                if ch.units[ui].name.len() > uw { uw = ch.units[ui].name.len() }
+            }
+            out.push_byte('\n')
+            push_pad_right(mut out, "unit", uw)
+            out.push_str("    bytes  ")
+            push_pad_right(mut out, "root", name_width)
+            out.push_str("  first demanded by\n")
+            for ui in 0..ch.units.len() {
+                let u = ch.units[ui]
+                let r_lbl = "-"
+                let r_dem = "-"
+                if u.has_root {
+                    for li in 0..listed.len() {
+                        if listed[li].0 == u.root_chunk && listed[li].1 == u.root_index {
+                            r_lbl = names[li].clone()
+                            let (rc, ri) = listed[li]
+                            let ds = cr.chunks[rc].roots[ri].demand.format()
+                            r_dem = if rc == ci { ds } else { "${cr.chunks[rc].file}, $ds" }
+                            break
+                        }
+                    }
+                }
+                push_pad_right(mut out, u.name, uw)
+                out.push_str("  ")
+                push_pad_left(mut out, thousands(u.bytes), 7)
+                out.push_str("  ")
+                push_pad_right(mut out, r_lbl, name_width)
+                out.push_str("  ")
+                out.push_str(r_dem)
+                out.push_byte('\n')
+            }
+        }
+    }
+    out.to_str() ?? ""
+}
+
+pub fn RetentionReport.format(rep: RetentionReport) -> str {
+    let out = std.bytes.Bytes.new()
+    let lvl = level_display(rep.level)
+    let embedding: str = match rep.embedding {
+        .None => {
+            out.push_str("$lvl: no runtime embedded\n")
+            return out.to_str() ?? ""
+        }
+        .Whole => "whole runtime"
+        .Slice => "runtime slice"
+    }
+    out.push_str("$lvl: $embedding, ${rep.units.len()} of ${rep.total_units} units, ${thousands(rep.unit_bytes())} unit bytes, ${thousands(rep.runtime_bytes)} runtime bytes\n")
+    let pool = rep.constants
+    if pool.entries > 0 {
+        let functions: str = if pool.functions > 0 {
+            ", ${thousands(pool.functions)} functions"
+        } else {
+            ""
+        }
+        out.push_str("constant pool: ${thousands(pool.entries)} entries (${thousands(pool.composites)} composite, ${thousands(pool.lazy)} lazy$functions), ${thousands(pool.bytes)} bytes\n")
+    }
+    let added_cnt: Vec<u64> = Vec.with_capacity(rep.roots.len())
+    let added_bytes: Vec<u64> = Vec.with_capacity(rep.roots.len())
+    for _ in 0..rep.roots.len() {
+        added_cnt.push(0)
+        added_bytes.push(0)
+    }
+    for ui in 0..rep.units.len() {
+        let u = rep.units[ui]
+        if u.root is .Some(ri) {
+            added_cnt[ri] += 1
+            added_bytes[ri] += u.bytes
+        }
+    }
+    let names: Vec<str> = Vec.with_capacity(rep.roots.len())
+    let name_width: u64 = 4
+    for ri in 0..rep.roots.len() {
+        let lbl = rep.roots[ri].label()
+        if lbl.len() > name_width { name_width = lbl.len() }
+        names.push(move lbl)
+    }
+    out.push_byte('\n')
+    push_pad_right(mut out, "root", name_width)
+    out.push_str("  units      bytes  first demanded by\n")
+    for ri in 0..rep.roots.len() {
+        push_pad_right(mut out, names[ri], name_width)
+        out.push_str("  ")
+        push_pad_left(mut out, std.text.show(added_cnt[ri]), 5)
+        out.push_str("  ")
+        push_pad_left(mut out, thousands(added_bytes[ri]), 9)
+        out.push_str("  ")
+        out.push_str(rep.roots[ri].demand.format())
+        out.push_byte('\n')
+    }
+    let unit_width: u64 = 4
+    for ui in 0..rep.units.len() {
+        if rep.units[ui].name.len() > unit_width { unit_width = rep.units[ui].name.len() }
+    }
+    out.push_byte('\n')
+    push_pad_right(mut out, "unit", unit_width)
+    out.push_str("    bytes  ")
+    push_pad_right(mut out, "root", name_width)
+    out.push_str("  first demanded by\n")
+    for ui in 0..rep.units.len() {
+        let u = rep.units[ui]
+        let (r_lbl, r_dem): (str, str) = match u.root {
+            .Some(ri) => (names[ri].clone(), rep.roots[ri].demand.format())
+            .None => ("-", "whole runtime")
+        }
+        push_pad_right(mut out, u.name, unit_width)
+        out.push_str("  ")
+        push_pad_left(mut out, thousands(u.bytes), 7)
+        out.push_str("  ")
+        push_pad_right(mut out, r_lbl, name_width)
+        out.push_str("  ")
+        out.push_str(r_dem)
+        out.push_byte('\n')
+    }
+    out.to_str() ?? ""
+}
+
+test "RetentionReport format covers None Whole and Slice" {
+    let none_rep = RetentionReport {
+        level: .Advanced
+        embedding: .None
+        roots: []
+        units: []
+        total_units: 10
+        runtime_bytes: 0
+        constants: ConstantPool.empty()
+    }
+    assert none_rep.format() == "advanced: no runtime embedded\n"
+    let whole_rep = RetentionReport {
+        level: .Prepare
+        embedding: .Whole
+        roots: []
+        units: [RetainedUnit { unit: light_cljs.runtime_manifest.UnitId { index: 0 }, name: "add", bytes: 42, root: .None }]
+        total_units: 10
+        runtime_bytes: 1200
+        constants: ConstantPool.empty()
+    }
+    let wf = whole_rep.format()
+    assert wf.contains("prepare: whole runtime, 1 of 10 units, 42 unit bytes, 1,200 runtime bytes\n")
+    assert wf.contains("whole runtime\n")
+    let slice_rep = RetentionReport {
+        level: .Advanced
+        embedding: .Slice
+        roots: [RuntimeRoot {
+            name: RuntimeName.direct("add", .None)
+            unit: light_cljs.runtime_manifest.UnitId { index: 0 }
+            demand: .NamespaceRegistration
+            used: .Call
+        }]
+        units: [RetainedUnit { unit: light_cljs.runtime_manifest.UnitId { index: 0 }, name: "add", bytes: 42, root: .Some(0) }]
+        total_units: 10
+        runtime_bytes: 100
+        constants: ConstantPool { entries: 2, composites: 1, functions: 1, lazy: 0, bytes: 30 }
+    }
+    let sf = slice_rep.format()
+    assert sf.contains("constant pool: 2 entries (1 composite, 0 lazy, 1 functions), 30 bytes\n")
+    assert sf.contains("rt$$add(...)  ")
+}
+
+test "runtime_slice names and roots" {
+    assert RuntimeName.export_name("keyword").format() == "rt.keyword"
+    assert RuntimeName.core("add").format() == "rt.core.add"
+    assert RuntimeName.direct("add", .None).format() == "rt$$add"
+    let rr = RuntimeRoots.new()
+    rr.record(RuntimeName.direct("add", .None), .None, .Call)
+    rr.record(RuntimeName.direct("add", .None), .None, .Value)
+    assert rr.names.len() == 1
+    assert rr.names[0].used == .Value
+    assert member_unit("EMPTY") == .Some("typeStatics")
+    assert member_unit("tail") == .Some("member_tail")
+}

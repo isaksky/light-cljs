@@ -1,0 +1,63 @@
+namespace light_cljs.inference_types
+
+// Public element information tracks one level of type and identity. Build
+// that expectation directly, dropping it for non-sequential containers.
+priv fn expected_elements(container: Inferred, item: Inferred) -> Inferred {
+    Inferred {
+        ty: container.ty, known: container.known,
+        elements: Element { ty: item.ty, known: item.known }
+    }.normalized()
+}
+
+// Pair independently constructed public and solver values, as in the Rust
+// compact_inferred_matches_public_inferred_lattice test. Include a second
+// instance ID so both function and record identity can be lost at a join.
+test "solver joins are order independent and project to the public inference operations" {
+    let nil = light_cljs.core_operations.NIL
+    let number = light_cljs.core_operations.NUMBER
+    let function = light_cljs.core_operations.FN
+    let vector = light_cljs.core_operations.VECTOR
+    let record = light_cljs.core_operations.RECORD
+    let host = light_cljs.core_operations.HOST
+    let f = light_cljs.ir.ExprId { index: 7 }
+    let g = light_cljs.ir.ExprId { index: 8 }
+    let r = light_cljs.ir.GlobalId { index: 3 }
+    let s = light_cljs.ir.GlobalId { index: 4 }
+    let v = Inferred.with_known(vector, .Vector)
+    let lv = LatticeValue.known_vector(vector)
+    let pairs = [
+        (inferred_never(), lv_never()),
+        (inferred_any(), lv_any()),
+        (Inferred.of(nil), LatticeValue.of(nil)),
+        (Inferred.of(number), LatticeValue.of(number)),
+        (Inferred.with_known(function, .Function(f)), LatticeValue.known_function(f)),
+        (Inferred.with_known(function, .Function(g)), LatticeValue.known_function(g)),
+        (Inferred.with_known(record, .Instance(r)), LatticeValue.known_instance(record, r)),
+        (Inferred.with_known(record, .Instance(s)), LatticeValue.known_instance(record, s)),
+        (expected_elements(v, Inferred.of(number)), lv.with_elements(LatticeValue.of(number))),
+        (expected_elements(v, Inferred.with_known(function, .Function(f))), lv.with_elements(LatticeValue.known_function(f))),
+        (Inferred.with_known(host, .Array), LatticeValue.known_array(host)),
+        (Inferred.of(host), LatticeValue.of(host)),
+        (Inferred.of(light_cljs.core_operations.MAP), LatticeValue.of(light_cljs.core_operations.MAP)),
+        (Inferred.of(light_cljs.core_operations.STRING), LatticeValue.of(light_cljs.core_operations.STRING))
+    ]
+    for (a, x) in pairs {
+        assert x.to_compact().to_inferred() == a
+        assert x.element().to_compact().to_inferred() == a.element()
+        assert x.union(x) == x
+        for mask in [nil, function, vector, record, number, host] {
+            assert x.keep(mask).to_compact().to_inferred() == a.keep(mask)
+            assert x.remove(mask).to_compact().to_inferred() == a.remove(mask)
+        }
+        for (b, y) in pairs {
+            assert x.union(y) == y.union(x)
+            assert x.union(y).to_compact().to_inferred() == a.union(b)
+            assert x.with_elements(y).to_compact().to_inferred() == expected_elements(a, b)
+            // Projecting can discard a refinement. Regroup the solver joins
+            // before that lossy conversion, just as the fixed-point pass does.
+            for (_, z) in pairs {
+                assert x.union(y).union(z) == x.union(y.union(z))
+            }
+        }
+    }
+}

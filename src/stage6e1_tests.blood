@@ -1,0 +1,103 @@
+namespace light_cljs.stage6e1_tests
+
+test "git_resolver validation and key framing" {
+    assert (try light_cljs.git_resolver.validate_git_url("https://github.com/org/repo.git")).is_ok()
+    assert (try light_cljs.git_resolver.validate_git_url("")).is_err()
+    assert (try light_cljs.git_resolver.validate_git_url("-upload-pack=evil")).is_err()
+    assert (try light_cljs.git_resolver.validate_git_url("EXT::sh -c id")).is_err()
+
+    let sha = try light_cljs.git_resolver.normalize_git_sha("ABCDEF0123456789")
+    assert sha is .Ok(v) && v == "abcdef0123456789"
+    assert (try light_cljs.git_resolver.normalize_git_sha("abc")).is_err()
+    assert (try light_cljs.git_resolver.normalize_git_sha("zzzzzzz")).is_err()
+
+    assert (try light_cljs.git_resolver.validate_git_tag("v1.2.3")).is_ok()
+    assert (try light_cljs.git_resolver.validate_git_tag("releases/2026-01")).is_ok()
+    assert (try light_cljs.git_resolver.validate_git_tag("../bad")).is_err()
+    assert (try light_cljs.git_resolver.validate_git_tag("foo.lock")).is_err()
+    assert (try light_cljs.git_resolver.validate_git_tag("a@{0}")).is_err()
+
+    assert (try light_cljs.git_resolver.validate_deps_root("libs/core")).is_ok()
+    assert (try light_cljs.git_resolver.validate_deps_root("../escape")).is_err()
+    assert (try light_cljs.git_resolver.validate_deps_root("/abs")).is_err()
+
+    let k1 = light_cljs.git_resolver.repo_key("https://example.com/a.git", false)
+    let k2 = light_cljs.git_resolver.repo_key("https://example.com/a.git", true)
+    assert k1.len() == 64 && k2.len() == 64 && k1 != k2
+}
+
+test "resolution_cache round-trip and corruption rejection" {
+    let slot = light_cljs.resolution_cache.CacheSlotKey {
+        canonical_manifest: "/tmp/proj/deps.edn"
+        aliases: ["dev"]
+        git_cache_dir: "/tmp/cache/git"
+        maven_cache_dir: "/tmp/cache/maven"
+        m2_repo_dir: .Some("/tmp/.m2/repository")
+        extract_limits: light_cljs.resolution_cache.ExtractLimits.default()
+    }
+    let hex1 = slot.hex_digest()
+    assert hex1.len() == 64
+    slot.aliases.push("test")
+    assert slot.hex_digest() != hex1
+
+    let root_sha = light_cljs.sha256.digest_str("{:paths [\"src\"]}")
+    let val = light_cljs.resolution_cache.ValidationInputs {
+        root_manifest_sha256: root_sha
+        local_manifests: [("/tmp/lib/deps.edn", light_cljs.sha256.digest_str("{}"))]
+        absent_local_manifests: ["/tmp/src-only/deps.edn"]
+        absent_default_dirs: ["/tmp/proj/src"]
+        declared_path_targets: [("/tmp/proj/link", "/tmp/proj/real")]
+        required_dirs: ["/tmp/proj/src"]
+        required_files: [light_cljs.resolution_cache.FileStampCheck { path: "/tmp/proj/m", len: 12, modified_secs: -1, modified_nanos: 500 }]
+    }
+    let .Some(lib_a) = light_cljs.library_manifest.LibraryName.parse("com.acme/alpha") else {
+        assert false
+        return
+    }
+    let notes: Map<light_cljs.library_manifest.LibraryName, light_cljs.source_deps.LibrarySourceNote> = Map.new()
+    notes.insert(lib_a.clone_lib(), .MavenPomOnly)
+    let resolved = light_cljs.source_deps.ResolvedDependencies {
+        root_manifest: "/tmp/proj/deps.edn"
+        root_dir: "/tmp/proj"
+        active_aliases: ["dev"]
+        graph: light_cljs.dependency_graph.ResolvedGraph {
+            root_dependencies: [lib_a.clone_lib()]
+            libraries: []
+            excluded_edges: []
+            tree: [
+                .SkippedPlatform { library: lib_a.clone_lib(), version: .Some("1.0.0"), scope: .Some("runtime") }
+            ]
+            unused_overrides: []
+        }
+        source_roots: ["/tmp/proj/src"]
+        source_root_entries: [
+            light_cljs.source_deps.SourceRootEntry {
+                path: "/tmp/proj/src"
+                origin: .ProjectManifest { manifest: "/tmp/proj/deps.edn", declared_path: "src", defaulted: true, alias: .None }
+                also_from: []
+            }
+        ]
+        library_notes: move notes
+        absent_default_dirs: []
+        declared_path_targets: []
+    }
+
+    let bytes = light_cljs.resolution_cache.encode_entry(val, resolved)
+    let .Some((dv, dr)) = light_cljs.resolution_cache.decode_entry(bytes.view_of()) else {
+        assert false
+        return
+    }
+    assert dv.root_manifest_sha256 == root_sha
+    assert dv.required_files[0].modified_secs == -1
+    assert dv.required_files[0].modified_nanos == 500
+    assert dr.root_manifest == "/tmp/proj/deps.edn"
+    assert dr.absent_default_dirs.len() == 1
+    assert dr.declared_path_targets.len() == 1
+    assert dr.library_notes.len() == 1
+
+    // Flip one byte -> rejected by trailing SHA-256 check
+    bytes[20] ^= 0x01
+    assert light_cljs.resolution_cache.decode_entry(bytes.view_of()).is_none()
+    // Truncated -> rejected
+    assert light_cljs.resolution_cache.decode_entry(bytes.view_of()[0..10]).is_none()
+}

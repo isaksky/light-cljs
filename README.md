@@ -31,27 +31,33 @@ See [Known boundaries](#known-boundaries).
 
 ### Build
 
-Native light-cljs embeds big-boy-pants-js (BBP), a `#![no_std]` Rust JavaScript
-engine (`crates/bbp-*`). You only need Rust 1.91+. From the repository root, run
+Native light-cljs is written in [Blood](https://github.com/anomalyco/blood) (`0.0.22`)
+and embeds big-boy-pants-js (BBP), a pure-Blood JavaScript engine (`src/bbp/`).
+With Blood `0.0.22` and Clang 16+ installed, run from the repository root:
 
 ```sh
-cargo build --locked --release
-./target/release/light-cljs --engine bbp -e '(reduce + (map inc (range 80)))'
+blood pkg fetch
+blood build -o target/light-cljs
+./target/light-cljs -e '(reduce + (map inc (range 80)))'
 # 3240
 ```
 
-Cargo compiles BBP and embeds the engine directly in `light-cljs`. You can copy
-the resulting binary or install it with `cargo install --locked --path .`.
-Node.js is used by parts of the test suite.
+For an LLVM profile-guided build (`--opt 3 --lto thin --pgo`), run
+`bb scripts/build_pgo.bb`. Node.js is used by parts of the test suite.
 
-For a separate V8 binary, run
-`cargo build --locked --release --no-default-features --features v8-macros --target-dir target/v8`.
-That build downloads the prebuilt V8 library. The build selects one engine.
+On macOS, the `JavaScriptCore.framework` differential oracle is built in and
+can be selected with `--engine jsc`:
+
+```sh
+./target/light-cljs --engine jsc -e '(reduce + (map inc (range 80)))'
+# 3240
+```
+
 `--engine` checks your selection and never switches engines on an error.
 
-WebAssembly and native `--no-default-features` builds without an engine can
-run macros through the embedder's `ScriptHost`. The browser playground uses
-its browser's JavaScript engine.
+WebAssembly builds (`playground/wasm/`, `scripter/wasm/`) run macros through
+the embedder's `ScriptHost` (the browser's own JavaScript engine) with no
+embedded BBP VM.
 
 ### Run scripts or a REPL
 
@@ -173,11 +179,12 @@ and `--print-config`).
 
 ## Performance vs. shadow-cljs and clojurific
 
-December 24, 2026 measurements using the default **big-boy-pants-js (BBP)**
-release build of `light-cljs`, **shadow-cljs 3.5.3**, and **clojurific 0.12.17**
-(Vite 8 / Rolldown) on seeded 50k- and 200k-line projects (Apple M1, 16 GiB RAM,
-rotated rounds in fresh processes). Full tables, ranges, output sizes, and
-reproduction steps live in
+December 26, 2026 measurements using the default **big-boy-pants-js (BBP)**
+release build of `light-cljs` (default `--jobs 1`), **shadow-cljs 3.5.3**, and
+**clojurific 0.12.17** (Vite 8 / Rolldown) on seeded 50k- and 200k-line projects
+(Apple M3 Ultra Virtual, 24 CPUs, 32 GiB RAM, rotated rounds in fresh processes).
+Full tables, ranges, parallel `--jobs` timings, output sizes, and reproduction
+steps live in
 [benchmarks/three-way-comparison.md](benchmarks/three-way-comparison.md), with
 additional Chromium TodoMVC and 800k-line comparisons in
 [benchmarks/runtime-vs-shadow.md](benchmarks/runtime-vs-shadow.md).
@@ -186,33 +193,37 @@ additional Chromium TodoMVC and 800k-line comparisons in
 
 | Build | Lines | light-cljs (BBP) | shadow-cljs | clojurific (Vite 8) | light vs. shadow |
 | --- | --- | ---: | ---: | ---: | ---: |
-| Clean | 50k | **1.33 s** (0.19 GB) | 22.41 s (2.32 GB) | 8.05 s (1.45 GB) | **16.8× faster, 12.6× less RAM** |
-| Nothing changed | 50k | **0.19 s** (0.11 GB) | 17.53 s (7.42 s warm JVM) | 3.71 s (1.18 GB) | **93× faster** (39× warm) |
-| One file edited | 50k | **0.52 s** (0.17 GB) | 18.10 s (1.50 GB) | 4.06 s (1.18 GB) | **35× faster** |
-| Clean | 200k | **5.35 s** (0.60 GB) | 55.57 s (4.10 GB) | 18.73 s (3.19 GB) | **10.4× faster, 6.8× less RAM** |
-| Nothing changed | 200k | **0.95 s** (0.35 GB) | 43.69 s (30.31 s warm JVM) | 8.60 s (3.26 GB) | **46× faster** (32× warm) |
-| One file edited | 200k | **2.26 s** (0.57 GB) | 43.01 s (3.43 GB) | 8.79 s (3.19 GB) | **19× faster** |
+| Clean | 50k | **0.47 s** (0.27 GB) | 16.08 s (2.52 GB) | 5.12 s (1.86 GB) | **33.9× faster, 9.5× less RAM** |
+| Nothing changed | 50k | **0.07 s** (0.09 GB) | 13.25 s (5.98 s warm JVM) | 2.87 s (1.16 GB) | **190× faster** (86× warm) |
+| One file edited | 50k | **0.27 s** (0.15 GB) | 13.48 s (1.75 GB) | 3.06 s (1.16 GB) | **49× faster** |
+| Clean | 200k | **1.76 s** (0.70 GB) | 39.72 s (4.07 GB) | 9.67 s (3.24 GB) | **22.6× faster, 5.8× less RAM** |
+| Nothing changed | 200k | **0.23 s** (0.28 GB) | 32.90 s (23.54 s warm JVM) | 6.24 s (3.25 GB) | **140× faster** (100× warm) |
+| One file edited | 200k | **0.99 s** (0.48 GB) | 32.53 s (3.64 GB) | 6.40 s (3.30 GB) | **33× faster** |
 
-**Compiled output speed and size (Node 22; ratios below `1.00` favor light-cljs):**
+*(With parallel `--jobs 16`, a clean 200k release finishes in **0.50 s**—**79×
+faster** than shadow-cljs—with **0.06 s** unchanged cached rebuilds and
+**0.40 s** one-file edits; 50k clean drops to **0.16 s** at `--jobs 8`.)*
+
+**Compiled output speed and size (Node 26; ratios below `1.00` favor light-cljs):**
 
 | Program | Measure | light-cljs vs. shadow-cljs |
 | --- | --- | --- |
-| Generated 50k / 200k lines, Node | steady state (ms / iter) | **0.95× / 0.93×** (5–7% faster) |
-| Generated 50k / 200k lines, Node | gzipped bundle (`gzip -9`) | **-4.4% / -12.4%** (269 KB / 879 KB) |
-| Generated 50k / 200k lines, Node | runtime peak RSS | **-15% / -6%** (112 MB / 184 MB) |
-| Generated 50k / 200k lines, Node | first output (1 iter) | 1.10× / 1.04× (overtakes by 10 iters) |
+| Generated 50k / 200k lines, Node | steady state (ms / iter) | **0.86× / 0.84×** (14–16% faster) |
+| Generated 50k / 200k lines, Node | gzipped bundle (`gzip -9`) | **-7.4% / -15.4%** (260 KB / 848 KB) |
+| Generated 50k / 200k lines, Node | runtime peak RSS | **-33% / -10%** (129 MB / 240 MB) |
+| Generated 50k / 200k lines, Node | first output (1 iter) | 1.08× / 1.01× (overtakes by 10 iters) |
 | Generated re-frame-shaped 200k lines, Node (Nov 2026) | steady state | 1.10× |
 | re-frame TodoMVC, Chromium (Nov 2026) | add 1,000 todos | **0.81×** (753 ms vs. 935 ms) |
 | re-frame TodoMVC, Chromium (Nov 2026) | toggle all, edit, clear completed | 1.01–1.02× (parity) |
 | re-frame TodoMVC, Chromium (Nov 2026) | page load to interactive | 1.23× |
 
 We [optimize release size for projects with 50,000 or more lines](docs/rationale.md#which-projects-do-we-optimize-for-size).
-After gzip, the generated 50k- and 200k-line programs measured **4.4%** and
-**12.4% smaller** than shadow-cljs (and **27.8%–32.1% smaller** than
+After gzip, the generated 50k- and 200k-line programs measured **7.4%** and
+**15.4% smaller** than shadow-cljs (and **30.1%–34.5% smaller** than
 clojurific). On smaller re-frame apps with React included (Nov 2026), simple
 was 22% larger, TodoMVC was 13% larger, and flow was 3% smaller.
 
-**Where light-cljs still loses:** cold 1-iteration startup on Node (4–10% slower
+**Where light-cljs still loses:** cold 1-iteration startup on Node (1–8% slower
 than shadow-cljs before steady state overtakes it), steady state on the
 re-frame-shaped benchmark, TodoMVC page load to interactive, dev-build
 toggle-all in TodoMVC, and bundle size on some small apps.
@@ -230,8 +241,8 @@ flowchart LR
     end
 
     subgraph Macros["Macro Expansion"]
-        Native["Native Core Macros (Rust)"]
-        MacroHost["User Macros (BBP / Browser JS)"]
+        Native["Native Core Macros (Blood)"]
+        MacroHost["User Macros (BBP / JSC / Browser JS)"]
     end
 
     Analyze <--> Native
@@ -250,12 +261,12 @@ flowchart LR
 
 | Stage | What it does | Entry points |
 | --- | --- | --- |
-| **Tokenizer & Parser** | Zero-copy byte-span tokenization into a flat syntax arena ([lexer](docs/lexer.md), [parser](docs/parser.md)). | `src/lib.rs`, `src/parser.rs` |
-| **Reader** | Reader conditionals, syntax quote, `#()`, namespaced maps, tagged literals; custom data readers run in a separate JavaScript session. | `src/compiler_reader.rs`, `src/compiler_data.rs` |
-| **Analyzer** | Resolves bindings into a `Program` arena, expands binding/destructuring macros in Rust, and tracks core op types, purity, and runtime units. | `src/analyzer.rs`, `src/core_operations.tsv` |
-| **Macros** | Hot core macros (`cond`, `when`, `and`, `->`, `case`, `for`, `doseq`, …) expand natively in Rust; `defmacro`s compile through the same pipeline and run in BBP (or the browser host in WASM). | `src/native_core_macros.rs`, `src/macro_host.rs` |
-| **Optimizer & Emitter** | Dead-code elimination, type inference, specialization/inlining, code splitting, and JS emission with only the reachable slice of `js_runtime.js`. | `src/application.rs`, `src/emitter.rs`, `src/js_runtime.js` |
-| **Evaluation** | Incremental compilation and execution in a persistent JavaScript session for `-e`, `-m`, scripts, and `repl`. | `src/eval_session.rs`, `src/goose/application.rs` |
+| **Tokenizer & Parser** | Zero-copy byte-span tokenization into a flat syntax arena ([lexer](docs/lexer.md), [parser](docs/parser.md)). | `src/tokenizer.blood`, `src/parser.blood` |
+| **Reader** | Reader conditionals, syntax quote, `#()`, namespaced maps, tagged literals; custom data readers run in a separate JavaScript session. | `src/compiler_reader.blood`, `src/compiler_data.blood` |
+| **Analyzer** | Resolves bindings into a `Program` arena, expands binding/destructuring macros natively, and tracks core op types, purity, and runtime units. | `src/analyzer.blood`, `runtime/tables/core_operations.tsv` |
+| **Macros** | Hot core macros (`cond`, `when`, `and`, `->`, `case`, `for`, `doseq`, …) expand natively in Blood; `defmacro`s compile through the same pipeline and run in BBP, macOS JSC (`--engine jsc`), or the browser host in WASM. | `src/native_core_macros.blood`, `src/macro_host.blood`, `src/host_evaluator.blood` |
+| **Optimizer & Emitter** | Dead-code elimination, type inference, specialization/inlining, code splitting, and JS emission with only the reachable slice of `js_runtime.js`. | `src/application.blood`, `src/emitter.blood`, `runtime/js_runtime.js` |
+| **Evaluation** | Incremental compilation and execution in a persistent JavaScript session for `-e`, `-m`, scripts, and `repl`. | `src/eval_session.blood`, `src/bbp/` |
 
 ## Known boundaries
 
@@ -278,8 +289,8 @@ runs both macros and compiled output in the browser's JS engine inside a worker
 with `bb site/build.bb build` and `bb site/build.bb serve`.
 After a change to the [documentation pages](site/pages), run
 `bb site/build.bb build --reuse-playground` to rebuild the site and check
-internal links. Run `bb site/check.bb target/release/light-cljs` to test
-the examples with the release binary and Node.js.
+internal links. Run `bb site/check.bb target/light-cljs` to test
+the examples with the built binary and Node.js.
 
 ## Examples
 
@@ -295,7 +306,6 @@ the examples with the release binary and Node.js.
 | [examples/dev](examples/dev) | Dev workflow: `defonce`, macros, records, and reload hooks |
 | [examples/dev-two-file](examples/dev-two-file) | Dev workflow with a two-file `.cljc` + `.lcljs` namespace |
 | [examples/native](examples/native) | Standalone scripts for `light-cljs FILE` |
-| [examples/embedding.rs](examples/embedding.rs), [examples/evaluator.rs](examples/evaluator.rs) | Embedding API |
 
 ## Testing
 
@@ -306,14 +316,18 @@ The test suite requires Node.js. Optional upstream checkouts under `research/`
 their tests skip with a printed notice when absent.
 
 ```sh
-cargo nextest run                          # recommended
-cargo test                                 # alternative
-cargo clippy --all-targets -- -D warnings
+blood pkg fetch
+blood check
+blood test --all-reaching
+blood lint
+blood build -o target/light-cljs
 node tests/support/js_runtime.test.js
+bb scripts/conformance.bb --suite namespaces,boundaries,sci
 ```
 
-See [docs/testing.md](docs/testing.md) for test binaries, ratchets, phase
-oracles, reference ClojureScript comparisons, and benchmarks.
+See [docs/verification.md](docs/verification.md) for Blood exhaustive model
+checks and sampled property tests, and [docs/testing.md](docs/testing.md) for
+reference ClojureScript comparisons and benchmarks.
 
 ## Documentation
 

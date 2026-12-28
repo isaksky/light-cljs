@@ -1,0 +1,189 @@
+namespace light_cljs.stage6q2_tests
+
+priv fn send_bencode_and_recv(port: u16, req_bytes: [u8]) -> Vec<u8> needs { std.sys.Net } {
+    let addr = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port }
+    let fd = std.sys.Net.connect(addr, .None) catch { std.sys.IoError { .. } => return [] }
+    let _ = try std.sys.Net.send(fd, req_bytes)
+    let out = std.bytes.Bytes.new()
+    let _ = std.sys.Net.recv_upto(fd, mut out, 8192) catch { std.sys.IoError { .. } => 0 }
+    std.sys.Net.close_quiet(move fd)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+test "stage6q2 bencode parse_prefix handles incomplete, pipelined, and invalid inputs" {
+    let d0 = light_cljs.bencode.BencodeDoc.new()
+    let p0 = light_cljs.bencode.parse_prefix(mut d0, [])
+    assert p0.tag == 0
+
+    let inc: [u8] = "d2:op8:descr"
+    let d1 = light_cljs.bencode.BencodeDoc.new()
+    let p1 = light_cljs.bencode.parse_prefix(mut d1, inc)
+    assert p1.tag == 0
+
+    let two: [u8] = "d2:op5:cloneed2:op11:ls-sessionse"
+    let d2 = light_cljs.bencode.BencodeDoc.new()
+    let p2 = light_cljs.bencode.parse_prefix(mut d2, two)
+    assert p2.tag == 1
+    assert p2.consumed == 13
+    assert (d2.get(p2.id, "op") is .Some(o1)) && (d2.as_str(o1) ?? "") == "clone"
+
+    let d3 = light_cljs.bencode.BencodeDoc.new()
+    let p3 = light_cljs.bencode.parse_prefix(mut d3, two[p2.consumed..two.len()])
+    assert p3.tag == 1
+    assert p3.consumed == two.len() - 13
+    assert (d3.get(p3.id, "op") is .Some(o2)) && (d3.as_str(o2) ?? "") == "ls-sessions"
+
+    let bad: [u8] = "x99"
+    let d4 = light_cljs.bencode.BencodeDoc.new()
+    let p4 = light_cljs.bencode.parse_prefix(mut d4, bad)
+    assert p4.tag == 2
+}
+
+test "stage6q2 dev_nrepl completions and lookup match core and user metadata" {
+    let defs: Vec<light_cljs.dev_nrepl.NreplDef> = [
+        light_cljs.dev_nrepl.NreplDef {
+            name: "greet"
+            private: false
+            kind: "function"
+            arglists: .Some("([x])")
+            doc: .Some("Say hi")
+            file: .Some("demo/util.cljs")
+            line: .Some(2)
+            column: .Some(1)
+        }
+        light_cljs.dev_nrepl.NreplDef {
+            name: "secret"
+            private: true
+            kind: "function"
+            arglists: .Some("([x])")
+            doc: .None
+            file: .None
+            line: .None
+            column: .None
+        }
+    ]
+    let by_ns: Map<str, light_cljs.dev_nrepl.NreplNs> = Map.new()
+    by_ns.insert("demo.util", light_cljs.dev_nrepl.NreplNs {
+        name: "demo.util"
+        aliases: []
+        refers: []
+        excludes: []
+        macros: []
+        defs: move defs
+    })
+    by_ns.insert("demo.app", light_cljs.dev_nrepl.NreplNs {
+        name: "demo.app"
+        aliases: [("u", "demo.util")]
+        refers: []
+        excludes: []
+        macros: []
+        defs: []
+    })
+    let idx = light_cljs.dev_nrepl.NreplIndex {
+        namespaces: ["demo.util", "demo.app"]
+        by_ns
+    }
+
+    let c_qual = light_cljs.dev_nrepl.completions(idx, "demo.app", "u/")
+    assert c_qual.len() == 1
+    assert c_qual[0].candidate == "u/greet"
+    assert c_qual[0].kind == "function"
+    assert (c_qual[0].ns_name ?? "") == "demo.util"
+
+    let c_priv = light_cljs.dev_nrepl.completions(idx, "demo.util", "sec")
+    assert c_priv.len() == 2
+    assert c_priv[0].candidate == "second"
+    assert c_priv[1].candidate == "secret"
+
+    let info_u = light_cljs.dev_nrepl.lookup(idx, "demo.app", "u/greet")
+    assert info_u.is_some()
+    if info_u is .Some(iu) {
+        assert iu.ns_name == "demo.util"
+        assert iu.name == "greet"
+        assert iu.kind == "function"
+        assert (iu.arglists ?? "") == "([x])"
+        assert (iu.doc ?? "") == "Say hi"
+    }
+
+    let info_core = light_cljs.dev_nrepl.lookup(idx, "demo.app", "map")
+    assert info_core.is_some()
+    if info_core is .Some(ic) {
+        assert ic.ns_name == "cljs.core"
+        assert ic.name == "map"
+        assert ic.kind == "function"
+        assert ic.arglists.is_some()
+    }
+
+    assert light_cljs.dev_nrepl.lookup(idx, "demo.app", "does-not-exist").is_none()
+}
+
+test "stage6q2 live nREPL sniff, dedicated listener, and repl_connect.Connection" {
+    provide { std.sys.Host } {
+        provide { std.sys.Net.Live } {
+            provide { std.sys.Poll.Live } {
+                provide { std.sys.Clock.Live } {
+                    provide { std.tasks.PoolTasks } {
+                        let (h_raw, h_port) = match light_cljs.dev_server.bind_server("127.0.0.1", 0) {
+                            .Ok(pair) => pair
+                            .Err(_) => { assert false; return }
+                        }
+                        let (n_raw, n_port) = match light_cljs.dev_server.bind_server("127.0.0.1", 0) {
+                            .Ok(pair) => pair
+                            .Err(_) => {
+                                std.sys.Net.close_quiet(std.os.from_raw(h_raw))
+                                assert false
+                                return
+                            }
+                        }
+                        let st = light_cljs.dev_server.DevServerState.new(
+                            "/tmp",
+                            "demo.app",
+                            [],
+                            light_cljs.dev_server.ServerFlags { loopback_only: true, dependents: false, nrepl_enabled: true }
+                        )
+                        let shared = std.sync.Shared.new_mutex(move st)
+                        let notify = std.sync.Shared.new_mutex(light_cljs.dev_server.NotifyHub.new())
+                        let sessions: std.sync.Shared<std.sync.Mutex<Vec<light_cljs.dev_session.DevSession>>> = std.sync.Shared.new_mutex([])
+                        scope {
+                            let srv = fork { light_cljs.dev_server.serve_loop(h_raw, .Some(n_raw), shared.share(), notify.share(), sessions.share(), []) }
+
+                            let desc_req: [u8] = "d2:id2:d12:op8:describee"
+                            let r_sniff = send_bencode_and_recv(h_port, desc_req)
+                            let r_sniff_s = (try std.text.from_utf8_slice(r_sniff)).ok() ?? ""
+                            assert r_sniff_s.contains("11:ls-sessions")
+                            assert r_sniff_s.contains("10:light-cljs")
+                            assert r_sniff_s.contains("2:id2:d1")
+
+                            let r_ded = send_bencode_and_recv(n_port, desc_req)
+                            assert r_ded.len() == r_sniff.len()
+
+                            let conn = match light_cljs.repl_connect.Connection.open("127.0.0.1:$h_port") {
+                                .Ok(c) => move c
+                                .Err(_) => {
+                                    shared.with_mutex { mut s => s.stopped = true }
+                                    srv.join_ok()
+                                    std.sync.Shared.release_mutex(move sessions)
+                                    std.sync.Shared.release_mutex_with(move notify, { move hub => light_cljs.dev_server.NotifyHub.close(move hub) })
+                                    std.sync.Shared.release_mutex(move shared)
+                                    assert false
+                                    return
+                                }
+                            }
+                            assert conn.session == "s1"
+                            assert conn.ns_name == "demo.app"
+                            let ev_res = conn.evaluate("(+ 20 22)", 1, 1)
+                            assert ev_res is .Ok(())
+                            conn.close()
+
+                            shared.with_mutex { mut s => s.stopped = true }
+                            srv.join_ok()
+                            std.sync.Shared.release_mutex(move sessions)
+                            std.sync.Shared.release_mutex_with(move notify, { move hub => light_cljs.dev_server.NotifyHub.close(move hub) })
+                            std.sync.Shared.release_mutex(move shared)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

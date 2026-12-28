@@ -1,0 +1,205 @@
+namespace light_cljs.stage6_dev4_tests
+
+// Unit tests for Stage 6W-4: EvalSession (eval_string, require/:reload, NamePolicy,
+// bind/lookup/with_bindings, analyze/evaluate, invoke, print/limits, load_file,
+// UnhandledRejections, warning_mode, macroexpand, reset/fresh_session).
+
+priv fn make_session() -> Result<light_cljs.eval_session.EvalSession, light_cljs.eval_compiler.EvalDiagnostic> {
+    light_cljs.eval_session.EvalSession.new(light_cljs.eval_session.EvalOptions.default_options())
+}
+
+test "stage6_dev4 eval_string, bind/lookup/with_bindings, and invoke" {
+    provide { std.sys.Host } {
+        let s = match make_session() {
+            .Ok(x) => move x
+            .Err(_) => { assert false; return }
+        }
+        let r = match s.eval_string("(def x 20) (+ x 22)") {
+            .Ok(v) => move v
+            .Err(_) => { assert false; return }
+        }
+        assert (s.print(r.value).ok() ?? "") == "42"
+        assert (s.number(r.value).ok() ?? 0.0f64) == 42.0f64
+        assert r.ns_name == "cljs.user"
+        assert !s.bindings().is_empty()
+
+        let hv = match s.value_f64(99.0f64) { .Ok(h) => h, .Err(_) => { assert false; return } }
+        assert s.bind("custom", hv).is_ok()
+        let lk = match s.lookup("custom") { .Ok(h) => h, .Err(_) => { assert false; return } }
+        assert (s.number(lk).ok() ?? 0.0f64) == 99.0f64
+        let hs = match s.value_str("hi") { .Ok(h) => h, .Err(_) => { assert false; return } }
+        assert (s.string(hs).ok() ?? "") == "hi"
+        let hb = match s.value_bool(true) { .Ok(h) => h, .Err(_) => { assert false; return } }
+        assert (s.print(hb).ok() ?? "") == "true"
+        let he = match s.value_edn("[1 :a]") { .Ok(h) => h, .Err(_) => { assert false; return } }
+        assert (s.print(he).ok() ?? "") == "[1 :a]"
+
+        let h77 = match s.value_f64(77.0f64) { .Ok(h) => h, .Err(_) => { assert false; return } }
+        let inner = s.with_bindings([("custom", h77)], { mut sess =>
+            let rv = sess.eval_string("custom")?
+            sess.print(rv.value)
+        })
+        assert (inner.ok() ?? "") == "77"
+        let lk2 = match s.lookup("custom") { .Ok(h) => h, .Err(_) => { assert false; return } }
+        assert (s.number(lk2).ok() ?? 0.0f64) == 99.0f64
+
+        // Error inside with_bindings still restores previous value.
+        let h55 = match s.value_f64(55.0f64) { .Ok(h) => h, .Err(_) => { assert false; return } }
+        let failed = s.with_bindings([("custom", h55)], { mut _sess =>
+            .Err(light_cljs.eval_compiler.EvalDiagnostic.new("boom"))
+        })
+        assert failed.is_err()
+        let lk3 = match s.lookup("custom") { .Ok(h) => h, .Err(_) => { assert false; return } }
+        assert (s.number(lk3).ok() ?? 0.0f64) == 99.0f64
+
+        // invoke
+        let fn_r = match s.eval_string("(fn [a b] (+ a b))") { .Ok(v) => move v, .Err(_) => { assert false; return } }
+        let a5 = match s.value_f64(5.0f64) { .Ok(h) => h, .Err(_) => { assert false; return } }
+        let b7 = match s.value_f64(7.0f64) { .Ok(h) => h, .Err(_) => { assert false; return } }
+        let out = match s.invoke(fn_r.value, [a5, b7]) { .Ok(h) => h, .Err(_) => { assert false; return } }
+        assert (s.number(out).ok() ?? 0.0f64) == 12.0f64
+        assert s.memory_usage_bytes() > 0
+
+        // last_exception
+        assert s.eval_string("(throw (js/Error. \"oops\"))").is_err()
+        assert s.last_exception().is_ok()
+    }
+}
+
+test "stage6_dev4 require reload, load_file, policy, and limits" {
+    provide { std.sys.Host } {
+        let tmp = match try std.r#test.TempDir.with_prefix("light-s6d4-") {
+            .Ok(t) => move t
+            .Err(_) => { assert false; return }
+        }
+        let root = tmp.path().clone()
+        let flavor = std.path.host_flavor()
+        let demo_dir = std.path.join_in(flavor, root, "demo")
+        let _ = try std.sys.Fs.make_dir_all(demo_dir)
+        let a_path = std.path.join_in(flavor, demo_dir, "a.cljs")
+        let extra_path = std.path.join_in(flavor, root, "extra.cljs")
+        let cyc_path = std.path.join_in(flavor, root, "cycle.cljs")
+        let _ = try std.sys.write_text(a_path, "(ns demo.a)\n(defn greet [x] (str \"v1:\" x))\n")
+        let _ = try std.sys.write_text(extra_path, "(def y 7)\n(+ y 3)\n")
+        let cyc_lit = cyc_path.replace("\\", "\\\\")
+        let _ = try std.sys.write_text(cyc_path, "(load-file \"$cyc_lit\")\n")
+
+        let opts = light_cljs.eval_session.EvalOptions.default_options()
+        opts.roots = [root.clone()]
+        opts.has_provider = true
+        let s = match light_cljs.eval_session.EvalSession.new(move opts) {
+            .Ok(x) => move x
+            .Err(_) => { tmp.close_quiet(); assert false; return }
+        }
+        let r1 = match s.eval_string("(require '[demo.a :as a]) (a/greet \"hi\")") {
+            .Ok(v) => move v
+            .Err(_) => { tmp.close_quiet(); assert false; return }
+        }
+        assert (s.string(r1.value).ok() ?? "") == "v1:hi"
+
+        let _ = try std.sys.write_text(a_path, "(ns demo.a)\n(defn greet [x] (str \"v2:\" x))\n")
+        let r2 = match s.eval_string("(require '[demo.a] :reload) (demo.a/greet \"hi\")") {
+            .Ok(v) => move v
+            .Err(_) => { tmp.close_quiet(); assert false; return }
+        }
+        assert (s.string(r2.value).ok() ?? "") == "v2:hi"
+
+        // load_file ok, .clj rejected, cycle rejected
+        let lf = match s.load_file(extra_path) {
+            .Ok(v) => move v
+            .Err(_) => { tmp.close_quiet(); assert false; return }
+        }
+        assert (s.print(lf.value).ok() ?? "") == "10"
+        match s.load_file("bad.clj") {
+            .Err(e) => assert e.message.contains("retired")
+            .Ok(_) => { tmp.close_quiet(); assert false; return }
+        }
+        match s.load_file(cyc_path) {
+            .Err(e) => assert e.message.contains("file load cycle")
+            .Ok(_) => { tmp.close_quiet(); assert false; return }
+        }
+
+        // NamePolicy deny
+        let po = light_cljs.eval_session.EvalOptions.default_options()
+        po.policy.deny_name(.Some("clojure.core"), "inc")
+        let ps = match light_cljs.eval_session.EvalSession.new(move po) {
+            .Ok(x) => move x
+            .Err(_) => { tmp.close_quiet(); assert false; return }
+        }
+        assert ps.eval_string("(inc 1)").is_err()
+
+        // Limits + print options
+        let lo = light_cljs.eval_session.EvalOptions.default_options()
+        lo.max_source_bytes = 4
+        let ls = match light_cljs.eval_session.EvalSession.new(move lo) {
+            .Ok(x) => move x
+            .Err(_) => { tmp.close_quiet(); assert false; return }
+        }
+        assert ls.eval_string("(+ 1 2)").is_err()
+
+        let pr_opts = light_cljs.eval_session.EvalOptions.default_options()
+        pr_opts.print.length = .Some(2)
+        pr_opts.max_output_bytes = 12
+        let prs = match light_cljs.eval_session.EvalSession.new(move pr_opts) {
+            .Ok(x) => move x
+            .Err(_) => { tmp.close_quiet(); assert false; return }
+        }
+        let pr_r = match prs.eval_string("(range 5)") {
+            .Ok(v) => move v
+            .Err(_) => { tmp.close_quiet(); assert false; return }
+        }
+        assert (prs.print(pr_r.value).ok() ?? "") == "(0 1 ...)"
+
+        tmp.close_quiet()
+    }
+}
+
+test "stage6_dev4 analyze cross-session, rejections, warnings, macroexpand, reset" {
+    provide { std.sys.Host } {
+        let s1 = match make_session() { .Ok(x) => move x, .Err(_) => { assert false; return } }
+        let s2 = match s1.fresh_session() { .Ok(x) => move x, .Err(_) => { assert false; return } }
+        let af = match s1.analyze("<a.cljs>", "(+ 7 8)") { .Ok(a) => move a, .Err(_) => { assert false; return } }
+        let af2 = light_cljs.eval_session.AnalyzedForm { owner: af.owner, unit: light_cljs.dev_session.Unit.clone_unit(af.unit) }
+        let r_ok = match s1.evaluate(af) { .Ok(v) => move v, .Err(_) => { assert false; return } }
+        assert (s1.number(r_ok.value).ok() ?? 0.0f64) == 15.0f64
+        match s2.evaluate(af2) {
+            .Err(e) => assert e.message.contains("another session")
+            .Ok(_) => { assert false; return }
+        }
+
+        // UnhandledRejections Report vs Fail
+        let rr_opts = light_cljs.eval_session.EvalOptions.default_options()
+        rr_opts.unhandled_rejections = .Report
+        let rr = match light_cljs.eval_session.EvalSession.new(move rr_opts) { .Ok(x) => move x, .Err(_) => { assert false; return } }
+        assert rr.eval_string("(js/Promise.reject \"boom\")").is_ok()
+        let rejs = rr.take_unhandled_rejections()
+        assert rejs.len() == 1
+        assert rejs[0].contains("boom")
+        assert rr.run_jobs().is_ok()
+
+        let rf_opts = light_cljs.eval_session.EvalOptions.default_options()
+        rf_opts.unhandled_rejections = .Fail
+        let rf = match light_cljs.eval_session.EvalSession.new(move rf_opts) { .Ok(x) => move x, .Err(_) => { assert false; return } }
+        match rf.eval_string("(js/Promise.reject \"boom\")") {
+            .Err(e) => assert e.message.contains("boom")
+            .Ok(_) => { assert false; return }
+        }
+
+        // warning_mode + macroexpand + reset
+        let wo = light_cljs.eval_session.EvalOptions.default_options()
+        wo.warning_mode = true
+        let ws = match light_cljs.eval_session.EvalSession.new(move wo) { .Ok(x) => move x, .Err(_) => { assert false; return } }
+        assert ws.warning_mode()
+        let _ = ws.eval_string("no-such-var-xyz")
+        assert !ws.take_warnings().is_empty()
+
+        let _ = s1.eval_string("(defmacro dbl [x] (list '+ x x))")
+        let me = match s1.macroexpand("(dbl 3)", true) { .Ok(x) => move x, .Err(_) => { assert false; return } }
+        assert me.contains("+") && me.contains("3")
+
+        let hv = match s1.value_f64(1.0f64) { .Ok(h) => h, .Err(_) => { assert false; return } }
+        assert s1.bind("ephemeral", hv).is_ok()
+        assert s1.reset().is_ok()
+        assert s1.lookup("ephemeral").is_err()
+    }
+}

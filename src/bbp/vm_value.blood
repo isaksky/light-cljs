@@ -1,0 +1,159 @@
+namespace bbp.vm.value
+
+/// Flat NaN-boxed value parts matching `crates/bbp-vm/src/value.rs`.
+@derive(Copy, Show)
+pub enum ValueParts {
+    Undefined
+    Null
+    Bool(bool)
+    Number(f64)
+    String(u32)
+    Symbol(u32)
+    BigInt(u32)
+    Object(u32)
+    Empty
+    Accessor(u32)
+}
+
+@derive(Copy, Eq, Show)
+pub struct Value {
+    pub word: u64
+}
+
+pub const VALUE_TAG_ACCESSOR: i64 = -2
+pub const VALUE_TAG_EMPTY: i64 = -1
+pub const VALUE_TAG_UNDEFINED: i64 = 0
+pub const VALUE_TAG_NULL: i64 = 1
+pub const VALUE_TAG_BOOL: i64 = 2
+pub const VALUE_TAG_NUMBER: i64 = 3
+pub const VALUE_TAG_STRING: i64 = 4
+pub const VALUE_TAG_OBJECT: i64 = 5
+pub const VALUE_TAG_SYMBOL: i64 = 6
+pub const VALUE_TAG_BIGINT: i64 = 7
+
+pub const HIGH_WORD_FIRST: u64 = 4293918721
+pub const HIGH_WORD_ACCESSOR: u64 = 4293918721
+pub const HIGH_WORD_EMPTY: u64 = 4293918722
+pub const HIGH_WORD_UNDEFINED: u64 = 4293918723
+pub const HIGH_WORD_NULL: u64 = 4293918724
+pub const HIGH_WORD_BOOL: u64 = 4293918725
+pub const HIGH_WORD_UNUSED: u64 = 4293918726
+pub const HIGH_WORD_STRING: u64 = 4293918727
+pub const HIGH_WORD_OBJECT: u64 = 4293918728
+pub const HIGH_WORD_SYMBOL: u64 = 4293918729
+pub const HIGH_WORD_BIGINT: u64 = 4293918730
+
+pub const NO_ROW: u32 = 4294967295
+
+pub fn js_undefined() -> Value { Value { word: 18442240486967083008 } }
+pub fn js_null() -> Value { Value { word: 18442240491262050304 } }
+pub fn js_hole() -> Value { Value { word: 18442240482672115712 } }
+
+pub fn f64_bits(x: f64) -> u64 { x.to_bits() }
+pub fn bits_f64(b: u64) -> f64 { std.f64.from_bits(b) }
+
+pub fn number(n: f64) -> Value {
+    let bits = f64_bits(n)
+    Value {
+        word: if bits >= 18442240478377148416 {
+            9221120237041090560
+        } else {
+            bits
+        }
+    }
+}
+
+pub fn boolean(b: bool) -> Value {
+    Value { word: 18442240495557017600 | (if b { 1u64 } else { 0u64 }) }
+}
+
+pub fn string_value(row: i64) -> Value {
+    Value { word: 18442240504146952192 | row.to_u32().to_u64() }
+}
+
+pub fn symbol_value(row: i64) -> Value {
+    Value { word: 18442240512736886784 | row.to_u32().to_u64() }
+}
+
+pub fn bigint_value(row: i64) -> Value {
+    Value { word: 18442240517031854080 | row.to_u32().to_u64() }
+}
+
+pub fn object(row: i64) -> Value {
+    Value { word: 18442240508441919488 | row.to_u32().to_u64() }
+}
+
+pub fn accessor_value(row: i64) -> Value {
+    Value { word: 18442240478377148416 | row.to_u32().to_u64() }
+}
+
+pub fn no_row() -> u32 { NO_ROW }
+
+pub fn payload(v: Value) -> u32 {
+    (v.word & 4294967295).to_u32()
+}
+
+pub fn is_number(v: Value) -> bool { v.word < 18442240478377148416 }
+pub fn is_null(v: Value) -> bool { v.word == 18442240491262050304 }
+pub fn is_undefined(v: Value) -> bool { v.word == 18442240486967083008 }
+pub fn is_hole(v: Value) -> bool { v.word == 18442240482672115712 }
+
+@overflow(wrap)
+pub fn is_string(v: Value) -> bool { (v.word >> 32) == HIGH_WORD_STRING }
+@overflow(wrap)
+pub fn is_symbol(v: Value) -> bool { (v.word >> 32) == HIGH_WORD_SYMBOL }
+@overflow(wrap)
+pub fn is_object(v: Value) -> bool { (v.word >> 32) == HIGH_WORD_OBJECT }
+@overflow(wrap)
+pub fn is_bigint(v: Value) -> bool { (v.word >> 32) == HIGH_WORD_BIGINT }
+@overflow(wrap)
+pub fn is_accessor(v: Value) -> bool { (v.word >> 32) == HIGH_WORD_ACCESSOR }
+@overflow(wrap)
+pub fn is_bool(v: Value) -> bool { (v.word >> 32) == HIGH_WORD_BOOL }
+
+pub fn sid(v: Value) -> u32 { if is_string(v) { payload(v) } else { NO_ROW } }
+pub fn id(v: Value) -> u32 { if is_object(v) { payload(v) } else { NO_ROW } }
+pub fn big_id(v: Value) -> u32 { if is_bigint(v) { payload(v) } else { NO_ROW } }
+pub fn symbol_index(v: Value) -> i64 { if is_symbol(v) { payload(v).to_i64() } else { -1 } }
+pub fn flag(v: Value) -> bool { v.word == 18442240495557017601 }
+pub fn num(v: Value) -> f64 { if is_number(v) { bits_f64(v.word) } else { 0.0 } }
+
+@overflow(wrap)
+pub fn tag(v: Value) -> i64 {
+    if is_number(v) {
+        VALUE_TAG_NUMBER
+    } else {
+        ((v.word >> 32).to_i64() - HIGH_WORD_FIRST.to_i64()) - 2
+    }
+}
+
+@overflow(wrap)
+pub fn parts(v: Value) -> ValueParts {
+    if is_number(v) {
+        return .Number(bits_f64(v.word))
+    }
+    match v.word >> 32 {
+        4293918723 => .Undefined
+        4293918724 => .Null
+        4293918725 => .Bool(flag(v))
+        4293918727 => .String(payload(v))
+        4293918729 => .Symbol(payload(v))
+        4293918730 => .BigInt(payload(v))
+        4293918728 => .Object(payload(v))
+        4293918721 => .Accessor(payload(v))
+        _ => .Empty
+    }
+}
+
+@overflow(wrap)
+pub fn valid_encoding(v: Value) -> bool {
+    if is_number(v) {
+        return true
+    }
+    match v.word >> 32 {
+        4293918725 => payload(v) <= 1
+        4293918723 | 4293918724 | 4293918722 => payload(v) == 0
+        4293918727 | 4293918728 | 4293918729 | 4293918730 | 4293918721 => true
+        _ => false
+    }
+}

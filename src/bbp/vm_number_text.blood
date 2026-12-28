@@ -1,0 +1,1029 @@
+namespace bbp.vm.number_text
+
+priv struct Natural {
+    limbs: [u64; 80]
+    used: i64
+}
+
+priv fn natural_zero() -> Natural {
+    Natural {
+        limbs: [
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 0
+        ]
+        used: 0
+    }
+}
+
+priv fn max_i64(a: i64, b: i64) -> i64 { if b > a { b } else { a } }
+priv fn min_i64(a: i64, b: i64) -> i64 { if b < a { b } else { a } }
+
+priv fn append_ascii(mut out: Vec<u8>, s: str) {
+    let b: [u8] = s
+    for byte in b {
+        out.push(byte)
+    }
+}
+
+priv fn push_i64_decimal(mut out: Vec<u8>, v: i64) {
+    let tmp = std.bytes.Bytes.new()
+    tmp.push_i64(v)
+    let b: [u8] = tmp.view_of()
+    for byte in b {
+        out.push(byte)
+    }
+}
+
+priv fn resize_u8(mut v: Vec<u8>, new_len: u64, fill: u8) {
+    if new_len <= v.len() {
+        while v.len() > new_len {
+            let _ = v.pop() catch { std.NotFound { .. } => break }
+        }
+        return
+    }
+    v.reserve(new_len - v.len())
+    while v.len() < new_len {
+        v.push(fill)
+    }
+}
+
+priv fn truncate_u8(mut v: Vec<u8>, new_len: u64) {
+    while v.len() > new_len {
+        let _ = v.pop() catch { std.NotFound { .. } => break }
+    }
+}
+
+priv fn eq_bytes(a: [u8], b: str) -> bool {
+    let bs: [u8] = b
+    if a.len() != bs.len() {
+        return false
+    }
+    for i in 0..bs.len() {
+        if a[i] != bs[i] {
+            return false
+        }
+    }
+    true
+}
+
+pub fn bits(x: f64) -> u64 {
+    x.to_bits()
+}
+
+pub fn is_digit(c: u8) -> bool {
+    c >= 48 && c <= 57
+}
+
+pub fn shortest(x: f64, mut digits: Vec<u8>) -> i64 {
+    let tb = std.bytes.Bytes.new()
+    bbp.rt.fmt.fmt_f64(mut tb, x)
+    let t: [u8] = tb.view_of()
+    let all: Vec<u8> = []
+    let point: i64 = -1
+    let i: u64 = 0
+    while i < t.len() && t[i] != 101 {
+        if t[i] == 46 {
+            point = all.len().to_i64()
+        } else {
+            all.push(t[i])
+        }
+        i += 1
+    }
+    if point < 0 {
+        point = all.len().to_i64()
+    }
+    let exponent: i64 = 0
+    if i < t.len() {
+        i += 1
+        let negative = t[i] == 45
+        if t[i] == 45 || t[i] == 43 {
+            i += 1
+        }
+        while i < t.len() {
+            exponent = exponent.wrapping_mul(10).wrapping_add((t[i] - 48).to_i64())
+            i += 1
+        }
+        if negative {
+            exponent = exponent.wrapping_neg()
+        }
+    }
+    let lead: u64 = 0
+    while lead + 1 < all.len() && all[lead] == 48 {
+        lead += 1
+    }
+    let end: u64 = all.len()
+    while end > lead + 1 && all[end - 1] == 48 {
+        end -= 1
+    }
+    for k in lead..end {
+        digits.push(all[k])
+    }
+    (point + exponent) - lead.to_i64()
+}
+
+pub fn append_decimal(mut out: Vec<u8>, x: f64) {
+    if x != x {
+        append_ascii(mut out, "NaN")
+        return
+    }
+    if x == 0.0 {
+        out.push(48)
+        return
+    }
+    if x > 1.7976931348623157e+308 {
+        append_ascii(mut out, "Infinity")
+        return
+    }
+    if x < -1.7976931348623157e+308 {
+        append_ascii(mut out, "-Infinity")
+        return
+    }
+    if x < 0.0 {
+        out.push(45)
+    }
+    let digits: Vec<u8> = []
+    let n: i64 = shortest(if x < 0.0 { -x } else { x }, mut digits)
+    let k: i64 = digits.len().to_i64()
+    if k <= n && n <= 21 {
+        for b in digits {
+            out.push(b)
+        }
+        for _ in 0..(n - k) {
+            out.push(48)
+        }
+    } else if 0 < n && n <= 21 {
+        let nu = n.to_u64()
+        for i in 0..nu {
+            out.push(digits[i])
+        }
+        out.push(46)
+        for i in nu..digits.len() {
+            out.push(digits[i])
+        }
+    } else if -6 < n && n <= 0 {
+        append_ascii(mut out, "0.")
+        for _ in 0..(-n) {
+            out.push(48)
+        }
+        for b in digits {
+            out.push(b)
+        }
+    } else {
+        out.push(digits[0])
+        if k > 1 {
+            out.push(46)
+            for i in 1..digits.len() {
+                out.push(digits[i])
+            }
+        }
+        out.push(101)
+        out.push(if n > 0 { 43 } else { 45 })
+        push_i64_decimal(mut out, if n > 0 { n - 1 } else { 1 - n })
+    }
+}
+
+@overflow(wrap)
+priv fn radix_integer(digits: [u8], bits_per: i64) -> f64 {
+    if digits.len() == 0 {
+        return std.f64.NAN
+    }
+    let bp = bits_per.to_u64()
+    let radix: u64 = 1u64 << bp
+    let m: u64 = 0
+    let scale_val: i64 = 0
+    let sticky = false
+    for c in digits {
+        let d: u64 = if is_digit(c) {
+            (c - 48).to_u64()
+        } else if c >= 97 && c <= 102 {
+            ((c - 97) + 10).to_u64()
+        } else if c >= 65 && c <= 70 {
+            ((c - 65) + 10).to_u64()
+        } else {
+            16
+        }
+        if d >= radix {
+            return std.f64.NAN
+        }
+        if m < 72057594037927936 {
+            m = (m << bp) | d
+        } else {
+            scale_val += bits_per
+            if d != 0 {
+                sticky = true
+            }
+        }
+    }
+    let length: i64 = 0
+    while length < 64 && (m >> length.to_u64()) != 0 {
+        length += 1
+    }
+    if length > 53 {
+        let excess: i64 = length - 53
+        let eu = excess.to_u64()
+        let low: u64 = m & ((1u64 << eu) - 1)
+        let half: u64 = 1u64 << (eu - 1)
+        m >>= eu
+        scale_val += excess
+        if low > half || (low == half && (sticky || (m & 1) == 1)) {
+            m += 1
+        }
+    }
+    let v: f64 = m.to_i64().to_f64()
+    while scale_val >= 32 && v != std.f64.INFINITY {
+        v *= 4294967296.0
+        scale_val -= 32
+    }
+    while scale_val > 0 && v != std.f64.INFINITY {
+        v *= 2.0
+        scale_val -= 1
+    }
+    v
+}
+
+pub fn decimal_literal(t: [u8]) -> bool {
+    let i: u64 = 0
+    if i < t.len() && (t[i] == 43 || t[i] == 45) {
+        i += 1
+    }
+    let digits: i64 = 0
+    while i < t.len() && is_digit(t[i]) {
+        i += 1
+        digits += 1
+    }
+    if i < t.len() && t[i] == 46 {
+        i += 1
+        while i < t.len() && is_digit(t[i]) {
+            i += 1
+            digits += 1
+        }
+    }
+    if digits == 0 {
+        return false
+    }
+    if i < t.len() && (t[i] == 101 || t[i] == 69) {
+        i += 1
+        if i < t.len() && (t[i] == 43 || t[i] == 45) {
+            i += 1
+        }
+        let exponent: i64 = 0
+        while i < t.len() && is_digit(t[i]) {
+            i += 1
+            exponent += 1
+        }
+        if exponent == 0 {
+            return false
+        }
+    }
+    i == t.len()
+}
+
+pub fn parse_literal(t: [u8]) -> f64 {
+    if t.len() == 0 {
+        return 0.0
+    }
+    if eq_bytes(t, "Infinity") || eq_bytes(t, "+Infinity") {
+        return std.f64.INFINITY
+    }
+    if eq_bytes(t, "-Infinity") {
+        return -std.f64.INFINITY
+    }
+    if t.len() >= 2 && t[0] == 48 {
+        let p = t[1]
+        if p == 120 || p == 88 {
+            return radix_integer(t[2..t.len()], 4)
+        }
+        if p == 111 || p == 79 {
+            return radix_integer(t[2..t.len()], 3)
+        }
+        if p == 98 || p == 66 {
+            return radix_integer(t[2..t.len()], 1)
+        }
+    }
+    if !decimal_literal(t) {
+        return std.f64.NAN
+    }
+    let (v, ok) = bbp.rt.parse_flt.parse_flt(t)
+    if ok { v } else { std.f64.NAN }
+}
+
+@overflow(wrap)
+priv fn shifted(value: u64, shift: i64) -> Natural {
+    let n = natural_zero()
+    for bit in 0..64 {
+        if (value & (1u64 << bit)) != 0 {
+            let at: i64 = shift + bit.to_i64()
+            let idx = (at / 32).to_u64()
+            let rem = bbp.rt.ops.euclid_mod_i64(at, 32).to_u64()
+            n.limbs[idx] = n.limbs[idx] | (1u64 << rem)
+            n.used = (at / 32) + 1
+        }
+    }
+    n
+}
+
+priv fn normalize(mut n: Natural) {
+    while n.used > 0 && n.limbs[(n.used - 1).to_u64()] == 0 {
+        n.used -= 1
+    }
+}
+
+@overflow(wrap)
+priv fn divide(mut n: Natural, by: u64, mut work: i64) -> u8 {
+    let rest: u64 = 0
+    let i: i64 = n.used
+    work += n.used
+    while i > 0 {
+        i -= 1
+        let iu = i.to_u64()
+        let v: u64 = (rest << 32) | n.limbs[iu]
+        n.limbs[iu] = v / by
+        rest = v % by
+    }
+    normalize(mut n)
+    rest.to_u8()
+}
+
+@overflow(wrap)
+priv fn multiply(mut n: Natural, by: u64, mut work: i64) {
+    let carry: u64 = 0
+    work += n.used
+    for i in 0..n.used.to_u64() {
+        carry += n.limbs[i] * by
+        n.limbs[i] = carry & 4294967295
+        carry >>= 32
+    }
+    if carry != 0 {
+        assert n.used < 80
+        n.limbs[n.used.to_u64()] = carry
+        n.used += 1
+    }
+}
+
+priv fn compare(a: Natural, b: Natural, mut work: i64) -> i64 {
+    work += 1
+    if a.used != b.used {
+        return if a.used < b.used { -1 } else { 1 }
+    }
+    let i: i64 = a.used
+    while i > 0 {
+        i -= 1
+        work += 1
+        let iu = i.to_u64()
+        if a.limbs[iu] != b.limbs[iu] {
+            return if a.limbs[iu] < b.limbs[iu] { -1 } else { 1 }
+        }
+    }
+    0
+}
+
+@overflow(wrap)
+priv fn subtract(a: Natural, b: Natural, mut work: i64) -> Natural {
+    let out = natural_zero()
+    let borrow: u64 = 0
+    work += a.used
+    for i in 0..a.used.to_u64() {
+        let v: u64 = ((4294967296 + a.limbs[i]) - b.limbs[i]) - borrow
+        out.limbs[i] = v & 4294967295
+        borrow = if v < 4294967296 { 1 } else { 0 }
+    }
+    out.used = a.used
+    assert borrow == 0
+    normalize(mut out)
+    out
+}
+
+@overflow(wrap)
+pub fn append_radix(mut out: Vec<u8>, x: f64, radix: i64) -> i64 {
+    if radix == 10 || x != x || x == 0.0 || x > 1.7976931348623157e+308 || x < -1.7976931348623157e+308 {
+        append_decimal(mut out, x)
+        return out.len().to_i64()
+    }
+    let b: u64 = bits(if x < 0.0 { -x } else { x })
+    let biased: i64 = ((b >> 52) & 2047).to_i64()
+    let m: u64 = (b & 4503599627370495) | (if biased == 0 { 0 } else { 4503599627370496 })
+    let e: i64 = max_i64(biased, 1) - 1075
+    let r: u64 = radix.to_u64()
+    let integer = shifted(
+        if e >= 0 {
+            m
+        } else if (-e) < 64 {
+            m >> (-e).to_u64()
+        } else {
+            0
+        }
+        max_i64(e, 0)
+    )
+    let reverse: Vec<u8> = []
+    let work: i64 = 0
+    loop {
+        reverse.push(divide(mut integer, r, mut work))
+        if integer.used == 0 {
+            break
+        }
+    }
+    let digits: Vec<u8> = Vec.with_capacity<u8>(reverse.len())
+    let i: u64 = reverse.len()
+    while i > 0 {
+        i -= 1
+        digits.push(reverse[i])
+    }
+    let integer_len: i64 = digits.len().to_i64()
+    if e < 0 {
+        let fraction: u64 = if (-e) >= 64 {
+            m
+        } else {
+            m & ((1u64 << (-e).to_u64()) - 1)
+        }
+        let remainder = shifted(fraction, e + 1075)
+        if remainder.used > 0 {
+            let denominator = shifted(1, 1075)
+            let half = shifted(1, 1074)
+            let upper = shifted(1, e + 1074)
+            let lower = shifted(
+                1
+                (e + 1074) - (if biased > 1 && m == 4503599627370496 { 1 } else { 0 })
+            )
+            let inclusive = (m & 1) == 0
+            for _ in 0..1075 {
+                multiply(mut remainder, r, mut work)
+                digits.push((remainder.limbs[33] >> 19).to_u8())
+                remainder.limbs[33] = remainder.limbs[33] & 524287
+                normalize(mut remainder)
+                multiply(mut lower, r, mut work)
+                multiply(mut upper, r, mut work)
+                let below = compare(remainder, lower, mut work)
+                let rest = subtract(denominator, remainder, mut work)
+                let above = compare(rest, upper, mut work)
+                let down = below < 0 || (inclusive && below == 0)
+                let up = above < 0 || (inclusive && above == 0)
+                if !down && !up {
+                    continue
+                }
+                let side = compare(remainder, half, mut work)
+                let parity: i64 = 0
+                for d in digits {
+                    parity = ((parity * radix) + d.to_i64()) & 1
+                }
+                if up && (!down || side > 0 || (side == 0 && parity != 0)) {
+                    let at: u64 = digits.len()
+                    while at > 0 {
+                        at -= 1
+                        digits[at] = digits[at] + 1
+                        if digits[at].to_i64() != radix {
+                            break
+                        }
+                        digits[at] = 0
+                        if at == 0 {
+                            resize_u8(mut digits, digits.len() + 1, 0)
+                            digits[0] = 1
+                            integer_len += 1
+                        }
+                    }
+                }
+                break
+            }
+        }
+    }
+    while digits.len().to_i64() > integer_len && digits[digits.len() - 1] == 0 {
+        truncate_u8(mut digits, digits.len() - 1)
+    }
+    if x < 0.0 {
+        out.push(45)
+    }
+    let alphabet: [u8] = "0123456789abcdefghijklmnopqrstuvwxyz"
+    for at in 0..digits.len() {
+        if at.to_i64() == integer_len {
+            out.push(46)
+        }
+        out.push(alphabet[digits[at].to_u64()])
+    }
+    work + out.len().to_i64()
+}
+
+priv fn exact_decimal(x: f64, mut digits: Vec<u8>, mut work: i64) -> i64 {
+    if x == 0.0 {
+        digits.push(48)
+        work += 1
+        return 1
+    }
+    let b: u64 = bits(x)
+    let biased: i64 = ((b >> 52) & 2047).to_i64()
+    let m: u64 = (b & 4503599627370495) | (if biased == 0 { 0 } else { 4503599627370496 })
+    let e: i64 = max_i64(biased, 1) - 1075
+    while e < 0 && (m & 1) == 0 {
+        m >>= 1
+        e += 1
+        work += 1
+    }
+    let n = shifted(m, max_i64(e, 0))
+    for _ in 0..max_i64(-e, 0) {
+        multiply(mut n, 5, mut work)
+    }
+    let reverse: Vec<u8> = []
+    while n.used > 0 {
+        reverse.push(48 + divide(mut n, 10, mut work))
+    }
+    let i: u64 = reverse.len()
+    while i > 0 {
+        i -= 1
+        digits.push(reverse[i])
+        work += 1
+    }
+    digits.len().to_i64() - max_i64(-e, 0)
+}
+
+priv fn round_digits(mut digits: Vec<u8>, point: i64, keep: i64) -> i64 {
+    if keep >= digits.len().to_i64() {
+        return point
+    }
+    let up = keep >= 0 && digits[keep.to_u64()] >= 53
+    truncate_u8(mut digits, max_i64(keep, 0).to_u64())
+    if up {
+        let i: u64 = digits.len()
+        while i > 0 && digits[i - 1] == 57 {
+            i -= 1
+            digits[i] = 48
+        }
+        if i == 0 {
+            resize_u8(mut digits, digits.len() + 1, 48)
+            digits[0] = 49
+            return point + 1
+        }
+        digits[i - 1] = digits[i - 1] + 1
+    }
+    if digits.len() == 0 {
+        digits.push(48)
+        return 1
+    }
+    point
+}
+
+priv fn append_plain(mut out: Vec<u8>, digits: [u8], point: i64, places: i64) {
+    if point <= 0 {
+        out.push(48)
+    } else {
+        for i in 0..point.to_u64() {
+            out.push(if i < digits.len() { digits[i] } else { 48 })
+        }
+    }
+    if places > 0 {
+        out.push(46)
+        for i in 0..places {
+            let at: i64 = point + i
+            out.push(if at >= 0 && at.to_u64() < digits.len() { digits[at.to_u64()] } else { 48 })
+        }
+    }
+}
+
+priv fn append_exponent(mut out: Vec<u8>, digits: [u8], point: i64) {
+    out.push(digits[0])
+    if digits.len() > 1 {
+        out.push(46)
+        for i in 1..digits.len() {
+            out.push(digits[i])
+        }
+    }
+    out.push(101)
+    out.push(if point > 0 { 43 } else { 45 })
+    push_i64_decimal(mut out, if point > 0 { point - 1 } else { 1 - point })
+}
+
+pub fn append_fixed(mut out: Vec<u8>, x: f64, places: i64) -> i64 {
+    if x != x || x >= 1e+21 || x <= -1e+21 {
+        append_decimal(mut out, x)
+        return out.len().to_i64()
+    }
+    if x < 0.0 {
+        out.push(45)
+    }
+    let digits: Vec<u8> = []
+    let work: i64 = 0
+    let n: i64 = exact_decimal(if x < 0.0 { -x } else { x }, mut digits, mut work)
+    let point: i64 = round_digits(mut digits, n, n + places)
+    append_plain(mut out, digits.view_of(), point, places)
+    work + out.len().to_i64()
+}
+
+pub fn append_significant(mut out: Vec<u8>, x: f64, precision: i64, exponential: bool) -> i64 {
+    if x != x || x > 1.7976931348623157e+308 || x < -1.7976931348623157e+308 {
+        append_decimal(mut out, x)
+        return out.len().to_i64()
+    }
+    if x < 0.0 {
+        out.push(45)
+    }
+    let magnitude: f64 = if x < 0.0 { -x } else { x }
+    let digits: Vec<u8> = []
+    let work: i64 = 0
+    let point: i64 = 1
+    if precision == 0 {
+        if magnitude == 0.0 {
+            digits.push(48)
+        } else {
+            point = shortest(magnitude, mut digits)
+        }
+    } else {
+        point = exact_decimal(magnitude, mut digits, mut work)
+        point = round_digits(mut digits, point, precision)
+        resize_u8(mut digits, precision.to_u64(), 48)
+    }
+    if exponential || point <= -6 || point > precision {
+        append_exponent(mut out, digits.view_of(), point)
+    } else {
+        append_plain(mut out, digits.view_of(), point, max_i64(digits.len().to_i64() - point, 0))
+    }
+    work + out.len().to_i64()
+}
+
+@overflow(wrap)
+priv fn round_integer(mant: u64, dropped: i64, sticky: bool) -> f64 {
+    if mant == 0 {
+        return 0.0
+    }
+    let length: i64 = 0
+    while length < 64 && (mant >> length.to_u64()) != 0 {
+        length += 1
+    }
+    let shift: i64 = if length > 53 { length - 53 } else { 0 }
+    let m: u64 = mant >> shift.to_u64()
+    if shift > 0 {
+        let su = shift.to_u64()
+        let rest: u64 = mant & ((1u64 << su) - 1)
+        let half: u64 = 1u64 << (su - 1)
+        if rest > half || (rest == half && (sticky || (m & 1) == 1)) {
+            m += 1
+        }
+    }
+    let scale_val: i64 = shift + dropped
+    if scale_val > 1023 {
+        return std.f64.INFINITY
+    }
+    let v: f64 = m.to_i64().to_f64()
+    while scale_val >= 32 && v != std.f64.INFINITY {
+        v *= 4294967296.0
+        scale_val -= 32
+    }
+    while scale_val > 0 && v != std.f64.INFINITY {
+        v *= 2.0
+        scale_val -= 1
+    }
+    v
+}
+
+@overflow(wrap)
+priv fn limbs_value(limbs: [u64]) -> f64 {
+    if limbs.len() == 0 {
+        return 0.0
+    }
+    if limbs.len() <= 2 {
+        let x: u64 = if limbs.len() == 2 {
+            (limbs[1] << 32) | limbs[0]
+        } else {
+            limbs[0]
+        }
+        if x <= 9007199254740992 {
+            return x.to_i64().to_f64()
+        }
+    }
+    let mant: u64 = 0
+    let dropped: i64 = 0
+    let sticky = false
+    let k: i64 = limbs.len().to_i64() - 1
+    while k >= 0 {
+        let lk = limbs[k.to_u64()]
+        let bit: i64 = 31
+        while bit >= 0 {
+            let b: u64 = (lk >> bit.to_u64()) & 1
+            if (mant >> 63) == 0 {
+                mant = (mant << 1) | b
+            } else {
+                dropped += 1
+                if b != 0 {
+                    sticky = true
+                }
+            }
+            bit -= 1
+        }
+        k -= 1
+    }
+    round_integer(mant, dropped, sticky)
+}
+
+@overflow(wrap)
+pub fn parse_int_u8(t: [u8], radix_in: i64) -> (f64, i64) {
+    let i: u64 = 0
+    let negative = false
+    if i < t.len() && (t[i] == 43 || t[i] == 45) {
+        negative = t[i] == 45
+        i += 1
+    }
+    let radix: i64 = radix_in
+    let strip = true
+    if radix != 0 {
+        if radix < 2 || radix > 36 {
+            return (std.f64.NAN, i.to_i64())
+        }
+        if radix != 16 {
+            strip = false
+        }
+    } else {
+        radix = 10
+    }
+    if strip && t.len() - i >= 2 && t[i] == 48 && (t[i + 1] == 120 || t[i + 1] == 88) {
+        i += 2
+        radix = 16
+    }
+    let limbs: Vec<u64> = []
+    let any = false
+    let r: u64 = radix.to_u64()
+    while i < t.len() {
+        let c = t[i]
+        let d: i64 = if c >= 48 && c <= 57 {
+            (c - 48).to_i64()
+        } else if c >= 97 && c <= 122 {
+            ((c - 97) + 10).to_i64()
+        } else if c >= 65 && c <= 90 {
+            ((c - 65) + 10).to_i64()
+        } else {
+            99
+        }
+        if d >= radix {
+            break
+        }
+        any = true
+        let carry: u64 = d.to_u64()
+        for elem in mut limbs {
+            carry += elem * r
+            elem = carry & 4294967295
+            carry >>= 32
+        }
+        if carry != 0 {
+            if limbs.len() == 32 {
+                return (if negative { -std.f64.INFINITY } else { std.f64.INFINITY }, (i + 1).to_i64())
+            }
+            limbs.push(carry)
+        }
+        i += 1
+    }
+    let read: i64 = min_i64((i + 1).to_i64(), t.len().to_i64())
+    if !any {
+        return (std.f64.NAN, read)
+    }
+    let v: f64 = limbs_value(limbs.view_of())
+    (if negative { -v } else { v }, read)
+}
+
+@overflow(wrap)
+pub fn parse_int_u16(t: [u16], radix_in: i64) -> (f64, i64) {
+    let i: u64 = 0
+    let negative = false
+    if i < t.len() && (t[i] == 43 || t[i] == 45) {
+        negative = t[i] == 45
+        i += 1
+    }
+    let radix: i64 = radix_in
+    let strip = true
+    if radix != 0 {
+        if radix < 2 || radix > 36 {
+            return (std.f64.NAN, i.to_i64())
+        }
+        if radix != 16 {
+            strip = false
+        }
+    } else {
+        radix = 10
+    }
+    if strip && t.len() - i >= 2 && t[i] == 48 && (t[i + 1] == 120 || t[i + 1] == 88) {
+        i += 2
+        radix = 16
+    }
+    let limbs: Vec<u64> = []
+    let any = false
+    let r: u64 = radix.to_u64()
+    while i < t.len() {
+        let c = t[i]
+        let d: i64 = if c >= 48 && c <= 57 {
+            (c - 48).to_i64()
+        } else if c >= 97 && c <= 122 {
+            ((c - 97) + 10).to_i64()
+        } else if c >= 65 && c <= 90 {
+            ((c - 65) + 10).to_i64()
+        } else {
+            99
+        }
+        if d >= radix {
+            break
+        }
+        any = true
+        let carry: u64 = d.to_u64()
+        for elem in mut limbs {
+            carry += elem * r
+            elem = carry & 4294967295
+            carry >>= 32
+        }
+        if carry != 0 {
+            if limbs.len() == 32 {
+                return (if negative { -std.f64.INFINITY } else { std.f64.INFINITY }, (i + 1).to_i64())
+            }
+            limbs.push(carry)
+        }
+        i += 1
+    }
+    let read: i64 = min_i64((i + 1).to_i64(), t.len().to_i64())
+    if !any {
+        return (std.f64.NAN, read)
+    }
+    let v: f64 = limbs_value(limbs.view_of())
+    (if negative { -v } else { v }, read)
+}
+
+@overflow(wrap)
+pub fn parse_float_u8(t: [u8]) -> (f64, i64) {
+    let i: u64 = 0
+    let negative = false
+    if i < t.len() && (t[i] == 43 || t[i] == 45) {
+        negative = t[i] == 45
+        i += 1
+    }
+    let infinity: [u8] = "Infinity"
+    if t.len() - i >= infinity.len() {
+        let same = for j in 0..infinity.len() {
+            if t[i + j] != infinity[j] {
+                break false
+            }
+        } else {
+            true
+        }
+        if same {
+            return (if negative { -std.f64.INFINITY } else { std.f64.INFINITY }, (i + infinity.len()).to_i64())
+        }
+    }
+    let state: i64 = 0
+    let any = false
+    let digits: Vec<u8> = []
+    let fraction: i64 = 0
+    let dropped: i64 = 0
+    let sticky = false
+    let exponent: i64 = 0
+    let exponent_negative = false
+    while i < t.len() {
+        let c = t[i]
+        let digit = c >= 48 && c <= 57
+        let next: i64 = -1
+        if digit {
+            next = if state <= 2 { 2 } else if state <= 4 { 4 } else { 7 }
+        } else if c == 46 {
+            next = if state == 0 { 3 } else if state == 2 { 4 } else { -1 }
+        } else if c == 101 || c == 69 {
+            next = if state == 2 || state == 4 { 5 } else { -1 }
+        } else if c == 43 || c == 45 {
+            next = if state == 5 { 6 } else { -1 }
+        }
+        if next < 0 {
+            break
+        }
+        if next == 7 {
+            exponent = min_i64((exponent * 10) + (c - 48).to_i64(), 4000000000)
+        } else if state == 5 && c == 45 {
+            exponent_negative = true
+        } else if digit {
+            any = true
+            if next == 4 {
+                fraction += 1
+            }
+            if c != 48 || digits.len() > 0 {
+                if digits.len() < 1100 {
+                    digits.push(c)
+                } else {
+                    dropped += 1
+                    if c != 48 {
+                        sticky = true
+                    }
+                }
+            }
+        }
+        state = next
+        i += 1
+    }
+    let read: i64 = min_i64((i + 1).to_i64(), t.len().to_i64())
+    if !any {
+        return (std.f64.NAN, read)
+    }
+    if digits.len() == 0 {
+        return (if negative { -0.0 } else { 0.0 }, read)
+    }
+    let shift: i64 = dropped - fraction
+    if state == 7 {
+        shift += if exponent_negative { -exponent } else { exponent }
+    }
+    if sticky {
+        digits.push(49)
+        shift -= 1
+    }
+    digits.push(101)
+    push_i64_decimal(mut digits, shift)
+    let (v, ok) = bbp.rt.parse_flt.parse_flt(digits.view_of())
+    if !ok {
+        return (std.f64.NAN, read)
+    }
+    (if negative { -v } else { v }, read)
+}
+
+@overflow(wrap)
+pub fn parse_float_u16(t: [u16]) -> (f64, i64) {
+    let i: u64 = 0
+    let negative = false
+    if i < t.len() && (t[i] == 43 || t[i] == 45) {
+        negative = t[i] == 45
+        i += 1
+    }
+    let infinity: [u8] = "Infinity"
+    if t.len() - i >= infinity.len() {
+        let same = for j in 0..infinity.len() {
+            if t[i + j] != infinity[j].to_u16() {
+                break false
+            }
+        } else {
+            true
+        }
+        if same {
+            return (if negative { -std.f64.INFINITY } else { std.f64.INFINITY }, (i + infinity.len()).to_i64())
+        }
+    }
+    let state: i64 = 0
+    let any = false
+    let digits: Vec<u8> = []
+    let fraction: i64 = 0
+    let dropped: i64 = 0
+    let sticky = false
+    let exponent: i64 = 0
+    let exponent_negative = false
+    while i < t.len() {
+        let c = t[i]
+        let digit = c >= 48 && c <= 57
+        let next: i64 = -1
+        if digit {
+            next = if state <= 2 { 2 } else if state <= 4 { 4 } else { 7 }
+        } else if c == 46 {
+            next = if state == 0 { 3 } else if state == 2 { 4 } else { -1 }
+        } else if c == 101 || c == 69 {
+            next = if state == 2 || state == 4 { 5 } else { -1 }
+        } else if c == 43 || c == 45 {
+            next = if state == 5 { 6 } else { -1 }
+        }
+        if next < 0 {
+            break
+        }
+        if next == 7 {
+            exponent = min_i64((exponent * 10) + (c - 48).to_i64(), 4000000000)
+        } else if state == 5 && c == 45 {
+            exponent_negative = true
+        } else if digit {
+            any = true
+            if next == 4 {
+                fraction += 1
+            }
+            if c != 48 || digits.len() > 0 {
+                if digits.len() < 1100 {
+                    digits.push(c.to_u8())
+                } else {
+                    dropped += 1
+                    if c != 48 {
+                        sticky = true
+                    }
+                }
+            }
+        }
+        state = next
+        i += 1
+    }
+    let read: i64 = min_i64((i + 1).to_i64(), t.len().to_i64())
+    if !any {
+        return (std.f64.NAN, read)
+    }
+    if digits.len() == 0 {
+        return (if negative { -0.0 } else { 0.0 }, read)
+    }
+    let shift: i64 = dropped - fraction
+    if state == 7 {
+        shift += if exponent_negative { -exponent } else { exponent }
+    }
+    if sticky {
+        digits.push(49)
+        shift -= 1
+    }
+    digits.push(101)
+    push_i64_decimal(mut digits, shift)
+    let (v, ok) = bbp.rt.parse_flt.parse_flt(digits.view_of())
+    if !ok {
+        return (std.f64.NAN, read)
+    }
+    (if negative { -v } else { v }, read)
+}

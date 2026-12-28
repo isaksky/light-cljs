@@ -1,0 +1,833 @@
+namespace light_cljs.runtime_assets_gen
+
+// Direct Blood port of runtime preprocessing for `runtime/js_runtime.js`:
+// - `strip_headers`: embedded runtime (`js_runtime.js`)
+// - `dev_runtime`: dev-mode runtime (`js_dev_runtime.js`)
+// - `generate_facts_and_terse`: `runtime-facts.tsv` and `terse_runtime.json`
+//
+// Reuses `light_cljs.js_syntax` so `gen_runtime_assets.bb` needs no Cargo/Rust build.
+
+@derive(Eq, Show)
+pub struct GenError {
+    pub message: str
+}
+
+priv fn is_ascii_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == 0x0b || b == 0x0c
+}
+
+priv fn trim_start_view(s: str) -> view str {
+    let bs: [u8] = s
+    let i: u64 = 0
+    while i < bs.len() && is_ascii_ws(bs[i]) {
+        i += 1
+    }
+    s[i..bs.len()]
+}
+
+priv fn trim_end_view(s: str) -> view str {
+    let bs: [u8] = s
+    let end = bs.len()
+    while end > 0 && is_ascii_ws(bs[end - 1]) {
+        end -= 1
+    }
+    s[0..end]
+}
+
+priv fn first_word(s: str) -> str {
+    let bs: [u8] = s
+    let i: u64 = 0
+    while i < bs.len() && is_ascii_ws(bs[i]) {
+        i += 1
+    }
+    let start = i
+    while i < bs.len() && !is_ascii_ws(bs[i]) {
+        i += 1
+    }
+    let v: view str = s[start..i]
+    v.to_owned()
+}
+
+priv fn cmp_str_bytes(a: str, b: str) -> Ordering {
+    let ab: [u8] = a
+    let bb: [u8] = b
+    std.bytes.cmp(ab, bb)
+}
+
+priv fn sort_dedup_strs(mut xs: Vec<str>) {
+    if xs.len() <= 1 {
+        return
+    }
+    xs.sort_by({ a, b => cmp_str_bytes(a, b) })
+    let w: u64 = 1
+    for i in 1..xs.len() {
+        if xs[i] != xs[w - 1] {
+            if w != i {
+                xs[w] = xs[i].clone()
+            }
+            w += 1
+        }
+    }
+    while xs.len() > w {
+        let _ = xs.pop() catch { std.NotFound { .. } => break }
+    }
+}
+
+priv fn replace_first(hay: str, needle: str, repl: str) -> (str, bool) {
+    let pos_opt: Option<u64> = try hay.find(needle)
+    let .Some(pos) = pos_opt else {
+        return (hay.clone(), false)
+    }
+    let out = std.bytes.Bytes.with_capacity(hay.len() + repl.len())
+    let hb: [u8] = hay
+    out.push_bytes(hb[0..pos])
+    out.push_str(repl)
+    out.push_bytes(hb[(pos + needle.len())..hb.len()])
+    (out.to_str() ?? "", true)
+}
+
+/// Strip lines whose first non-whitespace characters are `//@`.
+pub fn strip_headers(source: str) -> str {
+    let sb: [u8] = source
+    let n = sb.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    let pos: u64 = 0
+    while pos < n {
+        let nl = std.bytes.find_byte(sb, pos, n, '\n')
+        let end = if nl < n { nl + 1 } else { n }
+        let line: view str = source[pos..end]
+        let trimmed = trim_start_view(line.to_owned())
+        if !trimmed.starts_with("//@") {
+            out.push_bytes(sb[pos..end])
+        }
+        pos = end
+    }
+    out.to_str() ?? ""
+}
+
+priv fn is_dev_skip_unit(unit: str) -> bool {
+    unit == "hostExt.core"
+        || unit == "hostExtEscaped.on"
+        || unit == "hostExtSeqEscaped.on"
+        || unit == "hostExtPrintEscaped.on"
+        || unit == "slotWrites.hostExt"
+}
+
+priv fn is_dev_replaced_unit(unit: str) -> bool {
+    unit == "implementsProtocol"
+        || unit == "satisfies"
+        || unit == "printSequential"
+        || unit == "printMapEntries"
+        || unit == "printValues"
+}
+
+priv const FAST_IMPLEMENTS_PROTOCOL: str = "  function implementsProtocol(protocol, value) {\n    if (protocol == null) return false;\n    const ci = protocol.coreInfo$$LKEY;\n    if (ci !== undefined) {\n      const mask = ci.mask;\n      if (value != null) {\n        if (mask && (value[mask[0]] & mask[1])) return true;\n        if (value[ci.marker] === protocolSentinel) return true;\n        if (ci.storeNative && mask && value.cljs$$lang$$kind$$$$LKEY < 64 && value[mask[0]]) return false;\n      }\n      return !!ci.native?.(value);\n    }\n    let slot = protocol.slot$$LKEY;\n    if (slot === undefined) {\n      const key = protocolNames.get(protocol);\n      if (key) slot = protocol.slot$$LKEY = protocolSlot(key, 0);\n      else return coreProtocolImplementation(protocol, value);\n    }\n    return value != null && value[slot] === protocolSentinel;\n  }\n"
+
+priv const FAST_SATISFIES: str = "  function satisfies(protocol, value) {\n    if (protocol == null) return false;\n    const ci = protocol.coreInfo$$LKEY;\n    if (ci !== undefined) {\n      const mask = ci.mask;\n      if (value != null) {\n        if (mask && (value[mask[0]] & mask[1])) return true;\n        if (value[ci.marker] === protocolSentinel) return true;\n        if (ci.storeNative && mask && value.cljs$$lang$$kind$$$$LKEY < 64 && value[mask[0]]) return false;\n      }\n      if (ci.native?.(value)) return true;\n      if (ownedProtocolValue(value)) return false;\n      if (mask && value?.[mask[0]]) return false;\n      const type = nativeType(value);\n      if (protocol[type] || protocol._) return true;\n      const natives = nativeMethods.get(ci.name);\n      return natives !== undefined && !!(natives.get(type) || natives.get(\"_\"));\n    }\n    let slot = protocol.slot$$LKEY;\n    if (slot === undefined) {\n      const key = protocolNames.get(protocol);\n      if (key) slot = protocol.slot$$LKEY = protocolSlot(key, 0);\n      else {\n        if (coreProtocolImplementation(protocol, value)) return true;\n        if (ownedProtocolValue(value)) return false;\n        const coreName = coreProtocolNames.get(protocol);\n        const mask = protocolMasks.get(coreName);\n        if (mask && value?.[mask[0]]) return false;\n        return coreName ? !!(protocol[nativeType(value)] || protocol._ || nativeMethods.get(coreName)?.get(nativeType(value)) || nativeMethods.get(coreName)?.get(\"_\")) : false;\n      }\n    }\n    if (value != null && value[slot] === protocolSentinel) return true;\n    return !!(protocol[nativeType(value)] || protocol._);\n  }\n"
+
+priv const DEV_PRINT_SEQUENTIAL: str = "  function printSequential(writer, printOne, begin, separator, end, options, coll, step = 1) {\n    const saved = coreCells.printLevel;\n    coreCells.printLevel = saved == null ? null : saved - 1;\n    try {\n      if (coreCells.printLevel != null && coreCells.printLevel < 0) return writeText(writer, \"#\");\n      writeText(writer, begin);\n      let items = Array.isArray(coll) && (!protocolHooks.programMethod || protocolHooks.noSeqExt());\n      let current = items ? (coll.length ? 0 : null) : printHooks.seq(coll), remaining = printOption(options, \"print-length\", \"printLength\"), printed = false;\n      while (current != null && (remaining == null || remaining !== 0)) {\n        if (printed) writeText(writer, separator);\n        if (step === 2) printOne.call(null, coll[current], writer, options, coll[current + 1]);\n        else printOne.call(null, items ? coll[current] : printHooks.first(current), writer, options);\n        printed = true;\n        if (items && protocolHooks.programMethod && !protocolHooks.noSeqExt()) {\n          items = false;\n          if (step === 2) {\n            const objs = [];\n            for (let j = 0; j < coll.length; j += 2) objs.push({key: coll[j], value: coll[j + 1]});\n            const orig = printOne;\n            printOne = (entry, target, opts) => orig.call(null, entry.key, target, opts, entry.value);\n            current = printHooks.next(IndexedSeqValue(objs, current >> 1, null));\n            step = 1;\n          } else {\n            current = printHooks.next(IndexedSeqValue(coll, current, null));\n          }\n        } else {\n          current = items ? (current + step < coll.length ? current + step : null) : printHooks.next(current);\n        }\n        if (remaining != null) remaining--;\n      }\n      if (current != null) {\n        if (printed) writeText(writer, separator);\n        const marker = options == null ? null : printHooks.option(options, \"more-marker\"); writeText(writer, truth(marker) ? marker : \"...\");\n      }\n      return writeText(writer, end);\n    } finally { coreCells.printLevel = saved; }\n  }\n"
+
+priv const DEV_PRINT_MAP_ENTRIES: str = "  function printMapEntries(entries, writer, options, prefix = \"\", printKey = printWriter, pairs = false) {\n    const ns = !prefix && kindHooks.namespaceOf?.(entries, pairs);\n    if (prefix) writeText(writer, prefix);\n    if (pairs && !ns && options == null && coreCells.printLevel == null && coreCells.printLength == null && (!protocolHooks.programMethod || protocolHooks.noSeqExt())) {\n      writeText(writer, \"{\");\n      for (let i = 0; i < entries.length; i += 2) {\n        if (i) writeText(writer, \", \");\n        printKey(entries[i], writer, null);\n        writeText(writer, \" \");\n        printWriterImpl(entries[i + 1], writer, null);\n        if (protocolHooks.programMethod && !protocolHooks.noSeqExt()) {\n          const objs = [];\n          for (let j = 0; j < entries.length; j += 2) objs.push({key: entries[j], value: entries[j + 1]});\n          let s = printHooks.next(IndexedSeqValue(objs, i >> 1, null));\n          while (s != null) {\n            writeText(writer, \", \");\n            const e = printHooks.first(s);\n            printKey(e.key, writer, null);\n            writeText(writer, \" \");\n            printWriter(e.value, writer, null);\n            s = printHooks.next(s);\n          }\n          break;\n        }\n      }\n      return writeText(writer, \"}\");\n    }\n    const begin = (ns ? \"#:\" + ns : \"\") + \"{\";\n    if (pairs) return printSequential(writer, (key, target, opts, value) => {\n      printKey(ns ? kindHooks.unqualified(key) : key, target, opts); writeText(target, \" \"); return printWriter(value, target, opts);\n    }, begin, \", \", \"}\", options, entries, 2);\n    return printSequential(writer, (entry, target, opts) => {\n      printKey(ns ? kindHooks.unqualified(entry.key) : entry.key, target, opts); writeText(target, \" \"); return printWriter(entry.value, target, opts);\n    }, begin, \", \", \"}\", options, entries);\n  }\n"
+
+priv const DEV_PRINT_VALUES: str = "  function printValues(values, options) {\n    if (protocolHooks.programMethod && !protocolHooks.noSeqExt()) return printHooks.seqText(values, options);\n    if (!values.length) return \"\";\n    const {buffer, writer} = stringWriter();\n    for (let i = 0; i < values.length; i++) {\n      if (i) write(writer, \" \");\n      printWriter(values[i], writer, options);\n      if (protocolHooks.programMethod && !protocolHooks.noSeqExt()) {\n        let s = printHooks.next(IndexedSeqValue(values, i, null));\n        while (s != null) {\n          write(writer, \" \");\n          printWriter(printHooks.first(s), writer, options);\n          s = printHooks.next(s);\n        }\n        break;\n      }\n    }\n    flushWriter(writer); return buffer.text;\n  }\n"
+
+priv const DEV_INIT: str = "  function markHostExt(flags) {\n    if (flags & 1) { hostExt.p0 = hostExt.p1 = -1; hostExt.fn = hostExt.seq = true; hostExt.imeta.on = true; }\n    if (flags & 2) hostExt.seq = true;\n    if (flags & 4) hostExt.p0 = hostExt.p0 | -2147483648;\n  }\n  for (const [protocol, name] of coreProtocolNames) {\n    const mask = protocolMasks.get(name);\n    Object.defineProperty(protocol, \"coreInfo$$LKEY\", {\n      value: {\n        name, mask, marker: protocolSlot(name, 0),\n        native: nativeImplementations.get(protocol),\n        storeNative: storeNativeProtocols.has(name)\n      }\n    });\n  }\n"
+
+/// Exact port of `build.rs::dev_runtime`.
+pub fn dev_runtime(source: str) -> str fails { GenError } {
+    let sb: [u8] = source
+    let n = sb.len()
+    let out = std.bytes.Bytes.with_capacity(n + 4096)
+    let current_unit: Option<str> = .None
+    let skipped_count: u64 = 0
+    let replaced_implements = false
+    let replaced_satisfies = false
+    let replaced_print_seq = false
+    let replaced_print_map = false
+    let replaced_print_values = false
+    let seen_exports = false
+    let exports_patched = false
+
+    let pos: u64 = 0
+    while pos < n {
+        let nl = std.bytes.find_byte(sb, pos, n, '\n')
+        let end = if nl < n { nl + 1 } else { n }
+        let line: str = source[pos..end].clone()
+        let trimmed: str = trim_start_view(line).to_owned()
+        pos = end
+
+        if trimmed.starts_with("//@unit ") {
+            let rest: view str = trimmed[8..trimmed.len()]
+            let name = first_word(rest.to_owned())
+            current_unit = .Some(name.clone())
+            if is_dev_skip_unit(name) {
+                skipped_count += 1
+            } else if name == "implementsProtocol" {
+                out.push_str(FAST_IMPLEMENTS_PROTOCOL)
+                replaced_implements = true
+            } else if name == "satisfies" {
+                out.push_str(FAST_SATISFIES)
+                replaced_satisfies = true
+            } else if name == "printSequential" {
+                out.push_str(DEV_PRINT_SEQUENTIAL)
+                replaced_print_seq = true
+            } else if name == "printMapEntries" {
+                out.push_str(DEV_PRINT_MAP_ENTRIES)
+                replaced_print_map = true
+            } else if name == "printValues" {
+                out.push_str(DEV_PRINT_VALUES)
+                replaced_print_values = true
+            }
+            continue
+        }
+        if trimmed.starts_with("//@exports") {
+            current_unit = .None
+            seen_exports = true
+            out.push_str(DEV_INIT)
+            continue
+        }
+        if trimmed.starts_with("//@") {
+            continue
+        }
+        if current_unit is .Some(unit) {
+            if is_dev_skip_unit(unit) || is_dev_replaced_unit(unit) {
+                continue
+            }
+        }
+        if seen_exports && !exports_patched && line.contains("return Object.freeze({") {
+            let (patched, _) = replace_first(line, "return Object.freeze({", "return Object.freeze({markHostExt, ")
+            out.push_str(patched)
+            exports_patched = true
+        } else {
+            out.push_str(line)
+        }
+    }
+    if skipped_count != 5 {
+        fail GenError { message: "dev_runtime expected 5 hostExt disabler units, got ${skipped_count}" }
+    }
+    if !replaced_implements { fail GenError { message: "dev_runtime expected implementsProtocol unit" } }
+    if !replaced_satisfies { fail GenError { message: "dev_runtime expected satisfies unit" } }
+    if !replaced_print_seq { fail GenError { message: "dev_runtime expected printSequential unit" } }
+    if !replaced_print_map { fail GenError { message: "dev_runtime expected printMapEntries unit" } }
+    if !replaced_print_values { fail GenError { message: "dev_runtime expected printValues unit" } }
+    if !exports_patched { fail GenError { message: "dev_runtime could not patch exports line" } }
+    out.to_str() ?? ""
+}
+
+priv fn push_vlq(mut out: std.bytes.Bytes, value: i64) {
+    let digits: [u8] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+    let neg = value < 0
+    let mag: u64 = if neg {
+        (0u64).wrapping_sub(value.cast_unsigned())
+    } else {
+        value.cast_unsigned()
+    }
+    let rest: u64 = (mag << 1) | (if neg { 1u64 } else { 0u64 })
+    loop {
+        let digit = rest & 31
+        rest = rest >> 5
+        let idx = digit | (if rest > 0 { 32u64 } else { 0u64 })
+        out.push_byte(digits[idx])
+        if rest == 0 { break }
+    }
+}
+
+priv fn partition_point_le(xs: [u64], value: u64) -> u64 {
+    let lo: u64 = 0
+    let hi = xs.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if xs[mid] <= value {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    lo
+}
+
+priv struct LineMarks {
+    encoded: std.bytes.Bytes
+    has_line: bool
+    line: u64
+    has_pending: bool
+    pending_before: u64
+    pending_start: u64
+    prev_at: u64
+    prev_start: u64
+}
+
+priv fn LineMarks.new() -> LineMarks {
+    LineMarks {
+        encoded: std.bytes.Bytes.new()
+        has_line: false
+        line: 0
+        has_pending: false
+        pending_before: 0
+        pending_start: 0
+        prev_at: 0
+        prev_start: 0
+    }
+}
+
+priv fn LineMarks.settle(mut m: LineMarks, out: [u8]) {
+    if !m.has_pending || out.len() <= m.pending_before {
+        return
+    }
+    m.has_pending = false
+    let ch = out[m.pending_before]
+    let pad: u64 = if ch == ' ' || ch == '\n' { 1 } else { 0 }
+    let at = m.pending_before + pad
+    push_vlq(mut m.encoded, at.cast_signed() - m.prev_at.cast_signed())
+    push_vlq(mut m.encoded, m.pending_start.cast_signed() - m.prev_start.cast_signed())
+    m.prev_at = at
+    m.prev_start = m.pending_start
+}
+
+priv fn LineMarks.token(mut m: LineMarks, out: [u8], line_starts: [u64], start: u64) {
+    m.settle(out)
+    let line = partition_point_le(line_starts, start)
+    if !m.has_line || m.line != line {
+        m.has_line = true
+        m.line = line
+        m.has_pending = true
+        m.pending_before = out.len()
+        m.pending_start = start
+    }
+}
+
+priv fn is_private_hooks(text: str) -> bool {
+    text == "kindHooks"
+        || text == "protocolHooks"
+        || text == "hostHooks"
+        || text == "multiHooks"
+        || text == "typeHooks"
+        || text == "operationPaths"
+}
+
+priv fn shows_name(
+    source: str,
+    tokens: [light_cljs.js_syntax.Token],
+    decl: light_cljs.js_syntax.Declaration
+) -> bool {
+    let .Some(tok) = decl.token else {
+        return false
+    }
+    if decl.scope == 0 && (decl.name.ends_with("Cell") || decl.name.ends_with("CellCopy")) {
+        return false
+    }
+    let nb: [u8] = decl.name
+    if nb.is_empty() || nb[0] < 'A' || nb[0] > 'Z' {
+        return false
+    }
+    if tok > 0 {
+        let prev_t = tokens[tok - 1].text_view(source)
+        if prev_t == "function" || prev_t == "class" {
+            return true
+        }
+    }
+    if decl.scope != 0 && tok + 2 < tokens.len() {
+        if tokens[tok + 1].text_view(source) == "=" {
+            let rhs = tokens[tok + 2].text_view(source)
+            if rhs == "function" || rhs == "class" {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn push_hex_byte_lower(mut out: std.bytes.Bytes, b: u8) {
+    let chars: [u8] = "0123456789abcdef"
+    out.push_byte(chars[(b >> 4).to_u64()])
+    out.push_byte(chars[(b & 0xf).to_u64()])
+}
+
+priv fn push_json_str(mut out: std.bytes.Bytes, s: str) {
+    out.push_byte('"')
+    let bs: [u8] = s
+    for i in 0..bs.len() {
+        let b = bs[i]
+        if b == '"' {
+            out.push_str("\\\"")
+        } else if b == '\\' {
+            out.push_str("\\\\")
+        } else if b == '\n' {
+            out.push_str("\\n")
+        } else if b == '\r' {
+            out.push_str("\\r")
+        } else if b == '\t' {
+            out.push_str("\\t")
+        } else if b < 0x20 {
+            out.push_str("\\u00")
+            push_hex_byte_lower(mut out, b)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.push_byte('"')
+}
+
+priv fn push_json_str_array(mut out: std.bytes.Bytes, items: [str]) {
+    out.push_byte('[')
+    for i in 0..items.len() {
+        if i > 0 { out.push_byte(',') }
+        push_json_str(mut out, items[i])
+    }
+    out.push_byte(']')
+}
+
+priv fn push_joined_names(mut out: std.bytes.Bytes, names: [str]) fails { GenError } {
+    for i in 0..names.len() {
+        let nm = names[i]
+        if nm.is_empty() {
+            fail GenError { message: "empty identifier in runtime-facts.tsv" }
+        }
+        let nb: [u8] = nm
+        for bi in 0..nb.len() {
+            if is_ascii_ws(nb[bi]) {
+                fail GenError { message: "whitespace in identifier `$nm`" }
+            }
+        }
+        if i > 0 { out.push_byte(' ') }
+        out.push_str(nm)
+    }
+}
+
+priv fn has_stmt_start(stmts: [light_cljs.js_syntax.StatementRange], pos: u64) -> bool {
+    for i in 0..stmts.len() {
+        if stmts[i].keyword == pos { return true }
+    }
+    false
+}
+
+priv fn avoid_add(mut avoid_keys: Vec<u64>, mut avoid_sets: Vec<Set<str>>, binding: u64, visible: [str]) {
+    let found_idx: Option<u64> = for i in 0..avoid_keys.len() {
+        if avoid_keys[i] == binding { break .Some(i) }
+    } else { .None }
+    match found_idx {
+        .Some(idx) => {
+            for vi in 0..visible.len() {
+                let _ = avoid_sets[idx].insert(visible[vi].clone())
+            }
+        }
+        .None => {
+            let s: Set<str> = Set.new()
+            for vi in 0..visible.len() {
+                let _ = s.insert(visible[vi].clone())
+            }
+            avoid_keys.push(binding)
+            avoid_sets.push(move s)
+        }
+    }
+}
+
+priv struct ParsedUnit {
+    start: u64
+    end: u64
+    tokens: Vec<light_cljs.js_syntax.Token>
+    resolution: light_cljs.js_syntax.Resolution
+}
+
+/// Exact port of `build.rs::terse_runtime` returning `(runtime_facts_tsv, terse_runtime_json)`.
+pub fn generate_facts_and_terse(source: str) -> (str, str) fails { GenError } {
+    let sb: [u8] = source
+    let n = sb.len()
+    if std.bytes.find_byte(sb, 0, n, 1) < n || std.bytes.find_byte(sb, 0, n, 2) < n {
+        fail GenError { message: "runtime/js_runtime.js must not contain U+0001 or U+0002" }
+    }
+
+    let has_prologue_end = false
+    let prologue_end: u64 = 0
+    let unit_starts: Vec<u64> = []
+    let unit_ends: Vec<u64> = []
+    let in_unit = false
+    let offset: u64 = 0
+    while offset < n {
+        let start = offset
+        let nl = std.bytes.find_byte(sb, offset, n, '\n')
+        offset = if nl < n { nl + 1 } else { n }
+        let line: view str = source[start..offset]
+        let header: str = trim_start_view(line.to_owned()).to_owned()
+        if !header.starts_with("//@") {
+            if in_unit {
+                let li = unit_ends.len() - 1
+                unit_ends[li] = offset
+            }
+            continue
+        }
+        if !has_prologue_end {
+            has_prologue_end = true
+            prologue_end = start
+        }
+        if header.starts_with("//@unit") {
+            unit_starts.push(offset)
+            unit_ends.push(offset)
+            in_unit = true
+        } else if trim_end_view(header) == "//@exports" {
+            in_unit = false
+        } else if in_unit {
+            let li = unit_starts.len() - 1
+            unit_starts[li] = offset
+            unit_ends[li] = offset
+        }
+    }
+    if !has_prologue_end {
+        fail GenError { message: "the runtime has no unit headers" }
+    }
+
+    let line_starts: Vec<u64> = [0]
+    for i in 0..n {
+        if sb[i] == '\n' {
+            line_starts.push(i + 1)
+        }
+    }
+
+    let prologue_tokens = light_cljs.js_syntax.lex_section(source, 0, prologue_end, false) catch {
+        err => fail GenError { message: "runtime prologue byte ${err.offset}: ${err.message}" }
+    }
+    let prologue = light_cljs.js_syntax.terse(source, prologue_tokens.view_of())
+
+    let parsed: Vec<ParsedUnit> = Vec.with_capacity(unit_starts.len())
+    let facts_out = std.bytes.Bytes.new()
+    for ui in 0..unit_starts.len() {
+        let u_start = unit_starts[ui]
+        let u_end = unit_ends[ui]
+        let tokens = light_cljs.js_syntax.lex(source, u_start, u_end) catch {
+            err => fail GenError { message: "js_runtime byte ${err.offset}: ${err.message}" }
+        }
+        let resolution = light_cljs.js_syntax.resolve(source, tokens.view_of()) catch {
+            err => fail GenError { message: "js_runtime byte ${err.offset}: ${err.message}" }
+        }
+        let facts = light_cljs.js_syntax.analyze(source, tokens.view_of()) catch {
+            err => fail GenError { message: "js_runtime byte ${err.offset}: ${err.message}" }
+        }
+        facts_out.push_u64(u_start)
+        facts_out.push_byte('\t')
+        facts_out.push_u64(u_end)
+        facts_out.push_byte('\t')
+        facts_out.push_byte(if facts.has_effect_statements { '1' } else { '0' })
+        facts_out.push_byte('\t')
+        push_joined_names(mut facts_out, facts.declares.view_of())?
+        facts_out.push_byte('\t')
+        push_joined_names(mut facts_out, facts.references.view_of())?
+        facts_out.push_byte('\t')
+        push_joined_names(mut facts_out, facts.load_time_calls.view_of())?
+        facts_out.push_byte('\t')
+        push_joined_names(mut facts_out, facts.load_time_runs.view_of())?
+        facts_out.push_byte('\t')
+        push_joined_names(mut facts_out, facts.assigns.view_of())?
+        facts_out.push_byte('\t')
+        push_joined_names(mut facts_out, facts.call_time_assigns.view_of())?
+        facts_out.push_byte('\t')
+        push_joined_names(mut facts_out, facts.load_time_appends.view_of())?
+        facts_out.push_byte('\n')
+        parsed.push(ParsedUnit { start: u_start, end: u_end, tokens: move tokens, resolution: move resolution })
+    }
+
+    let bindings: Vec<str> = []
+    for ui in 0..parsed.len() {
+        let decls = parsed[ui].resolution.declarations.view_of()
+        for di in 0..decls.len() {
+            if decls[di].scope == 0 {
+                bindings.push(decls[di].name.clone())
+            }
+        }
+    }
+    sort_dedup_strs(mut bindings)
+    let index: Map<str, u64> = Map.new()
+    for bi in 0..bindings.len() {
+        index.insert(bindings[bi].clone(), bi)
+    }
+
+    let kept: Vec<str> = []
+    for ui in 0..parsed.len() {
+        let toks = parsed[ui].tokens.view_of()
+        let decls = parsed[ui].resolution.declarations.view_of()
+        for di in 0..decls.len() {
+            if shows_name(source, toks, decls[di]) {
+                kept.push(decls[di].name.clone())
+            }
+        }
+    }
+    sort_dedup_strs(mut kept)
+    let kept_set: Set<str> = Set.new()
+    for ki in 0..kept.len() {
+        let _ = kept_set.insert(kept[ki].clone())
+    }
+
+    let hook_names: Map<str, str> = Map.new()
+    let short = light_cljs.js_syntax.NameGenerator.new()
+    let globals_set: Set<str> = Set.new()
+
+    let json = std.bytes.Bytes.new()
+    json.push_str("{\"prologue\":")
+    push_json_str(mut json, prologue)
+    json.push_str(",\"bindings\":")
+    push_json_str_array(mut json, bindings.view_of())
+    json.push_str(",\"kept\":")
+    push_json_str_array(mut json, kept.view_of())
+    json.push_str(",\"units\":[")
+
+    for ui in 0..parsed.len() {
+        if ui > 0 { json.push_byte(',') }
+        let toks = parsed[ui].tokens.view_of()
+        let res = parsed[ui].resolution
+        let names = res.local_names(
+            { d => shows_name(source, toks, d) },
+            { nm => light_cljs.js_syntax.unavailable(nm) || kept_set.contains(nm) }
+        )
+        let partners = light_cljs.js_syntax.partners(source, toks)
+        let redundant = light_cljs.js_syntax.redundant_semicolons(source, toks, partners.view_of())
+        let joins = light_cljs.js_syntax.joined_declarations(source, toks, res.statements.view_of())
+        let writer = light_cljs.js_syntax.TerseWriter.new()
+        let avoid_keys: Vec<u64> = []
+        let avoid_sets: Vec<Set<str>> = []
+        let lines = LineMarks.new()
+
+        for position in 0..toks.len() {
+            let tok = toks[position]
+            lines.token(writer.out.view_of(), line_starts.view_of(), tok.start.to_u64())
+            if redundant[position] {
+                continue
+            }
+            match joins[position] {
+                .Drop => continue
+                .Comma => {
+                    writer.write(.Punct, ",", ",", tok.newline_before)
+                    continue
+                }
+                .Keep => {}
+            }
+            let text = tok.text(source)
+            if is_private_hooks(text) {
+                if position + 1 >= toks.len() {
+                    fail GenError { message: "private runtime hook table at end of unit" }
+                }
+                let next_t = toks[position + 1].text_view(source)
+                if next_t != "." && next_t != "=" {
+                    fail GenError { message: "private runtime hook tables must use direct property access" }
+                }
+            }
+            if text == "const" && has_stmt_start(res.statements.view_of(), position) {
+                writer.write(.Name, text, "let", tok.newline_before)
+                continue
+            }
+            let occ_opt = res.occurrences[position]
+            let .Some(occ) = occ_opt else {
+                if position >= 2
+                    && toks[position - 1].text_view(source) == "."
+                    && is_private_hooks(toks[position - 2].text(source))
+                {
+                    let prop = match hook_names.lookup(text) {
+                        .Some(existing) => existing
+                        .None => {
+                            let generated = short.next()
+                            hook_names.insert(text.clone(), generated.clone())
+                            move generated
+                        }
+                    }
+                    writer.write(.Name, text, prop, tok.newline_before)
+                    continue
+                }
+                writer.token(source, tok)
+                continue
+            }
+            let binding_opt: Option<u64> = match occ.declaration {
+                .Some(di) => {
+                    if res.declarations[di].scope == 0 {
+                        if kept_set.contains(text) { .None } else { index.lookup(text) }
+                    } else {
+                        .None
+                    }
+                }
+                .None => {
+                    if kept_set.contains(text) { .None } else { index.lookup(text) }
+                }
+            }
+            let written: str = match binding_opt {
+                .Some(bi) => {
+                    let visible = res.visible_locals(occ.scope, names.view_of())
+                    avoid_add(mut avoid_keys, mut avoid_sets, bi, visible.view_of())
+                    let wb = std.bytes.Bytes.new()
+                    wb.push_byte(1)
+                    wb.push_u64(bi)
+                    wb.push_byte(2)
+                    wb.to_str() ?? ""
+                }
+                .None => match occ.declaration {
+                    .Some(di) => match names[di] {
+                        .Some(renamed) => renamed.clone()
+                        .None => text.clone()
+                    }
+                    .None => {
+                        if !index.contains(text) {
+                            let _ = globals_set.insert(text.clone())
+                        }
+                        text.clone()
+                    }
+                }
+            }
+            if occ.shorthand && written != text {
+                writer.write(.Name, text, text, tok.newline_before)
+                writer.write(.Punct, ":", ":", false)
+                writer.write(.Name, text, written, false)
+            } else {
+                writer.write(.Name, text, written, tok.newline_before)
+            }
+        }
+        lines.settle(writer.out.view_of())
+        writer.end_statements()
+
+        let opens_let = for si in 0..res.statements.len() {
+            if res.statements[si].keyword == 0 {
+                let kt = toks[0].text_view(source)
+                break kt == "let" || kt == "const"
+            }
+        } else { false }
+        let closes_let = for si in 0..res.statements.len() {
+            if res.statements[si].semi + 1 == toks.len() {
+                let kt = toks[res.statements[si].keyword].text_view(source)
+                break kt == "let" || kt == "const"
+            }
+        } else { false }
+
+        let avoid_order: Vec<u64> = Vec.with_capacity(avoid_keys.len())
+        for ai in 0..avoid_keys.len() { avoid_order.push(ai) }
+        avoid_order.sort_by({ a, b =>
+            let ka = avoid_keys[a]
+            let kb = avoid_keys[b]
+            if ka < kb { .Less } else if ka > kb { .Greater } else { .Equal }
+        })
+
+        json.push_str("{\"text\":")
+        push_json_str(mut json, writer.out.to_str() ?? "")
+        json.push_str(",\"avoid\":[")
+        let emitted_avoid: u64 = 0
+        for oi in 0..avoid_order.len() {
+            let ai = avoid_order[oi]
+            let set_items = avoid_sets[ai].items_view()
+            if set_items.is_empty() { continue }
+            let sorted_names: Vec<str> = Vec.with_capacity(set_items.len())
+            for si in 0..set_items.len() {
+                sorted_names.push(set_items[si].clone())
+            }
+            sort_dedup_strs(mut sorted_names)
+            if emitted_avoid > 0 { json.push_byte(',') }
+            emitted_avoid += 1
+            json.push_byte('[')
+            json.push_u64(avoid_keys[ai])
+            json.push_byte(',')
+            let joined = std.bytes.Bytes.new()
+            for ni in 0..sorted_names.len() {
+                if ni > 0 { joined.push_byte(' ') }
+                joined.push_str(sorted_names[ni])
+            }
+            push_json_str(mut json, joined.to_str() ?? "")
+            json.push_byte(']')
+        }
+        json.push_str("],\"opens\":")
+        if opens_let { json.push_str("\"let\"") } else { json.push_str("null") }
+        json.push_str(",\"closes\":")
+        if closes_let { json.push_str("\"let\"") } else { json.push_str("null") }
+        json.push_str(",\"lines\":")
+        push_json_str(mut json, lines.encoded.to_str() ?? "")
+        json.push_byte('}')
+    }
+
+    let globals: Vec<str> = []
+    let gview = globals_set.items_view()
+    for gi in 0..gview.len() {
+        globals.push(gview[gi].clone())
+    }
+    sort_dedup_strs(mut globals)
+    json.push_str("],\"globals\":")
+    push_json_str_array(mut json, globals.view_of())
+    json.push_str("}\n")
+
+    (facts_out.to_str() ?? "", json.to_str() ?? "")
+}
+
+pub fn run_gen_runtime_assets_cmd(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    if args.len() != 3 {
+        std.sys.Stdio.eprintln("usage: gen-runtime-assets <js-runtime-path> <out-dir>")
+        return 2
+    }
+    let src_path = args[1]
+    let out_dir = args[2]
+    let source = std.sys.Fs.read_text(src_path) catch {
+        std.sys.IoError { kind, .. } => {
+            std.sys.Stdio.eprintln("gen-runtime-assets: cannot read $src_path: ${kind.message()}")
+            return 1
+        }
+        std.Malformed { .. } => {
+            std.sys.Stdio.eprintln("gen-runtime-assets: invalid UTF-8 in $src_path")
+            return 1
+        }
+    }
+    let runtime = strip_headers(source)
+    let dev = dev_runtime(source) catch {
+        GenError { message } => {
+            std.sys.Stdio.eprintln("gen-runtime-assets: $message")
+            return 1
+        }
+    }
+    let (facts, terse_json) = generate_facts_and_terse(source) catch {
+        GenError { message } => {
+            std.sys.Stdio.eprintln("gen-runtime-assets: $message")
+            return 1
+        }
+    }
+    std.sys.Fs.make_dir_all(out_dir) catch {
+        std.sys.IoError { kind, .. } => {
+            std.sys.Stdio.eprintln("gen-runtime-assets: cannot create $out_dir: ${kind.message()}")
+            return 1
+        }
+    }
+    let flavor = std.path.host_flavor()
+    let outputs: [(str, str)] = [
+        ("js_runtime.js", move runtime)
+        ("js_dev_runtime.js", move dev)
+        ("runtime-facts.tsv", move facts)
+        ("terse_runtime.json", move terse_json)
+    ]
+    for i in 0..outputs.len() {
+        let dest = std.path.join_in(flavor, out_dir, outputs[i].0)
+        std.sys.write_text(dest, outputs[i].1) catch {
+            std.sys.IoError { kind, .. } => {
+                std.sys.Stdio.eprintln("gen-runtime-assets: cannot write $dest: ${kind.message()}")
+                return 1
+            }
+        }
+    }
+    0
+}
+
+test "runtime_assets_gen strip_headers, vlq, LineMarks, shows_name, and terse unit" {
+    let s = "  //@unit a\nconst x = 1;\n//@exports\nreturn x;\n"
+    assert strip_headers(s) == "const x = 1;\nreturn x;\n"
+
+    let vbuf = std.bytes.Bytes.new()
+    push_vlq(mut vbuf, 0)
+    push_vlq(mut vbuf, 1)
+    push_vlq(mut vbuf, -1)
+    push_vlq(mut vbuf, 16)
+    assert (vbuf.to_str() ?? "") == "ACDgB"
+
+    let lm = LineMarks.new()
+    let ls: [u64] = [0, 10]
+    let out1: [u8] = "const "
+    lm.token(out1, ls, 0)
+    lm.settle("const a=1;")
+    lm.token("const a=1;\n", ls, 10)
+    lm.settle("const a=1;\nlet b=2;")
+    assert !lm.encoded.is_empty()
+
+    let src = "(() => {\n//@unit Widget\nfunction Widget() {}\n//@unit WidgetCell\nfunction WidgetCell() {}\n//@unit alpha\nconst alpha = Widget;\n//@unit beta\nconst beta = alpha;\n//@exports\nreturn Object.freeze({alpha});\n})();\n"
+    let (facts, terse_json) = generate_facts_and_terse(src) ?? ("", "")
+    assert facts.contains("\t0\t")
+    assert terse_json.contains("\"kept\":[\"Widget\"]")
+    assert terse_json.contains("\"prologue\":\"(()=>{")
+    assert terse_json.contains("\"opens\":\"let\"")
+    assert terse_json.contains("\"closes\":\"let\"")
+}

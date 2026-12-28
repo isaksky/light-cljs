@@ -1,0 +1,99 @@
+namespace light_cljs.compilation_session
+
+@derive(Show)
+priv struct MacroCall {
+    registered: str
+    source: str
+    refers: Vec<light_cljs.analyzer.ReferEntry>
+}
+
+@derive(Copy, Eq, Show)
+priv struct MacroFree {
+    direct: bool
+    shared: bool
+}
+
+// Keep the registry small. An unrelated macro with the same first letter can
+// accidentally set the missing mask bit and hide a false negative.
+priv fn classify_call(call: MacroCall, filtered: bool) -> MacroFree {
+    let src = light_cljs.compiler_data.Source.new(1, "macro.cljs", call.source)
+    let ns = light_cljs.compiler_reader.NamespaceView.new("demo", src.id)
+    let core = light_cljs.compiler_reader.CoreBindings.empty()
+    let gen = light_cljs.compiler_reader.NameGen.new()
+    let .Ok(.Some(form)) = try light_cljs.compiler_reader.read_form(src, ns, core, mut gen) else {
+        assert false
+        return MacroFree { direct: false, shared: false }
+    }
+    let known: Set<str> = Set.new()
+    let _ = known.insert(call.registered.clone())
+    let aliases = [light_cljs.analyzer.AliasPair { alias: "m", target: "lib" }]
+    let refers = call.refers.view_of()
+    if !filtered {
+        let free = is_deferred_unit_macro_free(form, known, aliases, refers, "demo")
+        return MacroFree { direct: free, shared: free }
+    }
+    let filter = NsMacroFilter.build(known, refers, "demo")
+    let direct = is_deferred_unit_macro_free_fast(form, filter, known, aliases, refers, "demo")
+    let base = MacroFilterBase.build(known)
+    let (macros, lo, hi, non_ascii, lengths, any_long) = NsMacroFilter.build_unqual_with_base(base, known, refers, "demo")
+    let stack: Vec<light_cljs.compiler_data.FormId> = []
+    let shared = is_deferred_unit_macro_free_with_base(
+        form, base, macros, lo, hi, UnqualMacroFlags { non_ascii, any_long },
+        lengths, known, aliases, refers, "demo", mut stack
+    )
+    MacroFree { direct, shared }
+}
+
+test "macro filters preserve ASCII initials before Unicode and skip quoted calls" {
+    for name in ["cafe", "é", "café", "aé", "!λ", "a🎨"] {
+        for source in ["(demo/$name)", "($name)", "(quote (demo/$name))"] {
+            let call = MacroCall { registered: "demo/$name", source: source.clone(), refers: [] }
+            let quoted = source.starts_with("(quote ")
+            assert classify_call(call, true) == MacroFree { direct: quoted, shared: quoted }
+        }
+    }
+}
+
+priv fn draw_macro_call(mut t: std.Tape) -> MacroCall {
+    let initials = ["a", "c", "!", "q", "λ"]
+    let suffixes = ["", "é", "ab", "λ", "🎨"]
+    let name = initials[t.pick(initials.len())].clone()
+    // Straddle the 64-unit length mask, including a supplementary character.
+    let padding = [0u64, 1, 60, 61, 62, 63, 64]
+    for _ in 0..padding[t.pick(padding.len())] { name.push("x") }
+    name.push(suffixes[t.pick(suffixes.len())])
+    let refers: Vec<light_cljs.analyzer.ReferEntry> = []
+    let (registered, head) = match t.pick(7) {
+        0 => ("demo/$name", name.clone())
+        1 => ("lib/$name", "lib/$name")
+        2 => ("lib/$name", "m/$name")
+        3 => ("cljs.core/$name", name.clone())
+        4 => {
+            refers.push(light_cljs.analyzer.ReferEntry { local: name.clone(), ns: "lib", original: "original" })
+            ("lib/original", name.clone())
+        }
+        5 => {
+            // A non-macro refer shadows an identically named core macro.
+            refers.push(light_cljs.analyzer.ReferEntry { local: name.clone(), ns: "lib", original: name.clone() })
+            ("cljs.core/$name", name.clone())
+        }
+        _ => ("lib/$name", "other/$name")
+    }
+    let source = match t.pick(5) {
+        0 => "(quote ($head))"
+        1 => "(cljs.core/quote ($head))"
+        2 => "[{:k ($head)}]"
+        3 => "(do (quote x) ($head))"
+        _ => "($head)"
+    }
+    MacroCall { registered, source, refers }
+}
+
+test "direct and shared macro filters agree with unfiltered symbol resolution" {
+    verify.compare<MacroCall, MacroFree>(
+        .{ name: "macro_filters", seed: 31, trials: 512 },
+        draw_macro_call,
+        { call => classify_call(call, true) },
+        { call => classify_call(call, false) }
+    )
+}

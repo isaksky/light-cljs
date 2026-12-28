@@ -1,0 +1,501 @@
+namespace light_cljs.compilation_session
+
+// Stage 6PAR-3 overlay buffer and thread-safe SharedCatalog backed by
+// `Shared<Mutex<Catalog>>`, `Shared<Atomic<u64>>`, and `WaitFlag`.
+// No analysis or engine execution runs while holding the catalog lock.
+
+@derive(Copy, Eq, Show)
+pub enum AnalysisState {
+    Queued
+    Running
+    Complete
+    Failed
+    Abandoned
+}
+
+pub struct LocalUnit {
+    pub local_id: u64
+    pub raw_name: RegistrationName
+    pub source: u64
+    pub state: AnalysisState
+    pub macro_free: bool
+    pub pooled: bool
+    pub dispatch: UnitDispatch
+    pub view_globals: u64
+    pub local_bundle_offset: u64
+}
+
+pub struct NamespaceOverlay {
+    pub prefix_cursor: u64
+    pub prefix_bundles: u64
+    pub prefix_env_bundles: u64
+    pub units: Vec<LocalUnit>
+    pub registrations: Vec<Registration>
+    pub roots: RootIndex
+    pub multifn_targets: Map<str, str>
+    pub local_env_bundles: u64
+    pub local_redefined: bool
+    pub pool_policy: PoolPolicy
+    pub capturing: bool
+    pub captured_macros: Vec<CapturedMacro>
+    pub entered_engine: bool
+    pub reflected_namespaces: Vec<str>
+    next_local_unit: u64
+}
+
+pub struct NamespaceOverlayOutput {
+    pub units: Vec<LocalUnit>
+    pub registrations: Vec<Registration>
+    pub captured_macros: Vec<CapturedMacro>
+    pub entered_engine: bool
+    pub reflected_namespaces: Vec<str>
+}
+
+priv fn overlay_new(
+    prefix_cursor: u64
+    prefix_bundles: u64
+    prefix_env_bundles: u64
+    pool_policy: PoolPolicy
+    capturing: bool
+) -> NamespaceOverlay {
+    NamespaceOverlay {
+        prefix_cursor
+        prefix_bundles
+        prefix_env_bundles
+        units: []
+        registrations: []
+        roots: RootIndex.new()
+        multifn_targets: Map.new()
+        local_env_bundles: 0
+        local_redefined: false
+        pool_policy
+        capturing
+        captured_macros: []
+        entered_engine: false
+        reflected_namespaces: []
+        next_local_unit: LOCAL_UNIT_BASE
+    }
+}
+
+priv fn overlay_register_unit(
+    mut ov: NamespaceOverlay
+    ns: str
+    name: str
+    source: u64
+    macro_free: bool
+    view_globals: u64
+) -> u64 {
+    let lid = ov.next_local_unit
+    ov.next_local_unit += 1
+    let bundle_off = root_index_bundle_count(ov.roots)
+    ov.units.push(LocalUnit {
+        local_id: lid
+        raw_name: RegistrationName { ns: ns.clone(), name: name.clone() }
+        source
+        state: .Queued
+        macro_free
+        pooled: macro_free
+        dispatch: .Overlay
+        view_globals
+        local_bundle_offset: bundle_off
+    })
+    let pos = ov.registrations.len()
+    let reg = Registration.Root {
+        name: "$ns/$name"
+        unit: .Some(lid)
+        r#test: .None
+        once: false
+        location: "$ns:$source"
+    }
+    let eff = root_index_record(mut ov.roots, pos, reg)
+    if eff.redefined { ov.local_redefined = true }
+    ov.registrations.push(move reg)
+    lid
+}
+
+priv fn overlay_register_bundle(
+    mut ov: NamespaceOverlay
+    move bundle: BundleRecord
+) {
+    let pos = ov.registrations.len()
+    if bundle.env_data { ov.local_env_bundles += 1 }
+    if bundle.once {
+        for pi in 0..bundle.products.len() {
+            ov.multifn_targets.insert(bundle.products[pi].clone(), bundle.products[pi].clone())
+        }
+    }
+    let reg = Registration.Bundle(move bundle)
+    let eff = root_index_record(mut ov.roots, pos, reg)
+    if eff.redefined { ov.local_redefined = true }
+    ov.registrations.push(move reg)
+}
+
+priv fn overlay_resolve_local(ov: NamespaceOverlay, name: str) -> Option<Result<u64, str>> {
+    if root_index_resolve_slot(ov.roots, name, ov.registrations.len()) is .Some(_) {
+        .Some(root_index_resolve(ov.roots, name, ov.registrations.len()))
+    } else {
+        .None
+    }
+}
+
+priv fn overlay_into_output(move ov: NamespaceOverlay) -> NamespaceOverlayOutput {
+    NamespaceOverlayOutput {
+        units: move ov.units
+        registrations: move ov.registrations
+        captured_macros: move ov.captured_macros
+        entered_engine: ov.entered_engine
+        reflected_namespaces: move ov.reflected_namespaces
+    }
+}
+
+pub struct Unit {
+    pub id: u64
+    pub owner_ns: str
+    pub name: str
+    pub source: u64
+    pub state: AnalysisState
+    pub deps: Vec<u64>
+    pub bundle: Option<u64>
+    pub macro_free: bool
+    pub error: Option<str>
+}
+
+pub struct BuildRequestMsg {
+    pub ticket: u64
+    pub kind: str
+    pub name: str
+}
+
+pub struct BuildReplyMsg {
+    pub ticket: u64
+    pub payload: str
+}
+
+pub struct Catalog {
+    pub units: Vec<Unit>
+    pub journal: RegistrationJournal
+    pub roots: RootIndex
+    pub env_bundles: Vec<u64>
+    pub data_readers: u64
+    pub counters: PoolCounters
+    pub abandoned: Option<str>
+    requests: Vec<BuildRequestMsg>
+    replies: Vec<BuildReplyMsg>
+    next_ticket: u64
+}
+
+pub fn Catalog.new() -> Catalog {
+    Catalog {
+        units: []
+        journal: RegistrationJournal.new()
+        roots: RootIndex.new()
+        env_bundles: []
+        data_readers: 0
+        counters: PoolCounters.zero()
+        abandoned: .None
+        requests: []
+        replies: []
+        next_ticket: 1
+    }
+}
+
+pub linear struct SharedCatalog {
+    catalog: std.sync.Shared<std.sync.Mutex<Catalog>>
+    epoch: std.sync.Shared<std.sync.Atomic<u64>>
+}
+
+pub fn SharedCatalog.new() -> SharedCatalog {
+    SharedCatalog {
+        catalog: std.sync.Shared.new_mutex(Catalog.new())
+        epoch: std.sync.Shared.new_atomic(0u64)
+    }
+}
+
+priv fn catalog_share(sc: SharedCatalog) -> SharedCatalog {
+    SharedCatalog {
+        catalog: sc.catalog.share()
+        epoch: sc.epoch.share()
+    }
+}
+
+pub fn SharedCatalog.release(move sc: SharedCatalog) {
+    let SharedCatalog { catalog, epoch } = sc
+    std.sync.Shared.release_mutex(move catalog)
+    std.sync.Shared.release_atomic(move epoch)
+}
+
+pub fn SharedCatalog.epoch(sc: SharedCatalog) -> u64 {
+    let ep: u64 = 0
+    std.sync.Shared.with(sc.epoch) { a =>
+        ep = a.load(.Acquire)
+    }
+    ep
+}
+
+priv fn catalog_overlay_snapshot_marks(sc: SharedCatalog) -> (u64, u64, u64) {
+    sc.catalog.with_mutex { mut cat =>
+        (journal_len(cat.journal), cat.journal.bundle_count, cat.journal.environment_bundles)
+    }
+}
+
+priv fn catalog_publish_registration(sc: SharedCatalog, move reg: Registration) -> RecordEffect {
+    let eff = RecordEffect { redefined: false, has_extensions: false, journal_len: 0, bundle_count: 0, ext_protocol_count: 0 }
+    sc.catalog.with_mutex { mut cat =>
+        let pos = journal_len(cat.journal)
+        eff = root_index_record(mut cat.roots, pos, reg)
+        let _ = journal_push(mut cat.journal, move reg)
+        if cat.journal.environment_bundles > cat.env_bundles.len() {
+            cat.env_bundles.push(pos)
+        }
+    }
+    std.sync.Shared.with(sc.epoch) { a =>
+        let _ = a.fetch_add(1u64, .Release)
+    }
+    eff
+}
+
+priv fn catalog_resolve_root(sc: SharedCatalog, name: str, position: Option<u64>) -> Result<u64, str> {
+    sc.catalog.with_mutex { mut cat =>
+        let vis = match position { .Some(p) => p, .None => journal_len(cat.journal) }
+        root_index_resolve(cat.roots, name, vis)
+    }
+}
+
+priv fn catalog_serve_root_request(sc: SharedCatalog, req: UnitRequest) -> Result<u64, str> {
+    sc.catalog.with_mutex { mut cat =>
+        match req {
+            .Root { name, position } => root_index_resolve(cat.roots, name, position)
+            .Bundle { order } => {
+                if root_index_get_bundle_view(cat.roots, order) is .Some(bv) {
+                    .Ok(bv.unit)
+                } else {
+                    .Err("unknown bundle order $order")
+                }
+            }
+            .Protocol { protocol, position } => {
+                let (cnt, _) = root_index_new_extended_protocols(cat.roots, 0, position)
+                let _ = protocol
+                .Ok(cnt)
+            }
+            .Multifn { name } => {
+                if journal_multifn_target(cat.journal, name).is_some() { .Ok(1) } else { .Err("no multifn target for $name") }
+            }
+        }
+    }
+}
+
+priv fn catalog_serve_overlay_root_request(
+    sc: SharedCatalog
+    ov: NamespaceOverlay
+    name: str
+) -> Result<u64, str> {
+    if overlay_resolve_local(ov, name) is .Some(res) {
+        return res
+    }
+    catalog_resolve_root(sc, name, .Some(ov.prefix_cursor))
+}
+
+priv fn catalog_extension_frontier(sc: SharedCatalog, position: u64) -> u64 {
+    sc.catalog.with_mutex { mut cat =>
+        root_index_extension_frontier(cat.roots, position)
+    }
+}
+
+priv fn catalog_environment_bundles(sc: SharedCatalog) -> u64 {
+    sc.catalog.with_mutex { mut cat =>
+        cat.journal.environment_bundles
+    }
+}
+
+priv fn catalog_multifn_target(sc: SharedCatalog, name: str) -> Option<str> {
+    sc.catalog.with_mutex { mut cat =>
+        journal_multifn_target(cat.journal, name)
+    }
+}
+
+priv fn catalog_add_unit(
+    sc: SharedCatalog
+    owner_ns: str
+    name: str
+    source: u64
+    macro_free: bool
+) -> u64 {
+    sc.catalog.with_mutex { mut cat =>
+        let uid = cat.units.len()
+        cat.units.push(Unit {
+            id: uid
+            owner_ns: owner_ns.clone()
+            name: name.clone()
+            source
+            state: .Queued
+            deps: []
+            bundle: .None
+            macro_free
+            error: .None
+        })
+        uid
+    }
+}
+
+priv fn catalog_claim(sc: SharedCatalog, unit_id: u64) -> Option<AnalysisState> {
+    sc.catalog.with_mutex { mut cat =>
+        if cat.abandoned.is_some() || unit_id >= cat.units.len() {
+            return .None
+        }
+        let st = cat.units[unit_id].state
+        if st == .Queued {
+            cat.units[unit_id].state = .Running
+            return .Some(.Running)
+        }
+        if st == .Running {
+            return .None
+        }
+        .Some(st)
+    }
+}
+
+priv fn catalog_settle(sc: SharedCatalog, unit_id: u64, err: Option<str>) {
+    sc.catalog.with_mutex { mut cat =>
+        if unit_id < cat.units.len() {
+            cat.units[unit_id].state = if err.is_some() { .Failed } else { .Complete }
+            cat.units[unit_id].error = err.clone()
+        }
+    }
+}
+
+priv fn catalog_abandon(sc: SharedCatalog, reason: str) {
+    sc.catalog.with_mutex { mut cat =>
+        if cat.abandoned.is_none() {
+            cat.abandoned = .Some(reason.clone())
+        }
+        for i in 0..cat.units.len() {
+            if cat.units[i].state == .Queued || cat.units[i].state == .Running {
+                cat.units[i].state = .Abandoned
+            }
+        }
+    }
+}
+
+priv fn catalog_forward_build(sc: SharedCatalog, kind: str, name: str) -> u64 {
+    let ticket: u64 = 0
+    sc.catalog.with_mutex { mut cat =>
+        ticket = cat.next_ticket
+        cat.next_ticket += 1
+        cat.requests.push(BuildRequestMsg { ticket, kind: kind.clone(), name: name.clone() })
+    }
+    ticket
+}
+
+priv fn catalog_answer_request(sc: SharedCatalog, ticket: u64, payload: str) {
+    sc.catalog.with_mutex { mut cat =>
+        cat.replies.push(BuildReplyMsg { ticket, payload: payload.clone() })
+    }
+}
+
+priv fn catalog_take_reply(sc: SharedCatalog, ticket: u64) -> Option<str> {
+    sc.catalog.with_mutex { mut cat =>
+        for i in 0..cat.replies.len() {
+            if cat.replies[i].ticket == ticket {
+                let p = cat.replies[i].payload.clone()
+                let last = cat.replies.len() - 1
+                if i != last {
+                    let tail = cat.replies.pop() catch { std.NotFound { .. } => return .Some(p) }
+                    cat.replies[i] = move tail
+                } else {
+                    let _ = cat.replies.pop() catch { std.NotFound { .. } => return .Some(p) }
+                }
+                return .Some(p)
+            }
+        }
+        .None
+    }
+}
+
+/// Relocate a completed `NamespaceOverlayOutput` into the canonical `Catalog`
+/// returning the base canonical unit ID assigned to `LOCAL_UNIT_BASE`.
+priv fn catalog_publish_overlay(
+    sc: SharedCatalog
+    owner_ns: str
+    move output: NamespaceOverlayOutput
+) -> u64 {
+    let base_unit: u64 = 0
+    sc.catalog.with_mutex { mut cat =>
+        base_unit = cat.units.len()
+        for ui in 0..output.units.len() {
+            let lu = output.units[ui]
+            let uid = cat.units.len()
+            cat.units.push(Unit {
+                id: uid
+                owner_ns: owner_ns.clone()
+                name: "${lu.raw_name.ns}/${lu.raw_name.name}"
+                source: lu.source
+                state: lu.state
+                deps: []
+                bundle: .None
+                macro_free: lu.macro_free
+                error: .None
+            })
+        }
+        for ri in 0..output.registrations.len() {
+            let reg = clone_registration(output.registrations[ri])
+            let reloc: Registration = match reg {
+                .Root { name, unit, r#test, once, location } => {
+                    let ru: Option<u64> = match unit {
+                        .Some(u) if u >= LOCAL_UNIT_BASE => .Some(base_unit + (u - LOCAL_UNIT_BASE))
+                        other => other
+                    }
+                    let rt: Option<u64> = match r#test {
+                        .Some(t) if t >= LOCAL_UNIT_BASE => .Some(base_unit + (t - LOCAL_UNIT_BASE))
+                        other => other
+                    }
+                    .Root { name: move name, unit: ru, r#test: rt, once, location: move location }
+                }
+                .Bundle(b) => {
+                    let nb = clone_bundle_record(b)
+                    if nb.unit >= LOCAL_UNIT_BASE {
+                        nb.unit = base_unit + (nb.unit - LOCAL_UNIT_BASE)
+                    }
+                    .Bundle(move nb)
+                }
+                .Unbind { name } => .Unbind { name: move name }
+            }
+            let pos = journal_len(cat.journal)
+            let _ = root_index_record(mut cat.roots, pos, reloc)
+            let _ = journal_push(mut cat.journal, move reloc)
+            if cat.journal.environment_bundles > cat.env_bundles.len() {
+                cat.env_bundles.push(pos)
+            }
+        }
+    }
+    std.sync.Shared.with(sc.epoch) { a =>
+        let _ = a.fetch_add(1u64, .Release)
+    }
+    base_unit
+}
+
+pub fn SharedCatalog.record_counters(
+    sc: SharedCatalog
+    top_dispatched: u64
+    top_published: u64
+    def_dispatched: u64
+    def_merged: u64
+    def_fallbacks: u64
+    eng_fallbacks: u64
+    invalidations: u64
+) {
+    sc.catalog.with_mutex { mut cat =>
+        cat.counters.top_level_dispatched += top_dispatched
+        cat.counters.top_level_published += top_published
+        cat.counters.deferred_dispatched += def_dispatched
+        cat.counters.deferred_merged += def_merged
+        cat.counters.deferred_fallbacks += def_fallbacks
+        cat.counters.engine_fallbacks += eng_fallbacks
+        cat.counters.invalidations += invalidations
+    }
+}
+
+pub fn SharedCatalog.snapshot_counters(sc: SharedCatalog) -> PoolCounters {
+    sc.catalog.with_mutex { mut cat =>
+        cat.counters
+    }
+}

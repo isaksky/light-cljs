@@ -1,0 +1,1967 @@
+namespace light_cljs.native_core_macros
+
+// Pure port of `src/native_core_macros.rs` (all 47 core macros, `cfg!(light_bbp)` enabled).
+// Preserves exact decline conditions (returning `.None` before allocating any name),
+// gensym prefix/order, metadata, and `Arguments` primitive-identity handling.
+
+pub fn is_native(name: str) -> bool {
+    match name {
+        "and" | "or" | "when" | "when-not" | "if-not" | "cond" | "condp"
+        | "->" | "->>" | "cond->" | "cond->>" | "some->" | "some->>"
+        | "case" | "if-let" | "when-let" | "if-some" | "when-some" | "when-first"
+        | "js-obj" | "defmethod" | "defmulti" | "vswap!" | "caching-hash"
+        | "for" | "doseq"
+        | "as->" | "doto" | "js-fn?" | "while" | "dotimes" | "memfn"
+        | "amap" | "areduce" | ".." | "lazy-cat" | "comment" | "with-in-str"
+        | "js-debugger" | "js-comment" | "locking" | "time"
+        | "unchecked-max" | "unchecked-min" | "hash-map" | "selector"
+        | "simple-benchmark" => true
+        _ => false
+    }
+}
+
+/// Deterministic gensym allocator matching `generated_names::gensym(prefix)`.
+/// When `scope` is `.Some(d)`, allocates `"${prefix}${d}_${n}"` (starting at 1);
+/// when `.None`, allocates `"${prefix}${n}"`.
+@derive(Copy)
+pub struct MacroGensym {
+    pub scope: Option<u64>
+    pub sub: u64
+    pub next_id: u64
+    pub stand_in_mode: bool
+}
+
+pub fn MacroGensym.new(scope: Option<u64>, next_id: u64) -> MacroGensym {
+    MacroGensym { scope, sub: 0, next_id, stand_in_mode: false }
+}
+
+pub fn MacroGensym.new_child(scope: u64, sub: u64, next_id: u64) -> MacroGensym {
+    MacroGensym { scope: .Some(scope), sub, next_id, stand_in_mode: false }
+}
+
+pub fn MacroGensym.stand_ins() -> MacroGensym {
+    MacroGensym { scope: .None, sub: 0, next_id: 1, stand_in_mode: true }
+}
+
+priv fn alloc_name(mut gs: MacroGensym, prefix: str) -> str {
+    let n = gs.next_id
+    gs.next_id += 1
+    if gs.stand_in_mode {
+        return "${prefix}__stand_in_${n}__"
+    }
+    match gs.scope {
+        .Some(d) => if gs.sub > 0 { "${prefix}${d}_${gs.sub}_${n}" } else { "${prefix}${d}_${n}" }
+        .None => "${prefix}${n}"
+    }
+}
+
+pub fn MacroGensym.alloc(mut gs: MacroGensym, prefix: str) -> str {
+    alloc_name(mut gs, prefix)
+}
+
+priv fn gensym(
+    mut arena: light_cljs.compiler_data.DatumArena,
+    mut gs: MacroGensym,
+    prefixes: [str]
+) -> Vec<light_cljs.compiler_data.DatumId> {
+    let out: Vec<light_cljs.compiler_data.DatumId> = Vec.with_capacity(prefixes.len())
+    for i in 0..prefixes.len() {
+        let name = alloc_name(mut gs, prefixes[i])
+        out.push(sym(mut arena, name))
+    }
+    out
+}
+
+priv fn sym(mut arena: light_cljs.compiler_data.DatumArena, name: str) -> light_cljs.compiler_data.DatumId {
+    arena.symbol(light_cljs.compiler_data.Name.new(.None, name))
+}
+
+priv fn core(mut arena: light_cljs.compiler_data.DatumArena, name: str) -> light_cljs.compiler_data.DatumId {
+    arena.symbol(light_cljs.compiler_data.Name.new(.Some("cljs.core"), name))
+}
+
+priv fn clojure(mut arena: light_cljs.compiler_data.DatumArena, name: str) -> light_cljs.compiler_data.DatumId {
+    arena.symbol(light_cljs.compiler_data.Name.new(.Some("clojure.core"), name))
+}
+
+priv fn str_lit(mut arena: light_cljs.compiler_data.DatumArena, s: str) -> light_cljs.compiler_data.DatumId {
+    arena.string(light_cljs.compiler_data.utf8_to_utf16(s))
+}
+
+priv fn number(mut arena: light_cljs.compiler_data.DatumArena, v: f64) -> light_cljs.compiler_data.DatumId {
+    arena.double(v)
+}
+
+priv fn list(mut arena: light_cljs.compiler_data.DatumArena, move items: Vec<light_cljs.compiler_data.DatumId>) -> light_cljs.compiler_data.DatumId {
+    arena.list(move items)
+}
+
+priv fn vector(mut arena: light_cljs.compiler_data.DatumArena, move items: Vec<light_cljs.compiler_data.DatumId>) -> light_cljs.compiler_data.DatumId {
+    arena.vector(move items)
+}
+
+priv fn is_list(arena: light_cljs.compiler_data.DatumArena, id: light_cljs.compiler_data.DatumId) -> bool {
+    match arena.entries[id.index].kind {
+        .List(_) => true
+        _ => false
+    }
+}
+
+priv fn is_vec(arena: light_cljs.compiler_data.DatumArena, id: light_cljs.compiler_data.DatumId) -> bool {
+    match arena.entries[id.index].kind {
+        .Vector(_) => true
+        _ => false
+    }
+}
+
+priv fn is_map(arena: light_cljs.compiler_data.DatumArena, id: light_cljs.compiler_data.DatumId) -> bool {
+    match arena.entries[id.index].kind {
+        .Map(_) => true
+        _ => false
+    }
+}
+
+priv fn is_sym(arena: light_cljs.compiler_data.DatumArena, id: light_cljs.compiler_data.DatumId) -> bool {
+    match arena.entries[id.index].kind {
+        .Symbol(_) => true
+        _ => false
+    }
+}
+
+priv fn is_kw(arena: light_cljs.compiler_data.DatumArena, id: light_cljs.compiler_data.DatumId) -> bool {
+    match arena.entries[id.index].kind {
+        .Keyword(_) => true
+        _ => false
+    }
+}
+
+priv fn is_char(arena: light_cljs.compiler_data.DatumArena, id: light_cljs.compiler_data.DatumId) -> bool {
+    match arena.entries[id.index].kind {
+        .Character(_) => true
+        _ => false
+    }
+}
+
+priv fn is_str(arena: light_cljs.compiler_data.DatumArena, id: light_cljs.compiler_data.DatumId) -> bool {
+    match arena.entries[id.index].kind {
+        .String(_) => true
+        _ => false
+    }
+}
+
+priv fn is_nil(arena: light_cljs.compiler_data.DatumArena, id: light_cljs.compiler_data.DatumId) -> bool {
+    match arena.entries[id.index].kind {
+        .Nil => true
+        _ => false
+    }
+}
+
+priv fn is_truthy(arena: light_cljs.compiler_data.DatumArena, id: light_cljs.compiler_data.DatumId) -> bool {
+    match arena.entries[id.index].kind {
+        .Nil | .Boolean(false) => false
+        _ => true
+    }
+}
+
+priv fn is_keyword_named(
+    arena: light_cljs.compiler_data.DatumArena,
+    id: light_cljs.compiler_data.DatumId,
+    target: str
+) -> bool {
+    match arena.entries[id.index].kind {
+        .Keyword(n) => {
+            n.ns.is_none() && light_cljs.compiler_data.u16_eq_ascii(n.name, target)
+        }
+        _ => false
+    }
+}
+
+priv fn is_core_missing(
+    arena: light_cljs.compiler_data.DatumArena,
+    id: light_cljs.compiler_data.DatumId
+) -> bool {
+    match arena.entries[id.index].kind {
+        .Keyword(n) => {
+            n.ns is .Some(nsu)
+                && light_cljs.compiler_data.u16_eq_ascii(nsu, "cljs.core")
+                && light_cljs.compiler_data.u16_eq_ascii(n.name, "missing")
+        }
+        _ => false
+    }
+}
+
+priv fn children_of(arena: light_cljs.compiler_data.DatumArena, id: light_cljs.compiler_data.DatumId) -> Vec<light_cljs.compiler_data.DatumId> {
+    match arena.elements(id) {
+        .Some(cs) => cs
+        .None => match arena.map_children(id) {
+            .Some(cs) => cs
+            .None => []
+        }
+    }
+}
+
+priv fn meta_opt(arena: light_cljs.compiler_data.DatumArena, id: light_cljs.compiler_data.DatumId) -> Option<light_cljs.compiler_data.DatumId> {
+    match arena.metadata(id) {
+        .Some(m) => if is_nil(arena, m) { .None } else { .Some(m) }
+        .None => .None
+    }
+}
+
+priv fn with_meta_opt(
+    mut arena: light_cljs.compiler_data.DatumArena,
+    id: light_cljs.compiler_data.DatumId,
+    meta: Option<light_cljs.compiler_data.DatumId>
+) -> light_cljs.compiler_data.DatumId {
+    match meta {
+        .Some(m) => arena.with_meta(id, m) ?? id
+        .None => id
+    }
+}
+
+priv fn push_all(mut out: Vec<light_cljs.compiler_data.DatumId>, items: [light_cljs.compiler_data.DatumId]) {
+    for i in 0..items.len() {
+        out.push(items[i])
+    }
+}
+
+priv fn push_slice(
+    mut out: Vec<light_cljs.compiler_data.DatumId>,
+    items: [light_cljs.compiler_data.DatumId],
+    start: u64
+) {
+    for i in start..items.len() {
+        out.push(items[i])
+    }
+}
+
+priv fn big_integer(arena: light_cljs.compiler_data.DatumArena, id: light_cljs.compiler_data.DatumId) -> bool {
+    match arena.entries[id.index].kind {
+        .CompilerLiteral { kind: .BigInteger, .. } => true
+        _ => false
+    }
+}
+
+// Constants matching src/native_core_macros.rs
+priv fn array_map_entries() -> u64 { 8 }
+priv fn doseq_names_limit() -> u64 { 1024 }
+priv fn depth_limit() -> u64 { 128 }
+priv fn for_nested() -> str { "nested__0_1__auto__" }
+priv fn for_inner() -> str { "inner__0_2__auto__" }
+priv fn for_chunk() -> str { "c__0_3__auto__" }
+priv fn for_size() -> str { "size__0_4__auto__" }
+priv fn for_iterator() -> str { "iter__0_5__auto__" }
+priv fn doseq_chunk() -> str { "c__0_6__auto__" }
+
+// =============================================================================
+// Macro helpers
+// =============================================================================
+
+priv fn short_circuit(
+    mut arena: light_cljs.compiler_data.DatumArena,
+    args: [light_cljs.compiler_data.DatumId],
+    is_or: bool,
+    mut gs: MacroGensym
+) -> light_cljs.compiler_data.DatumId {
+    if args.len() == 0 {
+        return if is_or { arena.nil() } else { arena.boolean(true) }
+    }
+    let init_len = args.len() - 1
+    let last = args[init_len]
+    let prefixes: Vec<str> = Vec.with_capacity(init_len)
+    for _ in 0..init_len { prefixes.push("logic") }
+    let names: Vec<light_cljs.compiler_data.DatumId> = if init_len == 0 {
+        []
+    } else {
+        gensym(mut arena, mut gs, prefixes)
+    }
+    let result = last
+    let i = init_len
+    while i > 0 {
+        i -= 1
+        let temp = names[init_len - 1 - i]
+        let form = args[i]
+        let test_items: Vec<light_cljs.compiler_data.DatumId> = if is_or {
+            [sym(mut arena, "if"), temp, temp, result]
+        } else {
+            [sym(mut arena, "if"), temp, result, temp]
+        }
+        let test_list = list(mut arena, move test_items)
+        let bind_vec = vector(mut arena, [temp, form])
+        result = list(mut arena, [sym(mut arena, "let*"), bind_vec, test_list])
+    }
+    result
+}
+
+priv fn thread_step(
+    mut arena: light_cljs.compiler_data.DatumArena,
+    value: light_cljs.compiler_data.DatumId,
+    form: light_cljs.compiler_data.DatumId,
+    last: bool
+) -> light_cljs.compiler_data.DatumId {
+    let forms: Vec<light_cljs.compiler_data.DatumId> = if is_list(arena, form) {
+        let cs = children_of(arena, form)
+        if cs.len() == 0 { [arena.nil()] } else { move cs }
+    } else {
+        [form]
+    }
+    let items: Vec<light_cljs.compiler_data.DatumId> = Vec.with_capacity(forms.len() + 1)
+    if last {
+        push_all(mut items, forms)
+        items.push(value)
+    } else {
+        if forms.len() > 0 { items.push(forms[0]) }
+        items.push(value)
+        push_slice(mut items, forms, 1)
+    }
+    let l = list(mut arena, move items)
+    with_meta_opt(mut arena, l, meta_opt(arena, form))
+}
+
+priv fn conditional_thread(
+    mut arena: light_cljs.compiler_data.DatumArena,
+    value: light_cljs.compiler_data.DatumId,
+    clauses: [light_cljs.compiler_data.DatumId],
+    last: bool,
+    some: bool,
+    mut gs: MacroGensym
+) -> Option<light_cljs.compiler_data.DatumId> {
+    if !some && (clauses.len() % 2) != 0 {
+        return .None
+    }
+    let temp = gensym(mut arena, mut gs, ["thread"])[0]
+    let width: u64 = if some { 1 } else { 2 }
+    let bindings: Vec<light_cljs.compiler_data.DatumId> = [temp, value]
+    let result = temp
+    let count = clauses.len() / width
+    for ci in 0..count {
+        let base = ci * width
+        let step_form = clauses[base + width - 1]
+        let threaded = thread_step(mut arena, temp, step_form, last)
+        if ci > 0 {
+            bindings.push(temp)
+            bindings.push(result)
+        }
+        if some {
+            let nil_check = list(mut arena, [core(mut arena, "nil?"), temp])
+            let nil_v = arena.nil()
+            result = list(mut arena, [sym(mut arena, "if"), nil_check, nil_v, threaded])
+        } else {
+            result = list(mut arena, [sym(mut arena, "if"), clauses[base], threaded, temp])
+        }
+    }
+    let bv = vector(mut arena, move bindings)
+    .Some(list(mut arena, [sym(mut arena, "let*"), bv, result]))
+}
+
+priv fn dotimes(
+    mut arena: light_cljs.compiler_data.DatumArena,
+    name: light_cljs.compiler_data.DatumId,
+    limit: light_cljs.compiler_data.DatumId,
+    body: [light_cljs.compiler_data.DatumId],
+    mut gs: MacroGensym
+) -> light_cljs.compiler_data.DatumId {
+    let bound = gensym(mut arena, mut gs, ["limit"])[0]
+    let do_items: Vec<light_cljs.compiler_data.DatumId> = [sym(mut arena, "do")]
+    push_all(mut do_items, body)
+    let inc_expr = list(mut arena, [core(mut arena, "inc"), name])
+    do_items.push(list(mut arena, [sym(mut arena, "recur"), inc_expr]))
+    let do_list = list(mut arena, move do_items)
+    let cond_expr = list(mut arena, [core(mut arena, "<"), name, bound])
+    let nil_v = arena.nil()
+    let if_expr = list(mut arena, [sym(mut arena, "if"), cond_expr, do_list, nil_v])
+    let zero = number(mut arena, 0.0)
+    let loop_bv = vector(mut arena, [name, zero])
+    let loop_expr = list(mut arena, [core(mut arena, "loop"), loop_bv, if_expr])
+    let outer_bv = vector(mut arena, [bound, limit])
+    list(mut arena, [sym(mut arena, "let*"), outer_bv, loop_expr])
+}
+
+priv fn array_iteration(
+    mut arena: light_cljs.compiler_data.DatumArena,
+    array: light_cljs.compiler_data.DatumId,
+    index: light_cljs.compiler_data.DatumId,
+    result: light_cljs.compiler_data.DatumId,
+    init: Option<light_cljs.compiler_data.DatumId>,
+    expr: light_cljs.compiler_data.DatumId,
+    mut gs: MacroGensym
+) -> light_cljs.compiler_data.DatumId {
+    let names = gensym(mut arena, mut gs, ["array", "length"])
+    let arr = names[0]
+    let len = names[1]
+    let alen = list(mut arena, [core(mut arena, "alength"), arr])
+    let bindings: Vec<light_cljs.compiler_data.DatumId> = [arr, array, len, alen]
+    let zero = number(mut arena, 0.0)
+    let loop_bindings: Vec<light_cljs.compiler_data.DatumId> = [index, zero]
+    let next_idx = list(mut arena, [core(mut arena, "inc"), index])
+    let body: light_cljs.compiler_data.DatumId = match init {
+        .Some(init_v) => {
+            loop_bindings.push(result)
+            loop_bindings.push(init_v)
+            list(mut arena, [sym(mut arena, "recur"), next_idx, expr])
+        }
+        .None => {
+            bindings.push(result)
+            bindings.push(list(mut arena, [core(mut arena, "aclone"), arr]))
+            let aset = list(mut arena, [core(mut arena, "aset"), result, index, expr])
+            let rec = list(mut arena, [sym(mut arena, "recur"), next_idx])
+            list(mut arena, [sym(mut arena, "do"), aset, rec])
+        }
+    }
+    let cond_expr = list(mut arena, [core(mut arena, "<"), index, len])
+    let if_expr = list(mut arena, [sym(mut arena, "if"), cond_expr, body, result])
+    let loop_bv = vector(mut arena, move loop_bindings)
+    let loop_expr = list(mut arena, [core(mut arena, "loop"), loop_bv, if_expr])
+    let outer_bv = vector(mut arena, move bindings)
+    list(mut arena, [core(mut arena, "let"), outer_bv, loop_expr])
+}
+
+priv fn unchecked_extreme(
+    mut arena: light_cljs.compiler_data.DatumArena,
+    x: light_cljs.compiler_data.DatumId,
+    y: light_cljs.compiler_data.DatumId,
+    more: [light_cljs.compiler_data.DatumId],
+    is_max: bool,
+    mut gs: MacroGensym
+) -> light_cljs.compiler_data.DatumId {
+    let ext_name = if is_max { "max" } else { "min" }
+    if more.len() > 0 {
+        let e1 = core(mut arena, ext_name)
+        let e2 = core(mut arena, ext_name)
+        let inner = list(mut arena, [e2, x, y])
+        let items: Vec<light_cljs.compiler_data.DatumId> = [e1, inner]
+        push_all(mut items, more)
+        return list(mut arena, move items)
+    }
+    let names = gensym(mut arena, mut gs, ["x", "y"])
+    let a = names[0]
+    let b = names[1]
+    let op = if is_max { ">" } else { "<" }
+    let cmp = list(mut arena, [core(mut arena, op), a, b])
+    let if_expr = list(mut arena, [sym(mut arena, "if"), cmp, a, b])
+    let bv = vector(mut arena, [a, x, b, y])
+    list(mut arena, [sym(mut arena, "let*"), bv, if_expr])
+}
+
+priv fn hash_map_macro(
+    mut arena: light_cljs.compiler_data.DatumArena,
+    args: [light_cljs.compiler_data.DatumId]
+) -> light_cljs.compiler_data.DatumId {
+    if args.len() == 0 {
+        return list(mut arena, [sym(mut arena, ".-EMPTY"), core(mut arena, "PersistentHashMap")])
+    }
+    let keys: Vec<light_cljs.compiler_data.DatumId> = [core(mut arena, "array")]
+    let values: Vec<light_cljs.compiler_data.DatumId> = [core(mut arena, "array")]
+    let complete = true
+    let i: u64 = 0
+    while i < args.len() {
+        let end = if i + 2 < args.len() { i + 2 } else { args.len() }
+        let kept: Vec<light_cljs.compiler_data.DatumId> = []
+        for j in i..end {
+            if !is_core_missing(arena, args[j]) {
+                kept.push(args[j])
+            }
+        }
+        if kept.len() > 0 { keys.push(kept[0]) } else { keys.push(arena.nil()) }
+        complete = complete && kept.len() == 2
+        if complete {
+            values.push(kept[1])
+        }
+        i += 2
+    }
+    let klist = list(mut arena, move keys)
+    let vlist = list(mut arena, move values)
+    let res = list(mut arena, [core(mut arena, "PersistentHashMap.fromArrays"), klist, vlist])
+    let tag_k = arena.keyword(light_cljs.compiler_data.Name.new(.None, "tag"))
+    let tag_v = core(mut arena, "PersistentHashMap")
+    let meta_m = arena.map([tag_k, tag_v])
+    arena.with_meta(res, meta_m) ?? res
+}
+
+priv fn js_comment(
+    mut arena: light_cljs.compiler_data.DatumArena,
+    comment: light_cljs.compiler_data.DatumId
+) -> Option<light_cljs.compiler_data.DatumId> {
+    let text: Vec<u16> = match arena.entries[comment.index].kind {
+        .String(u) => light_cljs.compiler_data.u16_slice_clone(u)
+        _ => return .None
+    }
+    // Split on LF (10)
+    let line_starts: Vec<u64> = []
+    let line_ends: Vec<u64> = []
+    let start: u64 = 0
+    for i in 0..text.len() {
+        if text[i] == 10 {
+            line_starts.push(start)
+            line_ends.push(i)
+            start = i + 1
+        }
+    }
+    line_starts.push(start)
+    line_ends.push(text.len())
+    let count = line_starts.len()
+    while count > 0 && line_ends[count - 1] == line_starts[count - 1] {
+        count -= 1
+    }
+    let out: Vec<u16> = light_cljs.compiler_data.utf8_to_utf16("\n/**\n * ")
+    if count > 0 {
+        for j in line_starts[0]..line_ends[0] { out.push(text[j]) }
+    }
+    out.push(10)
+    let prefix = light_cljs.compiler_data.utf8_to_utf16(" * ")
+    for li in 1..count {
+        for pi in 0..prefix.len() { out.push(prefix[pi]) }
+        let s = line_starts[li]
+        let e = line_ends[li]
+        if e - s >= 3 && text[s] == 32 && text[s + 1] == 32 && text[s + 2] == 32 {
+            s += 3
+        }
+        for j in s..e { out.push(text[j]) }
+        out.push(10)
+    }
+    let suffix = light_cljs.compiler_data.utf8_to_utf16(" */\n")
+    for si in 0..suffix.len() { out.push(suffix[si]) }
+    let tmpl = arena.string(move out)
+    let js_call = list(mut arena, [sym(mut arena, "js*"), tmpl])
+    let nil_v = arena.nil()
+    .Some(list(mut arena, [sym(mut arena, "do"), js_call, nil_v]))
+}
+
+priv fn selector_macro(
+    mut arena: light_cljs.compiler_data.DatumArena,
+    map_id: light_cljs.compiler_data.DatumId,
+    mut gs: MacroGensym
+) -> Option<light_cljs.compiler_data.DatumId> {
+    let .Some(entries) = arena.map_children(map_id) else {
+        return .None
+    }
+    let entry_count = entries.len() / 2
+    let names_list: [str; 4] = ["select", "excess", "missing", "all"]
+    let active: Vec<str> = []
+    let added: u64 = 0
+    for di in 0..4 {
+        let dname = names_list[di]
+        let present = false
+        let truthy_val = false
+        for ei in 0..entry_count {
+            if is_keyword_named(arena, entries[ei * 2], dname) {
+                present = true
+                truthy_val = is_truthy(arena, entries[ei * 2 + 1])
+                break
+            }
+        }
+        if present && truthy_val {
+            active.push(dname.clone())
+            // Note: present is true here, matching Rust's `added` calculation (always 0)
+        }
+    }
+    // Note: mirror Rust line 592-596 verbatim: `directives` only contains keys already in `entries`
+    if active.len() == 0 || entry_count + added > array_map_entries() {
+        return .None
+    }
+    let prefixes: Vec<str> = Vec.with_capacity(active.len() + 2)
+    for _ in 0..active.len() { prefixes.push("G__") }
+    prefixes.push("map")
+    prefixes.push("selector")
+    let allocd = gensym(mut arena, mut gs, prefixes)
+    let fn_name = allocd[allocd.len() - 1]
+    let arg_name = allocd[allocd.len() - 2]
+    let merged = map_id
+    let dir_entries: Vec<light_cljs.compiler_data.DatumId> = []
+    for ai in 0..active.len() {
+        let dkw = arena.keyword(light_cljs.compiler_data.Name.new(.None, active[ai]))
+        let dvar = allocd[ai]
+        dir_entries.push(dkw)
+        dir_entries.push(dvar)
+        merged = arena.assoc(merged, dkw, dvar) ?? merged
+    }
+    let body: light_cljs.compiler_data.DatumId = if active.len() == 1 {
+        allocd[0]
+    } else {
+        let dmap = arena.map(move dir_entries)
+        list(mut arena, [core(mut arena, "some-vals"), dmap])
+    }
+    let let_bv = vector(mut arena, [merged, arg_name])
+    let let_expr = list(mut arena, [core(mut arena, "let"), let_bv, body])
+    let param_v = vector(mut arena, [arg_name])
+    .Some(list(mut arena, [core(mut arena, "fn"), fn_name, param_v, let_expr]))
+}
+
+priv fn push_ascii_u16(mut out: Vec<u16>, s: str) {
+    let bytes: [u8] = s
+    for i in 0..bytes.len() { out.push(bytes[i].to_u16()) }
+}
+
+priv fn push_fixed_f64_u16(mut out: Vec<u16>, v: f64) {
+    let s = "$v"
+    let bytes: [u8] = s
+    if bytes.len() == 0 {
+        out.push('0')
+        return
+    }
+    let neg = bytes[0] == '-'
+    let p: u64 = if neg { 1 } else { 0 }
+    let digits: Vec<u8> = []
+    let seen_dot = false
+    let frac_digits: i64 = 0
+    while p < bytes.len() {
+        let b = bytes[p]
+        if b == '.' {
+            seen_dot = true
+            p += 1
+        } else if b == 'e' || b == 'E' {
+            break
+        } else {
+            digits.push(b)
+            if seen_dot {
+                frac_digits += 1
+            }
+            p += 1
+        }
+    }
+    let exp_part: i64 = 0
+    if p < bytes.len() && (bytes[p] == 'e' || bytes[p] == 'E') {
+        p += 1
+        let exp_neg = false
+        if p < bytes.len() && bytes[p] == '-' {
+            exp_neg = true
+            p += 1
+        } else if p < bytes.len() && bytes[p] == '+' {
+            p += 1
+        }
+        while p < bytes.len() {
+            exp_part = exp_part * 10 + (bytes[p] - '0').to_i64()
+            p += 1
+        }
+        if exp_neg {
+            exp_part = -exp_part
+        }
+    }
+    let dec_pos: i64 = (digits.len().to_i64() - frac_digits) + exp_part
+    while digits.len() > 0 && digits[digits.len() - 1] == '0' {
+        let _popped = try digits.pop()
+    }
+    if digits.len() == 0 {
+        out.push('0')
+        return
+    }
+    if neg {
+        out.push('-')
+    }
+    let dlen = digits.len().to_i64()
+    if dec_pos <= 0 {
+        out.push('0')
+        out.push('.')
+        let zeros = -dec_pos
+        for _ in 0..zeros {
+            out.push('0')
+        }
+        for i in 0..digits.len() {
+            out.push(digits[i].to_u16())
+        }
+    } else if dec_pos >= dlen {
+        for i in 0..digits.len() {
+            out.push(digits[i].to_u16())
+        }
+        let zeros = dec_pos - dlen
+        for _ in 0..zeros {
+            out.push('0')
+        }
+    } else {
+        let split = dec_pos.to_u64()
+        for i in 0..split {
+            out.push(digits[i].to_u16())
+        }
+        out.push('.')
+        for i in split..digits.len() {
+            out.push(digits[i].to_u16())
+        }
+    }
+}
+
+priv fn print_datum(
+    arena: light_cljs.compiler_data.DatumArena,
+    id: light_cljs.compiler_data.DatumId,
+    mut out: Vec<u16>
+) -> bool {
+    let max_exact: u64 = 1 << 53
+    match arena.entries[id.index].kind {
+        .Nil => push_ascii_u16(mut out, "nil")
+        .Boolean(v) => push_ascii_u16(mut out, if v { "true" } else { "false" })
+        .Integer(v) => {
+            if v.unsigned_abs() > max_exact { return false }
+            let s: str = ""
+            std.text.push_i64(mut s, v)
+            push_ascii_u16(mut out, s)
+        }
+        .Double(v) => {
+            if v == 0.0 {
+                if v.to_bits() == (1 << 63) {
+                    push_ascii_u16(mut out, "-0.0")
+                } else {
+                    push_ascii_u16(mut out, "0")
+                }
+            } else {
+                let av = v.abs()
+                if av >= 1e-6 && av < 1e21 {
+                    push_fixed_f64_u16(mut out, v)
+                } else {
+                    return false
+                }
+            }
+        }
+        .Character(u) => {
+            out.push('"')
+            match u {
+                34 => push_ascii_u16(mut out, "\\\"")
+                92 => push_ascii_u16(mut out, "\\\\")
+                8 => push_ascii_u16(mut out, "\\b")
+                12 => push_ascii_u16(mut out, "\\f")
+                10 => push_ascii_u16(mut out, "\\n")
+                13 => push_ascii_u16(mut out, "\\r")
+                9 => push_ascii_u16(mut out, "\\t")
+                _ => out.push(u)
+            }
+            out.push('"')
+        }
+        .String(units) => {
+            out.push('"')
+            for i in 0..units.len() {
+                let u = units[i]
+                match u {
+                    34 => push_ascii_u16(mut out, "\\\"")
+                    92 => push_ascii_u16(mut out, "\\\\")
+                    8 => push_ascii_u16(mut out, "\\b")
+                    12 => push_ascii_u16(mut out, "\\f")
+                    10 => push_ascii_u16(mut out, "\\n")
+                    13 => push_ascii_u16(mut out, "\\r")
+                    9 => push_ascii_u16(mut out, "\\t")
+                    _ => out.push(u)
+                }
+            }
+            out.push('"')
+        }
+        .Symbol(n) => {
+            if n.ns is .Some(ns) {
+                for i in 0..ns.len() { out.push(ns[i]) }
+                out.push('/')
+            }
+            for i in 0..n.name.len() { out.push(n.name[i]) }
+        }
+        .Keyword(n) => {
+            out.push(':')
+            if n.ns is .Some(ns) {
+                for i in 0..ns.len() { out.push(ns[i]) }
+                out.push('/')
+            }
+            for i in 0..n.name.len() { out.push(n.name[i]) }
+        }
+        .List(cs) => {
+            push_ascii_u16(mut out, "(")
+            for i in 0..cs.len() {
+                if i > 0 { push_ascii_u16(mut out, " ") }
+                if !print_datum(arena, cs[i], mut out) { return false }
+            }
+            push_ascii_u16(mut out, ")")
+        }
+        .Vector(cs) => {
+            push_ascii_u16(mut out, "[")
+            for i in 0..cs.len() {
+                if i > 0 { push_ascii_u16(mut out, " ") }
+                if !print_datum(arena, cs[i], mut out) { return false }
+            }
+            push_ascii_u16(mut out, "]")
+        }
+        .Map(cs) => {
+            if cs.len() > 2 * array_map_entries() { return false }
+            push_ascii_u16(mut out, "{")
+            let pc = cs.len() / 2
+            for i in 0..pc {
+                if i > 0 { push_ascii_u16(mut out, ", ") }
+                if !print_datum(arena, cs[i * 2], mut out) { return false }
+                push_ascii_u16(mut out, " ")
+                if !print_datum(arena, cs[i * 2 + 1], mut out) { return false }
+            }
+            push_ascii_u16(mut out, "}")
+        }
+        _ => return false
+    }
+    true
+}
+
+priv fn printed(arena: light_cljs.compiler_data.DatumArena, id: light_cljs.compiler_data.DatumId) -> Option<Vec<u16>> {
+    let out: Vec<u16> = []
+    if print_datum(arena, id, mut out) { .Some(move out) } else { .None }
+}
+
+priv fn simple_benchmark(
+    mut arena: light_cljs.compiler_data.DatumArena,
+    bindings: light_cljs.compiler_data.DatumId,
+    expr: light_cljs.compiler_data.DatumId,
+    iterations: light_cljs.compiler_data.DatumId,
+    options: [light_cljs.compiler_data.DatumId],
+    mut gs: MacroGensym
+) -> Option<light_cljs.compiler_data.DatumId> {
+    if (options.len() % 2) == 1 {
+        return .None
+    }
+    let print_fn_opt: Option<light_cljs.compiler_data.DatumId> = .None
+    let oi = options.len()
+    while oi >= 2 {
+        oi -= 2
+        if is_keyword_named(arena, options[oi], "print-fn") {
+            print_fn_opt = .Some(options[oi + 1])
+            break
+        }
+    }
+    let .Some(btext) = printed(arena, bindings) else { return .None }
+    let .Some(etext) = printed(arena, expr) else { return .None }
+    let print_fn = match print_fn_opt {
+        .Some(v) => v
+        .None => sym(mut arena, "println")
+    }
+    let names = gensym(mut arena, mut gs, ["start", "end", "elapsed", "ret", "_"])
+    let start = names[0]
+    let end_v = names[1]
+    let elapsed = names[2]
+    let ret = names[3]
+    let ignored = names[4]
+
+    let new_date_1 = list(mut arena, [sym(mut arena, "new"), arena.symbol(light_cljs.compiler_data.Name.new(.Some("js"), "Date"))])
+    let time_1 = list(mut arena, [sym(mut arena, ".getTime"), new_date_1])
+    let dt_bv = vector(mut arena, [ignored, iterations])
+    let dt_call = list(mut arena, [core(mut arena, "dotimes"), dt_bv, expr])
+    let new_date_2 = list(mut arena, [sym(mut arena, "new"), arena.symbol(light_cljs.compiler_data.Name.new(.Some("js"), "Date"))])
+    let time_2 = list(mut arena, [sym(mut arena, ".getTime"), new_date_2])
+    let diff = list(mut arena, [core(mut arena, "-"), end_v, start])
+    let inner_bv = vector(mut arena, [start, time_1, ret, dt_call, end_v, time_2, elapsed, diff])
+
+    let s_b = arena.string(move btext)
+    let s_c = str_lit(mut arena, ", ")
+    let s_e = arena.string(move etext)
+    let s_c2 = str_lit(mut arena, ", ")
+    let s_r = str_lit(mut arena, " runs, ")
+    let s_m = str_lit(mut arena, " msecs")
+    let msg = list(mut arena, [core(mut arena, "str"), s_b, s_c, s_e, s_c2, iterations, s_r, elapsed, s_m])
+    let pr = list(mut arena, [print_fn, msg])
+    let inner_let = list(mut arena, [core(mut arena, "let"), inner_bv, pr])
+    .Some(list(mut arena, [core(mut arena, "let"), bindings, inner_let]))
+}
+
+priv fn timed_macro(
+    mut arena: light_cljs.compiler_data.DatumArena,
+    expr: light_cljs.compiler_data.DatumId,
+    mut gs: MacroGensym
+) -> light_cljs.compiler_data.DatumId {
+    let names = gensym(mut arena, mut gs, ["start", "ret"])
+    let start = names[0]
+    let ret = names[1]
+    let c1 = list(mut arena, [core(mut arena, "system-time")])
+    let c2 = list(mut arena, [core(mut arena, "system-time")])
+    let diff = list(mut arena, [core(mut arena, "-"), c2, start])
+    let six = number(mut arena, 6.0)
+    let fixed = list(mut arena, [sym(mut arena, ".toFixed"), diff, six])
+    let s1 = str_lit(mut arena, "Elapsed time: ")
+    let s2 = str_lit(mut arena, " msecs")
+    let msg = list(mut arena, [core(mut arena, "str"), s1, fixed, s2])
+    let prn = list(mut arena, [core(mut arena, "prn"), msg])
+    let bv = vector(mut arena, [start, c1, ret, expr])
+    list(mut arena, [core(mut arena, "let"), bv, prn, ret])
+}
+
+priv fn conditional_binding(
+    mut arena: light_cljs.compiler_data.DatumArena,
+    bindings: light_cljs.compiler_data.DatumId,
+    body: [light_cljs.compiler_data.DatumId],
+    some: bool,
+    when_form: bool,
+    first_form: bool,
+    mut gs: MacroGensym
+) -> Option<light_cljs.compiler_data.DatumId> {
+    if !is_vec(arena, bindings) {
+        return .None
+    }
+    let cs = children_of(arena, bindings)
+    if cs.len() != 2 {
+        return .None
+    }
+    let binding = cs[0]
+    let raw_input = cs[1]
+    let temp = gensym(mut arena, mut gs, ["binding"])[0]
+    let input = if first_form { list(mut arena, [core(mut arena, "seq"), raw_input]) } else { raw_input }
+    let value = if first_form { list(mut arena, [core(mut arena, "first"), temp]) } else { temp }
+    let yes_items: Vec<light_cljs.compiler_data.DatumId> = [core(mut arena, "let"), vector(mut arena, [binding, value])]
+    if when_form {
+        push_all(mut yes_items, body)
+    } else {
+        yes_items.push(body[0])
+    }
+    let yes = list(mut arena, move yes_items)
+    let no: light_cljs.compiler_data.DatumId = if when_form {
+        arena.nil()
+    } else if body.len() > 1 {
+        body[1]
+    } else {
+        arena.nil()
+    }
+    let test_expr: light_cljs.compiler_data.DatumId = if some {
+        let nil_check = list(mut arena, [core(mut arena, "nil?"), temp])
+        list(mut arena, [sym(mut arena, "if"), nil_check, no, yes])
+    } else {
+        list(mut arena, [sym(mut arena, "if"), temp, yes, no])
+    }
+    let bv = vector(mut arena, [temp, input])
+    .Some(list(mut arena, [sym(mut arena, "let*"), bv, test_expr]))
+}
+
+@derive(Copy)
+priv struct CondpClause {
+    start: u64
+    arrow: bool
+}
+
+priv fn condp_macro(
+    mut arena: light_cljs.compiler_data.DatumArena,
+    pred: light_cljs.compiler_data.DatumId,
+    value: light_cljs.compiler_data.DatumId,
+    clauses: [light_cljs.compiler_data.DatumId],
+    mut gs: MacroGensym
+) -> light_cljs.compiler_data.DatumId {
+    let pairs: Vec<CondpClause> = []
+    let at: u64 = 0
+    let arrows: u64 = 0
+    while clauses.len() - at >= 2 {
+        let arrow = is_keyword_named(arena, clauses[at + 1], ">>") && clauses.len() - at >= 3
+        let width: u64 = if arrow { 3 } else { 2 }
+        pairs.push(CondpClause { start: at, arrow })
+        if arrow { arrows += 1 }
+        at += width
+    }
+    let prefixes: Vec<str> = ["predicate", "value"]
+    for _ in 0..arrows { prefixes.push("matched") }
+    let names = gensym(mut arena, mut gs, prefixes)
+    let p = names[0]
+    let v = names[1]
+    let ni: u64 = 2
+    let result: light_cljs.compiler_data.DatumId = if at < clauses.len() {
+        clauses[at]
+    } else {
+        let empty_g = vector(mut arena, [])
+        let empty_t = vector(mut arena, [])
+        list(mut arena, [sym(mut arena, "compiler-case*"), v, empty_g, empty_t])
+    }
+    let pi = pairs.len()
+    while pi > 0 {
+        pi -= 1
+        let cl = pairs[pi]
+        let test_expr = list(mut arena, [p, clauses[cl.start], v])
+        if cl.arrow {
+            let matched = names[ni]
+            ni += 1
+            let call_rhs = list(mut arena, [clauses[cl.start + 2], matched])
+            let if_expr = list(mut arena, [sym(mut arena, "if"), matched, call_rhs, result])
+            let bv = vector(mut arena, [matched, test_expr])
+            result = list(mut arena, [sym(mut arena, "let*"), bv, if_expr])
+        } else {
+            result = list(mut arena, [sym(mut arena, "if"), test_expr, clauses[cl.start + 1], result])
+        }
+    }
+    let outer_bv = vector(mut arena, [p, pred, v, value])
+    list(mut arena, [sym(mut arena, "let*"), outer_bv, result])
+}
+
+priv fn case_macro(
+    mut arena: light_cljs.compiler_data.DatumArena,
+    call_id: light_cljs.compiler_data.DatumId,
+    value: light_cljs.compiler_data.DatumId,
+    clauses: [light_cljs.compiler_data.DatumId]
+) -> light_cljs.compiler_data.DatumId {
+    let pair_count = clauses.len() / 2
+    let groups: Vec<light_cljs.compiler_data.DatumId> = Vec.with_capacity(pair_count)
+    let thens: Vec<light_cljs.compiler_data.DatumId> = Vec.with_capacity(pair_count)
+    for i in 0..pair_count {
+        let test_d = clauses[i * 2]
+        let then_d = clauses[i * 2 + 1]
+        if is_list(arena, test_d) {
+            groups.push(vector(mut arena, children_of(arena, test_d)))
+        } else {
+            groups.push(vector(mut arena, [test_d]))
+        }
+        thens.push(then_d)
+    }
+    let items: Vec<light_cljs.compiler_data.DatumId> = [
+        sym(mut arena, "compiler-case*"),
+        value,
+        vector(mut arena, move groups),
+        vector(mut arena, move thens)
+    ]
+    if (clauses.len() % 2) != 0 {
+        items.push(clauses[clauses.len() - 1])
+    }
+    let src_k = arena.keyword(light_cljs.compiler_data.Name.new(.Some("light-cljs"), "case-source"))
+    let src_m = arena.map([src_k, call_id])
+    let res = list(mut arena, move items)
+    arena.with_meta(res, src_m) ?? res
+}
+
+priv fn engine_equal(
+    arena: light_cljs.compiler_data.DatumArena,
+    a: light_cljs.compiler_data.DatumId,
+    b: light_cljs.compiler_data.DatumId
+) -> Option<bool> {
+    let max_exact: u64 = 1 << 53
+    match (arena.entries[a.index].kind, arena.entries[b.index].kind) {
+        (.Integer(x), _) => if x.unsigned_abs() > max_exact { return .None }
+        (_, .Integer(x)) => if x.unsigned_abs() > max_exact { return .None }
+        _ => ()
+    }
+    match (arena.entries[a.index].kind, arena.entries[b.index].kind) {
+        (.Nil, .Nil) => .Some(true)
+        (.Boolean(x), .Boolean(y)) => .Some(x == y)
+        (.Integer(x), .Integer(y)) => .Some(x == y)
+        (.Double(x), .Double(y)) => .Some(x == y)
+        (.Integer(x), .Double(y)) => .Some(x.to_f64() == y)
+        (.Double(y), .Integer(x)) => .Some(x.to_f64() == y)
+        (.String(x), .String(y)) => .Some(light_cljs.compiler_data.u16_slice_eq(x, y))
+        (.Symbol(x), .Symbol(y)) => .Some(light_cljs.compiler_data.Name.eq_name(x, y))
+        (.Keyword(x), .Keyword(y)) => .Some(light_cljs.compiler_data.Name.eq_name(x, y))
+        (.List(x), .List(y)) | (.List(x), .Vector(y)) | (.Vector(x), .List(y)) | (.Vector(x), .Vector(y)) => {
+            let eq = x.len() == y.len()
+            let min_len = if x.len() < y.len() { x.len() } else { y.len() }
+            for i in 0..min_len {
+                let .Some(ce) = engine_equal(arena, x[i], y[i]) else { return .None }
+                eq = eq && ce
+            }
+            .Some(eq)
+        }
+        (.Character(_), _) | (_, .Character(_))
+        | (.Ratio { .. }, _) | (_, .Ratio { .. })
+        | (.CompilerLiteral { .. }, _) | (_, .CompilerLiteral { .. })
+        | (.Map(_), _) | (_, .Map(_))
+        | (.Set(_), _) | (_, .Set(_)) => .None
+        _ => .Some(false)
+    }
+}
+
+priv fn js_obj_macro(
+    mut arena: light_cljs.compiler_data.DatumArena,
+    entries: [light_cljs.compiler_data.DatumId],
+    mut gs: MacroGensym
+) -> Option<light_cljs.compiler_data.DatumId> {
+    let raw_count = entries.len() / 2
+    if raw_count > 8 {
+        return .None
+    }
+    let pk: Vec<light_cljs.compiler_data.DatumId> = Vec.with_capacity(raw_count)
+    let pv: Vec<light_cljs.compiler_data.DatumId> = Vec.with_capacity(raw_count)
+    for ri in 0..raw_count {
+        let rk = entries[ri * 2]
+        let rv = entries[ri * 2 + 1]
+        let found = false
+        for pi in 0..pk.len() {
+            let .Some(eq) = engine_equal(arena, pk[pi], rk) else {
+                return .None
+            }
+            if eq {
+                pk[pi] = rk
+                pv[pi] = rv
+                found = true
+            }
+        }
+        if !found {
+            pk.push(rk)
+            pv.push(rv)
+        }
+    }
+    for pi in 0..pk.len() {
+        if is_char(arena, pk[pi]) {
+            return .None
+        }
+    }
+    let strings_i: Vec<u64> = []
+    let symbols_i: Vec<u64> = []
+    let exprs_i: Vec<u64> = []
+    for pi in 0..pk.len() {
+        if is_str(arena, pk[pi]) {
+            strings_i.push(pi)
+        } else if is_sym(arena, pk[pi]) {
+            symbols_i.push(pi)
+        } else {
+            exprs_i.push(pi)
+        }
+    }
+    let prefixes: Vec<str> = Vec.with_capacity(exprs_i.len() + 1)
+    for _ in 0..exprs_i.len() { prefixes.push("key") }
+    prefixes.push("object")
+    let names = gensym(mut arena, mut gs, prefixes)
+    let obj = names[names.len() - 1]
+    let bindings: Vec<light_cljs.compiler_data.DatumId> = []
+    for ei in 0..exprs_i.len() {
+        bindings.push(names[ei])
+        bindings.push(pk[exprs_i[ei]])
+    }
+    let tmpl_b = std.bytes.Bytes.new()
+    tmpl_b.push_str("({")
+    for si in 0..strings_i.len() {
+        if si > 0 { tmpl_b.push_byte(',') }
+        tmpl_b.push_str("~{}:~{}")
+    }
+    tmpl_b.push_str("})")
+    let tmpl_str = tmpl_b.to_str() ?? "({})"
+    let obj_form: Vec<light_cljs.compiler_data.DatumId> = [sym(mut arena, "js*"), str_lit(mut arena, tmpl_str)]
+    for si in 0..strings_i.len() {
+        obj_form.push(pk[strings_i[si]])
+        obj_form.push(pv[strings_i[si]])
+    }
+    bindings.push(obj)
+    bindings.push(list(mut arena, move obj_form))
+    let result: Vec<light_cljs.compiler_data.DatumId> = [core(mut arena, "let"), vector(mut arena, move bindings)]
+    for si in 0..symbols_i.len() {
+        result.push(list(mut arena, [core(mut arena, "unchecked-set"), obj, pk[symbols_i[si]], pv[symbols_i[si]]]))
+    }
+    for ei in 0..exprs_i.len() {
+        result.push(list(mut arena, [core(mut arena, "unchecked-set"), obj, names[ei], pv[exprs_i[ei]]]))
+    }
+    result.push(obj)
+    .Some(list(mut arena, move result))
+}
+
+priv fn defmulti_macro(
+    mut arena: light_cljs.compiler_data.DatumArena,
+    name: light_cljs.compiler_data.DatumId,
+    declarations: [light_cljs.compiler_data.DatumId],
+    ns: str
+) -> Option<light_cljs.compiler_data.DatumId> {
+    let idx: u64 = 0
+    if idx < declarations.len() && is_char(arena, declarations[idx]) {
+        return .None
+    }
+    let doc_opt: Option<light_cljs.compiler_data.DatumId> = if idx < declarations.len() && is_str(arena, declarations[idx]) {
+        let d = declarations[idx]
+        idx += 1
+        .Some(d)
+    } else {
+        .None
+    }
+    let attr_opt: Option<light_cljs.compiler_data.DatumId> = if idx < declarations.len() && is_map(arena, declarations[idx]) {
+        let a = declarations[idx]
+        idx += 1
+        .Some(a)
+    } else {
+        .None
+    }
+    let (sym_ns_opt, sym_name): (Option<Vec<u16>>, Vec<u16>) = match arena.entries[name.index].kind {
+        .Symbol(n) => {
+            let nsc: Option<Vec<u16>> = match n.ns {
+                .Some(s) => .Some(light_cljs.compiler_data.u16_slice_clone(s))
+                .None => .None
+            }
+            (nsc, light_cljs.compiler_data.u16_slice_clone(n.name))
+        }
+        _ => return .None
+    }
+    if idx >= declarations.len() {
+        return .None
+    }
+    let dispatch = declarations[idx]
+    let opt_start = idx + 1
+    let opt_len = declarations.len() - opt_start
+    if (opt_len % 2) != 0 {
+        return .None
+    }
+    let default_opt: Option<light_cljs.compiler_data.DatumId> = .None
+    let hierarchy_opt: Option<light_cljs.compiler_data.DatumId> = .None
+    let opairs = opt_len / 2
+    for oi in 0..opairs {
+        let ok = declarations[opt_start + oi * 2]
+        let ov = declarations[opt_start + oi * 2 + 1]
+        if is_keyword_named(arena, ok, "default") {
+            default_opt = .Some(ov)
+        } else if is_keyword_named(arena, ok, "hierarchy") {
+            hierarchy_opt = .Some(ov)
+        } else {
+            return .None
+        }
+    }
+    let attr_entries: Vec<light_cljs.compiler_data.DatumId> = match attr_opt {
+        .Some(a) => match arena.map_children(a) {
+            .Some(es) => es
+            .None => return .None
+        }
+        .None => []
+    }
+    let orig_meta = meta_opt(arena, name)
+    let metadata: light_cljs.compiler_data.DatumId = match orig_meta {
+        .Some(om) => {
+            if attr_entries.len() == 0 && doc_opt.is_none() {
+                om
+            } else {
+                let map_meta = meta_opt(arena, om)
+                let orig_entries = match arena.map_children(om) {
+                    .Some(es) => es
+                    .None => return .None
+                }
+                let mk: Vec<light_cljs.compiler_data.DatumId> = []
+                let mv: Vec<light_cljs.compiler_data.DatumId> = []
+                if !merge_meta_entries(arena, orig_entries, mut mk, mut mv) { return .None }
+                if !merge_meta_entries(arena, attr_entries, mut mk, mut mv) { return .None }
+                if doc_opt is .Some(doc_v) {
+                    let dk = arena.keyword(light_cljs.compiler_data.Name.new(.None, "doc"))
+                    if !merge_meta_pair(arena, dk, doc_v, mut mk, mut mv) { return .None }
+                }
+                let flat: Vec<light_cljs.compiler_data.DatumId> = Vec.with_capacity(mk.len() * 2)
+                for i in 0..mk.len() { flat.push(mk[i]); flat.push(mv[i]) }
+                let m = arena.map(move flat)
+                with_meta_opt(mut arena, m, map_meta)
+            }
+        }
+        .None => {
+            let mk: Vec<light_cljs.compiler_data.DatumId> = []
+            let mv: Vec<light_cljs.compiler_data.DatumId> = []
+            if !merge_meta_entries(arena, attr_entries, mut mk, mut mv) { return .None }
+            if doc_opt is .Some(doc_v) {
+                let dk = arena.keyword(light_cljs.compiler_data.Name.new(.None, "doc"))
+                if !merge_meta_pair(arena, dk, doc_v, mut mk, mut mv) { return .None }
+            }
+            let flat: Vec<light_cljs.compiler_data.DatumId> = Vec.with_capacity(mk.len() * 2)
+            for i in 0..mk.len() { flat.push(mk[i]); flat.push(mv[i]) }
+            arena.map(move flat)
+        }
+    }
+    let name_s = light_cljs.compiler_data.utf16_to_utf8_lossy(sym_name)
+    let qualified: str = match sym_ns_opt {
+        .Some(q) => "${light_cljs.compiler_data.utf16_to_utf8_lossy(q)}/$name_s"
+        .None => "$ns/$name_s"
+    }
+    let quoted_name: light_cljs.compiler_data.Name = match try qualified.find("/") {
+        .Ok(slash) => {
+            if slash >= 1 {
+                light_cljs.compiler_data.Name.new(.Some(qualified[..slash].clone()), qualified[(slash + 1)..].clone())
+            } else {
+                light_cljs.compiler_data.Name.new(.None, qualified)
+            }
+        }
+        .Err(_) => light_cljs.compiler_data.Name.new(.None, qualified)
+    }
+    let named = arena.with_meta(name, metadata) ?? name
+    let qsym = list(mut arena, [sym(mut arena, "quote"), arena.symbol(move quoted_name)])
+    let def_val = match default_opt {
+        .Some(d) => d
+        .None => arena.keyword(light_cljs.compiler_data.Name.new(.None, "default"))
+    }
+    let hier_val = match hierarchy_opt {
+        .Some(h) => h
+        .None => list(mut arena, [core(mut arena, "get-global-hierarchy")])
+    }
+    let em1 = arena.map([])
+    let em2 = arena.map([])
+    let em3 = arena.map([])
+    let nil_v = arena.nil()
+    let a1 = list(mut arena, [core(mut arena, "atom"), em1])
+    let a2 = list(mut arena, [core(mut arena, "atom"), em2])
+    let a3 = list(mut arena, [core(mut arena, "atom"), em3])
+    let a4 = list(mut arena, [core(mut arena, "atom"), nil_v])
+    let new_mf = list(mut arena, [
+        sym(mut arena, "new"),
+        core(mut arena, "MultiFn"),
+        qsym,
+        dispatch,
+        def_val,
+        hier_val,
+        a1,
+        a2,
+        a3,
+        a4
+    ])
+    .Some(list(mut arena, [core(mut arena, "defonce"), named, new_mf]))
+}
+
+priv fn merge_meta_pair(
+    arena: light_cljs.compiler_data.DatumArena,
+    k: light_cljs.compiler_data.DatumId,
+    v: light_cljs.compiler_data.DatumId,
+    mut mk: Vec<light_cljs.compiler_data.DatumId>,
+    mut mv: Vec<light_cljs.compiler_data.DatumId>
+) -> bool {
+    if !is_kw(arena, k) { return false }
+    for i in 0..mk.len() {
+        if arena.value_eq(mk[i], k) {
+            mv[i] = v
+            return true
+        }
+    }
+    if mk.len() == 8 { return false }
+    mk.push(k)
+    mv.push(v)
+    true
+}
+
+priv fn merge_meta_entries(
+    arena: light_cljs.compiler_data.DatumArena,
+    entries: [light_cljs.compiler_data.DatumId],
+    mut mk: Vec<light_cljs.compiler_data.DatumId>,
+    mut mv: Vec<light_cljs.compiler_data.DatumId>
+) -> bool {
+    let pc = entries.len() / 2
+    for i in 0..pc {
+        if !merge_meta_pair(arena, entries[i * 2], entries[i * 2 + 1], mut mk, mut mv) {
+            return false
+        }
+    }
+    true
+}
+
+// =============================================================================
+// Sequence macros: `for` and `doseq`
+// =============================================================================
+
+priv fn modifier_name(arena: light_cljs.compiler_data.DatumArena, id: light_cljs.compiler_data.DatumId) -> Option<str> {
+    if is_keyword_named(arena, id, "let") { return .Some("let") }
+    if is_keyword_named(arena, id, "while") { return .Some("while") }
+    if is_keyword_named(arena, id, "when") { return .Some("when") }
+    .None
+}
+
+priv struct ForMod {
+    kind: str
+    value: light_cljs.compiler_data.DatumId
+}
+
+priv struct ForGroup {
+    bind: light_cljs.compiler_data.DatumId
+    expr: light_cljs.compiler_data.DatumId
+    mods: Vec<ForMod>
+}
+
+priv fn emit_for(
+    mut arena: light_cljs.compiler_data.DatumArena,
+    groups: [ForGroup],
+    gi: u64,
+    body: light_cljs.compiler_data.DatumId,
+    names: [light_cljs.compiler_data.DatumId],
+    mut ni: u64
+) -> light_cljs.compiler_data.DatumId {
+    let iter = names[ni]
+    let s = names[ni + 1]
+    let i_var = names[ni + 2]
+    let b = names[ni + 3]
+    ni += 4
+    let grp_bind = groups[gi].bind
+    let grp_mods = groups[gi].mods
+    let has_more = gi + 1 < groups.len()
+    let base: light_cljs.compiler_data.DatumId = if has_more {
+        let next_expr = groups[gi + 1].expr
+        let nested = emit_for(mut arena, groups, gi + 1, body, names, mut ni)
+        let fn_sym = sym(mut arena, for_nested())
+        let fi_sym = sym(mut arena, for_inner())
+        let fn_call = list(mut arena, [fn_sym, next_expr])
+        let seq_call = list(mut arena, [core(mut arena, "seq"), fn_call])
+        let bv = vector(mut arena, [sym(mut arena, for_nested()), nested, sym(mut arena, for_inner()), seq_call])
+        let r1 = list(mut arena, [core(mut arena, "rest"), s])
+        let iter_r = list(mut arena, [iter, r1])
+        let cat = list(mut arena, [core(mut arena, "concat"), sym(mut arena, for_inner()), iter_r])
+        let r2 = list(mut arena, [core(mut arena, "rest"), s])
+        let rec = list(mut arena, [sym(mut arena, "recur"), r2])
+        let if_expr = list(mut arena, [sym(mut arena, "if"), fi_sym, cat, rec])
+        list(mut arena, [core(mut arena, "let"), bv, if_expr])
+    } else {
+        let r = list(mut arena, [core(mut arena, "rest"), s])
+        let iter_r = list(mut arena, [iter, r])
+        list(mut arena, [core(mut arena, "cons"), body, iter_r])
+    }
+    let normal = base
+    let mi = grp_mods.len()
+    while mi > 0 {
+        mi -= 1
+        let m = grp_mods[mi]
+        match m.kind {
+            "let" => normal = list(mut arena, [core(mut arena, "let"), m.value, normal])
+            "while" => normal = list(mut arena, [core(mut arena, "when"), m.value, normal])
+            _ => {
+                let r = list(mut arena, [core(mut arena, "rest"), s])
+                let skip = list(mut arena, [sym(mut arena, "recur"), r])
+                normal = list(mut arena, [sym(mut arena, "if"), m.value, normal, skip])
+            }
+        }
+    }
+    let inc_i = list(mut arena, [core(mut arena, "inc"), i_var])
+    let ca = list(mut arena, [clojure(mut arena, "chunk-append"), b, body])
+    let rec_inc = list(mut arena, [sym(mut arena, "recur"), inc_i])
+    let chunk_body = list(mut arena, [sym(mut arena, "do"), ca, rec_inc])
+    mi = grp_mods.len()
+    while mi > 0 {
+        mi -= 1
+        let m = grp_mods[mi]
+        match m.kind {
+            "let" => chunk_body = list(mut arena, [core(mut arena, "let"), m.value, chunk_body])
+            "while" => chunk_body = list(mut arena, [core(mut arena, "when"), m.value, chunk_body])
+            _ => {
+                let inc_s = list(mut arena, [core(mut arena, "inc"), i_var])
+                let skip = list(mut arena, [sym(mut arena, "recur"), inc_s])
+                chunk_body = list(mut arena, [sym(mut arena, "if"), m.value, chunk_body, skip])
+            }
+        }
+    }
+    let looped: light_cljs.compiler_data.DatumId = if has_more {
+        let bv = vector(mut arena, [grp_bind, s])
+        list(mut arena, [core(mut arena, "when-first"), bv, normal])
+    } else {
+        let c1 = list(mut arena, [clojure(mut arena, "chunk"), b])
+        let c2 = list(mut arena, [clojure(mut arena, "chunk"), b])
+        let fc = sym(mut arena, for_chunk())
+        let fs = sym(mut arena, for_size())
+        let cf = list(mut arena, [clojure(mut arena, "chunk-first"), s])
+        let cnt = list(mut arena, [core(mut arena, "count"), sym(mut arena, for_chunk())])
+        let cb = list(mut arena, [clojure(mut arena, "chunk-buffer"), sym(mut arena, for_size())])
+        let c_bv = vector(mut arena, [fc, cf, fs, cnt, b, cb])
+        let nth_e = list(mut arena, [core(mut arena, "-nth"), sym(mut arena, for_chunk()), i_var])
+        let inner_let = list(mut arena, [core(mut arena, "let"), vector(mut arena, [grp_bind, nth_e]), chunk_body])
+        let cmp = list(mut arena, [core(mut arena, "<"), i_var, sym(mut arena, for_size())])
+        let t_v = arena.boolean(true)
+        let loop_if = list(mut arena, [sym(mut arena, "if"), cmp, inner_let, t_v])
+        let zero = number(mut arena, 0.0)
+        let inner_loop = list(mut arena, [core(mut arena, "loop"), vector(mut arena, [i_var, zero]), loop_if])
+        let bool_e = list(mut arena, [core(mut arena, "boolean"), inner_loop])
+        let crest = list(mut arena, [clojure(mut arena, "chunk-rest"), s])
+        let iter_cr = list(mut arena, [iter, crest])
+        let cons_more = list(mut arena, [clojure(mut arena, "chunk-cons"), c1, iter_cr])
+        let nil_v = arena.nil()
+        let cons_end = list(mut arena, [clojure(mut arena, "chunk-cons"), c2, nil_v])
+        let chunk_branch = list(mut arena, [core(mut arena, "let"), c_bv, list(mut arena, [sym(mut arena, "if"), bool_e, cons_more, cons_end])])
+        let fst = list(mut arena, [core(mut arena, "first"), s])
+        let seq_branch = list(mut arena, [core(mut arena, "let"), vector(mut arena, [grp_bind, fst]), normal])
+        let cs_pred = list(mut arena, [clojure(mut arena, "chunked-seq?"), s])
+        let body_if = list(mut arena, [sym(mut arena, "if"), cs_pred, chunk_branch, seq_branch])
+        let sq = list(mut arena, [core(mut arena, "seq"), s])
+        list(mut arena, [core(mut arena, "when-let"), vector(mut arena, [s, sq]), body_if])
+    }
+    let loop_expr = list(mut arena, [core(mut arena, "loop"), vector(mut arena, [s, s]), looped])
+    let lazy_expr = list(mut arena, [core(mut arena, "lazy-seq"), loop_expr])
+    list(mut arena, [core(mut arena, "fn"), iter, vector(mut arena, [s]), lazy_expr])
+}
+
+priv fn sequence_for(
+    mut arena: light_cljs.compiler_data.DatumArena,
+    bindings: light_cljs.compiler_data.DatumId,
+    body: light_cljs.compiler_data.DatumId,
+    mut gs: MacroGensym
+) -> Option<light_cljs.compiler_data.DatumId> {
+    if !is_vec(arena, bindings) { return .None }
+    let pairs = children_of(arena, bindings)
+    if pairs.len() / 2 > depth_limit() || (pairs.len() % 2) != 0 {
+        return .None
+    }
+    let groups: Vec<ForGroup> = []
+    if pairs.len() == 0 {
+        let nil_v = arena.nil()
+        groups.push(ForGroup { bind: nil_v, expr: nil_v, mods: [] })
+    }
+    let pc = pairs.len() / 2
+    for pi in 0..pc {
+        let k = pairs[pi * 2]
+        let v = pairs[pi * 2 + 1]
+        if is_kw(arena, k) {
+            if groups.len() == 0 { return .None }
+            let .Some(mname) = modifier_name(arena, k) else { return .None }
+            let gi = groups.len() - 1
+            groups[gi].mods.push(ForMod { kind: mname, value: v })
+        } else {
+            groups.push(ForGroup { bind: k, expr: v, mods: [] })
+        }
+    }
+    let prefixes: Vec<str> = Vec.with_capacity(groups.len() * 4)
+    for _ in 0..groups.len() {
+        prefixes.push("iter")
+        prefixes.push("seq")
+        prefixes.push("index")
+        prefixes.push("buffer")
+    }
+    let names = gensym(mut arena, mut gs, prefixes)
+    let ni: u64 = 0
+    let expansion = emit_for(mut arena, groups, 0, body, names, mut ni)
+    let first_expr: light_cljs.compiler_data.DatumId = if pairs.len() > 1 { pairs[1] } else { arena.nil() }
+    let fi_a = sym(mut arena, for_iterator())
+    let fi_b = sym(mut arena, for_iterator())
+    let bv = vector(mut arena, [fi_a, expansion])
+    let call_e = list(mut arena, [fi_b, first_expr])
+    .Some(list(mut arena, [core(mut arena, "let"), bv, call_e]))
+}
+
+priv struct DoseqNames {
+    dry: bool
+    prefixes: Vec<str>
+    allocated: Vec<light_cljs.compiler_data.DatumId>
+    cursor: u64
+}
+
+priv fn doseq_next_name(
+    mut arena: light_cljs.compiler_data.DatumArena,
+    mut names: DoseqNames,
+    prefix: str
+) -> light_cljs.compiler_data.DatumId {
+    if names.dry {
+        names.prefixes.push(prefix.clone())
+        sym(mut arena, prefix)
+    } else {
+        let d = names.allocated[names.cursor]
+        names.cursor += 1
+        d
+    }
+}
+
+priv fn doseq_again(
+    mut arena: light_cljs.compiler_data.DatumArena,
+    needrec: bool,
+    move items: Vec<light_cljs.compiler_data.DatumId>,
+    recform: light_cljs.compiler_data.DatumId
+) -> light_cljs.compiler_data.DatumId {
+    if needrec { items.push(recform) }
+    list(mut arena, move items)
+}
+
+priv fn doseq_step(
+    mut arena: light_cljs.compiler_data.DatumArena,
+    mut names: DoseqNames,
+    recform: Option<light_cljs.compiler_data.DatumId>,
+    exprs: [light_cljs.compiler_data.DatumId],
+    pos: u64,
+    body: [light_cljs.compiler_data.DatumId]
+) -> (bool, light_cljs.compiler_data.DatumId) {
+    if pos >= exprs.len() {
+        let done: Vec<light_cljs.compiler_data.DatumId> = [sym(mut arena, "do")]
+        push_all(mut done, body)
+        done.push(arena.nil())
+        return (true, list(mut arena, move done))
+    }
+    let k = exprs[pos]
+    let v = exprs[pos + 1]
+    let seq_var = doseq_next_name(mut arena, mut names, "seq__")
+    let kw = is_kw(arena, k)
+    let next_rec: Option<light_cljs.compiler_data.DatumId> = if kw {
+        recform
+    } else {
+        let nxt = list(mut arena, [core(mut arena, "next"), seq_var])
+        let nil_v = arena.nil()
+        let z1 = number(mut arena, 0.0)
+        let z2 = number(mut arena, 0.0)
+        .Some(list(mut arena, [sym(mut arena, "recur"), nxt, nil_v, z1, z2]))
+    }
+    let (needrec, subform) = doseq_step(mut arena, mut names, next_rec, exprs, pos + 2, body)
+    let rec_d: light_cljs.compiler_data.DatumId = match next_rec {
+        .Some(r) => r
+        .None => arena.nil()
+    }
+    match modifier_name(arena, k) {
+        .Some("let") => (needrec, list(mut arena, [core(mut arena, "let"), v, subform]))
+        .Some("while") => (false, doseq_again(mut arena, needrec, [core(mut arena, "when"), v, subform], rec_d))
+        .Some(_) => {
+            let then_b = doseq_again(mut arena, needrec, [sym(mut arena, "do"), subform], rec_d)
+            (false, list(mut arena, [sym(mut arena, "if"), v, then_b, rec_d]))
+        }
+        .None => {
+            let tag_k = arena.keyword(light_cljs.compiler_data.Name.new(.None, "tag"))
+            let tag_v = sym(mut arena, "not-native")
+            let tag_m = arena.map([tag_k, tag_v])
+            let raw_chunk = doseq_next_name(mut arena, mut names, "chunk__")
+            let chunk_var = arena.with_meta(raw_chunk, tag_m) ?? raw_chunk
+            let count_var = doseq_next_name(mut arena, mut names, "count__")
+            let i_var = doseq_next_name(mut arena, mut names, "i__")
+            let inc_i = list(mut arena, [core(mut arena, "inc"), i_var])
+            let rec_chunk = list(mut arena, [sym(mut arena, "recur"), seq_var, chunk_var, count_var, inc_i])
+            let (_, subform_chunk) = doseq_step(mut arena, mut names, .Some(rec_chunk), exprs, pos + 2, body)
+            let nth_e = list(mut arena, [core(mut arena, "-nth"), chunk_var, i_var])
+            let chunk_body = doseq_again(
+                mut arena,
+                needrec,
+                [core(mut arena, "let"), vector(mut arena, [k, nth_e]), subform_chunk],
+                rec_chunk
+            )
+            let fst = list(mut arena, [core(mut arena, "first"), seq_var])
+            let seq_body = doseq_again(
+                mut arena,
+                needrec,
+                [core(mut arena, "let"), vector(mut arena, [k, fst]), subform],
+                rec_d
+            )
+            let dc_sym1 = sym(mut arena, doseq_chunk())
+            let dc_sym2 = sym(mut arena, doseq_chunk())
+            let dc_sym3 = sym(mut arena, doseq_chunk())
+            let cf = list(mut arena, [clojure(mut arena, "chunk-first"), seq_var])
+            let cr = list(mut arena, [clojure(mut arena, "chunk-rest"), seq_var])
+            let cnt = list(mut arena, [core(mut arena, "count"), dc_sym3])
+            let zero_c = number(mut arena, 0.0)
+            let c_rec = list(mut arena, [sym(mut arena, "recur"), cr, dc_sym2, cnt, zero_c])
+            let c_let = list(mut arena, [core(mut arena, "let"), vector(mut arena, [dc_sym1, cf]), c_rec])
+            let cs_pred = list(mut arena, [clojure(mut arena, "chunked-seq?"), seq_var])
+            let seq_if = list(mut arena, [sym(mut arena, "if"), cs_pred, c_let, seq_body])
+            let sq_inner = list(mut arena, [core(mut arena, "seq"), seq_var])
+            let wl = list(mut arena, [core(mut arena, "when-let"), vector(mut arena, [seq_var, sq_inner]), seq_if])
+            let cmp = list(mut arena, [core(mut arena, "<"), i_var, count_var])
+            let bool_cmp = list(mut arena, [core(mut arena, "boolean"), cmp])
+            let loop_if = list(mut arena, [sym(mut arena, "if"), bool_cmp, chunk_body, wl])
+            let sq_init = list(mut arena, [core(mut arena, "seq"), v])
+            let nil_c = arena.nil()
+            let z_cnt = number(mut arena, 0.0)
+            let z_i = number(mut arena, 0.0)
+            let bv = vector(mut arena, [seq_var, sq_init, chunk_var, nil_c, count_var, z_cnt, i_var, z_i])
+            (true, list(mut arena, [core(mut arena, "loop"), bv, loop_if]))
+        }
+    }
+}
+
+priv fn sequence_doseq(
+    mut arena: light_cljs.compiler_data.DatumArena,
+    bindings: light_cljs.compiler_data.DatumId,
+    body: [light_cljs.compiler_data.DatumId],
+    mut gs: MacroGensym
+) -> Option<light_cljs.compiler_data.DatumId> {
+    if !is_vec(arena, bindings) { return .None }
+    let exprs = children_of(arena, bindings)
+    if (exprs.len() % 2) != 0 || exprs.len() / 2 > depth_limit() {
+        return .None
+    }
+    let pc = exprs.len() / 2
+    for pi in 0..pc {
+        let k = exprs[pi * 2]
+        if is_kw(arena, k) && modifier_name(arena, k).is_none() {
+            return .None
+        }
+    }
+    let allocated: u64 = 0
+    let r = pc
+    while r > 0 {
+        r -= 1
+        if is_kw(arena, exprs[r * 2]) {
+            allocated = allocated.saturating_add(1)
+        } else {
+            allocated = allocated.saturating_mul(2).saturating_add(4)
+        }
+    }
+    if allocated > doseq_names_limit() {
+        return .None
+    }
+    let dry_arena = arena.clone()
+    let dry = DoseqNames { dry: true, prefixes: [], allocated: [], cursor: 0 }
+    let _d = doseq_step(mut dry_arena, mut dry, .None, exprs, 0, body)
+    let allocd = if dry.prefixes.len() == 0 {
+        []
+    } else {
+        gensym(mut arena, mut gs, dry.prefixes)
+    }
+    let real = DoseqNames { dry: false, prefixes: [], allocated: move allocd, cursor: 0 }
+    let (_, out) = doseq_step(mut arena, mut real, .None, exprs, 0, body)
+    .Some(out)
+}
+
+// =============================================================================
+// Conversion depth & size check (matches `within` / `conversion_size`)
+// =============================================================================
+
+pub fn conversion_size(
+    arena: light_cljs.compiler_data.DatumArena,
+    id: light_cljs.compiler_data.DatumId,
+    room: u64
+) -> Option<u64> {
+    if room == 0 {
+        return .None
+    }
+    let nodes: u64 = 1
+    if arena.metadata(id) is .Some(m) {
+        let .Some(mc) = conversion_size(arena, m, room - 1) else { return .None }
+        nodes = nodes.saturating_add(mc)
+    }
+    match arena.entries[id.index].kind {
+        .List(cs) | .Vector(cs) | .Map(cs) | .Set(cs) => {
+            for i in 0..cs.len() {
+                let .Some(cc) = conversion_size(arena, cs[i], room - 1) else { return .None }
+                nodes = nodes.saturating_add(cc)
+            }
+        }
+        .CompilerLiteral { payload, .. } => {
+            if !big_integer(arena, id) {
+                let .Some(pc) = conversion_size(arena, payload, room - 1) else { return .None }
+                nodes = nodes.saturating_add(pc)
+            }
+        }
+        _ => ()
+    }
+    .Some(nodes)
+}
+
+// =============================================================================
+// Public entrypoint: `expand`
+// =============================================================================
+
+pub fn expand(
+    mut arena: light_cljs.compiler_data.DatumArena,
+    name: str,
+    call_id: light_cljs.compiler_data.DatumId,
+    ns: str,
+    mut gs: MacroGensym
+) -> Option<light_cljs.compiler_data.DatumId> {
+    if !is_list(arena, call_id) {
+        return .None
+    }
+    let parts = children_of(arena, call_id)
+    if parts.len() == 0 {
+        return .None
+    }
+    let args: Vec<light_cljs.compiler_data.DatumId> = Vec.with_capacity(parts.len() - 1)
+    for i in 1..parts.len() { args.push(parts[i]) }
+    let n = args.len()
+
+    match name {
+        "and" => .Some(short_circuit(mut arena, args, false, mut gs))
+        "or" => .Some(short_circuit(mut arena, args, true, mut gs))
+        "js-fn?" => {
+            if n != 1 { return .None }
+            .Some(list(mut arena, [sym(mut arena, "js*"), str_lit(mut arena, "typeof ~{} === 'function'"), args[0]]))
+        }
+        "comment" => .Some(arena.nil())
+        "locking" => {
+            let items: Vec<light_cljs.compiler_data.DatumId> = [sym(mut arena, "do")]
+            if n > 1 { push_slice(mut items, args, 1) }
+            .Some(list(mut arena, move items))
+        }
+        "with-in-str" => {
+            if n == 0 { return .None }
+            let fn_items: Vec<light_cljs.compiler_data.DatumId> = [sym(mut arena, "fn*"), vector(mut arena, [])]
+            push_slice(mut fn_items, args, 1)
+            let thunk = list(mut arena, move fn_items)
+            .Some(list(mut arena, [core(mut arena, "compiler-reader-with-input"), args[0], thunk]))
+        }
+        "js-debugger" => {
+            let dbg_call = list(mut arena, [sym(mut arena, "js*"), str_lit(mut arena, "debugger")])
+            let nil_v = arena.nil()
+            .Some(list(mut arena, [sym(mut arena, "do"), dbg_call, nil_v]))
+        }
+        "js-comment" => {
+            if n == 0 { return .None }
+            js_comment(mut arena, args[0])
+        }
+        "lazy-cat" => {
+            let items: Vec<light_cljs.compiler_data.DatumId> = [core(mut arena, "concat")]
+            for i in 0..n {
+                items.push(list(mut arena, [core(mut arena, "lazy-seq"), args[i]]))
+            }
+            .Some(list(mut arena, move items))
+        }
+        ".." => {
+            if n < 2 { return .None }
+            let step = list(mut arena, [sym(mut arena, "."), args[0], args[1]])
+            if n == 2 {
+                .Some(step)
+            } else {
+                let items: Vec<light_cljs.compiler_data.DatumId> = [core(mut arena, ".."), step]
+                push_slice(mut items, args, 2)
+                .Some(list(mut arena, move items))
+            }
+        }
+        "memfn" => {
+            if n == 0 { return .None }
+            let target = gensym(mut arena, mut gs, ["target"])[0]
+            let params: Vec<light_cljs.compiler_data.DatumId> = [target]
+            push_slice(mut params, args, 1)
+            let mcall: Vec<light_cljs.compiler_data.DatumId> = [args[0]]
+            push_slice(mut mcall, args, 1)
+            let mlist = list(mut arena, move mcall)
+            let dot = list(mut arena, [sym(mut arena, "."), target, mlist])
+            .Some(list(mut arena, [core(mut arena, "fn"), vector(mut arena, move params), dot]))
+        }
+        "while" => {
+            if n == 0 { return .None }
+            let body: Vec<light_cljs.compiler_data.DatumId> = [sym(mut arena, "do")]
+            push_slice(mut body, args, 1)
+            body.push(list(mut arena, [sym(mut arena, "recur")]))
+            let body_l = list(mut arena, move body)
+            let nil_v = arena.nil()
+            let if_e = list(mut arena, [sym(mut arena, "if"), args[0], body_l, nil_v])
+            .Some(list(mut arena, [sym(mut arena, "loop*"), vector(mut arena, []), if_e]))
+        }
+        "dotimes" => {
+            if n == 0 || !is_vec(arena, args[0]) { return .None }
+            let bs = children_of(arena, args[0])
+            if bs.len() != 2 { return .None }
+            let tail: Vec<light_cljs.compiler_data.DatumId> = Vec.with_capacity(n - 1)
+            push_slice(mut tail, args, 1)
+            .Some(dotimes(mut arena, bs[0], bs[1], tail, mut gs))
+        }
+        "amap" => {
+            if n < 4 { return .None }
+            .Some(array_iteration(mut arena, args[0], args[1], args[2], .None, args[3], mut gs))
+        }
+        "areduce" => {
+            if n < 5 { return .None }
+            .Some(array_iteration(mut arena, args[0], args[1], args[2], .Some(args[3]), args[4], mut gs))
+        }
+        "unchecked-max" | "unchecked-min" => {
+            if n == 0 { return .None }
+            if n == 1 { return .Some(args[0]) }
+            let more: Vec<light_cljs.compiler_data.DatumId> = Vec.with_capacity(n - 2)
+            push_slice(mut more, args, 2)
+            .Some(unchecked_extreme(mut arena, args[0], args[1], more, name == "unchecked-max", mut gs))
+        }
+        "hash-map" => .Some(hash_map_macro(mut arena, args))
+        "selector" => {
+            if n == 0 { return .None }
+            selector_macro(mut arena, args[0], mut gs)
+        }
+        "simple-benchmark" => {
+            if n < 3 { return .None }
+            let opts: Vec<light_cljs.compiler_data.DatumId> = Vec.with_capacity(n - 3)
+            push_slice(mut opts, args, 3)
+            simple_benchmark(mut arena, args[0], args[1], args[2], opts, mut gs)
+        }
+        "time" => {
+            if n == 0 { return .None }
+            .Some(timed_macro(mut arena, args[0], mut gs))
+        }
+        "when" => {
+            if n == 0 { return .None }
+            let do_items: Vec<light_cljs.compiler_data.DatumId> = [sym(mut arena, "do")]
+            push_slice(mut do_items, args, 1)
+            let do_l = list(mut arena, move do_items)
+            .Some(list(mut arena, [sym(mut arena, "if"), args[0], do_l]))
+        }
+        "when-not" => {
+            if n == 0 { return .None }
+            let do_items: Vec<light_cljs.compiler_data.DatumId> = [sym(mut arena, "do")]
+            push_slice(mut do_items, args, 1)
+            let do_l = list(mut arena, move do_items)
+            let nil_v = arena.nil()
+            .Some(list(mut arena, [sym(mut arena, "if"), args[0], nil_v, do_l]))
+        }
+        "if-not" => {
+            if n != 2 && n != 3 { return .None }
+            let test_e = list(mut arena, [core(mut arena, "not"), args[0]])
+            let else_e = if n == 3 { args[2] } else { arena.nil() }
+            .Some(list(mut arena, [sym(mut arena, "if"), test_e, args[1], else_e]))
+        }
+        "cond" => {
+            if n == 0 { return .Some(arena.nil()) }
+            if n == 1 { return .None }
+            let rest: Vec<light_cljs.compiler_data.DatumId> = [core(mut arena, "cond")]
+            push_slice(mut rest, args, 2)
+            let rest_l = list(mut arena, move rest)
+            .Some(list(mut arena, [sym(mut arena, "if"), args[0], args[1], rest_l]))
+        }
+        "condp" => {
+            if n < 2 { return .None }
+            let clauses: Vec<light_cljs.compiler_data.DatumId> = Vec.with_capacity(n - 2)
+            push_slice(mut clauses, args, 2)
+            .Some(condp_macro(mut arena, args[0], args[1], clauses, mut gs))
+        }
+        "->" | "->>" => {
+            if n == 0 { return .None }
+            let last = name == "->>"
+            let val = args[0]
+            for i in 1..n {
+                val = thread_step(mut arena, val, args[i], last)
+            }
+            .Some(val)
+        }
+        "as->" => {
+            if n < 2 { return .None }
+            let bindings: Vec<light_cljs.compiler_data.DatumId> = [args[1], args[0]]
+            let form_count = n - 2
+            let take_n = if form_count > 0 { form_count - 1 } else { 0 }
+            for i in 0..take_n {
+                bindings.push(args[1])
+                bindings.push(args[2 + i])
+            }
+            let tail = if form_count > 0 { args[n - 1] } else { args[1] }
+            .Some(list(mut arena, [core(mut arena, "let"), vector(mut arena, move bindings), tail]))
+        }
+        "doto" => {
+            if n == 0 { return .None }
+            let target = gensym(mut arena, mut gs, ["target"])[0]
+            let result: Vec<light_cljs.compiler_data.DatumId> = [core(mut arena, "let"), vector(mut arena, [target, args[0]])]
+            for i in 1..n {
+                let form = args[i]
+                let step: Vec<light_cljs.compiler_data.DatumId> = []
+                if is_list(arena, form) {
+                    let cs = children_of(arena, form)
+                    step.push(if cs.len() > 0 { cs[0] } else { arena.nil() })
+                    step.push(target)
+                    push_slice(mut step, cs, 1)
+                } else {
+                    step.push(form)
+                    step.push(target)
+                }
+                result.push(list(mut arena, move step))
+            }
+            result.push(target)
+            .Some(list(mut arena, move result))
+        }
+        "cond->" | "cond->>" | "some->" | "some->>" => {
+            if n == 0 { return .None }
+            let clauses: Vec<light_cljs.compiler_data.DatumId> = Vec.with_capacity(n - 1)
+            push_slice(mut clauses, args, 1)
+            conditional_thread(mut arena, args[0], clauses, name.ends_with(">>"), name.starts_with("some"), mut gs)
+        }
+        "case" => {
+            if n == 0 { return .None }
+            let clauses: Vec<light_cljs.compiler_data.DatumId> = Vec.with_capacity(n - 1)
+            push_slice(mut clauses, args, 1)
+            .Some(case_macro(mut arena, call_id, args[0], clauses))
+        }
+        "if-let" | "if-some" => {
+            if n < 2 { return .None }
+            let body: Vec<light_cljs.compiler_data.DatumId> = Vec.with_capacity(n - 1)
+            push_slice(mut body, args, 1)
+            conditional_binding(mut arena, args[0], body, name == "if-some", false, false, mut gs)
+        }
+        "when-let" | "when-some" | "when-first" => {
+            if n == 0 { return .None }
+            let body: Vec<light_cljs.compiler_data.DatumId> = Vec.with_capacity(n - 1)
+            push_slice(mut body, args, 1)
+            conditional_binding(mut arena, args[0], body, name == "when-some", true, name == "when-first", mut gs)
+        }
+        "js-obj" => js_obj_macro(mut arena, args, mut gs)
+        "defmethod" => {
+            if n < 2 { return .None }
+            let fn_items: Vec<light_cljs.compiler_data.DatumId> = [core(mut arena, "fn")]
+            push_slice(mut fn_items, args, 2)
+            let fn_l = list(mut arena, move fn_items)
+            .Some(list(mut arena, [core(mut arena, "-add-method"), args[0], args[1], fn_l]))
+        }
+        "defmulti" => {
+            if n == 0 { return .None }
+            let decls: Vec<light_cljs.compiler_data.DatumId> = Vec.with_capacity(n - 1)
+            push_slice(mut decls, args, 1)
+            defmulti_macro(mut arena, args[0], decls, ns)
+        }
+        "for" => {
+            if n < 2 { return .None }
+            sequence_for(mut arena, args[0], args[1], mut gs)
+        }
+        "doseq" => {
+            if n == 0 { return .None }
+            let body: Vec<light_cljs.compiler_data.DatumId> = Vec.with_capacity(n - 1)
+            push_slice(mut body, args, 1)
+            sequence_doseq(mut arena, args[0], body, mut gs)
+        }
+        "caching-hash" => {
+            if n != 3 || !is_sym(arena, args[2]) { return .None }
+            let names = gensym(mut arena, mut gs, ["cached_hash", "computed_hash"])
+            let cached = names[0]
+            let computed = names[1]
+            let hcall = list(mut arena, [args[1], args[0]])
+            let set_e = list(mut arena, [sym(mut arena, "set!"), args[2], computed])
+            let inner_bv = vector(mut arena, [computed, hcall])
+            let inner_let = list(mut arena, [sym(mut arena, "let*"), inner_bv, set_e, computed])
+            let nil_c = list(mut arena, [core(mut arena, "nil?"), cached])
+            let if_e = list(mut arena, [sym(mut arena, "if"), nil_c, inner_let, cached])
+            let outer_bv = vector(mut arena, [cached, args[2]])
+            .Some(list(mut arena, [sym(mut arena, "let*"), outer_bv, if_e]))
+        }
+        "vswap!" => {
+            if n < 2 { return .None }
+            let deref_e = list(mut arena, [core(mut arena, "-deref"), args[0]])
+            let fcall: Vec<light_cljs.compiler_data.DatumId> = [args[1], deref_e]
+            push_slice(mut fcall, args, 2)
+            let fcall_l = list(mut arena, move fcall)
+            .Some(list(mut arena, [core(mut arena, "-vreset!"), args[0], fcall_l]))
+        }
+        _ => .None
+    }
+}

@@ -11,12 +11,22 @@
 (def modulus 1000003)
 (def common-ns "workload.common")
 (defn norm [x] (mod x modulus))
-(defn add [a b] (norm (+ a b)))
+(defn add ([a] a) ([a b] (norm (+ a b))))
 (def ^:dynamic *model* nil)
 
 ;; Record values. Fields and added keys live in one map, as in CLJS.
 (defrecord Rec [type m])
 (defn kount [x] (if (instance? Rec x) (count (:m x)) (count x)))
+
+(defn tree-digest [x]
+  (cond
+    (number? x) (norm x)
+    (keyword? x) (norm (count (name x)))
+    (string? x) (norm (count x))
+    (vector? x) (reduce (fn [h v] (norm (+ (* 31 h) (tree-digest v)))) (count x) x)
+    (map? x) (reduce (fn [h [k v]] (norm (+ (* 31 h) (tree-digest k) (tree-digest v))))
+                     (count x) (sort-by (comp name key) x))
+    :else 1))
 
 (declare ev test? call-fn)
 (defn lookup [env nm]
@@ -35,16 +45,23 @@
   (let [ref (loop [r ref] (if-let [t (get-in *model* [:aliases r])] (recur t) r))]
     (if (= common-ns (first ref))
       (builtin (second ref) args dyn)
-      (let [{:keys [arities macro]} (get-in *model* [:fns ref])
-            n (count args)
-            ar (or (first (filter #(and (not (:rest %)) (= n (count (:params %)))) arities))
-                   (first (filter #(and (:rest %) (>= n (count (:params %)))) arities))
-                   (throw (ex-info "No arity in model" {:fn ref :args n})))
-            fixed (:params ar)
-            l (cond-> (zipmap fixed args)
-                (:rest ar) (assoc (:rv ar) (vec (drop (count fixed) args))))
-            v (ev (:body ar) {:l l :d dyn})]
-        (if macro (norm (+ (get-in *model* [:macros macro :salt]) v)) v)))))
+      (let [{:keys [arities macro arity-family salt]} (get-in *model* [:fns ref])
+            n (count args)]
+        (if arity-family
+          (case n
+            1 (norm (+ (nth args 0) salt))
+            2 (norm (+ (* 3 (nth args 0)) (nth args 1) salt))
+            3 (norm (+ (* 5 (nth args 0)) (* 3 (nth args 1)) (nth args 2) salt))
+            (norm (+ (* 5 (nth args 0)) (* 3 (nth args 1)) (nth args 2) salt
+                     (reduce add 0 (drop 3 args)))))
+          (let [ar (or (first (filter #(and (not (:rest %)) (= n (count (:params %)))) arities))
+                       (first (filter #(and (:rest %) (>= n (count (:params %)))) arities))
+                       (throw (ex-info "No arity in model" {:fn ref :args n})))
+                fixed (:params ar)
+                l (cond-> (zipmap fixed args)
+                    (:rest ar) (assoc (:rv ar) (vec (drop (count fixed) args))))
+                v (ev (:body ar) {:l l :d dyn})]
+            (if macro (norm (+ (get-in *model* [:macros macro :salt]) v)) v)))))))
 
 (defn proto-impl [P recv]
   (let [impls (:impls *model*)
@@ -91,6 +108,15 @@
 
 (defn macro-of [n] (get-in *model* [:macros (:mac n)]))
 (defn sum [xs] (reduce add 0 xs))
+
+(defn eval-hiccup [node env]
+  (case (:h node)
+    :vec (mapv #(eval-hiccup % env) (:items node))
+    :map (into {} (map (fn [[k v]] [(keyword k) (eval-hiccup v env)]) (:entries node)))
+    :kw (keyword (:k node))
+    :str (:s node)
+    :bool (:v node)
+    :expr (ev (:e node) env)))
 
 (defn ev [n env]
   (let [e #(ev % env)]
@@ -261,7 +287,129 @@
       :partial (let [a (e (:a n))] (fn [dyn & args] (call-fn (:fn n) (cons a args) dyn)))
       :comp (let [f (e (:f n)) g (e (:g n))] (fn [dyn x] (f dyn (g dyn x))))
       :juxtsum (let [fs (mapv e (:fs n))] (fn [dyn x] (sum (map #(% dyn x) fs))))
+      ;; calibrated profile operations
+      :bitops (let [a (e (:a n)) b (e (:b n))]
+                (norm (bit-xor (bit-and (bit-or a b) (:mask n))
+                               (bit-shift-left (bit-and a 1023) (:shift n)))))
+      :map-pipe (let [m0 (into {} (map (fn [[k x]] [(keyword k) (e x)]) (:init n)))
+                      m1 (reduce (fn [m {:keys [kind k x cond]}]
+                                   (if (or (nil? cond) (test? cond env))
+                                     (case kind
+                                       :assoc (assoc m (keyword k) (e x))
+                                       :update (let [v (e x)] (update m (keyword k) #(add (or % 0) v)))
+                                       :dissoc (dissoc m (keyword k)))
+                                     m))
+                                 m0 (:ops n))]
+                  (or (get m1 (keyword (:read-k n))) (:d n)))
+      :assoc-in-trie (let [p1 (keyword (:p1 n)) p2 (keyword (:p2 n))
+                           m (reduce (fn [m [lk lx]] (assoc-in m [p1 p2 (keyword lk)] (e lx)))
+                                     {} (:leaves n))]
+                       (get-in m [p1 p2 (keyword (:read-k n))] 0))
+      :hiccup (tree-digest (eval-hiccup (:tree n) env))
+      :const-lookup (let [k (nth (:ks n) (mod (e (:i n)) (count (:ks n))))]
+                      (get (get-in *model* [:const-tables (:tbl n)]) k (:d n)))
+      :dyn-hashmap (let [m (into {} (map (fn [[k x]] [(keyword k) (e x)]) (:entries n)))]
+                     (get m (keyword (:read-k n)) 0))
+      :reify-call (let [cap-v (e (:cap-e n))
+                        arg-vs (mapv e (:args n))
+                        env1 (reduce (fn [ev [p v]] (bind ev p v))
+                                     (bind env (:cap-nm n) cap-v)
+                                     (map vector (:params n) arg-vs))]
+                    (ev (:body n) env1))
+      :cond-plus (let [salt (:salt (macro-of n))
+                       x (norm (e (:a n))) y (norm (e (:b n)))]
+                   (cond (even? x) (norm (+ x (* y (:k n)) salt))
+                         (pos? y) (norm (+ (* x 3) y salt))
+                         :else (norm (+ (e (:fallback n)) salt))))
+      :unroll-chain (let [salt (:salt (macro-of n))]
+                      (reduce (fn [v kk] (norm (+ (* v kk) salt))) (e (:x n)) (:ks n)))
+      :macro-tree (let [salt (:salt (macro-of n))
+                        rec (fn rec [d a b]
+                              (if (<= d 0)
+                                (norm (+ a b salt))
+                                (norm (+ (rec (dec d) a (norm (+ b 1)))
+                                         (rec (dec d) (norm (+ a 2)) b)))))]
+                    (rec (:depth n) (e (:a n)) (e (:b n))))
+      :state-bump (norm (+ (add (e (:a n)) (e (:b n))) (:k n)))
       (throw (ex-info "Unknown model operation" {:node n})))))
+
+(defn run-pipelines [x {:keys [seq-cfg xf-cfg agg-cfg mut-cfg]}]
+  (let [seq-pipeline
+        (fn [seed-x]
+          (let [{:keys [n a m1 k1 d1 t1 p1]} seq-cfg]
+            (->> (range n)
+                 (map (fn [i] (norm (+ (* i a) seed-x))))
+                 (filter (fn [v] (not= (mod v m1) 0)))
+                 (mapcat (fn [v] [v (norm (+ v k1))]))
+                 (drop d1)
+                 (take t1)
+                 (partition-all p1)
+                 (map (fn [chunk] (reduce add 0 chunk)))
+                 (reduce add 0))))
+        xf-pipeline
+        (fn [seed-x]
+          (let [{:keys [n a m1 m2 k1 k2 k3 p1 t1]} xf-cfg]
+            (transduce
+             (comp (map (fn [i] (norm (+ (* i a) seed-x))))
+                   (filter (fn [v] (not= (mod v m1) 0)))
+                   (keep (fn [v] (when (not= (mod v m2) 0) (norm (+ (* v k1) k2)))))
+                   (mapcat (fn [v] [v (norm (+ v k3))]))
+                   (dedupe)
+                   (partition-all p1)
+                   (map (fn [chunk] (reduce add 0 chunk)))
+                   (take t1))
+             add
+             0
+             (range n))))
+        agg-pipeline
+        (fn [seed-x]
+          (let [{:keys [n a m1 keys]} agg-cfg
+                ks (mapv keyword keys)
+                weights (into {} (map-indexed (fn [i k] [k (+ 3 (* 2 i))]) ks))
+                nk (count ks)
+                xs (into []
+                         (comp (map (fn [i] (norm (+ (* i a) seed-x))))
+                               (filter (fn [v] (not= (mod v m1) 0)))
+                               (map (fn [v] (nth ks (mod v nk)))))
+                         (range n))
+                freqs (frequencies xs)
+                grouped (group-by (fn [i] (nth ks (mod (+ i seed-x) nk)))
+                                  (range n))
+                updated (reduce-kv
+                         (fn [m k vs]
+                           (let [w (get weights k 1)]
+                             (-> m
+                                 (assoc k (norm (* w (+ (get freqs k 0) (reduce add 0 vs)))))
+                                 (update k (fn [v] (norm (+ v (* w (count vs)))))))))
+                         {}
+                         grouped)]
+            (reduce-kv (fn [acc k v] (add acc (norm (* (get weights k 1) v)))) 0 updated)))
+        mut-chain
+        (fn [seed-x]
+          (let [{:keys [n updates a k1 k2 keys]} mut-cfg
+                ks (mapv keyword keys)
+                nk (count ks)
+                v0 (into [] (map (fn [i] (norm (+ (* i a) seed-x)))) (range n))
+                v1 (reduce (fn [v i]
+                             (let [idx (mod (+ (* i k1) seed-x) n)]
+                               (assoc v idx (norm (+ (nth v idx) i k2)))))
+                           v0
+                           (range updates))
+                m0 (reduce (fn [m i]
+                             (let [k (nth ks (mod i nk))]
+                               (-> m
+                                   (update k (fnil add 0) (nth v1 (mod i n)))
+                                   (assoc-in [:buckets k :last] (nth v1 (mod (inc i) n))))))
+                           {}
+                           (range updates))]
+            (add (reduce add 0 v1)
+                 (reduce (fn [acc k]
+                           (add acc (add (get m0 k 0) (get-in m0 [:buckets k :last] 0))))
+                         0
+                         ks))))]
+    (reduce (fn [v f] (norm (+ (* 31 v) (f v))))
+            x
+            [seq-pipeline xf-pipeline agg-pipeline mut-chain])))
 
 (defn run-worker [x {:keys [kernels]}]
   (reduce (fn [v k] (norm (+ (* 31 v) (call-fn k [v] {})))) x kernels))
@@ -273,7 +421,11 @@
                  (integer? iterations) (<= 1 iterations 1000000))
     (throw (ex-info "INPUT must be 0..1000002; ITERATIONS must be 1..1000000" {})))
   (binding [*model* model]
-    (reduce (fn [v iteration] (reduce run-worker (norm (+ v iteration)) (:workers model)))
+    (reduce (fn [v iteration]
+              (let [v1 (reduce run-worker (norm (+ v iteration)) (:workers model))]
+                (if-let [pcfg (:pipelines model)]
+                  (run-pipelines v1 pcfg)
+                  v1)))
             input (range iterations))))
 
 (defn main [args]

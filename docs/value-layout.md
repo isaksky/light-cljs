@@ -1875,6 +1875,22 @@ as much again.
   shadow-cljs's constants are constructed with their hashes and not
   interned.
 
+**Shared record methods.** Since that measurement, ordinary record types
+inherit kind 65 and the slice's default protocol methods from
+`RecordBase.prototype`. The first type builds the defaults after the
+runtime has installed the method builders. A method reads its receiver's
+keyed record type for field access. The concrete prototype keeps the
+constructor, masks, program methods and any explicit specializations.
+`extend-type` can shadow an inherited method on one type. `bases` and
+`supers` skip the private base. Classes with read-only prototypes and
+journaled declarations still install their own defaults.
+
+The Blood emitter shares the defaults at `:advanced` unless the program
+names protocol properties. In that case it keeps the observable markers
+and can emit specialized methods, including a hash method with one type
+salt. Protocol slots on ordinary program prototypes are enumerable.
+Host prototypes and journaled installations keep descriptor writes.
+
 What light-cljs-1068 landed: the updates, `conj`, `assoc`, `dissoc`,
 `disj` and `pop`, are upstream's shape as the lookups are, without their
 slot-first wrappers, their slots' `noBranch` guards and the call-site
@@ -2871,7 +2887,8 @@ the methods `defineType`, `reify`, `extend-type` and `specify!` install, a
 protocol function's dispatch, and the protocol lookups. So the output
 writer gives it, for the `"$LNAMES"` string literal of its unit
 `protocolSlotCodes`, the codes of the protocol slots and markers the text
-spells: ` stem code stem code `. `protocolSlot` looks its stem up there
+spells in the form ` stem code stem code `. In this table alone, a leading
+`.` abbreviates `cljs$core$`. `protocolSlot` looks its stem up there
 first. A slot or marker the text never spells keeps its whole keyed name,
 which only `protocolSlot` writes and reads, so the two agree. The writer
 lists every slot and marker the text spells, whether or not the runtime

@@ -5,6 +5,10 @@
             [clojure.string :as str]))
 
 (def kit (fs/parent (fs/absolutize *file*)))
+(load-file (str (fs/path kit "profiles.bb")))
+(load-file (str (fs/path kit "watch-stream.bb")))
+(alias 'prof 'generated-project.profiles)
+(alias 'wstream 'generated-project.watch-stream)
 (def modulus 1000003)
 (def common-ns "workload.common")
 (def defaults {:seed 1 :lines 5000 :namespace-lines 400})
@@ -14,6 +18,18 @@
   --seed N             Signed 64-bit seed (default 1)
   --lines N            Approximate nonblank source lines, e.g. 5k, 200k, 800k (default 5k)
   --namespace-lines N  Approximate lines per worker namespace (default 400; minimum 200)
+  --code CODE          Colorado-style 7-segment hunt code, e.g. M2D2B2P2U3G2R3 or M0D3
+                       (axes: M=macros, D=data, B=behavior, P=protocols, U=multimethods,
+                        G=graph, R=reload; partial codes override baseline M1D1B1P1U1G1R1)
+  --preset NAME        Named calibrated preset (e.g. calibrated, spa-penpot, spa-reframe,
+                       dsl-malli, engine-datascript, compute-maxxer, biz-maxxer,
+                       macro-hater, macro-maxxer, data-vegan, data-maxxer, proto-maxxer,
+                       defmethod-maxxer, reload-storm, watch-chaos); --code overlays on top
+  --list-codes         Show full hunt-code axis table and named presets
+  --watch-steps N      Generate watch-stream.edn with N seeded semantic mutations & exact
+                       oracle answers (plus watch-bench.bb harness); default 25 for watch-chaos
+  --watch-seed N       Seed for watch-stream.edn mutations (default: same as --seed)
+  --watch-errors       Include syntax-error injection + recovery steps in watch-stream.edn
   --shape SHAPE        plain (default) or re-frame: a runnable re-frame app whose
                        features use the plain shape's namespaces as utility code
   --libs DIR           re-frame shape: library sources made by re-frame-libs.bb
@@ -39,8 +55,40 @@ reference interpreter, both compiler configurations, and a waste checker.")
             (throw (ex-info "--lines must be 1000..10000000" {})))
           (when-not (<= 200 (:namespace-lines options) 20000)
             (throw (ex-info "--namespace-lines must be 200..20000" {})))
-          options)
+          (when (and (= "re-frame" (:shape options)) (or (:code options) (:preset options)))
+            (throw (ex-info "--code / --preset cannot be combined with --shape re-frame (use --preset spa-reframe instead)" {})))
+          (when (and (= "re-frame" (:shape options)) (:watch-steps options))
+            (throw (ex-info "--watch-steps is not supported with --shape re-frame (use --preset spa-reframe --watch-steps N)" {})))
+          (when (and (:watch-steps options) (not (<= 1 (:watch-steps options) 500)))
+            (throw (ex-info "--watch-steps must be 1..500" {})))
+          (let [p (prof/resolve-profile options)
+                options (if p (assoc options :profile p) options)
+                options (if (and p (nil? (:watch-steps options)) (:default-watch-steps p))
+                          (assoc options :watch-steps (:default-watch-steps p))
+                          options)
+                options (if (and p (nil? (:watch-errors options)) (:default-watch-errors p))
+                          (assoc options :watch-errors true)
+                          options)]
+            options))
       (= arg "--help") {:help true}
+      (= arg "--list-codes") {:list-codes true}
+      (= arg "--watch-errors") (recur more (assoc options :watch-errors true))
+      (= arg "--watch-steps")
+      (let [v (parse-long (or (first more) ""))]
+        (when-not v (throw (ex-info "Invalid or missing value for --watch-steps" {})))
+        (recur (rest more) (assoc options :watch-steps v)))
+      (= arg "--watch-seed")
+      (let [v (parse-long (or (first more) ""))]
+        (when-not v (throw (ex-info "Invalid or missing value for --watch-seed" {})))
+        (recur (rest more) (assoc options :watch-seed v)))
+      (= arg "--code")
+      (if-let [v (first more)]
+        (recur (rest more) (assoc options :code v))
+        (throw (ex-info "Missing value for --code" {})))
+      (= arg "--preset")
+      (if-let [v (first more)]
+        (recur (rest more) (assoc options :preset v))
+        (throw (ex-info "Missing value for --preset" {})))
       (= arg "--shape")
       (let [v (first more)]
         (when-not (#{"plain" "re-frame"} v) (throw (ex-info "--shape must be plain or re-frame" {})))
@@ -276,7 +324,10 @@ object number string run main tag" #"\s+"))))
   (let [ref (loop [r ref] (if-let [t (get-in W [:aliases r])] (recur t) r))]
     (if (= common-ns (first ref))
       ({"norm" [{:n 1}] "add" [{:n 1} {:n 2}]} (second ref))
-      (vec (for [a (get-in W [:fns ref :arities])] {:n (count (:params a)) :variadic (boolean (:rest a))})))))
+      (let [f (get-in W [:fns ref])]
+        (if (:arity-family f)
+          [{:n 1} {:n 2} {:n 3} {:n 3 :variadic true}]
+          (vec (for [a (:arities f)] {:n (count (:params a)) :variadic (boolean (:rest a))})))))))
 (defn refs-with-arity [gc n]
   (let [W (world gc)]
     (filterv (fn [r] (some #(and (= n (:n %)) (not (:variadic %))) (fn-arities W r))) (:calls gc))))
@@ -341,7 +392,89 @@ object number string run main tag" #"\s+"))))
     :isa (seq (tagged-multis gc))
     :acc (and (dispatch? gc) (seq (get-in gc [:vis :types])))
     :rinv (and (dispatch? gc) (seq (invocable gc)))
-    :mac (some? (:macs gc))))
+    :mac (some? (:macs gc))
+    :mac-extra (boolean (get-in gc [:macs :cond-plus]))
+    :mac-heavy (boolean (get-in gc [:macs :macro-tree]))
+    :const-tbl (boolean (seq (:const-tables gc)))
+    :reify (and (dispatch? gc) (seq (get-in gc [:vis :protos])))
+    :state (boolean (:state-reg gc))))
+
+(def ^:private compute-ops
+  #{:add :sub :mul :loop :letfn :reduce :reduce-early :transduce :vtransient :mtransient :acc :vrange})
+(def ^:private biz-ops
+  #{:get :dmap :cond :cond-> :some-> :if-some :case-lit :massoc :mdissoc :mupdate :mmerge :mselect :mupdate-in :minto})
+(def ^:private lit-ops
+  #{:mlit :vlit :set :setop :klit :mzip})
+(def ^:private closure-ops
+  #{:invoke :invoke2 :vmap :vfilter :vkeep :vmapcat :vjuxt :vreductions})
+(def ^:private macro-ops
+  #{:blend :twice :chain :argc :or-local :sum-all :doubled})
+(def ^:private proto-ops
+  #{:proto :satisfies :field :acc :rinvoke :mrec :rnew :rassoc :rupdate})
+(def ^:private multi-ops
+  #{:multi :isa})
+(def ^:private state-ops
+  #{:watch :delay :binding})
+
+(defn scale-weight [w mult]
+  (let [v (long (Math/round (* (double w) (double mult))))]
+    (if (and (pos? mult) (zero? v) (pos? w)) 1 v)))
+
+(defn profile-tables
+  "Precomputes weighted op tables for a calibrated profile (never called when profile is nil)."
+  [profile]
+  (let [{:keys [macro data behavior proto multi reload]} profile
+        adjust (fn [[op w req]]
+                 (let [w (cond-> (double w)
+                           (compute-ops op) (* (:compute-mult behavior))
+                           (biz-ops op) (* (:biz-mult behavior))
+                           (lit-ops op) (* (:lit-mult data))
+                           (closure-ops op) (* (:closure-mult behavior))
+                           (macro-ops op) (* (:op-weight macro))
+                           (proto-ops op) (* (:proto-call-mult proto))
+                           (multi-ops op) (* (:op-mult multi))
+                           (state-ops op) (* (:state-mult reload)))
+                       wi (long (Math/round w))
+                       wi (if (= op :transduce) (max 2 wi) wi)]
+                   (when (pos? wi) [op wi req])))
+        base (into {} (for [[k rows] tables] [k (vec (keep adjust rows))]))
+        extra-int (vec
+                   (keep (fn [[op w req]] (when (pos? w) [op w req]))
+                         [[:bitops (:bitops-w behavior) :any]
+                          [:map-pipe (:map-pipe-w behavior) :any]
+                          [:assoc-in-trie (:assoc-in-trie-w behavior) :any]
+                          [:hiccup (:hiccup-w data) :any]
+                          [:const-lookup (if (pos? (:const-table-size data)) (+ 3 (* 3 (:level data))) 0) :const-tbl]
+                          [:dyn-hashmap (:dyn-hashmap-w data) :any]
+                          [:reify-call (:reify-w proto) :reify]
+                          [:cond-plus (if (:extra-macros? macro) (* 2 (:op-weight macro)) 0) :mac-extra]
+                          [:unroll-chain (if (:extra-macros? macro) (* 2 (:op-weight macro)) 0) :mac-extra]
+                          [:macro-tree (if (:heavy-macros? macro) (* 2 (:op-weight macro)) 0) :mac-heavy]
+                          [:state-bump (if (:stateful? reload) (* 3 (:level reload)) 0) :state]]))]
+    (update base :int into extra-int)))
+
+(def ^:private hiccup-tags ["div" "section" "span" "ul" "li" "article" "header" "p" "button" "map" "tuple" "schema"])
+
+(defn gen-hiccup-tree [gc depth]
+  (let [rng (rnd gc) k #(kd gc (min 2 depth))]
+    (if (<= depth 1)
+      (case (rint rng 4)
+        0 {:h :expr :e (gx gc :int (k))}
+        1 {:h :kw :k (a-key gc)}
+        2 {:h :str :s (raw-word rng)}
+        3 {:h :bool :v (chance rng 0.5)})
+      (let [tag (pick rng hiccup-tags)
+            prop-ks (sample rng (between rng 1 4) (:keys gc))
+            props {:h :map
+                   :entries (mapv (fn [pk]
+                                    [pk (case (rint rng 3)
+                                          0 {:h :expr :e (gx gc :int (k))}
+                                          1 {:h :str :s (raw-word rng)}
+                                          2 {:h :kw :k (a-key gc)})])
+                                  prop-ks)}
+            n-kids (between rng 1 3)
+            kids (mapv (fn [_] (gen-hiccup-tree gc (dec depth))) (range n-kids))]
+        {:h :vec :items (into [{:h :kw :k tag} props] kids)}))))
 
 (defn leaf-fn1 [gc]
   (let [rng (rnd gc) ls (locals gc (fn1-key gc)) refs (when (fref-ok? gc) (refs-with-arity gc 1))]
@@ -577,7 +710,9 @@ object number string run main tag" #"\s+"))))
       :vvals {:op :vvals :m (M)}
       :vjuxt {:op :vjuxt :fs (vec (repeatedly (between rng 2 3) F1)) :x (I)}
       ;; maps with keyword keys
-      :mlit {:op :mlit :entries (mapv (fn [kk] [kk (I)]) (keys-of (if (chance rng 0.15) (between rng 9 12) (between rng 1 5))))}
+      :mlit (let [lp (if-let [p (:profile gc)] (get-in p [:data :large-map-p]) 0.15)
+                  cnt (if (chance rng lp) (between rng 9 12) (between rng 1 5))]
+              {:op :mlit :entries (mapv (fn [kk] [kk (I)]) (keys-of cnt))})
       :mzip {:op :mzip :ks (keys-of (between rng 2 12)) :v (V)}
       :massoc {:op :massoc :m (M) :k (a-key gc) :x (I)}
       :mdissoc {:op :mdissoc :m (M) :k (a-key gc)}
@@ -605,7 +740,48 @@ object number string run main tag" #"\s+"))))
       ;; records
       :rnew {:op :rnew :r R :args (mapv (fn [_] (I)) (fields-of gc R))}
       :rassoc {:op :rassoc :x (gx gc t (k)) :k (if (chance rng 0.6) (pick rng (fields-of gc R)) (a-key gc)) :v (I)}
-      :rupdate {:op :rupdate :x (gx gc t (k)) :f (pick rng (fields-of gc R)) :v (I)})))
+      :rupdate {:op :rupdate :x (gx gc t (k)) :f (pick rng (fields-of gc R)) :v (I)}
+      ;; calibrated profile operations
+      :bitops {:op :bitops :a (I) :b (I) :shift (between rng 1 7) :mask (between rng 255 65535)}
+      :map-pipe (let [init-ks (keys-of (between rng 2 4))
+                      init (mapv (fn [kk] [kk (I)]) init-ks)
+                      n-ops (between rng 2 4)
+                      ops (mapv (fn [_]
+                                  (let [kind (weighted rng [[:assoc 5] [:update 4] [:dissoc 1]])
+                                        cond? (chance rng 0.35)]
+                                    (cond-> {:kind kind :k (a-key gc)}
+                                      (not= kind :dissoc) (assoc :x (I))
+                                      cond? (assoc :cond (T)))))
+                                (range n-ops))]
+                  {:op :map-pipe :init init :ops ops :read-k (pick rng init-ks) :d (n997)})
+      :assoc-in-trie (let [p1 (a-key gc) p2 (a-key gc)
+                           lks (keys-of (between rng 3 5))
+                           leaves (mapv (fn [lk] [lk (I)]) lks)]
+                       {:op :assoc-in-trie :p1 p1 :p2 p2 :leaves leaves :read-k (pick rng lks)})
+      :hiccup (let [max-d (max 2 (get-in gc [:profile :data :hiccup-depth] 3))]
+                {:op :hiccup :tree (gen-hiccup-tree gc (between rng 2 max-d))})
+      :const-lookup (let [{:keys [ref ks nested?]} (pick rng (:const-tables gc))]
+                      {:op :const-lookup :tbl ref :nested? nested?
+                       :ks (sample rng (min (count ks) (between rng 3 6)) ks)
+                       :i (I) :d (n997)})
+      :dyn-hashmap (let [ks (keys-of (between rng 9 (min 12 (count (:keys gc)))))]
+                     {:op :dyn-hashmap :entries (mapv (fn [kk] [kk (I)]) ks) :read-k (pick rng ks)})
+      :reify-call (let [P (pick rng (get-in gc [:vis :protos]))
+                        {:keys [name arities]} (pick rng (get-in (world gc) [:protocols P :methods]))
+                        ar (pick rng arities)
+                        cap-nm (fresh gc)
+                        params (vec (repeatedly ar #(fresh gc)))
+                        delay? (chance rng (get-in gc [:profile :proto :reify-delay-p] 0.25))]
+                    {:op :reify-call :p P :m name :cap-nm cap-nm :cap-e (I)
+                     :params params :args (ints ar) :delay? delay?
+                     :body (gx (-> (inner gc) (with-local :int cap-nm)
+                                   ((fn [g] (reduce #(with-local %1 :int %2) g params))))
+                               :int (min 1 (k)))})
+      :cond-plus {:op :cond-plus :mac (mac gc :cond-plus) :a (I) :b (I) :k (between rng 2 31) :fallback (I)}
+      :unroll-chain {:op :unroll-chain :mac (mac gc :unroll-chain) :x (I)
+                     :ks (vec (repeatedly (between rng 3 5) #(between rng 2 29)))}
+      :macro-tree {:op :macro-tree :mac (mac gc :macro-tree) :depth (between rng 2 3) :a (I) :b (I)}
+      :state-bump {:op :state-bump :reg (:state-reg gc) :a (I) :b (I) :k (between rng 1 97)})))
 
 (defn gx [gc t d]
   (swap! (:budget gc) dec)
@@ -613,9 +789,11 @@ object number string run main tag" #"\s+"))))
     (= t :fn1) (gf1 gc (max 0 d))
     (= t :fn2) (gf2 gc (max 0 d))
     (or (<= d 0) (neg? @(:budget gc))) (leaf gc t)
-    :else (let [table (tables (if (vector? t) :rec t))
+    :else (let [table ((or (:tables gc) tables) (if (vector? t) :rec t))
                 choices (filterv (fn [[_ _ req]] (ok? gc req)) table)]
-            (gen-op gc t (weighted (rnd gc) (map (fn [[op w]] [op w]) choices)) d))))
+            (if (empty? choices)
+              (leaf gc t)
+              (gen-op gc t (weighted (rnd gc) (map (fn [[op w]] [op w]) choices)) d)))))
 
 ;;; Rendering an expression node to code. Equivalent spellings are chosen
 ;;; here; the oracle never sees them.
@@ -661,6 +839,15 @@ object number string run main tag" #"\s+"))))
     :take (L 'take a)
     :drop (L 'drop a)))
 
+(defn render-hiccup [rc node]
+  (case (:h node)
+    :vec (mapv #(render-hiccup rc %) (:items node))
+    :map (mapf (map (fn [[k v]] [(keyword k) (render-hiccup rc v)]) (:entries node)))
+    :kw (keyword (:k node))
+    :str (:s node)
+    :bool (:v node)
+    :expr (rf rc (:e node))))
+
 (defn rf [rc n]
   (let [r #(rf rc %) t #(rt rc %) s #(rint (:rng rc) %) y symbol
         add (C rc "add")]
@@ -682,7 +869,11 @@ object number string run main tag" #"\s+"))))
       :nth (L (pick (:rng rc) '[nth get]) (r (:v n)) (L 'mod (r (:i n)) 6) (:d n))
       :last (L 'or (L (pick (:rng rc) '[peek last]) (r (:v n))) (:d n))
       :get (let [m (r (:m n)) kk (keyword (:k n))]
-             (case (s 3) 0 (L 'get m kk (:d n)) 1 (L kk m (:d n)) 2 (L m kk (:d n))))
+             (if-let [p (:profile rc)]
+               (if (chance (:rng rc) (get-in p [:behavior :kw-as-fn-p]))
+                 (L kk m (:d n))
+                 (if (zero? (s 2)) (L 'get m kk (:d n)) (L m kk (:d n))))
+               (case (s 3) 0 (L 'get m kk (:d n)) 1 (L kk m (:d n)) 2 (L m kk (:d n)))))
       :field (let [x (r (:x n))]
                (case (s 3) 0 (L (keyword (:f n)) x) 1 (L 'get x (keyword (:f n))) 2 (L (y (str ".-" (:f n))) x)))
       :call (apply list (gref rc (:fn n)) (map r (:args n)))
@@ -900,19 +1091,77 @@ object number string run main tag" #"\s+"))))
       :fref (gref rc (:fn n))
       :partial (L 'partial (gref rc (:fn n)) (r (:a n)))
       :comp (L 'comp (r (:f n)) (r (:g n)))
-      :juxtsum (L 'comp (L 'partial 'reduce add 0) (apply list 'juxt (map r (:fs n)))))))
+      :juxtsum (L 'comp (L 'partial 'reduce add 0) (apply list 'juxt (map r (:fs n))))
+      ;; calibrated profile operations
+      :bitops (let [a (r (:a n)) b (r (:b n))]
+                (norm-of rc (L 'bit-xor
+                               (L 'bit-and (L 'bit-or a b) (:mask n))
+                               (L 'bit-shift-left (L 'bit-and a 1023) (:shift n)))))
+      :map-pipe (let [init-m (mapf (map (fn [[kk e]] [(keyword kk) (r e)]) (:init n)))
+                      step-form (fn [{:keys [kind k x]}]
+                                  (case kind
+                                    :assoc (L 'assoc (keyword k) (r x))
+                                    :update (L 'update (keyword k) (L 'fnil add 0) (r x))
+                                    :dissoc (L 'dissoc (keyword k))))
+                      pipeline (reduce (fn [acc op]
+                                         (if-let [c (:cond op)]
+                                           (L 'cond-> acc (t c) (step-form op))
+                                           (if (and (seq? acc) (= '-> (first acc)))
+                                             (apply list (concat acc [(step-form op)]))
+                                             (L '-> acc (step-form op)))))
+                                       init-m (:ops n))]
+                  (L 'or (L (keyword (:read-k n)) pipeline) (:d n)))
+      :assoc-in-trie (let [p1 (keyword (:p1 n)) p2 (keyword (:p2 n))
+                           steps (map (fn [[lk lx]] (L 'assoc-in [p1 p2 (keyword lk)] (r lx))) (:leaves n))]
+                       (L 'get-in (apply list '-> (mapf []) steps) [p1 p2 (keyword (:read-k n))] 0))
+      :hiccup (L (C rc "tree-digest") (render-hiccup rc (:tree n)))
+      :const-lookup (let [kexpr (L 'nth (mapv keyword (:ks n)) (L 'mod (r (:i n)) (count (:ks n))))
+                          tref (gref rc (:tbl n))]
+                      (if (:nested? n)
+                        (L 'get-in tref [kexpr :v] (:d n))
+                        (L 'get tref kexpr (:d n))))
+      :dyn-hashmap (L 'get (mapf (map (fn [[kk e]] [(keyword kk) (r e)]) (:entries n)))
+                      (keyword (:read-k n)) 0)
+      :reify-call (let [cap (y (:cap-nm n))
+                        inst-form (L 'reify (gref rc (:p n))
+                                     (L (y (:m n)) (vec (cons '_ (map y (:params n)))) (r (:body n))))
+                        call-inst (fn [inst] (apply list (gref rc [(first (:p n)) (:m n)]) inst (map r (:args n))))]
+                    (if (:delay? n)
+                      (let [dl (y (str (:cap-nm n) "-dl"))]
+                        (L 'let (bvec [[cap (r (:cap-e n))] [dl (L 'delay inst-form)]])
+                           (call-inst (at dl))))
+                      (L 'let (bvec [[cap (r (:cap-e n))]])
+                         (call-inst inst-form))))
+      :cond-plus (L (gref rc (:mac n)) (r (:a n)) (r (:b n)) (:k n) (r (:fallback n)))
+      :unroll-chain (apply list (gref rc (:mac n)) (r (:x n)) (:ks n))
+      :macro-tree (L (gref rc (:mac n)) (:depth n) (r (:a n)) (r (:b n)))
+      :state-bump (let [reg (y (:reg n))
+                        va (y "__sb_a")
+                        vb (y "__sb_b")]
+                    (L 'let (bvec [[va (r (:a n))] [vb (r (:b n))]])
+                       (L 'reset! reg va)
+                       (L 'swap! reg add vb)
+                       (norm-of rc (L '+ (at reg) (:k n))))))))
 
 ;;; Namespace builders
 
+(defn ns-path [nsname]
+  (str "src/" (str/replace (str/replace nsname "." "/") "-" "_") ".cljs"))
+
 (defn file-entry-of [b role]
-  {:path (str "src/" (str/replace (str/replace (:ns b) "." "/") "-" "_") ".cljs") :role role :ns (:ns b)
+  {:path (ns-path (:ns b)) :role role :ns (:ns b)
    :source (str (str/join "\n\n" @(:forms b)) "\n")})
+
+(defn record-watch-site! [S bucket site]
+  (when-let [ws (:watch-sites S)]
+    (swap! ws update bucket conj site)))
 
 (defn builder [S nsname alias-of]
   (let [names (atom #{})]
     (doseq [a (vals alias-of)] (swap! names conj a))
     {:ns nsname :names names :forms (atom []) :lines (atom 0)
-     :rc {:rng (:rng S) :ns nsname :alias alias-of :W nil}}))
+     :rc (cond-> {:rng (:rng S) :ns nsname :alias alias-of :W nil}
+           (:profile S) (assoc :profile (:profile S)))}))
 (defn rc-of [S b] (assoc (:rc b) :W @(:W S)))
 (defn emit! [b form]
   (let [t (text form) n (code-lines t)]
@@ -934,10 +1183,12 @@ object number string run main tag" #"\s+"))))
 
 (defn gc-for [S b mode & {:keys [scope calls max-loops budget call-budget]}]
   (let [rng (:rng S)
-        gc {:rng rng :W (:W S) :names (:names b) :ns (:ns b) :scope (or scope {}) :loops 0
-            :max-loops (or max-loops (if (= mode :kernel) 2 1))
-            :calls (vec calls) :dispatch? (not= mode :impl) :vis @(:vis b) :macs (:macs b)
-            :keys (:keys b) :budget (atom (or budget 20)) :call-budget (atom (or call-budget 1000))}]
+        gc (cond-> {:rng rng :W (:W S) :names (:names b) :ns (:ns b) :scope (or scope {}) :loops 0
+                    :max-loops (or max-loops (if (= mode :kernel) 2 1))
+                    :calls (vec calls) :dispatch? (not= mode :impl) :vis @(:vis b) :macs (:macs b)
+                    :keys (:keys b) :budget (atom (or budget 20)) :call-budget (atom (or call-budget 1000))}
+             (:profile S) (assoc :profile (:profile S) :tables (:tables S)
+                                 :const-tables (:const-tables b) :state-reg (:state-reg b)))]
     (assoc gc :proto-options (delay (proto-options* gc)) :sat-options (delay (sat-options* gc)))))
 
 (defn int-body [S b mode depth & opts]
@@ -951,11 +1202,12 @@ object number string run main tag" #"\s+"))))
 
 (defn protocol! [S b waste?]
   (let [rng (:rng S) P (fresh! rng (:names b) :type) ref [(:ns b) P]
+        wrap-p (if-let [p (:profile S)] (get-in p [:macro :def-wrap-p]) 0.4)
         methods (vec (for [_ (range (if waste? 1 (between rng 1 3)))]
                        {:name (fresh! rng (:names b) :var)
                         :arities (if waste? [(rint rng 2)] (vec (sort (sample rng (between rng 1 2) [0 1 2]))))}))]
     (swap! (:W S) assoc-in [:protocols ref] {:methods methods})
-    (emit! b (if (and (not waste?) (:macs b) (chance rng 0.4))
+    (emit! b (if (and (not waste?) (:macs b) (chance rng wrap-p))
                (apply list (gref (:rc b) (get-in b [:macs :defproto])) (symbol P) (sigs-of rng b methods))
                (apply list 'defprotocol (symbol P) (sigs-of rng b methods))))
     ref))
@@ -996,6 +1248,7 @@ object number string run main tag" #"\s+"))))
                                   (cond-> W invoke (assoc-in [:records ref :invoke] invoke))
                                   impls)))
     (let [rc (rc-of S b)
+          wrap-p (if-let [p (:profile S)] (get-in p [:macro :def-wrap-p]) 0.3)
           body (concat
                 (mapcat (fn [[P ms]] (cons (gref rc P) (method-forms rc ms false))) impls)
                 (when invoke ['IFn (L '-invoke ['_ (symbol (:p invoke))] (rf rc (:body invoke)))])
@@ -1003,7 +1256,7 @@ object number string run main tag" #"\s+"))))
                   [(gref rc waste-proto)
                    (L (symbol (:name wm)) (vec (cons '_ (repeatedly (first (:arities wm)) #(symbol (fresh! rng names :var)))))
                       (L 'str (marker! S b :pimpl :protocol-impl) (symbol (first fields))))]))]
-      (emit! b (apply list (if (and (:macs b) (chance rng 0.3)) (gref rc (get-in b [:macs :defshape])) 'defrecord)
+      (emit! b (apply list (if (and (:macs b) (chance rng wrap-p)) (gref rc (get-in b [:macs :defshape])) 'defrecord)
                       (symbol R) (mapv symbol fields) body)))
     ref))
 
@@ -1022,6 +1275,22 @@ object number string run main tag" #"\s+"))))
                 (L '-lookup ['_ (y k) (y nf)] (L 'case (y k) (keyword kt) (y total) (keyword ks) (y step) (y nf)))))
     ref))
 
+(defn defmethod-form [rc mm tag a b body]
+  (L 'defmethod (gref rc mm) (if (= tag "default") :default (tagf rc tag))
+     ['_ (symbol a) (symbol b)] (rf rc body)))
+
+(defn protocol-form [rc proto style targets impls-map]
+  (case style
+    :extend-type-builtin
+    (let [tg (first targets)]
+      (apply list 'extend-type (symbol (name tg)) (gref rc proto) (method-forms rc (impls-map tg) true)))
+    :extend-type-record
+    (let [R (first targets)]
+      (apply list 'extend-type (gref rc R) (gref rc proto) (method-forms rc (impls-map R) true)))
+    :extend-protocol
+    (apply list 'extend-protocol (gref rc proto)
+           (mapcat (fn [tg] (cons (symbol (name tg)) (method-forms rc (impls-map tg) true))) targets))))
+
 (defn multi! [S b]
   (let [rng (:rng S) names (:names b) mm (fresh! rng names :var) ref [(:ns b) mm]
         tags (vec (repeatedly (between rng 2 4) #(str (:ns b) "/" (fresh! rng names :var))))
@@ -1034,58 +1303,75 @@ object number string run main tag" #"\s+"))))
                                [tag {:a a :b bb :body (int-body S b :impl (between rng 1 3) :scope {:int [a bb]} :budget (between rng 4 12))}])))
           rc (rc-of S b)]
       (swap! (:W S) assoc-in [:methods ref] methods)
-      (emit! b (if (and (:macs b) (chance rng 0.4))
-                 (L (gref rc (get-in b [:macs :defdispatch])) (symbol mm))
-                 (L 'defmulti (symbol mm) (L 'fn [(symbol dispatch) '_ '_] (symbol dispatch)))))
+      (let [wrap-p (if-let [p (:profile S)] (get-in p [:macro :def-wrap-p]) 0.4)]
+        (emit! b (if (and (:macs b) (chance rng wrap-p))
+                   (L (gref rc (get-in b [:macs :defdispatch])) (symbol mm))
+                   (L 'defmulti (symbol mm) (L 'fn [(symbol dispatch) '_ '_] (symbol dispatch))))))
       (doseq [[c p] (sort parents)] (emit! b (L 'derive (tagf rc c) (tagf rc p))))
       (doseq [tag with-methods :let [m (methods tag)]]
-        (emit! b (L 'defmethod (symbol mm) (if (= tag "default") :default (tagf rc tag)) ['_ (symbol (:a m)) (symbol (:b m))]
-                    (rf rc (:body m))))))
+        (emit! b (defmethod-form rc ref tag (:a m) (:b m) (:body m)))
+        (record-watch-site! S :defmethods
+                            {:kind :defmethod :ns (:ns b) :path (ns-path (:ns b))
+                             :mm ref :tag tag :alias (:alias (:rc b)) :form-str (peek @(:forms b))})))
     ref))
 
 (defn extend-deps! [S b dep-infos own-protos]
-  (let [rng (:rng S) names (:names b)]
+  (let [rng (:rng S) names (:names b)
+        p (:profile S)
+        proto-ext-p (if p (get-in p [:proto :extend-p]) 0.3)
+        multi-ext-p (if p (get-in p [:multi :extend-p]) 0.4)]
     ;; Extend dependency protocols to built-in types.
-    (doseq [P (mapcat :protos dep-infos) :when (chance rng 0.3)]
-      (let [W @(:W S)
-            free (filterv #(not (contains? (:impls W) [P %])) [:number :string :default])]
-        (when (seq free)
-          (let [targets (sample rng (between rng 1 (min 2 (count free))) free)
-                impls (vec (for [tg targets]
-                             [tg (impl-methods! S b P tg (case tg :number :int :string :str nil) {})]))]
-            (swap! (:W S) (fn [W] (reduce (fn [W [tg ms]] (assoc-in W [:impls [P tg]] {:inline false :methods ms})) W impls)))
-            (let [rc (rc-of S b)]
-              (emit! b (if (and (= 1 (count impls)) (chance rng 0.5))
-                         (let [[[tg ms]] impls]
-                           (apply list 'extend-type (symbol (name tg)) (gref rc P) (method-forms rc ms true)))
-                         (apply list 'extend-protocol (gref rc P)
-                                (mapcat (fn [[tg ms]] (cons (symbol (name tg)) (method-forms rc ms true))) impls)))))))))
-    ;; Implement a visible protocol on a dependency's record.
-    (doseq [R (mapcat :records dep-infos) :when (chance rng 0.3)]
-      (let [W @(:W S)
-            free (filterv #(not (contains? (:impls W) [% R])) (concat own-protos (mapcat :protos dep-infos)))]
-        (when (seq free)
-          (let [P (pick rng free) ms (impl-methods! S b P R [:rec R] {})]
-            (swap! (:W S) assoc-in [:impls [P R]] {:inline false :methods ms})
-            (let [rc (rc-of S b)]
-              (emit! b (apply list 'extend-type (gref rc R) (gref rc P) (method-forms rc ms true))))))))
+    (when (pos? proto-ext-p)
+      (doseq [P (mapcat :protos dep-infos) :when (chance rng proto-ext-p)]
+        (let [W @(:W S)
+              free (filterv #(not (contains? (:impls W) [P %])) [:number :string :default])]
+          (when (seq free)
+            (let [targets (sample rng (between rng 1 (min 2 (count free))) free)
+                  impls (vec (for [tg targets]
+                               [tg (impl-methods! S b P tg (case tg :number :int :string :str nil) {})]))]
+              (swap! (:W S) (fn [W] (reduce (fn [W [tg ms]] (assoc-in W [:impls [P tg]] {:inline false :methods ms})) W impls)))
+              (let [rc (rc-of S b)
+                    style (if (and (= 1 (count impls)) (chance rng 0.5)) :extend-type-builtin :extend-protocol)
+                    impls-map (into {} impls)]
+                (emit! b (protocol-form rc P style targets impls-map))
+                (record-watch-site! S :protocols
+                                    {:kind :protocol :ns (:ns b) :path (ns-path (:ns b))
+                                     :proto P :style style :targets targets
+                                     :alias (:alias (:rc b)) :form-str (peek @(:forms b))}))))))
+      ;; Implement a visible protocol on a dependency's record.
+      (doseq [R (mapcat :records dep-infos) :when (chance rng proto-ext-p)]
+        (let [W @(:W S)
+              free (filterv #(not (contains? (:impls W) [% R])) (concat own-protos (mapcat :protos dep-infos)))]
+          (when (seq free)
+            (let [P (pick rng free) ms (impl-methods! S b P R [:rec R] {})]
+              (swap! (:W S) assoc-in [:impls [P R]] {:inline false :methods ms})
+              (let [rc (rc-of S b)]
+                (emit! b (protocol-form rc P :extend-type-record [R] {R ms}))
+                (record-watch-site! S :protocols
+                                    {:kind :protocol :ns (:ns b) :path (ns-path (:ns b))
+                                     :proto P :style :extend-type-record :targets [R]
+                                     :alias (:alias (:rc b)) :form-str (peek @(:forms b))})))))))
     ;; Add methods and derived dispatch values to dependency multimethods.
-    (doseq [mm (mapcat :multis dep-infos) :when (chance rng 0.4)]
-      (let [W @(:W S) tags (get-in W [:mm-tags mm])
-            missing (filterv #(not (contains? (get-in W [:methods mm]) %)) tags)
-            derive? (or (empty? missing) (chance rng 0.5))
-            tag (if derive? (str (:ns b) "/" (fresh! rng names :var)) (pick rng missing))
-            parent (when derive? (pick rng tags))
-            method? (or (not derive?) (chance rng 0.6))]
-        (when derive?
-          (swap! (:W S) #(-> % (update-in [:mm-tags mm] conj tag) (assoc-in [:parents tag] parent)))
-          (emit! b (L 'derive (tagf (rc-of S b) tag) (tagf (rc-of S b) parent))))
-        (when method?
-          (let [a (fresh! rng names :var) bb (fresh! rng names :var)
-                body (int-body S b :impl (between rng 1 3) :scope {:int [a bb]} :budget (between rng 4 12))]
-            (swap! (:W S) assoc-in [:methods mm tag] {:a a :b bb :body body})
-            (let [rc (rc-of S b)]
-              (emit! b (L 'defmethod (gref rc mm) (tagf rc tag) ['_ (symbol a) (symbol bb)] (rf rc body))))))))))
+    (when (pos? multi-ext-p)
+      (doseq [mm (mapcat :multis dep-infos) :when (chance rng multi-ext-p)]
+        (let [W @(:W S) tags (get-in W [:mm-tags mm])
+              missing (filterv #(not (contains? (get-in W [:methods mm]) %)) tags)
+              derive? (or (empty? missing) (chance rng 0.5))
+              tag (if derive? (str (:ns b) "/" (fresh! rng names :var)) (pick rng missing))
+              parent (when derive? (pick rng tags))
+              method? (or (not derive?) (chance rng 0.6))]
+          (when derive?
+            (swap! (:W S) #(-> % (update-in [:mm-tags mm] conj tag) (assoc-in [:parents tag] parent)))
+            (emit! b (L 'derive (tagf (rc-of S b) tag) (tagf (rc-of S b) parent))))
+          (when method?
+            (let [a (fresh! rng names :var) bb (fresh! rng names :var)
+                  body (int-body S b :impl (between rng 1 3) :scope {:int [a bb]} :budget (between rng 4 12))]
+              (swap! (:W S) assoc-in [:methods mm tag] {:a a :b bb :body body})
+              (let [rc (rc-of S b)]
+                (emit! b (defmethod-form rc mm tag a bb body))
+                (record-watch-site! S :defmethods
+                                    {:kind :defmethod :ns (:ns b) :path (ns-path (:ns b))
+                                     :mm mm :tag tag :alias (:alias (:rc b)) :form-str (peek @(:forms b))})))))))))
 
 (defn fn-form [rc nm arities & {:keys [private macro waste-arity]}]
   (let [y symbol
@@ -1117,11 +1403,18 @@ object number string run main tag" #"\s+"))))
     refs))
 
 (defn api! [S b helpers]
-  (let [rng (:rng S) names (:names b) fresh #(fresh! rng names :var)]
+  (let [rng (:rng S) names (:names b) fresh #(fresh! rng names :var)
+        p (:profile S)
+        multi-w (if p (get-in p [:proto :multi-arity-w]) 3)
+        var-w (if p (get-in p [:proto :variadic-w]) 1)
+        calc-w (if p (long (Math/round (* 6.0 (get-in p [:macro :def-wrap-p])))) 2)]
     (vec
      (for [_ (range (between rng 2 4))]
        (let [nm (fresh) ref [(:ns b) nm]
-             shape (weighted rng (cond-> [[:single 4] [:multi 3] [:variadic 1]] (:macs b) (conj [:calc 2])))
+             shape (weighted rng (cond-> [[:single 4]]
+                                   (pos? multi-w) (conj [:multi multi-w])
+                                   (pos? var-w) (conj [:variadic var-w])
+                                   (and (:macs b) (pos? calc-w)) (conj [:calc calc-w])))
              body #(int-body S b :api (between rng 2 4) :scope %1 :calls helpers :call-budget 2 :budget (between rng 10 24))
              arities (case shape
                        (:single :calc) (let [ps (vec (repeatedly (between rng 1 3) fresh))] [{:params ps :body (body {:int ps})}])
@@ -1144,62 +1437,166 @@ object number string run main tag" #"\s+"))))
     (swap! (:waste-trees S) conj body)
     (emit! b (L 'defn (symbol nm) [(symbol x)] (L 'if (L '= (symbol x) -1) (marker! S b :kernel :kernel) (rf (rc-of S b) body))))))
 
-(defn worker! [S idx dep-ids macro-ns target]
-  (let [rng (:rng S) W (:W S)
+(defn emit-const-table! [S b n-keys nested?]
+  (let [rng (:rng S)
+        nm (fresh! rng (:names b) :var)
+        ref [(:ns b) nm]
+        ks (vec (for [i (range n-keys)] (str "tk" i "-" (raw-word rng))))
+        vals-map (into {} (for [k ks] [k (rint rng modulus)]))
+        entries (if nested?
+                  (mapv (fn [k]
+                          [(keyword k)
+                           (mapf [[:v (vals-map k)]
+                                  [:tags [(keyword (str "t" (rint rng 9))) (keyword (str "g" (rint rng 9)))]]
+                                  [:xs [(rint rng 97) (rint rng 97) (rint rng 97) (rint rng 97)]]])])
+                        ks)
+                  (mapv (fn [k] [(keyword k) (vals-map k)]) ks))]
+    (swap! (:W S) assoc-in [:const-tables ref] vals-map)
+    (emit! b (L 'def (raw "^:const") (symbol nm) (mapf entries)))
+    (record-watch-site! S :const-tables
+                        {:kind :const-table :ns (:ns b) :path (ns-path (:ns b))
+                         :ref ref :ks ks :nested? nested?})
+    {:ref ref :ks ks :nested? nested?}))
+
+(defn worker! [S idx dep-ids macro-ns target & {:keys [macro-hub facade?]}]
+  (let [rng (:rng S) W (:W S) p (:profile S)
         nsname (str "workload." (fresh! rng (:global S) :ns))
         dep-infos (mapv #(nth @(:infos S) %) dep-ids)
         tmp (atom #{})
-        alias-of (into {common-ns (fresh! rng tmp :var) (:ns macro-ns) (fresh! rng tmp :var)}
+        macro-nss (vec (distinct (keep :ns [macro-ns macro-hub])))
+        alias-of (into (into {common-ns (fresh! rng tmp :var)}
+                             (map (fn [mns] [mns (fresh! rng tmp :var)]) macro-nss))
                        (map (fn [di] [(:ns di) (fresh! rng tmp :var)]) dep-infos))
+        merged-macs (cond
+                      (and macro-hub macro-ns)
+                      (merge (:macs macro-ns)
+                             (select-keys (:macs macro-hub) [:blend :cond-plus :unroll-chain :macro-tree :def-arity-family]))
+                      macro-ns (:macs macro-ns)
+                      macro-hub (:macs macro-hub)
+                      :else nil)
         b (merge (builder S nsname alias-of)
-                 {:tag idx :macs (:macs macro-ns) :vis (atom nil)})
+                 {:tag idx :macs merged-macs :vis (atom nil)
+                  :const-tables [] :state-reg nil})
         _ (swap! (:names b) into @tmp)
-        b (assoc b :keys (vec (repeatedly 12 #(fresh! rng (:names b) :var))))
-        y symbol]
+        b (assoc b :keys (vec (repeatedly (if (and p (>= (get-in p [:data :level]) 2)) 16 12)
+                                          #(fresh! rng (:names b) :var))))
+        y symbol
+        proto-on? (if p (get-in p [:proto :enabled?]) true)
+        multi-on? (if p (get-in p [:multi :enabled?]) true)
+        hub-multi-ref (when (and p (get-in p [:multi :hub-multi?])) [common-ns "dispatch-visit"])]
     (emit! b (L 'ns (y nsname)
                 (apply list :require '[clojure.string :as str] '[clojure.set :as set]
-                       (map (fn [ns] [(y ns) :as (y (alias-of ns))]) (concat [common-ns (:ns macro-ns)] (map :ns dep-infos))))))
+                       (map (fn [ns] [(y ns) :as (y (alias-of ns))])
+                            (concat [common-ns] macro-nss (map :ns dep-infos))))))
     (reset! (:vis b) {:protos (vec (mapcat :protos dep-infos)) :records (vec (mapcat :records dep-infos))
-                      :types (vec (mapcat :types dep-infos)) :multis (vec (mapcat :multis dep-infos))
+                      :types (vec (mapcat :types dep-infos))
+                      :multis (vec (concat (when hub-multi-ref [hub-multi-ref]) (mapcat :multis dep-infos)))
                       :dyns (vec (concat [[common-ns "*knob*"]] (mapcat :dyns dep-infos)))})
-    (let [dyn (when (chance rng 0.5)
+    (let [state-reg (when (and p (get-in p [:reload :stateful?]))
+                      (let [rnm (fresh! rng (:names b) :var)]
+                        (emit! b (L 'defonce (y rnm) (L 'atom 0)))
+                        rnm))
+          b (if state-reg (assoc b :state-reg state-reg) b)
+          const-tables (vec
+                        (concat
+                         (when (and p (pos? (get-in p [:data :const-table-size])))
+                           [(emit-const-table! S b (get-in p [:data :const-table-size]) false)])
+                         (when (and p (get-in p [:data :giant-table-every])
+                                    (zero? (mod idx (get-in p [:data :giant-table-every]))))
+                           [(emit-const-table! S b (get-in p [:data :giant-table-keys]) true)])))
+          b (if (seq const-tables) (assoc b :const-tables const-tables) b)
+          dyn (when (chance rng 0.5)
                 (let [v (fresh! rng (:names b) :dyn) ref [nsname v] d (rint rng 997)]
                   (swap! W assoc-in [:dyns ref] d)
                   (emit! b (L 'def (raw "^:dynamic") (y v) d))
                   (swap! (:vis b) update :dyns conj ref)
                   ref))
-          own-protos (vec (repeatedly (between rng 1 2) #(protocol! S b false)))
-          waste-proto (protocol! S b true)
-          _ (swap! (:vis b) update :protos into own-protos)
+          own-protos (if proto-on?
+                       (let [[lo hi] (if p (get-in p [:proto :protos-range]) [1 2])]
+                         (vec (repeatedly (between rng lo hi) #(protocol! S b false))))
+                       [])
+          waste-proto (when proto-on? (protocol! S b true))
+          _ (when (seq own-protos) (swap! (:vis b) update :protos into own-protos))
           visible-protos (:protos @(:vis b))
-          records (vec (for [i (range (between rng 1 2))]
-                         (let [r (record! S b (sample rng (between rng 1 (min 2 (count visible-protos))) visible-protos)
-                                          (when (zero? i) waste-proto))]
-                           (swap! (:vis b) update :records conj r)
-                           r)))
-          type (when (chance rng 0.5) (let [t (deftype! S b)] (swap! (:vis b) update :types conj t) t))
-          multi (when (chance rng 0.6) (let [m (multi! S b)] (swap! (:vis b) update :multis conj m) m))
+          records (if (and proto-on? (seq visible-protos))
+                    (let [[lo hi] (if p (get-in p [:proto :records-range]) [1 2])
+                          max-p (if p (get-in p [:proto :record-max-protos]) 2)]
+                      (vec (for [i (range (between rng lo hi))]
+                             (let [r (record! S b (sample rng (between rng 1 (min max-p (count visible-protos))) visible-protos)
+                                              (when (zero? i) waste-proto))]
+                               (swap! (:vis b) update :records conj r)
+                               r))))
+                    [])
+          types (if proto-on?
+                  (let [dp (if p (get-in p [:proto :deftype-p]) 0.5)
+                        dc (if p (get-in p [:proto :deftype-count]) 1)]
+                    (vec (for [_ (range dc) :when (chance rng dp)]
+                           (let [t (deftype! S b)] (swap! (:vis b) update :types conj t) t))))
+                  [])
+          multi (when (and multi-on? (chance rng (if p (get-in p [:multi :multi-p]) 0.6)))
+                  (let [m (multi! S b)] (swap! (:vis b) update :multis conj m) m))
+          ;; In U3 (Defmethod Maxxer), every worker attaches arms + derive to the shared hub defmulti.
+          _ (when (and hub-multi-ref (pos? (get-in p [:multi :hub-multi-arms])))
+              (let [arms (get-in p [:multi :hub-multi-arms])
+                    rc (rc-of S b)]
+                (loop [i 0 prev-tag nil]
+                  (when (< i arms)
+                    (let [tag (str nsname "/" (fresh! rng (:names b) :var))
+                          a (fresh! rng (:names b) :var)
+                          bb (fresh! rng (:names b) :var)
+                          body (int-body S b :impl (between rng 1 3) :scope {:int [a bb]} :budget (between rng 4 10))]
+                      (swap! W #(-> %
+                                    (update-in [:mm-tags hub-multi-ref] conj tag)
+                                    (assoc-in [:methods hub-multi-ref tag] {:a a :b bb :body body})
+                                    (cond-> prev-tag (assoc-in [:parents tag] prev-tag))))
+                      (when prev-tag
+                        (emit! b (L 'derive (tagf rc tag) (tagf rc prev-tag))))
+                      (emit! b (defmethod-form rc hub-multi-ref tag a bb body))
+                      (record-watch-site! S :defmethods
+                                          {:kind :defmethod :ns nsname :path (ns-path nsname)
+                                           :mm hub-multi-ref :tag tag :alias (:alias (:rc b))
+                                           :form-str (peek @(:forms b))})
+                      (recur (inc i) tag))))))
           _ (extend-deps! S b dep-infos own-protos)
-          wm (first (get-in @W [:protocols waste-proto :methods]))
-          _ (let [ps (repeatedly (first (:arities wm)) #(y (fresh! rng (:names b) :var))) this (y (fresh! rng (:names b) :var))]
-              (emit! b (L 'extend-protocol (y (second waste-proto)) 'string
-                          (L (y (:name wm)) (vec (cons this ps)) (L 'str (marker! S b :ext :extension) this)))))
+          _ (when waste-proto
+              (let [wm (first (get-in @W [:protocols waste-proto :methods]))
+                    ps (repeatedly (first (:arities wm)) #(y (fresh! rng (:names b) :var)))
+                    this (y (fresh! rng (:names b) :var))]
+                (emit! b (L 'extend-protocol (y (second waste-proto)) 'string
+                            (L (y (:name wm)) (vec (cons this ps)) (L 'str (marker! S b :ext :extension) this))))))
           helpers (helpers! S b)
           api (api! S b helpers)
-          aliases (vec (for [_ (range (rint rng 3)) :let [deps-api (vec (mapcat :api dep-infos))] :when (seq deps-api)]
-                         (let [a (fresh! rng (:names b) :var) target (pick rng deps-api)]
-                           (swap! W assoc-in [:aliases [nsname a]] target)
-                           (emit! b (L 'def (y a) (gref (:rc b) target)))
+          arity-fams (if (and p (get-in p [:macro :heavy-macros?]) (get-in b [:macs :def-arity-family]))
+                       (let [af-mac (get-in b [:macs :def-arity-family])
+                             msalt (get-in @W [:macros af-mac :salt])]
+                         (vec (for [_ (range (between rng 1 2))]
+                                (let [nm (fresh! rng (:names b) :var)
+                                      s0 (between rng 1 991)
+                                      ref [nsname nm]]
+                                  (swap! W assoc-in [:fns ref] {:arity-family true :salt (+ s0 msalt) :mac af-mac :s0 s0})
+                                  (emit! b (L (gref (:rc b) af-mac) (y nm) s0))
+                                  ref))))
+                       [])
+          alias-count (if facade? (min 8 (count (mapcat :api dep-infos))) (rint rng 3))
+          aliases (vec (for [_ (range alias-count) :let [deps-api (vec (mapcat :api dep-infos))] :when (seq deps-api)]
+                         (let [a (fresh! rng (:names b) :var) tgt (pick rng deps-api)]
+                           (swap! W assoc-in [:aliases [nsname a]] tgt)
+                           (emit! b (L 'def (y a) (gref (:rc b) tgt)))
                            [nsname a])))
-          calls (vec (concat api helpers aliases (mapcat :api dep-infos)))
+          calls (vec (concat api arity-fams helpers aliases (mapcat :api dep-infos)))
+          defcalc-p (if p (* 0.5 (get-in p [:macro :def-wrap-p])) 0.15)
           kernels (loop [ks []]
                     (if (and (>= (count ks) 2) (>= (+ @(:lines b) 40) target))
                       ks
                       (let [nm (fresh! rng (:names b) :var) x (fresh! rng (:names b) :var) ref [nsname nm]
-                            macro (when (chance rng 0.15) (get-in b [:macs :defcalc]))
+                            macro (when (and (:macs b) (chance rng defcalc-p)) (get-in b [:macs :defcalc]))
                             body (int-body S b :kernel (between rng 3 5) :scope {:int [x]} :calls calls :budget (between rng 18 45))]
                         (swap! W assoc-in [:fns ref] (cond-> {:arities [{:params [x] :body body}]} macro (assoc :macro macro)))
                         (emit! b (fn-form (rc-of S b) nm [{:params [x] :body body}] :macro macro))
+                        (record-watch-site! S :kernels
+                                            {:kind :kernel :ns nsname :path (ns-path nsname)
+                                             :ref ref :fn-name nm :param x :macro macro
+                                             :alias (:alias (:rc b)) :form-str (peek @(:forms b))})
                         (when (= 2 (mod (count ks) 3)) (waste-kernel! S b calls))
                         (recur (conj ks ref)))))
           _ (let [x (y (fresh! rng (:names b) :var))]
@@ -1209,8 +1606,9 @@ object number string run main tag" #"\s+"))))
           _ (emit! b (L 'def (y tbl) (mapf [[:marker (marker! S b :table :helper)] [:rows [[1 2 3] [4 5 (rint rng 997)]]]])))
           _ (let [x (y (fresh! rng (:names b) :var))]
               (emit! b (L 'defn (y (fresh! rng (:names b) :var)) [x] (L 'str (marker! S b :helper :helper) (L :rows (y tbl)) x))))
-          _ (let [R (fresh! rng (:names b) :type) f (y (fresh! rng (:names b) :var)) z (y (fresh! rng (:names b) :var))]
-              (emit! b (L 'defrecord (y R) [f] 'IFn (L '-invoke ['_ z] (L 'str (marker! S b :record :record) f z)))))
+          _ (when proto-on?
+              (let [R (fresh! rng (:names b) :type) f (y (fresh! rng (:names b) :var)) z (y (fresh! rng (:names b) :var))]
+                (emit! b (L 'defrecord (y R) [f] 'IFn (L '-invoke ['_ z] (L 'str (marker! S b :record :record) f z))))))
           wo (let [nm (fresh! rng (:names b) :var) x (fresh! rng (:names b) :var)
                    body (int-body S b :kernel (between rng 2 4) :scope {:int [x]} :calls calls :budget (between rng 10 25))]
                (swap! (:waste-trees S) conj body)
@@ -1224,52 +1622,104 @@ object number string run main tag" #"\s+"))))
                                      (concat (when dep-chain [(L (gref (:rc b) dep-chain) x)])
                                              [(apply list (gref (:rc b) fref) (repeat (:n ar) x))]))))
                   [nsname nm])
-          _ (when-let [mm (some->> (seq (concat (when multi [multi]) (mapcat :multis dep-infos))) (pick rng))]
-              (let [tag (str nsname "/" (fresh! rng (:names b) :var)) a (y (fresh! rng (:names b) :var))]
-                (emit! b (L 'defmethod (gref (:rc b) mm) (tagf (:rc b) tag) ['_ a '_] (L 'str (marker! S b :method :defmethod) a)))))]
+          _ (when multi-on?
+              (when-let [mm (some->> (seq (concat (when multi [multi]) (mapcat :multis dep-infos))) (pick rng))]
+                (let [tag (str nsname "/" (fresh! rng (:names b) :var)) a (y (fresh! rng (:names b) :var))]
+                  (emit! b (L 'defmethod (gref (:rc b) mm) (tagf (:rc b) tag) ['_ a '_] (L 'str (marker! S b :method :defmethod) a))))))]
       (swap! W update :workers conj {:ns nsname :kernels kernels})
-      (swap! (:infos S) conj {:ns nsname :protos own-protos :records records :types (if type [type] [])
-                              :multis (if multi [multi] []) :dyns (if dyn [dyn] []) :api api :chain chain})
+      (swap! (:infos S) conj {:ns nsname :protos own-protos :records records :types types
+                              :multis (if multi [multi] []) :dyns (if dyn [dyn] []) :api api :chain chain
+                              :deps dep-ids :first-kernel (second (first kernels))})
       (file-entry-of b :worker))))
 
 ;;; Macro namespaces: identical .cljc bodies for both compilers.
 
 (def macro-kinds [:blend :twice :chain :argc :or-local :sum-all :doubled :defcalc :defproto :defshape :defdispatch])
+(def extra-macro-kinds [:cond-plus :unroll-chain])
+(def heavy-macro-kinds [:macro-tree :def-arity-family])
+
+(defn render-macro-source
+  [{:keys [ns nm salt k extra? heavy? proto-on? multi-on? m1 m2]}]
+  (str
+   "(ns " ns ")\n\n"
+   "(defn " (nm :wrap) " [form]\n  (list 'workload.common/norm form))\n\n"
+   "(defmacro " (nm :blend) " [[a b] k]\n  `(workload.common/norm (+ ~a (* ~b ~k) " salt ")))\n\n"
+   "(defmacro " (nm :twice) " [expr]\n  `(let [v# ~expr]\n     (workload.common/norm (+ v# v# " salt "))))\n\n"
+   "(defmacro " (nm :chain) " [x & steps]\n  (if (seq steps)\n"
+   "    `(" (nm :chain) " (workload.common/norm (+ (* ~x " k ") ~(first steps))) ~@(rest steps))\n    x))\n\n"
+   "(defmacro " (nm :argc) " [& _]\n  (+ " salt " (count &form)))\n\n"
+   "(defmacro " (nm :or-local) " [sym fallback]\n  (if (contains? (:locals &env) sym) sym fallback))\n\n"
+   "(defmacro " (nm :sum-all) " [& xs]\n  `(workload.common/norm (+ ~@(map (fn [x] `(* " k " ~x)) xs))))\n\n"
+   "(defmacro " (nm :doubled) " [[sym init] & body]\n  `(let [~sym (workload.common/norm (* 2 ~init))]\n     ~@body))\n\n"
+   "(defmacro " (nm :defcalc) " [name args & body]\n  `(defn ~name ~args ~(" (nm :wrap) " `(+ " salt " (do ~@body)))))\n\n"
+   (when proto-on?
+     (str
+      "(defmacro " (nm :defproto) " [pname & sigs]\n  `(defprotocol ~pname ~@sigs))\n\n"
+      "(defmacro " (nm :defshape) " [rname fields & impls]\n  `(defrecord ~rname ~fields ~@impls))\n\n"))
+   (when multi-on?
+     (str
+      "(defmacro " (nm :defdispatch) " [mname]\n  `(defmulti ~mname (fn [tag# & _#] tag#)))\n\n"))
+   (when extra?
+     (str
+      "(defmacro " (nm :cond-plus) " [a b kk fallback]\n"
+      "  `(let [x# (workload.common/norm ~a)\n"
+      "         y# (workload.common/norm ~b)]\n"
+      "     (if (even? x#)\n"
+      "       (workload.common/norm (+ x# (* y# ~kk) " salt "))\n"
+      "       (if (pos? y#)\n"
+      "         (workload.common/norm (+ (* x# 3) y# " salt "))\n"
+      "         (workload.common/norm (+ ~fallback " salt "))))))\n\n"
+      "(defmacro " (nm :unroll-chain) " [x & ks]\n"
+      "  (if (seq ks)\n"
+      "    `(" (nm :unroll-chain) " (workload.common/norm (+ (* ~x ~(first ks)) " salt ")) ~@(rest ks))\n"
+      "    x))\n\n"))
+   (when heavy?
+     (str
+      "(defmacro " (nm :macro-tree) " [depth a b]\n"
+      "  (if (<= depth 0)\n"
+      "    `(workload.common/norm (+ ~a ~b " salt "))\n"
+      "    `(let [a# ~a b# ~b]\n"
+      "       (workload.common/norm (+ (" (nm :macro-tree) " ~(dec depth) a# (workload.common/norm (+ b# 1)))\n"
+      "                                (" (nm :macro-tree) " ~(dec depth) (workload.common/norm (+ a# 2)) b#))))))\n\n"
+      "(defmacro " (nm :def-arity-family) " [fname s0]\n"
+      "  `(defn ~fname\n"
+      "     ([a#] (workload.common/norm (+ a# ~s0 " salt ")))\n"
+      "     ([a# b#] (workload.common/norm (+ (* 3 a#) b# ~s0 " salt ")))\n"
+      "     ([a# b# c#] (workload.common/norm (+ (* 5 a#) (* 3 b#) c# ~s0 " salt ")))\n"
+      "     ([a# b# c# & more#] (workload.common/norm (+ (* 5 a#) (* 3 b#) c# ~s0 " salt " (reduce workload.common/add 0 more#))))))\n\n"))
+   "(defmacro " (nm :unused1) " [x]\n  `(str " (pr-str m1) " ~x))\n\n"
+   "(defmacro " (nm :unused2) " [& xs]\n  `(vector " (pr-str m2) " ~@xs))\n"))
 
 (defn macro-ns! [S]
-  (let [rng (:rng S) ns (str "workload." (fresh! rng (:global S) :ns)) names (atom #{})
-        nm (into {} (for [k (conj macro-kinds :wrap :unused1 :unused2)] [k (fresh! rng names :var)]))
+  (let [rng (:rng S) p (:profile S)
+        extra? (boolean (and p (get-in p [:macro :extra-macros?])))
+        heavy? (boolean (and p (get-in p [:macro :heavy-macros?])))
+        proto-on? (or (nil? p) (boolean (get-in p [:proto :enabled?])))
+        multi-on? (or (nil? p) (boolean (get-in p [:multi :enabled?])))
+        kinds (cond-> macro-kinds
+                extra? (into extra-macro-kinds)
+                heavy? (into heavy-macro-kinds))
+        ns (str "workload." (fresh! rng (:global S) :ns)) names (atom #{})
+        nm (into {} (for [k (conj kinds :wrap :unused1 :unused2)] [k (fresh! rng names :var)]))
         salt (between rng 1 991) k (between rng 2 31)
         b {:ns ns :tag "M"}
         m1 (marker! S b :macro :macro) m2 (marker! S b :macro :macro)
-        src (str
-             "(ns " ns ")\n\n"
-             "(defn " (nm :wrap) " [form]\n  (list 'workload.common/norm form))\n\n"
-             "(defmacro " (nm :blend) " [[a b] k]\n  `(workload.common/norm (+ ~a (* ~b ~k) " salt ")))\n\n"
-             "(defmacro " (nm :twice) " [expr]\n  `(let [v# ~expr]\n     (workload.common/norm (+ v# v# " salt "))))\n\n"
-             "(defmacro " (nm :chain) " [x & steps]\n  (if (seq steps)\n"
-             "    `(" (nm :chain) " (workload.common/norm (+ (* ~x " k ") ~(first steps))) ~@(rest steps))\n    x))\n\n"
-             "(defmacro " (nm :argc) " [& _]\n  (+ " salt " (count &form)))\n\n"
-             "(defmacro " (nm :or-local) " [sym fallback]\n  (if (contains? (:locals &env) sym) sym fallback))\n\n"
-             "(defmacro " (nm :sum-all) " [& xs]\n  `(workload.common/norm (+ ~@(map (fn [x] `(* " k " ~x)) xs))))\n\n"
-             "(defmacro " (nm :doubled) " [[sym init] & body]\n  `(let [~sym (workload.common/norm (* 2 ~init))]\n     ~@body))\n\n"
-             "(defmacro " (nm :defcalc) " [name args & body]\n  `(defn ~name ~args ~(" (nm :wrap) " `(+ " salt " (do ~@body)))))\n\n"
-             "(defmacro " (nm :defproto) " [pname & sigs]\n  `(defprotocol ~pname ~@sigs))\n\n"
-             "(defmacro " (nm :defshape) " [rname fields & impls]\n  `(defrecord ~rname ~fields ~@impls))\n\n"
-             "(defmacro " (nm :defdispatch) " [mname]\n  `(defmulti ~mname (fn [tag# & _#] tag#)))\n\n"
-             "(defmacro " (nm :unused1) " [x]\n  `(str " (pr-str m1) " ~x))\n\n"
-             "(defmacro " (nm :unused2) " [& xs]\n  `(vector " (pr-str m2) " ~@xs))\n")]
+        info {:ns ns :nm nm :salt salt :k k :extra? extra? :heavy? heavy?
+              :proto-on? proto-on? :multi-on? multi-on? :m1 m1 :m2 m2}
+        src (render-macro-source info)
+        path (str "macros/" (str/replace ns "." "/") ".cljc")]
     (swap! (:W S) update :macros merge
-           (into {} (for [kk macro-kinds] [[ns (nm kk)] {:kind kk :salt salt :k k}])))
-    {:ns ns :macs (into {} (for [kk macro-kinds] [kk [ns (nm kk)]]))
-     :file {:path (str "macros/" (str/replace ns "." "/") ".cljc") :role :macro :ns ns :source src}
+           (into {} (for [kk kinds] [[ns (nm kk)] {:kind kk :salt salt :k k}])))
+    (record-watch-site! S :macros {:kind :macro :ns ns :path path :info info :kinds kinds})
+    {:ns ns :macs (into {} (for [kk kinds] [kk [ns (nm kk)]]))
+     :file {:path path :role :macro :ns ns :source src}
      :shim {:path (str "shadow-support/" (str/replace ns "." "/") ".cljs")
             :source (str "(ns " ns "\n  (:require-macros [" ns "]))\n")}}))
 
 ;;; Fixed namespaces
 
 (defn common-file [S]
-  (let [rng (:rng S) b (assoc (builder S common-ns {}) :tag "C")]
+  (let [rng (:rng S) p (:profile S) b (assoc (builder S common-ns {}) :tag "C")]
     (emit! b '(ns workload.common))
     (emit! b (L 'def 'modulus modulus))
     (emit! b '(defn norm [x] (mod x modulus)))
@@ -1279,6 +1729,25 @@ object number string run main tag" #"\s+"))))
     (emit! b '(defn pipeline [x fs] (reduce (fn [v f] (f v)) x fs)))
     (emit! b '(defn fold [x fs] (reduce (fn [v f] (norm (+ (* 31 v) (f v)))) x fs)))
     (emit! b (L 'def (raw "^:dynamic") '*knob* 7))
+    (when p
+      (emit! b '(defn tree-digest [x]
+                  (cond
+                    (number? x) (norm x)
+                    (keyword? x) (norm (count (name x)))
+                    (string? x) (norm (count x))
+                    (vector? x) (reduce (fn [h v] (norm (+ (* 31 h) (tree-digest v)))) (count x) x)
+                    (map? x) (reduce (fn [h [k v]] (norm (+ (* 31 h) (tree-digest k) (tree-digest v))))
+                                     (count x) (sort-by (comp name key) x))
+                    :else 1)))
+      (when (get-in p [:multi :hub-multi?])
+        (let [ref [common-ns "dispatch-visit"]]
+          (swap! (:W S) #(-> %
+                             (assoc-in [:mm-tags ref] [])
+                             (assoc-in [:methods ref "default"]
+                                       {:a "a" :b "b"
+                                        :body {:op :add :xs [{:op :local :name "a"} {:op :local :name "b"} {:op :lit :v 17}]}})))
+          (emit! b '(defmulti dispatch-visit (fn [tag _ _] tag)))
+          (emit! b '(defmethod dispatch-visit :default [_ a b] (norm (+ a b 17)))))))
     (dotimes [_ 2]
       (let [nm (symbol (fresh! rng (:names b) :var))]
         (emit! b (L 'defn nm '[x] (L 'str (marker! S b :common :common) (L 'norm 'x))))))
@@ -1286,7 +1755,9 @@ object number string run main tag" #"\s+"))))
 
 (defn side-ns! [S role]
   ;; Idle namespaces are required but never called; orphans are never required.
-  (let [rng (:rng S) ns (str "workload." (fresh! rng (:global S) :ns)) c (fresh! rng (atom #{}) :var)
+  (let [rng (:rng S) p (:profile S)
+        proto-on? (if p (get-in p [:proto :enabled?]) true)
+        ns (str "workload." (fresh! rng (:global S) :ns)) c (fresh! rng (atom #{}) :var)
         b (assoc (builder S ns {common-ns c}) :tag (if (= role :idle) "I" "O"))
         cat (if (= role :idle) :idle :orphan)
         fresh #(symbol (fresh! rng (:names b) :var))
@@ -1294,11 +1765,128 @@ object number string run main tag" #"\s+"))))
         P (symbol (fresh! rng (:names b) :type)) R (symbol (fresh! rng (:names b) :type))]
     (emit! b (L 'ns (symbol ns) (L :require [(symbol common-ns) :as (symbol c)])))
     (emit! b (L 'def tbl (mapf [[:marker (marker! S b :table cat)] [:values (vec (repeatedly 5 #(rint rng 997)))]])))
-    (emit! b (L 'defprotocol P (L m '[this])))
-    (emit! b (L 'defrecord R [fld] P (L m '[_] (L 'str (marker! S b :record cat) fld))))
+    (when proto-on?
+      (emit! b (L 'defprotocol P (L m '[this])))
+      (emit! b (L 'defrecord R [fld] P (L m '[_] (L 'str (marker! S b :record cat) fld)))))
     (emit! b (L 'defn f1 [x] (L 'reduce (symbol c "add") x (L :values tbl))))
-    (emit! b (L 'defn f2 [x] (L 'str (marker! S b :helper cat) (L f1 x) (L m (L (symbol (str "->" R)) x)))))
+    (emit! b (if proto-on?
+               (L 'defn f2 [x] (L 'str (marker! S b :helper cat) (L f1 x) (L m (L (symbol (str "->" R)) x))))
+               (L 'defn f2 [x] (L 'str (marker! S b :helper cat) (L f1 x)))))
     (file-entry-of b role)))
+
+(defn boot-file []
+  {:path "src/workload/boot.cljs" :role :support :ns "workload.boot"
+   :source "(ns ^:dev/once workload.boot)\n\n(defonce boot-count (atom 0))\n(swap! boot-count inc)\n"})
+
+(defn render-pipelines-source [{:keys [seq-cfg xf-cfg agg-cfg mut-cfg]}]
+  (let [{sn :n sa :a sm1 :m1 sk1 :k1 sd1 :d1 st1 :t1 sp1 :p1} seq-cfg
+        {xn :n xa :a xm1 :m1 xm2 :m2 xk1 :k1 xk2 :k2 xk3 :k3 xp1 :p1 xt1 :t1} xf-cfg
+        {an :n aa :a am1 :m1 akeys :keys} agg-cfg
+        {mn :n mupd :updates ma :a mk1 :k1 mk2 :k2 mkeys :keys} mut-cfg
+        kw-vec (fn [ks] (str "[" (str/join " " (map #(str ":" %) ks)) "]"))]
+    (str
+     "(ns workload.pipelines\n"
+     "  (:require [workload.common :as c]))\n\n"
+     "(def ^:const agg-keys " (kw-vec akeys) ")\n\n"
+     "(def ^:const agg-weights {" (str/join " " (map-indexed (fn [i k] (str ":" k " " (+ 3 (* 2 i)))) akeys)) "})\n\n"
+     "(def ^:const mut-keys " (kw-vec mkeys) ")\n\n"
+     "(defn seq-pipeline [seed-x]\n"
+     "  (->> (range " sn ")\n"
+     "       (map (fn [i] (c/norm (+ (* i " sa ") seed-x))))\n"
+     "       (filter (fn [v] (not= (mod v " sm1 ") 0)))\n"
+     "       (mapcat (fn [v] [v (c/norm (+ v " sk1 "))]))\n"
+     "       (drop " sd1 ")\n"
+     "       (take " st1 ")\n"
+     "       (partition-all " sp1 ")\n"
+     "       (map (fn [chunk] (reduce c/add 0 chunk)))\n"
+     "       (reduce c/add 0)))\n\n"
+     "(defn xf-pipeline [seed-x]\n"
+     "  (transduce\n"
+     "   (comp (map (fn [i] (c/norm (+ (* i " xa ") seed-x))))\n"
+     "         (filter (fn [v] (not= (mod v " xm1 ") 0)))\n"
+     "         (keep (fn [v] (when (not= (mod v " xm2 ") 0) (c/norm (+ (* v " xk1 ") " xk2 ")))))\n"
+     "         (mapcat (fn [v] [v (c/norm (+ v " xk3 "))]))\n"
+     "         (dedupe)\n"
+     "         (partition-all " xp1 ")\n"
+     "         (map (fn [chunk] (reduce c/add 0 chunk)))\n"
+     "         (take " xt1 "))\n"
+     "   c/add\n"
+     "   0\n"
+     "   (range " xn ")))\n\n"
+     "(defn agg-pipeline [seed-x]\n"
+     "  (let [nk (count agg-keys)\n"
+     "        xs (into []\n"
+     "                 (comp (map (fn [i] (c/norm (+ (* i " aa ") seed-x))))\n"
+     "                       (filter (fn [v] (not= (mod v " am1 ") 0)))\n"
+     "                       (map (fn [v] (nth agg-keys (mod v nk)))))\n"
+     "                 (range " an "))\n"
+     "        freqs (frequencies xs)\n"
+     "        grouped (group-by (fn [i] (nth agg-keys (mod (+ i seed-x) nk)))\n"
+     "                          (range " an "))\n"
+     "        updated (reduce-kv\n"
+     "                 (fn [m k vs]\n"
+     "                   (let [w (get agg-weights k 1)]\n"
+     "                     (-> m\n"
+     "                         (assoc k (c/norm (* w (+ (get freqs k 0) (reduce c/add 0 vs)))))\n"
+     "                         (update k (fn [v] (c/norm (+ v (* w (count vs)))))))))\n"
+     "                 {}\n"
+     "                 grouped)]\n"
+     "    (reduce-kv (fn [acc k v] (c/add acc (c/norm (* (get agg-weights k 1) v)))) 0 updated)))\n\n"
+     "(defn mut-chain [seed-x]\n"
+     "  (let [nk (count mut-keys)\n"
+     "        v0 (into [] (map (fn [i] (c/norm (+ (* i " ma ") seed-x)))) (range " mn "))\n"
+     "        v1 (reduce (fn [v i]\n"
+     "                     (let [idx (mod (+ (* i " mk1 ") seed-x) " mn ")]\n"
+     "                       (assoc v idx (c/norm (+ (nth v idx) i " mk2 ")))))\n"
+     "                   v0\n"
+     "                   (range " mupd "))\n"
+     "        m0 (reduce (fn [m i]\n"
+     "                     (let [k (nth mut-keys (mod i nk))]\n"
+     "                       (-> m\n"
+     "                           (update k (fnil c/add 0) (nth v1 (mod i " mn ")))\n"
+     "                           (assoc-in [:buckets k :last] (nth v1 (mod (inc i) " mn "))))))\n"
+     "                   {}\n"
+     "                   (range " mupd "))]\n"
+     "    (c/add (reduce c/add 0 v1)\n"
+     "           (reduce (fn [acc k]\n"
+     "                     (c/add acc (c/add (get m0 k 0) (get-in m0 [:buckets k :last] 0))))\n"
+     "                   0\n"
+     "                   mut-keys))))\n\n"
+     "(defn run [x]\n"
+     "  (c/fold x [seq-pipeline xf-pipeline agg-pipeline mut-chain]))\n")))
+
+(defn pipelines-file! [S]
+  (let [rng (:rng S)
+        mk-keys (fn [prefix n] (vec (for [i (range n)] (str prefix i "-" (raw-word rng)))))
+        cfg {:seq-cfg {:n (between rng 1600 2400)
+                       :a (between rng 3 37)
+                       :m1 (between rng 3 9)
+                       :k1 (between rng 7 97)
+                       :d1 (between rng 5 25)
+                       :t1 (between rng 1400 2200)
+                       :p1 (between rng 5 11)}
+             :xf-cfg {:n (between rng 1600 2400)
+                      :a (between rng 5 41)
+                      :m1 (between rng 3 11)
+                      :m2 (between rng 5 13)
+                      :k1 (between rng 3 29)
+                      :k2 (between rng 11 97)
+                      :k3 (between rng 7 89)
+                      :p1 (between rng 4 9)
+                      :t1 (between rng 240 420)}
+             :agg-cfg {:n (between rng 900 1400)
+                       :a (between rng 3 31)
+                       :m1 (between rng 4 11)
+                       :keys (mk-keys "ag" 16)}
+             :mut-cfg {:n (between rng 900 1400)
+                       :updates (between rng 500 800)
+                       :a (between rng 5 37)
+                       :k1 (between rng 7 43)
+                       :k2 (between rng 11 97)
+                       :keys (mk-keys "mt" 16)}}]
+    (swap! (:W S) assoc :pipelines cfg)
+    {:path "src/workload/pipelines.cljs" :role :support :ns "workload.pipelines"
+     :source (render-pipelines-source cfg)}))
 
 (defn group-file [S gid worker-nss idle]
   (let [b (assoc (builder S (str "workload.g" gid) {}) :tag "G")
@@ -1311,14 +1899,32 @@ object number string run main tag" #"\s+"))))
     (file-entry-of b :group)))
 
 (defn main-file [S groups]
-  (let [b (assoc (builder S "workload.main" {}) :tag "E")
-        gs (map #(str "g" %) (range groups))]
+  (let [p (:profile S)
+        hooks? (boolean (and p (get-in p [:reload :hooks?])))
+        dev-once? (boolean (and p (get-in p [:reload :dev-once?])))
+        pipes? (boolean p)
+        b (assoc (builder S "workload.main" {}) :tag "E")
+        gs (map #(str "g" %) (range groups))
+        runners (cond-> (mapv #(symbol % "run") gs)
+                  pipes? (conj 'pipes/run))]
     (emit! b (L 'ns 'workload.main
-                (apply list :require [(symbol common-ns) :as 'c] (map #(vector (symbol (str "workload." %)) :as (symbol %)) gs))))
+                (apply list :require
+                       (concat [[(symbol common-ns) :as 'c]]
+                               (when dev-once? [['workload.boot :as 'boot]])
+                               (when pipes? [['workload.pipelines :as 'pipes]])
+                               (map #(vector (symbol (str "workload." %)) :as (symbol %)) gs)))))
+    (when hooks?
+      (emit! b '(defonce reload-seq (atom 0)))
+      (emit! b (L 'defn (raw "^:dev/before-load") 'before-reload '[]
+                  '(when-not (even? (deref reload-seq)) (throw (js/Error. "Unexpected before-load")))
+                  '(swap! reload-seq inc)))
+      (emit! b (L 'defn (raw "^:dev/after-load") 'after-reload '[]
+                  '(when-not (odd? (deref reload-seq)) (throw (js/Error. "Unexpected after-load")))
+                  '(swap! reload-seq inc))))
     (emit! b (L 'defn 'run '[input iterations]
                 (L 'loop '[i 0 v input]
                    (L 'if '(< i iterations)
-                      (L 'recur '(inc i) (L 'c/pipeline '(c/norm (+ v i)) (mapv #(symbol % "run") gs)))
+                      (L 'recur '(inc i) (L 'c/pipeline '(c/norm (+ v i)) runners))
                       'v))))
     (emit! b '(defn main [& args]
                 (let [input (js/Number (or (first args) "1"))
@@ -1330,12 +1936,125 @@ object number string run main tag" #"\s+"))))
                   (js/console.log (run input iterations)))))
     (file-entry-of b :entry)))
 
-(defn project [{:keys [seed lines namespace-lines]}]
-  (let [S {:rng (java.util.Random. seed) :W (atom (new-world)) :global (atom #{"g" "main" "common"})
-           :infos (atom []) :markers (atom []) :marker-id (atom 0) :waste-trees (atom [])}
+(defn pick-worker-deps [rng n profile]
+  (if-not profile
+    (let [available (range (quot (inc n) 2))]
+      (vec (sort (take (min (count available) (inc (rint rng 3))) (shuffled rng available)))))
+    (let [{:keys [max-deps hub-count hub-p spine-p]} (:graph profile)]
+      (if (zero? n)
+        []
+        (let [hubs (range (min hub-count n))
+              chosen-hubs (filterv (fn [_] (chance rng hub-p)) hubs)
+              spine (when (and (pos? n) (chance rng spine-p)) [(dec n)])
+              pool (if (zero? (:level (:graph profile)))
+                     (range (min 2 n))
+                     (range n))
+              extra-n (max 0 (- (between rng (if (zero? (:level (:graph profile))) 0 1) max-deps)
+                                (count chosen-hubs) (count spine)))
+              extras (take extra-n (shuffled rng (remove (set (concat chosen-hubs spine)) pool)))]
+          (vec (sort (distinct (concat chosen-hubs spine extras)))))))))
+
+(defn pick-worker-target [rng n namespace-lines remaining profile total-lines]
+  (if-not profile
+    (max 200 (min namespace-lines remaining))
+    (let [mode (get-in profile [:graph :size-mode])
+          base (case mode
+                 :uniform namespace-lines
+                 :mild (long (* namespace-lines (+ 0.6 (* 1.0 (.nextDouble rng)))))
+                 :power-law (let [u (.nextDouble rng)]
+                              (cond
+                                (< u 0.65) (long (* namespace-lines (+ 0.45 (* 0.30 (.nextDouble rng)))))
+                                (< u 0.88) (long (* namespace-lines (+ 1.0 (* 0.60 (.nextDouble rng)))))
+                                :else (long (* namespace-lines (+ 2.2 (* 1.4 (.nextDouble rng)))))))
+                 :monolith (if (< n 2)
+                             (min (max 800 (long (/ total-lines 5))) (long (* namespace-lines 4)))
+                             (long (* namespace-lines (+ 0.5 (* 0.5 (.nextDouble rng)))))))]
+      (max 200 (min (max 200 base) (max 200 remaining))))))
+
+(defn build-reload-plan [S files profile]
+  (let [n-steps (get-in profile [:reload :plan-steps])]
+    (when (pos? n-steps)
+      (let [infos @(:infos S)
+            by-ns (into {} (map (fn [f] [(:ns f) f]) files))
+            fan-in (reduce (fn [acc {:keys [deps]}]
+                             (reduce (fn [m d] (update m d (fnil inc 0))) acc deps))
+                           {} infos)
+            indexed (map-indexed (fn [i info] (assoc info :idx i :fan-in (get fan-in i 0))) infos)
+            leaves (vec (filter #(zero? (:fan-in %)) indexed))
+            mids (vec (filter #(<= 1 (:fan-in %) 3) indexed))
+            hubs (vec (reverse (sort-by :fan-in indexed)))
+            macros (vec (filter #(= :macro (:role %)) files))
+            leaf-pool (if (seq leaves) leaves (vec indexed))
+            mid-pool (if (seq mids) mids leaf-pool)
+            hub-pool (if (seq hubs) hubs leaf-pool)
+            body-edit (fn [info k]
+                        (let [f (by-ns (:ns info))
+                              fn-name (:first-kernel info)
+                              src (:source f)
+                              needle (str "(defn " fn-name " ")]
+                          (if (str/includes? src needle)
+                            {:path (:path f) :op :replace :find needle
+                             :replace (str ";; reload-body-" k "-r{{ROUND}}\n" needle)}
+                            {:path (:path f) :op :append
+                             :append (str "\n;; reload-body-" k "-r{{ROUND}}\n")})))
+            tiers (take n-steps
+                        (cycle (cond-> [:leaf-comment :leaf-body :leaf-new-defn :mid-body :hub-body]
+                                 (seq macros) (conj :macro-edit)
+                                 (>= n-steps 10) (conj :multi-file :leaf-body :leaf-new-defn :mid-body))))]
+        {:hunt-code (:code profile)
+         :preset (:preset profile)
+         :steps
+         (vec
+          (map-indexed
+           (fn [i tier]
+             {:step i :tier tier
+              :edits
+              (case tier
+                :leaf-comment
+                (let [info (nth leaf-pool (mod i (count leaf-pool)))]
+                  [{:path (:path (by-ns (:ns info))) :op :append
+                    :append (str "\n;; leaf-comment-" i "-r{{ROUND}}\n")}])
+                :leaf-body
+                [(body-edit (nth leaf-pool (mod i (count leaf-pool))) i)]
+                :leaf-new-defn
+                (let [info (nth leaf-pool (mod i (count leaf-pool)))]
+                  [{:path (:path (by-ns (:ns info))) :op :append
+                    :append (str "\n(defn reload-extra-" i " [x] (mod (+ x " (inc i) ") 1000003))\n")}])
+                :mid-body
+                [(body-edit (nth mid-pool (mod i (count mid-pool))) i)]
+                :hub-body
+                [(body-edit (nth hub-pool (mod i (min 3 (count hub-pool)))) i)]
+                :macro-edit
+                (let [mf (nth macros (mod i (count macros)))]
+                  [{:path (:path mf) :op :append
+                    :append (str "\n;; macro-touch-" i "-r{{ROUND}}\n")}])
+                :multi-file
+                (vec (for [j (range (min 3 (count leaf-pool)))]
+                       (let [info (nth leaf-pool (mod (+ i j) (count leaf-pool)))]
+                         {:path (:path (by-ns (:ns info))) :op :append
+                          :append (str "\n(defn reload-burst-" i "-" j " [x] x)\n")}))))})
+           tiers))}))))
+
+(declare live-trees)
+
+(defn project [{:keys [seed lines namespace-lines profile watch-steps watch-seed watch-errors]}]
+  (let [S (cond-> {:rng (java.util.Random. seed) :W (atom (new-world)) :global (atom #{"g" "main" "common" "boot" "pipelines"})
+                   :infos (atom []) :markers (atom []) :marker-id (atom 0) :waste-trees (atom [])}
+            profile (assoc :profile profile :tables (profile-tables profile))
+            (and watch-steps (pos? watch-steps))
+            (assoc :watch-sites (atom {:kernels [] :defmethods [] :protocols [] :const-tables [] :macros []})))
         rng (:rng S)
-        common (common-file S)]
-    (loop [files [common] total (code-lines (:source common)) macro nil]
+        common (common-file S)
+        macro-hub (when (and profile (get-in profile [:macro :hub?])) (macro-ns! S))
+        pipes (when profile (pipelines-file! S))
+        init-files (cond-> [common]
+                     pipes (conj pipes)
+                     macro-hub (into [(:file macro-hub) (assoc (:shim macro-hub) :role :shim)])
+                     (and profile (get-in profile [:reload :dev-once?])) (conj (boot-file)))
+        init-lines (reduce + (map #(code-lines (:source %)) (remove #(= :shim (:role %)) init-files)))
+        macro-enabled? (if profile (get-in profile [:macro :enabled?]) true)
+        macro-every (if profile (get-in profile [:macro :ns-every]) 8)]
+    (loop [files init-files total init-lines macro nil]
       (let [n (count @(:infos S))
             groups (quot (+ n 15) 16)
             ;; Group, idle, orphan and entry namespaces are written at the end.
@@ -1348,15 +2067,34 @@ object number string run main tag" #"\s+"))))
                                                    [idle (group-file S gid nss (:ns idle)) (side-ns! S :orphan)]))
                                                ids)))
                 files (-> files (into extra) (conj (main-file S (count ids))))
-                W @(:W S)]
-            {:model (-> W (dissoc :mm-tags) (assoc :format 2 :seed seed :modulus modulus))
-             :files files :markers @(:markers S) :waste-trees @(:waste-trees S)})
-          (let [new-macro (when (zero? (mod n 8)) (macro-ns! S))
-                macro (or new-macro macro)
-                available (range (quot (inc n) 2))
-                deps (vec (sort (take (min (count available) (inc (rint rng 3))) (shuffled rng available))))
+                reload-plan (when profile (build-reload-plan S files profile))
+                W @(:W S)
+                model (-> W (dissoc :mm-tags) (assoc :format 2 :seed seed :modulus modulus))
+                watch-stream (when (and watch-steps (pos? watch-steps))
+                               (when-not (find-ns 'generated-project.oracle)
+                                 (load-file (str (fs/path kit "oracle.bb"))))
+                               (let [exp-fn (ns-resolve 'generated-project.oracle 'expected)]
+                                 (wstream/build-watch-stream
+                                  {:model model :files files :infos @(:infos S) :sites @(:watch-sites S)
+                                   :profile profile :watch-steps watch-steps
+                                   :watch-seed (or watch-seed seed) :watch-errors? (boolean watch-errors)}
+                                  {:oracle-expected exp-fn :live-trees live-trees :pretty text
+                                   :fn-form fn-form :defmethod-form defmethod-form
+                                   :protocol-form protocol-form :render-macro-src render-macro-source
+                                   :render-pipelines-src render-pipelines-source})))]
+            (cond-> {:model model
+                     :files files :markers @(:markers S) :waste-trees @(:waste-trees S)}
+              reload-plan (assoc :reload-plan reload-plan)
+              watch-stream (assoc :watch-stream watch-stream)))
+          (let [new-macro (when (and macro-enabled? (zero? (mod n macro-every))) (macro-ns! S))
+                macro (when macro-enabled? (or new-macro macro))
+                deps (pick-worker-deps rng n profile)
                 remaining (- lines total overhead)
-                worker (worker! S n deps macro (max 200 (min namespace-lines remaining)))
+                target (pick-worker-target rng n namespace-lines remaining profile lines)
+                facade? (boolean (and profile (get-in profile [:graph :facades?]) (pos? n) (zero? (mod n 10))))
+                worker (if profile
+                         (worker! S n deps macro target :macro-hub macro-hub :facade? facade?)
+                         (worker! S n deps macro target))
                 added (cond-> [worker] new-macro (into [(:file new-macro) (assoc (:shim new-macro) :role :shim)]))]
             (recur (into files added)
                    (+ total (reduce + (map #(code-lines (:source %)) (remove #(= :shim (:role %)) added))))
@@ -1715,8 +2453,9 @@ object number string run main tag" #"\s+"))))
      :top-level-forms (count (filter #(str/starts-with? % "(") ls))
      :bytes (reduce + (map #(count (.getBytes ^String % "UTF-8")) sources))}))
 
-(defn generated-readme [{:keys [seed lines namespace-lines]} manifest]
+(defn generated-readme [{:keys [seed lines namespace-lines profile]} manifest]
   (str "# Generated compiler workload\n\n"
+       (when profile (str "Profile: `" (:code profile) "` (" (prof/describe-profile profile) ")\n\n"))
        "Seed " seed ", requested " lines " nonblank lines, " namespace-lines " lines per worker.\n"
        "Actual: " (:code-lines manifest) " nonblank lines, " (:bytes manifest) " bytes, "
        (:top-level-forms manifest) " top-level forms; " (:worker-namespaces manifest) " worker namespaces.\n"
@@ -1730,6 +2469,10 @@ object number string run main tag" #"\s+"))))
        "\"$LIGHT\" release bench\nnode run-light.mjs 42 3\n"
        "clojure -M:shadow release bench\nnode out/shadow.js 42 3\n"
        "bb check-waste.bb out/light/workload.main.js out/shadow.js\n"
+       (when (:reload-plan-steps manifest)
+         "# Incremental reload benchmark across leaf/mid/hub/macro tiers:\nbb reload-bench.bb --light \"$LIGHT\" --jobs 8\n")
+       (when (:watch-stream-steps manifest)
+         "# Live watch-mode mutation & correctness/delay harness:\nbb watch-bench.bb --light \"$LIGHT\" --poll-ms 25\n")
        "# Unoptimized comparisons:\n"
        "\"$LIGHT\" release bench --optimize none\nnode run-light.mjs 42 3\n"
        "clojure -M:shadow compile bench\nnode out/shadow.js 42 3\n"
@@ -1801,14 +2544,19 @@ object number string run main tag" #"\s+"))))
                (or (not (fs/directory? root)) (seq (fs/list-dir root))))
       (throw (ex-info "Output directory must be absent or empty; nothing was overwritten" {:output output})))
     (let [libraries (when re-frame? (rf-libraries (:libs options)))
-          {:keys [files model markers waste-trees]} (if re-frame? (re-frame-project options) (project options))
+          {:keys [files model markers waste-trees reload-plan watch-stream]} (if re-frame? (re-frame-project options) (project options))
+          profile (:profile options)
+          has-macros? (boolean (some #(= :macro (:role %)) files))
           sources (map :source (remove #(= :shim (:role %)) files))
           metrics (source-metrics sources)
           manifest (merge
-                    {:format 2 :generator-options (dissoc options :output :libs)
+                    {:format 2 :generator-options (cond-> (dissoc options :output :libs :profile)
+                                                    profile (assoc :code (:code profile)))
                      :generator-sha256 (into (sorted-map)
-                                             (for [file (cond-> ["generate.bb" "oracle.bb" "check-waste.bb"]
-                                                          re-frame? (conj "re-frame-oracle.bb"))]
+                                             (for [file (cond-> ["generate.bb" "oracle.bb" "check-waste.bb" "profiles.bb" "watch-stream.bb"]
+                                                          re-frame? (conj "re-frame-oracle.bb")
+                                                          reload-plan (conj "reload-bench.bb")
+                                                          watch-stream (conj "watch-bench.bb"))]
                                                [file (sha256 (slurp (fs/file kit file)))]))
                      :worker-namespaces (count (:workers model))
                      :source-namespaces (count (remove #(= :shim (:role %)) files))
@@ -1820,6 +2568,13 @@ object number string run main tag" #"\s+"))))
                                     (-> file (dissoc :source)
                                         (assoc :sha256 (sha256 source) :code-lines (code-lines source)
                                                :bytes (count (.getBytes ^String source "UTF-8"))))) files)}
+                    (when profile
+                      {:hunt-code (:code profile)
+                       :profile (select-keys profile [:code :preset :segments])})
+                    (when reload-plan
+                      {:reload-plan-steps (count (:steps reload-plan))})
+                    (when watch-stream
+                      {:watch-stream-steps (count (:steps watch-stream))})
                     (when re-frame?
                       {:feature-namespaces (* 4 (count (:features model)))
                        :library-sha256 (into (sorted-map) (map (fn [[p t]] [p (sha256 t)])) libraries)})
@@ -1828,13 +2583,21 @@ object number string run main tag" #"\s+"))))
       (doseq [[path text] libraries] (write-file! root path text))
       (write-file! root "model.edn" (str (pr-str model) "\n"))
       (write-file! root "manifest.edn" (edn-text manifest))
+      (when reload-plan
+        (write-file! root "reload-plan.edn" (edn-text reload-plan))
+        (write-file! root "reload-bench.bb" (slurp (fs/file kit "reload-bench.bb"))))
+      (when watch-stream
+        (write-file! root "watch-stream.edn" (str (pr-str watch-stream) "\n"))
+        (write-file! root "watch-bench.bb" (slurp (fs/file kit "watch-bench.bb"))))
       (if re-frame?
         (do (write-file! root "oracle.bb" (slurp (fs/file kit "re-frame-oracle.bb")))
             (write-file! root "workload-oracle.bb" (slurp (fs/file kit "oracle.bb"))))
         (write-file! root "oracle.bb" (slurp (fs/file kit "oracle.bb"))))
       (write-file! root "check-waste.bb" (slurp (fs/file kit "check-waste.bb")))
       (write-file! root "light-cljs.edn"
-                   (edn-text {:source-paths (cond-> ["src" "macros"] re-frame? (into rf-light-roots))
+                   (edn-text {:source-paths (cond-> ["src"]
+                                              has-macros? (conj "macros")
+                                              re-frame? (into rf-light-roots))
                               :builds {:bench {:target :esm :output-dir "out/light"
                                                :modules {:main {:exports {'default 'workload.main/main}}}
                                                :compiler-options (if re-frame?
@@ -1844,7 +2607,9 @@ object number string run main tag" #"\s+"))))
                                                                    {:macro-memory-limit 2147483648})
                                                :build-options {:cache-level :off}}}}))
       (write-file! root "deps.edn"
-                   (edn-text {:paths (cond-> ["src" "macros" "shadow-support"] re-frame? (conj "lib/shadow/re-frame"))
+                   (edn-text {:paths (cond-> ["src"]
+                                       has-macros? (into ["macros" "shadow-support"])
+                                       re-frame? (conj "lib/shadow/re-frame"))
                               :deps (into {'thheller/shadow-cljs {:mvn/version "3.5.3"}}
                                           (when re-frame? (map (fn [[lib v]] [lib {:mvn/version v}]) rf-maven)))
                               :aliases {:shadow {:jvm-opts ["-Xmx8g"] :main-opts ["-m" "shadow.cljs.devtools.cli"]}}}))
@@ -1874,14 +2639,19 @@ object number string run main tag" #"\s+"))))
 (defn main [args]
   (try
     (let [options (parse-options args)]
-      (if (:help options) (println help)
-          (let [manifest (generate! options)]
-            (println (format "Generated %d nonblank lines (%d physical, %d bytes, %d top-level forms), %d worker namespaces in %s"
-                             (:code-lines manifest) (:physical-lines manifest) (:bytes manifest)
-                             (:top-level-forms manifest) (:worker-namespaces manifest) (:output options)))
-            (println (format "Distinct normalized lines: %d (ratio %s). Waste markers: %s. See README.md and manifest.edn."
-                             (:distinct-normalized-lines manifest) (:distinct-line-ratio manifest)
-                             (pr-str (:waste-expectations manifest)))))))
+      (cond
+        (:help options) (println help)
+        (:list-codes options) (println (prof/codes-help))
+        :else
+        (let [manifest (generate! options)]
+          (when-let [p (:profile options)]
+            (println (str "Profile: " (prof/describe-profile p))))
+          (println (format "Generated %d nonblank lines (%d physical, %d bytes, %d top-level forms), %d worker namespaces in %s"
+                           (:code-lines manifest) (:physical-lines manifest) (:bytes manifest)
+                           (:top-level-forms manifest) (:worker-namespaces manifest) (:output options)))
+          (println (format "Distinct normalized lines: %d (ratio %s). Waste markers: %s. See README.md and manifest.edn."
+                           (:distinct-normalized-lines manifest) (:distinct-line-ratio manifest)
+                           (pr-str (:waste-expectations manifest)))))))
     (catch Exception e
       (binding [*out* *err*] (println (str "generate: " (ex-message e))))
       (System/exit 1))))

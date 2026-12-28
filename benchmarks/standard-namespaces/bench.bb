@@ -60,7 +60,7 @@
 
 (defn light-binary [opts]
   (let [bin (or (:light opts) (System/getenv "LIGHT_CLJS_BINARY")
-                (str (fs/path repo "target/release/light-cljs")))]
+                (str (fs/path repo "target/light-cljs")))]
     (when-not (fs/executable? bin)
       (throw (ex-info (str "No executable light-cljs binary at " bin) {})))
     bin))

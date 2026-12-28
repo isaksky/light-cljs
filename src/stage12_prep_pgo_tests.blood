@@ -1,0 +1,285 @@
+namespace light_cljs.stage12_prep_pgo_tests
+
+// Wave 4 Track 3 tests: expanded direct SyntaxTree -> IR lowering (including
+// inline `:or` map destructuring and `for` closure captures), PagedBitSet,
+// parallel optimizer/emitter consistency, and frontend UTF-16/HAMT/hash paths.
+
+priv fn analyze_src(src: str) -> light_cljs.ir.Program fails { light_cljs.parser.ParseError, light_cljs.ir.AnalysisError } {
+    let tree = light_cljs.parser.parse(src)?
+    light_cljs.analyzer.analyze(src, tree)?
+}
+
+priv fn analyze_src_err(src: str) -> str {
+    let tree = match try light_cljs.parser.parse(src) {
+        .Ok(t) => t
+        .Err(e) => return e.message()
+    }
+    match try light_cljs.analyzer.analyze(src, tree) {
+        .Ok(_) => ""
+        .Err(e) => e.message()
+    }
+}
+
+priv fn emit_js(src: str) -> str fails { light_cljs.parser.ParseError, light_cljs.ir.AnalysisError } {
+    let prog = analyze_src(src)?
+    let ctx = light_cljs.application.PrepareContext.for_level(.Prepare, false)
+    let app = light_cljs.application.prepare_owned_application_ctx(move prog, light_cljs.application.ApplicationOptions.new(.None), ctx)
+    app.emit_js_ctx(ctx)
+}
+
+test "stage12 direct Wave 4 core macros lower and emit cleanly" {
+    let src = """
+    (defn top-add "adds two" [a b] (+ a b))
+    (defn- priv-multi ([x] x) ([x y] (+ x y)))
+    (defmulti dispatch (fn [m] (:kind m)))
+    (defmethod dispatch :inc [m] (inc (:v m)))
+    (defmethod dispatch :default [m] (:v m))
+    (let [f (defn local-id [z] z)
+          v (volatile! 1)
+          _ (vswap! v + 2)
+          c1 (case 2 1 :one (2 3) :two-or-three "x" :str :other)
+          c2 (case :a :a 10 :b 20 30)
+          t1 (cond-> 1 true (+ 2) false (* 10) true inc)
+          t2 (cond->> 10 true (- 20) false (+ 1))
+          a1 (as-> 5 x (+ x 1) (* x 2))
+          d1 (doto (array) (.push 1) (.push 2))
+          _ (dotimes [i 3] i)
+          _ (while false nil)
+          p1 (condp = 2 1 :one 2 :two :default)
+          p2 (condp (fn [k v] (when (= k v) 99)) 5 5 :>> inc 0)
+          o0 (js-obj)
+          o1 (js-obj "a" 1 "b" 2)
+          k "dyn"
+          o2 (js-obj k 3 (+ 1 2) 4)
+          outer 7
+          sq (for [x [1 2 3]] (+ x outer))
+          _ (doseq [y [1 2]] y)
+          [s1 s2] [10 20]
+          [h & rst] [1 2 3]
+          [p1a p2a :as allv] [4 5]
+          {:keys [a b] :or {a 10 b (+ a 1)} :as m} {:b nil}]
+      [f v c1 c2 t1 t2 a1 d1 p1 p2 o0 o1 o2 sq s1 s2 h rst p1a p2a allv a b m])
+    """
+    let prog = analyze_src(src)?
+    assert prog.globals.len() >= 3
+    let js = emit_js(src)?
+    assert js.contains("MultiFn")
+    assert js.contains("dispatch")
+    assert js.contains("switch")
+}
+
+test "stage12 direct for populates FnMethod captures for outer locals" {
+    let src = """
+    (let [outer 42]
+      (for [x [1 2 3]] (+ x outer)))
+    """
+    let prog = analyze_src(src)?
+    let outer_local_idx: Option<u64> = for i in 0..prog.locals.len() {
+        if prog.locals[i].name == "outer" { break .Some(i) }
+    } else { .None }
+    let .Some(oidx) = outer_local_idx else {
+        assert false
+        return
+    }
+    let captured_count: u64 = 0
+    for ei in 0..prog.exprs.len() {
+        if prog.exprs[ei].kind is .Fn(fid) {
+            let methods = prog.fn_data(fid).methods
+            for mi in 0..methods.len() {
+                for ci in 0..methods[mi].captures.len() {
+                    if methods[mi].captures[ci].index == oidx {
+                        captured_count += 1
+                    }
+                }
+            }
+        }
+    }
+    assert captured_count >= 1
+}
+
+test "stage12 direct map destructuring evaluates :or defaults inline in scope" {
+    let src = "(let [{:keys [a b] :or {a 10 b (+ a 1)} :as m} {}] [a b m])"
+    let prog = analyze_src(src)?
+    assert prog.exprs.len() > 10
+    let js = emit_js(src)?
+    assert js.contains("10")
+    assert js.contains("1")
+}
+
+test "stage12 fallback edge cases preserve semantics and errors" {
+    let src = """
+    (let [doto (fn [x] x)
+          as-> (fn [x] (+ x 1))
+          case (fn [x] (* x 2))
+          js-obj (fn [x] x)
+          for (fn [x] x)
+          doseq (fn [x] x)
+          while (fn [x] x)
+          dotimes (fn [x] x)
+          condp (fn [x] x)]
+      [(doto 1) (as-> 2) (case 3) (js-obj 4) (for 5) (doseq 6) (while 7) (dotimes 8) (condp 9)])
+    (let [{:keys [a] {:keys [b]} :nested} {:a 1 :nested {:b 2}}] (+ a b))
+    (let [{:keys! [x]} {:x 10}] x)
+    (for [x [1 2 3] :when (odd? x) :let [y (* x 2)]] y)
+    (for [x [1 2] y [3 4]] [x y])
+    (doseq [x [1 2] :when (even? x)] x)
+    (doseq [x [1 2] y [3 4]] [x y])
+    (defn with-attr {:custom true} [x] x)
+    (defn with-pre [x] {:pre [(number? x)]} (+ x 1))
+    (js-obj "a" 1 "b" 2 "c" 3 "d" 4 "e" 5 "f" 6 "g" 7 "h" 8 "i" 9)
+    (js-obj "dup" 1 "dup" 2)
+    """
+    let prog = analyze_src(src)?
+    assert prog.exprs.len() > 30
+
+    let dup_or = analyze_src_err("(let [{:keys [a] :or {a 1 a 2}} {}] a)")
+    assert dup_or.len() > 0
+    let empty_case = analyze_src_err("(case)")
+    assert empty_case.len() > 0
+    let dup_case = analyze_src_err("(case 1 :a 1 :a 2)")
+    assert dup_case.len() > 0
+}
+
+test "stage12 PagedBitSet tracks sparse pages beyond 4096 and unions disjointly" {
+    let dst = light_cljs.bitset.BitSet.new(16384)
+    let p1 = light_cljs.bitset.PagedBitSet.new(16384)
+    let p2 = light_cljs.bitset.PagedBitSet.new(16384)
+    assert !p1.contains(5)
+    assert !p1.set(5)
+    assert p1.set(5)
+    assert !p1.set(4096)
+    assert !p1.set(12345)
+    assert p1.contains(5)
+    assert p1.contains(4096)
+    assert p1.contains(12345)
+    assert !p1.contains(4097)
+
+    assert !p2.set(6)
+    assert !p2.set(8192)
+    let parts_ok: Vec<light_cljs.bitset.PagedBitSet> = [p1, p2]
+    assert !light_cljs.bitset.check_disjoint_and_union_paged(mut dst, parts_ok.view_of())
+    assert dst.contains(5)
+    assert dst.contains(6)
+    assert dst.contains(4096)
+    assert dst.contains(8192)
+    assert dst.contains(12345)
+    assert !dst.contains(7)
+
+    let p3 = light_cljs.bitset.PagedBitSet.new(16384)
+    let _ = p3.set(4096)
+    let p3_v: Vec<light_cljs.bitset.PagedBitSet> = [p3]
+    assert light_cljs.bitset.check_disjoint_and_union_paged(mut dst, p3_v.view_of())
+
+    let dst2 = light_cljs.bitset.BitSet.new(16384)
+    p3_v[0].drain_into(mut dst2)
+    assert dst2.contains(4096)
+    assert p3_v[0].touched.len() == 0
+    assert !p3_v[0].contains(4096)
+
+    let p4 = light_cljs.bitset.PagedBitSet.new(16384)
+    let _ = p4.set(99)
+    let _ = p4.set(10000)
+    light_cljs.bitset.union_paged_bitsets(mut dst2, [p4])
+    assert dst2.contains(99)
+    assert dst2.contains(10000)
+    assert dst2.contains(4096)
+}
+
+test "stage12 parallel optimizer helpers match serial output deterministically" {
+    let src = """
+    (def a 1)
+    (def b (+ a 2))
+    (def c (assoc {:x 1} :y b))
+    (defn f [n] (let [v [n a b]] (get c :y (first v))))
+    (f 9)
+    """
+    let prog_a = analyze_src(src)?
+    let prog_b = analyze_src(src)?
+    let top_a: Vec<light_cljs.ir.ExprId> = []
+    light_cljs.ir.flatten_top_level(prog_a, prog_a.root, mut top_a)
+    let facts_ser = light_cljs.program_facts.ProgramFacts.new_light(prog_a, top_a.view_of())
+    let slots4 = light_cljs.scheduler.Slots { count: 4 }
+    let (facts_par, kb_ok) = provide { std.tasks.PoolTasks } {
+        let fp = light_cljs.program_facts.ProgramFacts.new_light_with_emitted_scratch(prog_a, top_a.view_of(), .None, [], false, [], slots4)
+        let p_ser = analyze_src(src) ?? light_cljs.ir.Program.new()
+        let p_par = analyze_src(src) ?? light_cljs.ir.Program.new()
+        let built = std.Vec.filled(p_ser.exprs.len(), true)
+        light_cljs.folding.keep_built(mut p_ser, built.view_of())
+        light_cljs.folding.keep_built_with_slots(mut p_par, built.view_of(), slots4)
+        (move fp, p_ser.exprs.len() == p_par.exprs.len())
+    }
+    assert kb_ok
+    assert facts_ser.replaced_names() == facts_par.replaced_names()
+
+    let ctx = light_cljs.application.PrepareContext.for_level(.Advanced, false)
+    let app1 = light_cljs.application.prepare_owned_application_ctx(move prog_a, light_cljs.application.ApplicationOptions.new(.Advanced), ctx)
+    let js1 = app1.emit_js_ctx(ctx)
+    let js4 = provide { std.tasks.PoolTasks } {
+        let app4 = light_cljs.application.prepare_owned_application_with_slots(move prog_b, light_cljs.application.ApplicationOptions.new(.Advanced), ctx, slots4)
+        app4.emit_js_with_slots(ctx, slots4)
+    }
+    assert js1 == js4
+}
+
+test "stage12 frontend UTF-16 stack fast paths, NameIndexStore, and ConstantHashes" {
+    let empty_u16 = light_cljs.compiler_data.utf8_to_utf16("")
+    assert empty_u16.len() == 0
+    assert light_cljs.compiler_data.utf16_to_utf8_lossy(empty_u16.view_of()) == ""
+    assert light_cljs.compiler_data.utf16_to_utf8_strict(empty_u16.view_of()) == .Some("")
+
+    let short_ascii = "hello.world-123"
+    let short_u16 = light_cljs.compiler_data.utf8_to_utf16(short_ascii)
+    assert light_cljs.compiler_data.utf16_to_utf8_lossy(short_u16.view_of()) == short_ascii
+    assert light_cljs.compiler_data.utf16_to_utf8_strict(short_u16.view_of()) == .Some(short_ascii.clone())
+
+    let long_ascii = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_0123456789"
+    assert long_ascii.len() > 64
+    let long_u16 = light_cljs.compiler_data.utf8_to_utf16(long_ascii)
+    assert light_cljs.compiler_data.utf16_to_utf8_lossy(long_u16.view_of()) == long_ascii
+    assert light_cljs.compiler_data.utf16_to_utf8_strict(long_u16.view_of()) == .Some(long_ascii.clone())
+
+    let non_ascii = "café-λ"
+    let non_ascii_u16 = light_cljs.compiler_data.utf8_to_utf16(non_ascii)
+    assert light_cljs.compiler_data.utf16_to_utf8_lossy(non_ascii_u16.view_of()) == non_ascii
+    assert light_cljs.compiler_data.utf16_to_utf8_strict(non_ascii_u16.view_of()) == .Some(non_ascii.clone())
+
+    let lone_surr: Vec<u16> = [0xD800u16]
+    assert light_cljs.compiler_data.utf16_to_utf8_strict(lone_surr.view_of()).is_none()
+
+    let qname = light_cljs.compiler_data.Name.from_utf16(
+        .Some(light_cljs.compiler_data.utf8_to_utf16("cljs.core")),
+        light_cljs.compiler_data.utf8_to_utf16("map")
+    )
+    assert light_cljs.compiler_data.utf16_name_to_str_strict(qname) == .Some("cljs.core/map")
+    let bad_name = light_cljs.compiler_data.Name.from_utf16(.None, move lone_surr)
+    assert light_cljs.compiler_data.utf16_name_to_str_strict(bad_name).is_none()
+
+    // NameIndexStore insert/lookup/overwrite
+    let store = light_cljs.name_index.NameIndexStore.new()
+    let idx0 = light_cljs.name_index.NameIndex.new()
+    let r1 = store.insert(idx0, "user", "foo", light_cljs.ir.GlobalId { index: 1 })
+    assert r1.previous.is_none()
+    let r2 = store.insert(r1.index, "user", "foo", light_cljs.ir.GlobalId { index: 2 })
+    assert r2.previous == .Some(light_cljs.ir.GlobalId { index: 1 })
+    assert store.get_str(r1.index, "user", "foo") == .Some(light_cljs.ir.GlobalId { index: 1 })
+    assert store.get_str(r2.index, "user", "foo") == .Some(light_cljs.ir.GlobalId { index: 2 })
+
+    // ConstantHashes composite_hash & distinct
+    let ch = light_cljs.value_hash.ConstantHashes.new()
+    let a_u16 = light_cljs.compiler_data.utf8_to_utf16("a")
+    let b_u16 = light_cljs.compiler_data.utf8_to_utf16("b")
+    let empty_u: [u16; 0] = []
+    ch.named(0, .Keyword, false, empty_u, a_u16.view_of())
+    ch.named(1, .Keyword, false, empty_u, b_u16.view_of())
+    let p_a = light_cljs.value_hash.ConstantPart.Entry(0)
+    let p_b = light_cljs.value_hash.ConstantPart.Entry(1)
+    assert ch.distinct([p_a.clone(), p_b.clone()])
+    assert !ch.distinct([p_a.clone(), p_a.clone()])
+    let vec_parts: Vec<light_cljs.value_hash.ConstantPart> = [p_a.clone(), p_b.clone()]
+    let vh = ch.composite_hash(.Vector, vec_parts.view_of())
+    assert vh.is_some()
+    ch.composite(2, .Vector, move vec_parts, vh)
+    let p_vec = light_cljs.value_hash.ConstantPart.Entry(2)
+    assert !ch.distinct([p_vec.clone(), p_vec.clone()])
+    assert ch.composite_hash(.ArrayMap, [p_a.clone(), .Number(1.0f64.to_bits()), p_a, .Number(2.0f64.to_bits())]).is_some()
+}

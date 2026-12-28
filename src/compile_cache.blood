@@ -1,0 +1,3251 @@
+namespace light_cljs.compile_cache
+
+// Serial persistent compiler cache joining `artifact_store`, `artifact_codec`,
+// `artifact_codec_decode`, `cache_key`, `cache_policy`, `manifest_prefix`, and
+// `compile_stats` (port of the core serial path of `src/compile_cache.rs`).
+
+// Blood's semantic key format is distinct from the shared wire schema.
+priv const FORMAT_VERSION: u64 = 3
+pub const DEFAULT_DIR: str = ".light-cljs/cache"
+pub const LOOKUP_WINDOW_MAX_NS: u64 = 1024
+pub const LOOKUP_WINDOW_MAX_BYTES: u64 = 134217728
+pub const PUBLISH_BATCH_MAX: u64 = 256
+
+pub struct LookupWindowItem {
+    pub text: str
+    pub compile_half_text: Option<str>
+    pub has_macros_hint: bool
+}
+
+pub struct DeclarationSource {
+    pub ns_name: str
+    pub source_index: u64
+    pub text: str
+    pub compile_half_text: Option<str>
+    pub signatures: Vec<light_cljs.tokenizer.Span>
+    pub form_spans: Vec<light_cljs.tokenizer.Span>
+    pub start_exprs: u64
+    pub top_end: u64 = 0
+    pub body_start: u64 = 0
+    pub start_globals: u64
+    pub has_macros: bool
+    pub has_global_patch: bool
+}
+
+priv struct PrefetchedHit {
+    prefix_fields: light_cljs.manifest_prefix.ManifestFields
+    key: light_cljs.cache_key.FrontEndKey
+    artifact_digest: light_cljs.sha256.Digest
+    has_macros_hint: bool
+    artifact: light_cljs.namespace_artifact.NamespaceArtifact
+}
+
+pub struct PendingPublish {
+    ns_name: str
+    key_digest: light_cljs.sha256.Digest
+    artifact: light_cljs.namespace_artifact.NamespaceArtifact
+    fields: light_cljs.artifact_codec.ManifestFields
+    artifact_slot: u64
+}
+
+priv struct ValidatedCand {
+    cand_buf_idx: u64
+    prefix_fields: light_cljs.manifest_prefix.ManifestFields
+    key: light_cljs.cache_key.FrontEndKey
+    artifact_digest: light_cljs.sha256.Digest
+    has_macros_hint: bool
+    manifest: light_cljs.artifact_codec.Manifest
+}
+
+priv fn clone_prefix_fields(
+    f: light_cljs.manifest_prefix.ManifestFields
+) -> light_cljs.manifest_prefix.ManifestFields {
+    let deps: Vec<light_cljs.manifest_prefix.StoredDependency> = Vec.with_capacity(f.dependencies.len())
+    for i in 0..f.dependencies.len() {
+        deps.push(light_cljs.manifest_prefix.StoredDependency {
+            ns_name: f.dependencies[i].ns_name.clone()
+            kinds: f.dependencies[i].kinds
+        })
+    }
+    let inps: Vec<light_cljs.dependency_manifest.ExternalInput> = Vec.with_capacity(f.inputs.len())
+    for i in 0..f.inputs.len() {
+        inps.push(f.inputs[i].clone_input())
+    }
+    let decls: Option<light_cljs.dependency_manifest.DeclarationView> = match f.declarations {
+        .Some(v) => .Some(v.clone_view())
+        .None => .None
+    }
+    light_cljs.manifest_prefix.ManifestFields {
+        dependencies: move deps
+        coarse: f.coarse
+        declarations: decls
+        absent: clone_strs(f.absent.view_of())
+        inputs: move inps
+    }
+}
+
+priv fn clone_gen_names(gn: light_cljs.generated_names.GeneratedNames) -> light_cljs.generated_names.GeneratedNames {
+    let gs: Vec<Vec<u16>> = Vec.with_capacity(gn.gensyms.len())
+    for i in 0..gn.gensyms.len() {
+        gs.push(light_cljs.compiler_data.u16_slice_clone(gn.gensyms[i].view_of()))
+    }
+    light_cljs.generated_names.GeneratedNames {
+        from: gn.from
+        to: gn.to
+        gensym_to: gn.gensym_to
+        gensyms: move gs
+    }
+}
+
+pub struct CacheOptions {
+    pub dir: str
+    pub blockers: Vec<str>
+    pub retention: light_cljs.artifact_store.Retention
+    pub compiler_build_id: Option<light_cljs.sha256.Digest>
+}
+
+pub fn CacheOptions.for_dir(dir: str) -> CacheOptions {
+    CacheOptions {
+        dir: dir.clone()
+        blockers: []
+        retention: light_cljs.artifact_store.Retention.default_retention()
+        compiler_build_id: .None
+    }
+}
+
+pub enum LookupOutcome {
+    Hit(light_cljs.namespace_artifact.NamespaceArtifact)
+    Miss
+    Bypassed
+}
+
+priv fn zero_digest() -> light_cljs.sha256.Digest {
+    light_cljs.sha256.Digest { d0: 0, d1: 0, d2: 0, d3: 0, d4: 0, d5: 0, d6: 0, d7: 0 }
+}
+
+priv fn clone_strs(src: [str]) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity(src.len())
+    for i in 0..src.len() { out.push(src[i].clone()) }
+    out
+}
+
+priv fn clone_key(k: light_cljs.cache_key.FrontEndKey) -> light_cljs.cache_key.FrontEndKey {
+    let comps: Vec<light_cljs.sha256.Digest> = Vec.with_capacity(k.components.len())
+    for i in 0..k.components.len() { comps.push(k.components[i]) }
+    let deps: Vec<light_cljs.cache_key.DependencyKey> = Vec.with_capacity(k.dependencies.len())
+    for i in 0..k.dependencies.len() {
+        deps.push(light_cljs.cache_key.DependencyKey {
+            ns_name: k.dependencies[i].ns_name.clone()
+            kinds: k.dependencies[i].kinds
+            key: k.dependencies[i].key
+        })
+    }
+    light_cljs.cache_key.FrontEndKey {
+        digest: k.digest
+        components: move comps
+        dependencies: move deps
+    }
+}
+
+priv fn to_prefix_fields(
+    fields: light_cljs.artifact_codec.ManifestFields
+) -> light_cljs.manifest_prefix.ManifestFields {
+    let deps: Vec<light_cljs.manifest_prefix.StoredDependency> = Vec.with_capacity(fields.dependencies.len())
+    for i in 0..fields.dependencies.len() {
+        deps.push(light_cljs.manifest_prefix.StoredDependency {
+            ns_name: fields.dependencies[i].ns_name.clone()
+            kinds: fields.dependencies[i].kinds
+        })
+    }
+    let inps: Vec<light_cljs.dependency_manifest.ExternalInput> = Vec.with_capacity(fields.inputs.len())
+    for i in 0..fields.inputs.len() {
+        inps.push(fields.inputs[i].clone_input())
+    }
+    let decls: Option<light_cljs.dependency_manifest.DeclarationView> = match fields.declarations {
+        .Some(v) => .Some(v.clone_view())
+        .None => .None
+    }
+    light_cljs.manifest_prefix.ManifestFields {
+        dependencies: move deps
+        coarse: fields.coarse
+        declarations: decls
+        absent: clone_strs(fields.absent.view_of())
+        inputs: move inps
+    }
+}
+
+priv fn to_codec_fields(
+    prefix: light_cljs.manifest_prefix.ManifestPrefix
+    id: light_cljs.dependency_manifest.NamespaceId
+    move key: light_cljs.cache_key.FrontEndKey
+) -> light_cljs.artifact_codec.ManifestFields {
+    let rec = prefix.record_view(id)
+    let row = prefix.dependency_row(id)
+    let deps: Vec<light_cljs.artifact_codec.Dependency> = []
+    for i in 0..row.len() {
+        let (target, kinds) = row[i]
+        if kinds.stored() is .Some(sk) {
+            deps.push(light_cljs.artifact_codec.Dependency {
+                ns_name: prefix.record_view(target).name.clone()
+                kinds: sk.bits
+            })
+        }
+    }
+    let inps: Vec<light_cljs.dependency_manifest.ExternalInput> = Vec.with_capacity(rec.external_inputs.len())
+    for i in 0..rec.external_inputs.len() {
+        let iv = prefix.input_view(rec.external_inputs[i])
+        inps.push(iv.clone_input())
+    }
+    let decls: Option<light_cljs.dependency_manifest.DeclarationView> = match rec.declarations {
+        .Some(v) => .Some(v.clone_view())
+        .None => .None
+    }
+    light_cljs.artifact_codec.ManifestFields {
+        front_end_key: move key
+        emission_key: zero_digest()
+        dependencies: move deps
+        inputs: move inps
+        coarse: rec.coarse
+        declarations: decls
+        absent: clone_strs(rec.absent.view_of())
+        no_cache: false
+        always: false
+    }
+}
+
+priv fn options_digest(opts: light_cljs.ir.AnalysisOptions, assertions_enabled: bool) -> light_cljs.sha256.Digest {
+    let fp = light_cljs.sha256.Fingerprint.new("light-cljs analysis options")
+    fp.flag(opts.warning_mode)
+    fp.flag(opts.checked_arrays)
+    fp.number(match opts.array_checks {
+        .Off => 0
+        .Warn => 1
+        .Error => 2
+    })
+    fp.flag(assertions_enabled)
+    fp.finish()
+}
+
+pub fn default_compiler_build_id() -> light_cljs.sha256.Digest {
+    light_cljs.sha256.digest("light-cljs-blood-v2-bundle-forms")
+}
+
+pub fn detect_binary_build_id() -> light_cljs.sha256.Digest needs { bbp.host.sys.BbpHostSys, std.Unsafe, std.sys.Fs } {
+    if std.os.macos() {
+        if bbp.host.sys.read_macho_uuid() is .Some(uuid) {
+            let buf = std.bytes.Bytes.with_capacity(48)
+            buf.push_str("light-cljs-blood-macho-uuid:")
+            for i in 0..16 {
+                buf.push_byte(uuid[i])
+            }
+            return light_cljs.sha256.digest(buf.view_of())
+        }
+    } else if std.os.linux() {
+        if bbp.host.sys.read_binary_build_id() is .Some(bid) {
+            let buf = std.bytes.Bytes.with_capacity(32 + bid.len())
+            buf.push_str("light-cljs-blood-elf-build-id:")
+            buf.push_bytes(bid.view_of())
+            return light_cljs.sha256.digest(buf.view_of())
+        }
+        let open_res = try std.sys.Fs.open("/proc/self/exe", .Read)
+        match open_res {
+            .Ok(f) => {
+                defer std.sys.Fs.close_quiet(move f)
+                let st_len: u64 = match try std.sys.Fs.size(f) {
+                    .Ok(n) => n
+                    .Err(_) => 0
+                }
+                let head = std.bytes.Bytes.with_capacity(131072)
+                let _ = std.sys.Fs.read_at(f, 0, 65536, mut head) catch { std.sys.IoError { .. } => 0 }
+                if st_len > 65536 {
+                    let _ = std.sys.Fs.read_at(f, st_len - 65536, 65536, mut head) catch { std.sys.IoError { .. } => 0 }
+                }
+                if !head.is_empty() {
+                    let buf = std.bytes.Bytes.with_capacity(32 + head.len())
+                    buf.push_str("light-cljs-blood-elf-exe:")
+                    buf.push_u64_le(st_len)
+                    buf.push_bytes(head.view_of())
+                    return light_cljs.sha256.digest(buf.view_of())
+                }
+            }
+            .Err(_) => ()
+        }
+    }
+    default_compiler_build_id()
+}
+
+pub fn blood_compiler_id(build_id_opt: Option<light_cljs.sha256.Digest>) -> light_cljs.sha256.Digest {
+    let spec = light_cljs.cache_key.CompilerIdSpec {
+        build_id: build_id_opt ?? default_compiler_build_id()
+        core_table_hash: light_cljs.cache_key.core_table()
+        interactive: false
+        script_engine: .None
+        engine: .Bbp { form_graphs: false }
+    }
+    let fp = light_cljs.sha256.Fingerprint.new("blood cache format")
+    fp.number(FORMAT_VERSION)
+    fp.digest(light_cljs.cache_key.compiler_identity(spec))
+    fp.finish()
+}
+
+priv fn bypass_label(b: light_cljs.cache_policy.Bypass) -> str {
+    match b {
+        .CacheOff => "cache-off"
+        .NoCache => "no-cache"
+        .AlwaysCompile => "always-compile"
+        .Blocked => "blocked"
+        .NonCacheableInput => "non-cacheable-input"
+    }
+}
+
+priv fn mismatch_kind(m: light_cljs.cache_key.Mismatch) -> str {
+    match m {
+        .Compiler => "compiler"
+        .Options => "options"
+        .Config => "config"
+        .Source => "source"
+        .Resolution => "resolution"
+        .Dependency(_) => "dependency"
+        .Inputs => "inputs"
+        .View => "view"
+        .Inconsistent => "inconsistent"
+    }
+}
+
+// A window may contain several generations of the same namespace. Only
+// reject it when every candidate is accounted for. The dependency keys are
+// the exact ones stored by this generation, including observed macro inputs.
+priv struct PlannedCandidate {
+    key: light_cljs.cache_key.FrontEndKey
+    uses_chain: bool
+}
+
+priv struct PlannedNamespace {
+    name: str
+    candidates: Vec<PlannedCandidate>
+    chain_after: light_cljs.sha256.Digest
+}
+
+priv struct MissPlan {
+    start: u64
+    rows: Vec<PlannedNamespace>
+    stale: Set<light_cljs.sha256.Digest>
+    misses: Map<str, light_cljs.cache_key.Mismatch>
+    chain_changed: bool
+    independent: Map<u64, light_cljs.sha256.Digest>
+    installed: Map<u64, BatchCacheHitMeta>
+}
+
+priv fn MissPlan.new() -> MissPlan {
+    MissPlan { start: 0, rows: [], stale: Set.new(), misses: Map.new(), chain_changed: false, independent: Map.new(), installed: Map.new() }
+}
+
+pub struct CompileCache {
+    plan: MissPlan
+    store: light_cljs.artifact_store.Store
+    snapshot: light_cljs.artifact_store.Snapshot
+    blockers: Vec<str>
+    environment: light_cljs.cache_key.KeyEnvironment
+    entry: str
+    prefix: light_cljs.manifest_prefix.ManifestPrefix
+    keys: light_cljs.cache_key.NamespaceKeys
+    propagated: Vec<Option<(light_cljs.cache_policy.Bypass, u32)>>
+    any_propagated: bool
+    pending_kind: u8
+    pending_key: Option<light_cljs.cache_key.FrontEndKey>
+    pending_artifact: light_cljs.sha256.Digest
+    pending_miss_kind: str
+    pending_miss_desc: str
+    in_use: Vec<light_cljs.sha256.Digest>
+    artifacts: Vec<Option<light_cljs.sha256.Digest>>
+    limits: light_cljs.artifact_codec.DecodeLimits
+    counts: light_cljs.compile_stats.CacheCounts
+    retention: light_cljs.artifact_store.Retention
+    saw_damage: bool
+    slots: light_cljs.scheduler.Slots
+    pending_macros_hint: bool
+    prefetch_base: u64
+    prefetched: Vec<Option<PrefetchedHit>>
+    pending_publishes: Vec<PendingPublish>
+    declaring: u64
+    core_reader_names: Set<str>
+    core_reader_names_init: bool
+    loaded_objects: Map<light_cljs.sha256.Digest, LoadedCand>
+    complete_objects: Map<light_cljs.sha256.Digest, LoadedShellCand>
+    snapshot_total_bytes: u64
+    published_names: Vec<str>
+}
+
+pub fn CompileCache.open(
+    opts: CacheOptions
+    analysis: light_cljs.ir.AnalysisOptions
+    entry: str
+) -> CompileCache needs { std.sys.Fs, std.sys.Clock } {
+    CompileCache.open_with_config(opts, analysis, light_cljs.cache_key.empty_config(), entry)
+}
+
+pub struct BatchCacheHit {
+    pub idx: u64
+    pub artifact: light_cljs.namespace_artifact.NamespaceArtifact
+    pub has_macros_hint: bool
+    prefix_fields: light_cljs.manifest_prefix.ManifestFields
+    key: light_cljs.cache_key.FrontEndKey
+    artifact_digest: light_cljs.sha256.Digest
+}
+
+pub fn CompileCache.open_with_config(
+    opts: CacheOptions
+    analysis: light_cljs.ir.AnalysisOptions
+    config_digest: light_cljs.sha256.Digest
+    entry: str
+) -> CompileCache needs { std.sys.Fs, std.sys.Clock } {
+    let t0 = std.sys.Clock.now()
+    let store = light_cljs.artifact_store.Store.open(opts.dir)
+    let snapshot = store.snapshot_all()
+    let counts = light_cljs.compile_stats.CacheCounts.zero()
+    counts.validate_time_ns += std.sys.Clock.now() - t0
+    let env = light_cljs.cache_key.KeyEnvironment {
+        compiler: blood_compiler_id(opts.compiler_build_id)
+        options: options_digest(analysis, true)
+        config: config_digest
+    }
+    CompileCache {
+        plan: MissPlan.new()
+        store
+        snapshot
+        blockers: clone_strs(opts.blockers.view_of())
+        environment: env
+        entry: entry.clone()
+        prefix: light_cljs.manifest_prefix.ManifestPrefix.new()
+        keys: light_cljs.cache_key.NamespaceKeys.new()
+        propagated: []
+        any_propagated: false
+        pending_kind: 0
+        pending_key: .None
+        pending_artifact: zero_digest()
+        pending_miss_kind: ""
+        pending_miss_desc: ""
+        in_use: []
+        artifacts: []
+        limits: light_cljs.artifact_codec.DecodeLimits.default()
+        counts
+        retention: opts.retention
+        saw_damage: false
+        slots: light_cljs.scheduler.SLOTS_ONE
+        pending_macros_hint: false
+        prefetch_base: 0
+        prefetched: []
+        pending_publishes: []
+        declaring: 0
+        core_reader_names: Set.new()
+        core_reader_names_init: false
+        loaded_objects: Map.new()
+        complete_objects: Map.new()
+        snapshot_total_bytes: 0
+        published_names: []
+    }
+}
+
+pub fn CompileCache.open_with_config_slots(
+    opts: CacheOptions
+    analysis: light_cljs.ir.AnalysisOptions
+    assertions_enabled: bool
+    config_digest: light_cljs.sha256.Digest
+    entry: str
+    slots: light_cljs.scheduler.Slots
+) -> CompileCache needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let t0 = std.sys.Clock.now()
+    let store = light_cljs.artifact_store.Store.open(opts.dir)
+    let (snapshot, snapshot_total_bytes) = store.snapshot_fast_with_slots(slots)
+    let counts = light_cljs.compile_stats.CacheCounts.zero()
+    counts.validate_time_ns += std.sys.Clock.now() - t0
+    let env = light_cljs.cache_key.KeyEnvironment {
+        compiler: blood_compiler_id(opts.compiler_build_id)
+        options: options_digest(analysis, assertions_enabled)
+        config: config_digest
+    }
+    CompileCache {
+        plan: MissPlan.new()
+        store
+        snapshot
+        blockers: clone_strs(opts.blockers.view_of())
+        environment: env
+        entry: entry.clone()
+        prefix: light_cljs.manifest_prefix.ManifestPrefix.new()
+        keys: light_cljs.cache_key.NamespaceKeys.new()
+        propagated: []
+        any_propagated: false
+        pending_kind: 0
+        pending_key: .None
+        pending_artifact: zero_digest()
+        pending_miss_kind: ""
+        pending_miss_desc: ""
+        in_use: []
+        artifacts: []
+        limits: light_cljs.artifact_codec.DecodeLimits.default()
+        counts
+        retention: opts.retention
+        saw_damage: false
+        slots
+        pending_macros_hint: false
+        prefetch_base: 0
+        prefetched: []
+        pending_publishes: []
+        declaring: 0
+        core_reader_names: Set.new()
+        core_reader_names_init: false
+        loaded_objects: Map.new()
+        complete_objects: Map.new()
+        snapshot_total_bytes
+        published_names: []
+    }
+}
+
+pub fn CompileCache.candidate_names(c: CompileCache) -> Set<str> {
+    c.snapshot.candidate_names()
+}
+
+pub fn CompileCache.set_slots(mut c: CompileCache, slots: light_cljs.scheduler.Slots) {
+    c.slots = slots
+}
+
+pub fn CompileCache.has_candidates(c: CompileCache, ns_name: str) -> bool {
+    match c.snapshot.candidates(ns_name) {
+        .Ok(list) => !list.is_empty()
+        .Err(_) => false
+    }
+}
+
+priv fn CompileCache.clear_prefetch(mut c: CompileCache) {
+    c.prefetched.clear()
+    c.prefetch_base = 0
+}
+
+priv fn CompileCache.is_directly_bypassed(c: CompileCache, name: str) -> bool {
+    for i in 0..c.blockers.len() {
+        if c.blockers[i] == name { return true }
+    }
+    false
+}
+
+priv fn CompileCache.note_miss(mut c: CompileCache, kind: str, desc: str) {
+    if kind == "unreadable" || kind == "index" || kind == "undecodable" {
+        c.saw_damage = true
+    }
+    if c.pending_kind != 2 {
+        c.pending_kind = 2
+        c.pending_miss_kind = kind.clone()
+        c.pending_miss_desc = desc.clone()
+    }
+}
+
+priv fn CompileCache.origin(
+    c: CompileCache
+    id: light_cljs.dependency_manifest.NamespaceId
+    always: bool
+    analyzed: bool
+) -> Option<light_cljs.cache_policy.Bypass> {
+    if always { return .Some(.AlwaysCompile) }
+    let rec = c.prefix.record_view(id)
+    if c.is_directly_bypassed(rec.name) { return .Some(.Blocked) }
+    if analyzed {
+        for i in 0..rec.external_inputs.len() {
+            let inp = c.prefix.input_view(rec.external_inputs[i])
+            match inp {
+                .Resource(res) => {
+                    if !res.stable { return .Some(.NonCacheableInput) }
+                }
+                .ViewNamespaces => return .Some(.NonCacheableInput)
+                _ => ()
+            }
+        }
+    }
+    .None
+}
+
+priv fn CompileCache.reaching(
+    c: CompileCache
+    id: light_cljs.dependency_manifest.NamespaceId
+) -> Option<(light_cljs.cache_policy.Bypass, u32)> {
+    if !c.any_propagated { return .None }
+    let rec = c.prefix.record_view(id)
+    if rec.coarse {
+        for ti in 0..id.index.to_u64() {
+            if c.propagated[ti] is .Some((reason, _)) {
+                return .Some((reason, ti.to_u32()))
+            }
+        }
+        return .None
+    }
+    let row = c.prefix.dependency_row(id)
+    let comp = light_cljs.dependency_manifest.EdgeKinds.compilation()
+    for i in 0..row.len() {
+        let (target, kinds) = row[i]
+        if kinds.intersects(comp) {
+            let ti = target.index.to_u64()
+            if ti < c.propagated.len() {
+                if c.propagated[ti] is .Some((reason, _)) {
+                    return .Some((reason, target.index))
+                }
+            }
+        }
+    }
+    .None
+}
+
+priv fn CompileCache.bypass_path(
+    c: CompileCache
+    id: light_cljs.dependency_manifest.NamespaceId
+) -> str {
+    let chain: Vec<u32> = [id.index]
+    let at = id.index
+    while at.to_u64() < c.propagated.len() {
+        match c.propagated[at.to_u64()] {
+            .Some((_, via)) => {
+                if via == at { break }
+                chain.push(via)
+                at = via
+            }
+            .None => break
+        }
+    }
+    let out = std.bytes.Bytes.new()
+    let i = chain.len()
+    while i > 0 {
+        i -= 1
+        if out.len() > 0 { out.push_str(" > ") }
+        let nm = c.prefix.record_view(light_cljs.dependency_manifest.NamespaceId { index: chain[i] }).name
+        out.push_str(nm)
+    }
+    out.to_str() ?? ""
+}
+
+priv fn has_resource_input(inputs: [light_cljs.dependency_manifest.ExternalInput]) -> bool {
+    for i in 0..inputs.len() {
+        if inputs[i] is .Resource(_) { return true }
+    }
+    false
+}
+
+pub fn CompileCache.lookup_namespace(
+    mut c: CompileCache
+    loader: light_cljs.dependency_manifest.LoaderRecord
+    text: str
+    compile_half_text: Option<str>
+) -> LookupOutcome needs { std.sys.Fs, std.sys.Clock } {
+    c.lookup_namespace_inner(loader, text, compile_half_text, .None)
+}
+
+pub fn CompileCache.lookup_namespace_with_backend(
+    mut c: CompileCache
+    loader: light_cljs.dependency_manifest.LoaderRecord
+    text: str
+    compile_half_text: Option<str>
+    backend: light_cljs.source_provider.SourceBackend
+) -> LookupOutcome needs { std.sys.Fs, std.sys.Clock } {
+    c.lookup_namespace_inner(loader, text, compile_half_text, .Some(backend.clone_backend()))
+}
+
+priv fn CompileCache.lookup_namespace_inner(
+    mut c: CompileCache
+    loader: light_cljs.dependency_manifest.LoaderRecord
+    text: str
+    compile_half_text: Option<str>
+    backend_opt: Option<light_cljs.source_provider.SourceBackend>
+) -> LookupOutcome needs { std.sys.Fs, std.sys.Clock } {
+    c.pending_kind = 0
+    c.pending_key = .None
+    let id = light_cljs.dependency_manifest.NamespaceId { index: c.prefix.len().to_u32() }
+    let name = loader.sources[id.index.to_u64()].name.clone()
+    if c.is_directly_bypassed(name) {
+        return .Bypassed
+    }
+    c.clear_prefetch()
+    let t0 = std.sys.Clock.now()
+    let cands_res = c.snapshot.candidates(name)
+    let cands: Vec<light_cljs.artifact_store.Entry> = match move cands_res {
+        .Ok(list) => list
+        .Err(.Missing) => {
+            c.note_miss("no-artifact", "no artifact was published")
+            []
+        }
+        .Err(err) => {
+            c.note_miss("index", err.format())
+            []
+        }
+    }
+    for ci in 0..cands.len() {
+        let cand = cands[ci]
+        let complete: Option<light_cljs.namespace_artifact.NamespaceArtifact> = .None
+        let (bytes, manifest): (Vec<u8>, light_cljs.artifact_codec.Manifest) = if c.complete_objects.remove(cand.artifact) is .Some(sc) {
+            let .Ok(sh) = move sc.shell else { continue }
+            complete = .Some(move sh.artifact)
+            ([], move sc.manifest)
+        } else { match c.loaded_objects.remove(cand.artifact) {
+            .Some(lc) => (move lc.bytes, move lc.manifest)
+            .None => {
+                let bs = match c.store.read_object(cand, c.limits.max_bytes) {
+                    .Ok(b) => move b
+                    .Err(err) => {
+                        c.note_miss("unreadable", err.format())
+                        continue
+                    }
+                }
+                c.counts.bytes_read += bs.len()
+                let m = match try light_cljs.artifact_codec_decode.read_manifest(bs.view_of(), c.limits) {
+                    .Ok(mm) => move mm
+                    .Err(err) => {
+                        c.note_miss("undecodable", err.display())
+                        continue
+                    }
+                }
+                (move bs, move m)
+            }
+        } }
+        if manifest.ns_name != name {
+            c.note_miss("undecodable", "the artifact is ${manifest.ns_name}'s")
+            continue
+        }
+        if has_resource_input(manifest.fields.inputs.view_of()) {
+            let inputs_ok = match backend_opt {
+                .Some(b) => light_cljs.cache_key.inputs_unchanged(manifest.fields.inputs.view_of(), b).is_ok()
+                .None => false
+            }
+            if !inputs_ok {
+                c.note_miss("inputs", light_cljs.cache_key.Mismatch.Inputs.format())
+                continue
+            }
+        }
+        let no_cache = manifest.fields.no_cache
+        let always = manifest.fields.always
+        let pf = to_prefix_fields(manifest.fields)
+        let _ = c.prefix.push_stored(loader, pf, false)
+        let cht: Option<str> = match compile_half_text { .Some(t) => .Some(t.clone()), .None => .None }
+        let key = c.keys.next_on_prefix(c.environment, c.prefix, id, text, cht, c.entry)
+        if key.digest != cand.key || manifest.fields.front_end_key.digest != key.digest {
+            let mm: light_cljs.cache_key.Mismatch = match manifest.fields.front_end_key.mismatch(key) {
+                .Some(m) => move m
+                .None => .Inconsistent
+            }
+            c.prefix.pop()
+            c.note_miss(mismatch_kind(mm), mm.format())
+            continue
+        }
+        if no_cache || always || c.reaching(id).is_some() || c.origin(id, false, false).is_some() {
+            c.prefix.pop()
+            c.pending_kind = 0
+            c.counts.validate_time_ns += std.sys.Clock.now() - t0
+            return .Bypassed
+        }
+        c.counts.validate_time_ns += std.sys.Clock.now() - t0
+        if move complete is .Some(art) {
+            c.pending_kind = 1
+            c.pending_key = .Some(move key)
+            c.pending_artifact = cand.artifact
+            return .Hit(move art)
+        }
+        let t_dec = std.sys.Clock.now()
+        let dec_res = try light_cljs.artifact_codec_decode.decode_sections_from_manifest(bytes.view_of(), move manifest, c.limits, light_cljs.artifact_codec_decode.DecodeSectionFlags { verify_sections: false, check_depth: false })
+        c.counts.decode_time_ns += std.sys.Clock.now() - t_dec
+        match dec_res {
+            .Ok((_, art)) => {
+                c.pending_kind = 1
+                c.pending_key = .Some(move key)
+                c.pending_artifact = cand.artifact
+                return .Hit(move art)
+            }
+            .Err(err) => {
+                c.prefix.pop()
+                c.note_miss("undecodable", err.display())
+                return .Miss
+            }
+        }
+    }
+    c.counts.validate_time_ns += std.sys.Clock.now() - t0
+    .Miss
+}
+
+priv fn CompileCache.is_reader_core_name(mut c: CompileCache, name: str) -> bool {
+    if !c.core_reader_names_init {
+        let cbs = light_cljs.core_tables.core_public_bindings()
+        for i in 0..cbs.len() {
+            let _ = c.core_reader_names.insert(cbs[i].name.clone())
+        }
+        c.core_reader_names_init = true
+    }
+    c.core_reader_names.contains(name) || light_cljs.core_tables.core_metadata(name).is_some()
+}
+
+priv fn CompileCache.count_view(mut c: CompileCache, id: light_cljs.dependency_manifest.NamespaceId) {
+    let rec = c.prefix.record_view(id)
+    if rec.coarse {
+        c.counts.view_earlier += id.index.to_u64()
+        c.counts.view_declaring += c.declaring
+    }
+    let is_declaring = match rec.declarations {
+        .None => true
+        .Some(v) => v.prefix.is_some()
+    }
+    if is_declaring {
+        c.declaring += 1
+    }
+}
+
+priv fn expr_is_bundle_decl(prog: light_cljs.ir.Program, ei: u64) -> bool {
+    match prog.exprs[ei].kind {
+        .DefProtocol(_) | .DefType(_) | .ExtendType(_) => true
+        .Call { callee, .. } => {
+            if callee.index < prog.exprs.len() {
+                match prog.exprs[callee.index].kind {
+                    .CoreFn(.AddMethod) | .CoreFn(.MultiFnFactory) | .CoreFn(.MultiFn) => true
+                    _ => false
+                }
+            } else {
+                false
+            }
+        }
+        .Construct { callee, .. } => {
+            if callee.index < prog.exprs.len() {
+                prog.exprs[callee.index].kind is .CoreFn(.MultiFn)
+            } else {
+                false
+            }
+        }
+        _ => false
+    }
+}
+
+priv fn sort_dedup_view_strs(mut xs: Vec<str>) {
+    if xs.len() <= 1 { return }
+    xs.sort_by({ a, b => light_cljs.build_config.cmp_str_bytes(a, b) })
+    let write: u64 = 0
+    for read in 1..xs.len() {
+        if xs[read] != xs[write] {
+            write += 1
+            xs[write] = xs[read].clone()
+        }
+    }
+    let keep = write + 1
+    while xs.len() > keep {
+        let popped = try xs.pop()
+        assert popped.is_ok()
+    }
+}
+
+priv fn enclosing_form(forms: [light_cljs.tokenizer.Span], span: light_cljs.tokenizer.Span) -> Option<u64> {
+    let lo: u64 = 0
+    let hi = forms.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if forms[mid].start <= span.start { lo = mid + 1 } else { hi = mid }
+    }
+    if lo == 0 || span.end > forms[lo-1].end || span.end <= span.start { return .None }
+    .Some(lo - 1)
+}
+
+// A method can execute earlier helpers. Keep their bodies, including indirect
+// calls. Only elide plain functions with no incoming references from retained
+// forms. Unknown locations, nested definitions, and bundles inside functions
+// (including reify) must not be treated as independent function bodies.
+priv fn fingerprint_bundle_forms(
+    mut fp: light_cljs.sha256.Fingerprint
+    prog: light_cljs.ir.Program
+    src: DeclarationSource
+) {
+    let forms = src.form_spans.view_of()
+    let defs: Map<u64, u64> = Map.new()
+    let keep: Set<u64> = Set.new()
+    let refs: Vec<(u64, u64)> = []
+    let headers: Vec<u64> = []
+    for i in 0..forms.len() {
+        let sp = forms[i]
+        let text: view str = src.text[sp.start..sp.end]
+        if !text.starts_with("(defn ") && !text.starts_with("(defn- ") {
+            let _ = keep.insert(i)
+        }
+        headers.push(0)
+    }
+    for pos in src.start_exprs..(prog.exprs.len() - (src.body_start - src.top_end)) {
+        let ei = if pos >= src.top_end { pos + (src.body_start - src.top_end) } else { pos }
+        let ex = prog.exprs[ei]
+        if ex.source_index != src.source_index || ex.compile_half { continue }
+        match ex.kind {
+            .Def { global, .. } => {
+                let g = prog.globals[global.index]
+                if enclosing_form(forms, g.span) is .Some(i) {
+                    if i < headers.len() {
+                        if headers[i] != 0 || g.source_index != src.source_index || g.constant || g.define || g.unbound {
+                            let _ = keep.insert(i)
+                        }
+                        headers[i] = g.span.end
+                        defs.insert(global.index, i)
+                    }
+                }
+            }
+            .Global(g) => {
+                if prog.globals[g.index].ns == src.ns_name {
+                    refs.push((enclosing_form(forms, ex.span) ?? forms.len(), g.index))
+                }
+            }
+            _ => if expr_is_bundle_decl(prog, ei) {
+                if enclosing_form(forms, ex.span) is .Some(i) {
+                    let _ = keep.insert(i)
+                } else {
+                    fp.absent()
+                    fp.text(src.text)
+                    return
+                }
+            }
+        }
+    }
+    for i in 0..headers.len() {
+        if headers[i] == 0 { let _ = keep.insert(i) }
+    }
+    loop {
+        let before = keep.len()
+        for pair in refs {
+            if pair.0 >= headers.len() || keep.contains(pair.0) {
+                if defs.lookup(pair.1) is .Some(i) { let _ = keep.insert(i) }
+            }
+        }
+        if keep.len() == before { break }
+    }
+    fp.present()
+    fp.count(headers.len())
+    let retained = std.bytes.Bytes.new()
+    for i in 0..headers.len() {
+        let sp = forms[i]
+        // Other forms are already retained in full by the interface.
+        let text: view str = src.text[sp.start..sp.end]
+        if !text.starts_with("(defn ") && !text.starts_with("(defn- ") { continue }
+        let stop = if keep.contains(i) { sp.end } else { headers[i] }
+        retained.push_byte(if keep.contains(i) { 1 } else { 0 })
+        append_form(mut retained, src.text[sp.start..stop])
+    }
+    fp.digest(light_cljs.cache_key.fast_digest(retained.view_of()))
+}
+
+// Retain token boundaries while ignoring comments. The parser has already
+// excluded ordinary defn bodies and supplied every arity's argument vector.
+priv fn append_form(mut data: std.bytes.Bytes, text: str) {
+    let tok = light_cljs.tokenizer.Tokenizer.new()
+    while tok.next(text) is .Some(t) {
+        if t.kind != .Comment {
+            data.push_u64_le(t.span.end - t.span.start)
+            data.push_str(text[t.span.start..t.span.end])
+        }
+    }
+    data.push_u64_le(0)
+}
+
+pub fn CompileCache.declaration_view(
+    mut c: CompileCache
+    prog: light_cljs.ir.Program
+    src: DeclarationSource
+) -> Option<light_cljs.dependency_manifest.DeclarationView> {
+    let iface = light_cljs.sha256.Fingerprint.new("light-cljs declaration interface")
+    let refer_locals: Set<str> = Set.new()
+    match prog.reader_contexts.get_view(src.ns_name) {
+        .None => iface.absent()
+        .Some(ctx) => {
+            iface.present()
+            iface.count(ctx.aliases.len())
+            for i in 0..ctx.aliases.len() {
+                iface.text(ctx.aliases[i].0)
+                iface.text(ctx.aliases[i].1)
+            }
+            iface.count(ctx.refers.len())
+            for i in 0..ctx.refers.len() {
+                let r = ctx.refers[i]
+                iface.text(r.0)
+                iface.text(r.1)
+                iface.text(r.2)
+                let _ = refer_locals.insert(r.0.clone())
+            }
+            iface.count(ctx.excludes.len())
+            for i in 0..ctx.excludes.len() {
+                iface.text(ctx.excludes[i])
+            }
+            iface.count(ctx.macros.len())
+            for i in 0..ctx.macros.len() {
+                iface.text(ctx.macros[i])
+            }
+            let shadowing: Vec<str> = []
+            for gi in src.start_globals..prog.globals.len() {
+                let g = prog.globals[gi]
+                if g.ns == src.ns_name {
+                    if refer_locals.contains(g.name) || c.is_reader_core_name(g.name) {
+                        shadowing.push(g.name.clone())
+                    }
+                }
+            }
+            sort_dedup_view_strs(mut shadowing)
+            iface.count(shadowing.len())
+            for i in 0..shadowing.len() {
+                iface.text(shadowing[i])
+            }
+        }
+    }
+    // The actual, settled bindings include macro-generated declarations,
+    // aliases and shadowing. Source signatures also retain metadata, const
+    // values, records, protocols and multimethod forms. Unknown producers
+    // and global patches must remain conservative.
+    let data = std.bytes.Bytes.new()
+    for gi in src.start_globals..prog.globals.len() {
+        let g = prog.globals[gi]
+        if g.ns != src.ns_name || g.source_index != src.source_index { continue }
+        data.push_u64_le(g.name.len())
+        data.push_str(g.name)
+        for b in [g.declared, g.unbound, g.constant, g.define, g.type_descriptor, g.boolean_tag, g.metadata.is_some()] {
+            data.push_byte(if b { 1 } else { 0 })
+        }
+    }
+    data.push_u64_le(0)
+    if src.has_macros || src.has_global_patch || src.compile_half_text.is_some() || src.signatures.is_empty() {
+        data.push_str(src.text)
+    } else {
+        for sp in src.signatures {
+            append_form(mut data, src.text[sp.start..sp.end])
+        }
+    }
+    iface.digest(light_cljs.cache_key.fast_digest(data.view_of()))
+    let arities = std.bytes.Bytes.new()
+    let has_bundle = false
+    for pos in src.start_exprs..(prog.exprs.len() - (src.body_start - src.top_end)) {
+        let ei = if pos >= src.top_end { pos + (src.body_start - src.top_end) } else { pos }
+        if prog.exprs[ei].source_index != src.source_index { continue }
+        if prog.exprs[ei].kind is .Def { global, init, .. } {
+            if init.to_opt() is .Some(id) {
+                if prog.exprs[id.index].kind is .Fn(fid) {
+                    let name = prog.globals[global.index].name
+                    arities.push_u64_le(name.len())
+                    arities.push_str(name)
+                    let f = prog.fn_data(fid)
+                    arities.push_u64_le(f.methods.len())
+                    for m in f.methods {
+                        arities.push_u64_le(m.params.len())
+                        arities.push_byte(if m.rest.is_some() { 1 } else { 0 })
+                        arities.push_byte(if m.asynchronous { 1 } else { 0 })
+                    }
+                }
+            }
+        }
+        if expr_is_bundle_decl(prog, ei) {
+            has_bundle = true
+        }
+    }
+    iface.digest(light_cljs.cache_key.fast_digest(arities.view_of()))
+    let iface_dig = iface.finish()
+    if !src.has_macros && !has_bundle && !src.has_global_patch && src.compile_half_text.is_none() {
+        return .Some(light_cljs.dependency_manifest.DeclarationView {
+            iface: iface_dig
+            prefix: .None
+        })
+    }
+    let pref = light_cljs.sha256.Fingerprint.new("light-cljs declaration forms")
+    if src.has_macros || src.has_global_patch || src.compile_half_text.is_some() || src.form_spans.is_empty() {
+        // Macro definitions expose their locations and metadata. Patches
+        // and two-file namespaces can refer outside the captured forms.
+        pref.absent()
+        pref.text(src.text)
+    } else {
+        pref.present()
+        // Resolve references across the whole file. A runtime caller after
+        // the last bundle is a known form, not an unknown (retained) root.
+        fingerprint_bundle_forms(mut pref, prog, src)
+    }
+    if src.compile_half_text is .Some(ct) {
+        pref.present()
+        pref.text(ct)
+    }
+    .Some(light_cljs.dependency_manifest.DeclarationView {
+        iface: iface_dig
+        prefix: .Some(pref.finish())
+    })
+}
+
+pub fn CompileCache.record_hit(mut c: CompileCache, has_macros: bool) {
+    assert c.pending_kind == 1
+    let .Some(key) = std.mem.replace(mut c.pending_key, .None) else {
+        assert false
+        return
+    }
+    let id = light_cljs.dependency_manifest.NamespaceId { index: (c.prefix.len() - 1).to_u32() }
+    c.prefix.set_macros(id, has_macros)
+    let rec = c.prefix.record_view(id)
+    c.keys.append(rec, move key)
+    c.count_view(id)
+    c.propagated.push(.None)
+    c.in_use.push(c.pending_artifact)
+    c.artifacts.push(.Some(c.pending_artifact))
+    c.counts.hits += 1
+    c.pending_kind = 0
+    if has_macros != c.pending_macros_hint {
+        c.clear_prefetch()
+    }
+}
+
+pub fn CompileCache.install_refused(mut c: CompileCache, reason: str) {
+    if c.pending_kind == 1 {
+        c.prefix.pop()
+    }
+    c.pending_kind = 0
+    c.pending_key = .None
+    c.clear_prefetch()
+    c.note_miss("refused", reason)
+}
+
+priv struct LoadedCand {
+    bytes: Vec<u8>
+    manifest: light_cljs.artifact_codec.Manifest
+}
+
+pub fn CompileCache.take_prefetched_hit(
+    mut c: CompileCache
+    loader: light_cljs.dependency_manifest.LoaderRecord
+    cur_idx: u64
+) -> Option<light_cljs.namespace_artifact.NamespaceArtifact> {
+    if cur_idx >= c.prefetch_base && cur_idx < c.prefetch_base + c.prefetched.len() && cur_idx == c.prefix.len() {
+        let off = cur_idx - c.prefetch_base
+        let slot = std.mem.replace(mut c.prefetched[off], .None)
+        if slot is .Some(hit) {
+            c.pending_kind = 1
+            c.pending_macros_hint = hit.has_macros_hint
+            c.pending_artifact = hit.artifact_digest
+            c.pending_key = .Some(move hit.key)
+            let _ = c.prefix.push_stored(loader, hit.prefix_fields, hit.has_macros_hint)
+            return .Some(move hit.artifact)
+        }
+    }
+    .None
+}
+
+pub fn CompileCache.lookup_batched(
+    mut c: CompileCache
+    loader: light_cljs.dependency_manifest.LoaderRecord
+    window: [LookupWindowItem]
+    cur_idx: u64
+) -> LookupOutcome needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    c.lookup_batched_inner(loader, window, cur_idx, .None)
+}
+
+pub fn CompileCache.lookup_batched_with_backend(
+    mut c: CompileCache
+    loader: light_cljs.dependency_manifest.LoaderRecord
+    window: [LookupWindowItem]
+    cur_idx: u64
+    backend: light_cljs.source_provider.SourceBackend
+) -> LookupOutcome needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    c.lookup_batched_inner(loader, window, cur_idx, .Some(backend.clone_backend()))
+}
+
+priv fn CompileCache.lookup_batched_inner(
+    mut c: CompileCache
+    loader: light_cljs.dependency_manifest.LoaderRecord
+    window: [LookupWindowItem]
+    cur_idx: u64
+    backend_opt: Option<light_cljs.source_provider.SourceBackend>
+) -> LookupOutcome needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    if window.is_empty() { return .Miss }
+    if c.slots.count <= 1 || window.len() <= 1 {
+        return c.lookup_namespace_inner(loader, window[0].text, window[0].compile_half_text, backend_opt)
+    }
+    // O(1) delivery from already-decoded prefetch buffer.
+    if c.take_prefetched_hit(loader, cur_idx) is .Some(art) {
+        return .Hit(move art)
+    }
+    c.clear_prefetch()
+
+    let t0 = std.sys.Clock.now()
+    let win_max = if window.len() < LOOKUP_WINDOW_MAX_NS { window.len() } else { LOOKUP_WINDOW_MAX_NS }
+    let specs: Vec<light_cljs.artifact_store.Entry> = []
+    let ranges: Vec<(u64, u64)> = []
+    let total_bytes: u64 = 0
+    let active_win: u64 = 0
+
+    // Stage A1: Serial metadata-only candidate collection in window order.
+    for w in 0..win_max {
+        let src_idx = cur_idx + w
+        if src_idx >= loader.sources.len() { break }
+        let name = loader.sources[src_idx].name
+        if c.is_directly_bypassed(name) { break }
+        let cands: Vec<light_cljs.artifact_store.Entry> = match c.snapshot.candidates(name) {
+            .Ok(list) => list
+            .Err(_) => []
+        }
+        if cands.is_empty() { break }
+        let start = specs.len()
+        for ci in 0..cands.len() {
+            if total_bytes >= LOOKUP_WINDOW_MAX_BYTES && !specs.is_empty() { break }
+            let cand = cands[ci]
+            total_bytes += cand.bytes
+            specs.push(cand.clone_entry())
+        }
+        let end = specs.len()
+        if end == start { break }
+        ranges.push((start, end))
+        active_win += 1
+        if total_bytes >= LOOKUP_WINDOW_MAX_BYTES { break }
+    }
+    if active_win == 0 || specs.is_empty() {
+        c.counts.validate_time_ns += std.sys.Clock.now() - t0
+        return c.lookup_namespace_inner(loader, window[0].text, window[0].compile_half_text, backend_opt)
+    }
+
+    // Stage A2: Parallel object read + SHA-256 verify + manifest parse across PoolTasks.
+    let io_w = if c.slots.count > 8 { 8 } else { c.slots.count }
+    let limits_copy = c.limits
+    let store_dir = c.store.dir.clone()
+    let loaded = std.tasks.for_n_bounded(specs.len(), io_w) { i =>
+        let st = light_cljs.artifact_store.Store.open(store_dir)
+        let res: Option<LoadedCand> = match st.read_object(specs[i], limits_copy.max_bytes) {
+            .Ok(bs) => match try light_cljs.artifact_codec_decode.read_manifest(bs.view_of(), limits_copy) {
+                .Ok(m) => .Some(LoadedCand { bytes: move bs, manifest: move m })
+                .Err(_) => .None
+            }
+            .Err(_) => .None
+        }
+        move res
+    }
+    let raw_bufs: Vec<Vec<u8>> = Vec.with_capacity(loaded.len())
+    let parsed_manifests: Vec<Option<light_cljs.artifact_codec.Manifest>> = Vec.with_capacity(loaded.len())
+    for lslot in mut loaded {
+        match std.mem.replace(mut lslot, .None) {
+            .Some(lc) => {
+                c.counts.bytes_read += lc.bytes.len()
+                raw_bufs.push(move lc.bytes)
+                parsed_manifests.push(.Some(move lc.manifest))
+            }
+            .None => {
+                raw_bufs.push([])
+                parsed_manifests.push(.None)
+            }
+        }
+    }
+
+    // Stage B: Serial chain validation pushing speculative prefix+keys.
+    let base_len = c.prefix.len()
+    let validated: Vec<ValidatedCand> = []
+    for w in 0..active_win {
+        let (r_start, r_end) = ranges[w]
+        let src_idx = cur_idx + w
+        let name = loader.sources[src_idx].name
+        let id = light_cljs.dependency_manifest.NamespaceId { index: (base_len + w).to_u32() }
+        let matched = false
+        for ri in r_start..r_end {
+            if parsed_manifests[ri].is_none() { continue }
+            let m_slot = std.mem.replace(mut parsed_manifests[ri], .None)
+            let .Some(m) = m_slot else { continue }
+            if m.ns_name != name {
+                parsed_manifests[ri] = .Some(move m)
+                continue
+            }
+            if has_resource_input(m.fields.inputs.view_of()) {
+                let inputs_ok = match backend_opt {
+                    .Some(b) => light_cljs.cache_key.inputs_unchanged(m.fields.inputs.view_of(), b).is_ok()
+                    .None => false
+                }
+                if !inputs_ok {
+                    parsed_manifests[ri] = .Some(move m)
+                    continue
+                }
+            }
+            let no_cache = m.fields.no_cache
+            let always = m.fields.always
+            let pf = to_prefix_fields(m.fields)
+            let hint = window[w].has_macros_hint
+            let _ = c.prefix.push_stored(loader, pf, hint)
+            let cht: Option<str> = match window[w].compile_half_text { .Some(t) => .Some(t.clone()), .None => .None }
+            let key = c.keys.next_on_prefix(c.environment, c.prefix, id, window[w].text, cht, c.entry)
+            let cand = specs[ri]
+            if key.digest != cand.key || m.fields.front_end_key.digest != key.digest {
+                c.prefix.pop()
+                parsed_manifests[ri] = .Some(move m)
+                continue
+            }
+            if no_cache || always || c.reaching(id).is_some() || c.origin(id, false, false).is_some() {
+                c.prefix.pop()
+                parsed_manifests[ri] = .Some(move m)
+                break
+            }
+            let rec = c.prefix.record_view(id)
+            c.keys.append(rec, clone_key(key))
+            validated.push(ValidatedCand {
+                cand_buf_idx: ri
+                prefix_fields: move pf
+                key: move key
+                artifact_digest: cand.artifact
+                has_macros_hint: hint
+                manifest: move m
+            })
+            matched = true
+            break
+        }
+        if !matched { break }
+    }
+    // Unwind speculative prefix & keys back to base_len.
+    while c.prefix.len() > base_len { c.prefix.pop() }
+    while c.keys.len() > base_len { c.keys.pop() }
+    c.counts.validate_time_ns += std.sys.Clock.now() - t0
+
+    if validated.is_empty() {
+        return c.lookup_namespace_inner(loader, window[0].text, window[0].compile_half_text, backend_opt)
+    }
+
+    // Stage C: Parallel section decode across all validated hits (skipping re-parse/re-hash/ir-depth).
+    let t_dec = std.sys.Clock.now()
+    let hit_bufs: Vec<Vec<u8>> = Vec.with_capacity(validated.len())
+    for vi in 0..validated.len() {
+        let bi = validated[vi].cand_buf_idx
+        let b = std.mem.replace(mut raw_bufs[bi], [])
+        hit_bufs.push(move b)
+    }
+    let decoded = std.tasks.for_n_bounded(hit_bufs.len(), io_w) { i =>
+        try light_cljs.artifact_codec_decode.decode_sections_from_manifest_view(hit_bufs[i].view_of(), validated[i].manifest, limits_copy, light_cljs.artifact_codec_decode.DecodeSectionFlags { verify_sections: false, check_depth: false })
+    }
+    c.counts.decode_time_ns += std.sys.Clock.now() - t_dec
+
+    // Stage D: Ordered delivery of hit 0 and stash of decoded hits 1..k.
+    let dec0 = std.mem.replace(mut decoded[0], .Err(.Truncated("consumed")))
+    let v0_pf = std.mem.replace(mut validated[0].prefix_fields, light_cljs.manifest_prefix.ManifestFields {
+        dependencies: []
+        coarse: false
+        declarations: .None
+        absent: []
+        inputs: []
+    })
+    let v0_key = std.mem.replace(mut validated[0].key, light_cljs.cache_key.FrontEndKey { digest: zero_digest(), components: [], dependencies: [] })
+    let v0_art_d = validated[0].artifact_digest
+    let v0_hint = validated[0].has_macros_hint
+    match move dec0 {
+        .Err(err) => {
+            c.note_miss("undecodable", err.display())
+            .Miss
+        }
+        .Ok(art0) => {
+            c.prefetch_base = cur_idx + 1
+            for vi in 1..validated.len() {
+                let d_res = std.mem.replace(mut decoded[vi], .Err(.Truncated("consumed")))
+                match move d_res {
+                    .Ok(art_i) => {
+                        let vi_pf = std.mem.replace(mut validated[vi].prefix_fields, light_cljs.manifest_prefix.ManifestFields {
+                            dependencies: []
+                            coarse: false
+                            declarations: .None
+                            absent: []
+                            inputs: []
+                        })
+                        let vi_key = std.mem.replace(mut validated[vi].key, light_cljs.cache_key.FrontEndKey { digest: zero_digest(), components: [], dependencies: [] })
+                        c.prefetched.push(.Some(PrefetchedHit {
+                            prefix_fields: move vi_pf
+                            key: move vi_key
+                            artifact_digest: validated[vi].artifact_digest
+                            has_macros_hint: validated[vi].has_macros_hint
+                            artifact: move art_i
+                        }))
+                    }
+                    .Err(_) => break
+                }
+            }
+            let _ = c.prefix.push_stored(loader, v0_pf, v0_hint)
+            c.pending_kind = 1
+            c.pending_macros_hint = v0_hint
+            c.pending_artifact = v0_art_d
+            c.pending_key = .Some(move v0_key)
+            .Hit(move art0)
+        }
+    }
+}
+
+pub fn CompileCache.lookup_batch_hits_with_backend(
+    mut c: CompileCache
+    loader: light_cljs.dependency_manifest.LoaderRecord
+    window: [LookupWindowItem]
+    cur_idx: u64
+    backend: light_cljs.source_provider.SourceBackend
+) -> Vec<BatchCacheHit> needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    if window.is_empty() { return [] }
+    if c.slots.count <= 1 || window.len() <= 1 {
+        return []
+    }
+    c.clear_prefetch()
+    let t0 = std.sys.Clock.now()
+    let win_max = if window.len() < LOOKUP_WINDOW_MAX_NS { window.len() } else { LOOKUP_WINDOW_MAX_NS }
+    let specs: Vec<light_cljs.artifact_store.Entry> = []
+    let ranges: Vec<(u64, u64)> = []
+    let total_bytes: u64 = 0
+    let active_win: u64 = 0
+
+    for w in 0..win_max {
+        let src_idx = cur_idx + w
+        if src_idx >= loader.sources.len() { break }
+        let name = loader.sources[src_idx].name
+        if c.is_directly_bypassed(name) { break }
+        let cands: Vec<light_cljs.artifact_store.Entry> = match c.snapshot.candidates(name) {
+            .Ok(list) => list
+            .Err(_) => []
+        }
+        if cands.is_empty() { break }
+        let start = specs.len()
+        for ci in 0..cands.len() {
+            if total_bytes >= LOOKUP_WINDOW_MAX_BYTES && !specs.is_empty() { break }
+            let cand = cands[ci]
+            total_bytes += cand.bytes
+            specs.push(cand.clone_entry())
+        }
+        let end = specs.len()
+        if end == start { break }
+        ranges.push((start, end))
+        active_win += 1
+        if total_bytes >= LOOKUP_WINDOW_MAX_BYTES { break }
+    }
+    if active_win == 0 || specs.is_empty() {
+        c.counts.validate_time_ns += std.sys.Clock.now() - t0
+        return []
+    }
+
+    let io_w = if c.slots.count > 16 { 16 } else { c.slots.count }
+    let limits_copy = c.limits
+    let store_dir = c.store.dir.clone()
+    let entry_s = c.entry.clone()
+    let use_direct = c.loaded_objects.is_empty()
+    let direct_loaded: Vec<Option<LoadedCand>> = []
+    let src_digests: Vec<light_cljs.sha256.Digest> = []
+    if use_direct {
+        let total_jobs = specs.len() + active_win
+        let combined = std.tasks.for_n_bounded(total_jobs, io_w) { i =>
+            if i < specs.len() {
+                let st = light_cljs.artifact_store.Store.open(store_dir)
+                let res: (Option<LoadedCand>, light_cljs.sha256.Digest) = match st.read_object(specs[i], limits_copy.max_bytes) {
+                    .Ok(bs) => match try light_cljs.artifact_codec_decode.read_manifest(bs.view_of(), limits_copy) {
+                        .Ok(m) => (.Some(LoadedCand { bytes: move bs, manifest: move m }), zero_digest())
+                        .Err(_) => (.None, zero_digest())
+                    }
+                    .Err(_) => (.None, zero_digest())
+                }
+                move res
+            } else {
+                let w = i - specs.len()
+                let srec = loader.sources[cur_idx + w]
+                let dig = match window[w].compile_half_text {
+                    .Some(ht) => light_cljs.cache_key.source_digest_loaded_borrowed(srec, window[w].text, true, ht, entry_s)
+                    .None => light_cljs.cache_key.source_digest_loaded_borrowed(srec, window[w].text, false, "", entry_s)
+                }
+                let res: (Option<LoadedCand>, light_cljs.sha256.Digest) = (.None, dig)
+                move res
+            }
+        }
+        direct_loaded = Vec.with_capacity(specs.len())
+        src_digests = Vec.with_capacity(active_win)
+        for ci in 0..specs.len() {
+            let slot = std.mem.replace(mut combined[ci].0, .None)
+            if slot is .Some(lc_v) {
+                c.counts.bytes_read += lc_v.bytes.len()
+            }
+            direct_loaded.push(move slot)
+        }
+        for wi in 0..active_win {
+            src_digests.push(combined[specs.len() + wi].1)
+        }
+    } else {
+        let to_read: Vec<light_cljs.artifact_store.Entry> = []
+        let queued_digs: Set<light_cljs.sha256.Digest> = Set.new()
+        for si in 0..specs.len() {
+            let dig = specs[si].artifact
+            if !c.loaded_objects.contains(dig) && queued_digs.insert(dig) {
+                to_read.push(specs[si].clone_entry())
+            }
+        }
+        let total_jobs = to_read.len() + active_win
+        let combined = std.tasks.for_n_bounded(total_jobs, io_w) { i =>
+            if i < to_read.len() {
+                let st = light_cljs.artifact_store.Store.open(store_dir)
+                let res: (Option<LoadedCand>, light_cljs.sha256.Digest) = match st.read_object(to_read[i], limits_copy.max_bytes) {
+                    .Ok(bs) => match try light_cljs.artifact_codec_decode.read_manifest(bs.view_of(), limits_copy) {
+                        .Ok(m) => (.Some(LoadedCand { bytes: move bs, manifest: move m }), zero_digest())
+                        .Err(_) => (.None, zero_digest())
+                    }
+                    .Err(_) => (.None, zero_digest())
+                }
+                move res
+            } else {
+                let w = i - to_read.len()
+                let srec = loader.sources[cur_idx + w]
+                let dig = match window[w].compile_half_text {
+                    .Some(ht) => light_cljs.cache_key.source_digest_loaded_borrowed(srec, window[w].text, true, ht, entry_s)
+                    .None => light_cljs.cache_key.source_digest_loaded_borrowed(srec, window[w].text, false, "", entry_s)
+                }
+                let res: (Option<LoadedCand>, light_cljs.sha256.Digest) = (.None, dig)
+                move res
+            }
+        }
+        for li in 0..to_read.len() {
+            if std.mem.replace(mut combined[li].0, .None) is .Some(lc) {
+                c.counts.bytes_read += lc.bytes.len()
+                c.loaded_objects.insert(to_read[li].artifact, move lc)
+            }
+        }
+        src_digests = Vec.with_capacity(active_win)
+        for wi in 0..active_win {
+            src_digests.push(combined[to_read.len() + wi].1)
+        }
+    }
+
+    let base_len = c.prefix.len()
+    let validated: Vec<ValidatedCand> = []
+    for w in 0..active_win {
+        let (r_start, r_end) = ranges[w]
+        let src_idx = cur_idx + w
+        let name = loader.sources[src_idx].name
+        let id = light_cljs.dependency_manifest.NamespaceId { index: (base_len + w).to_u32() }
+        let matched = false
+        for ri in r_start..r_end {
+            let cand = specs[ri]
+            let ok_match = false
+            let no_cache = false
+            let always = false
+            let pf_opt: Option<light_cljs.manifest_prefix.ManifestFields> = .None
+            let key_opt: Option<light_cljs.cache_key.FrontEndKey> = .None
+            let hint = window[w].has_macros_hint
+            if use_direct {
+                if direct_loaded[ri] is .Some(lc_v) {
+                    let m = lc_v.manifest
+                    if m.ns_name == name {
+                        let inputs_ok = if has_resource_input(m.fields.inputs.view_of()) {
+                            light_cljs.cache_key.inputs_unchanged(m.fields.inputs.view_of(), backend).is_ok()
+                        } else {
+                            true
+                        }
+                        if inputs_ok {
+                            no_cache = m.fields.no_cache
+                            always = m.fields.always
+                            let pf = to_prefix_fields(m.fields)
+                            let _ = c.prefix.push_stored(loader, pf, hint)
+                            let key = c.keys.next_on_prefix_with_src_digest(c.environment, c.prefix, id, src_digests[w])
+                            if key.digest == cand.key && m.fields.front_end_key.digest == key.digest {
+                                if no_cache || always || c.reaching(id).is_some() || c.origin(id, false, false).is_some() {
+                                    c.prefix.pop()
+                                    break
+                                }
+                                let rec = c.prefix.record_view(id)
+                                c.keys.append(rec, clone_key(key))
+                                pf_opt = .Some(move pf)
+                                key_opt = .Some(move key)
+                                ok_match = true
+                            } else {
+                                c.prefix.pop()
+                            }
+                        }
+                    }
+                }
+            } else if c.loaded_objects.get_view(cand.artifact) is .Some(lc_v) {
+                let m = lc_v.manifest
+                if m.ns_name == name {
+                    let inputs_ok = if has_resource_input(m.fields.inputs.view_of()) {
+                        light_cljs.cache_key.inputs_unchanged(m.fields.inputs.view_of(), backend).is_ok()
+                    } else {
+                        true
+                    }
+                    if inputs_ok {
+                        no_cache = m.fields.no_cache
+                        always = m.fields.always
+                        let pf = to_prefix_fields(m.fields)
+                        let _ = c.prefix.push_stored(loader, pf, hint)
+                        let key = c.keys.next_on_prefix_with_src_digest(c.environment, c.prefix, id, src_digests[w])
+                        if key.digest == cand.key && m.fields.front_end_key.digest == key.digest {
+                            if no_cache || always || c.reaching(id).is_some() || c.origin(id, false, false).is_some() {
+                                c.prefix.pop()
+                                break
+                            }
+                            let rec = c.prefix.record_view(id)
+                            c.keys.append(rec, clone_key(key))
+                            pf_opt = .Some(move pf)
+                            key_opt = .Some(move key)
+                            ok_match = true
+                        } else {
+                            c.prefix.pop()
+                        }
+                    }
+                }
+            }
+            if ok_match {
+                if move pf_opt is .Some(pf) {
+                    if move key_opt is .Some(key) {
+                        validated.push(ValidatedCand {
+                            cand_buf_idx: ri
+                            prefix_fields: move pf
+                            key: move key
+                            artifact_digest: cand.artifact
+                            has_macros_hint: hint
+                            manifest: light_cljs.artifact_codec.Manifest {
+                                ns_name: ""
+                                path: ""
+                                source_length: 0
+                                extension: .Cljs
+                                reader_conditionals: false
+                                compile_half: .None
+                                entry: false
+                                core_table: zero_digest()
+                                reqs: []
+                                references: []
+                                fields: light_cljs.artifact_codec.ManifestFields {
+                                    front_end_key: light_cljs.cache_key.FrontEndKey { digest: zero_digest(), components: [], dependencies: [] }
+                                    emission_key: zero_digest()
+                                    dependencies: []
+                                    inputs: []
+                                    coarse: false
+                                    declarations: .None
+                                    absent: []
+                                    no_cache: false
+                                    always: false
+                                }
+                                sections: []
+                                length: 0
+                            }
+                        })
+                        matched = true
+                        break
+                    }
+                }
+            }
+        }
+        if !matched { break }
+    }
+    while c.prefix.len() > base_len { c.prefix.pop() }
+    while c.keys.len() > base_len { c.keys.pop() }
+    c.counts.validate_time_ns += std.sys.Clock.now() - t0
+    if validated.is_empty() {
+        return []
+    }
+
+    let t_dec = std.sys.Clock.now()
+    let hit_bufs: Vec<Vec<u8>> = Vec.with_capacity(validated.len())
+    for vi in 0..validated.len() {
+        let taken_opt: Option<LoadedCand> = if use_direct {
+            std.mem.replace(mut direct_loaded[validated[vi].cand_buf_idx], .None)
+        } else {
+            c.loaded_objects.remove(validated[vi].artifact_digest)
+        }
+        match move taken_opt {
+            .Some(lc) => {
+                validated[vi].manifest = move lc.manifest
+                hit_bufs.push(move lc.bytes)
+            }
+            .None => hit_bufs.push([])
+        }
+    }
+    let decoded = std.tasks.for_n_bounded(hit_bufs.len(), io_w) { i =>
+        try light_cljs.artifact_codec_decode.decode_sections_from_manifest_view(hit_bufs[i].view_of(), validated[i].manifest, limits_copy, light_cljs.artifact_codec_decode.DecodeSectionFlags { verify_sections: false, check_depth: false })
+    }
+    c.counts.decode_time_ns += std.sys.Clock.now() - t_dec
+
+    let out: Vec<BatchCacheHit> = Vec.with_capacity(validated.len())
+    for vi in 0..validated.len() {
+        let d_res = std.mem.replace(mut decoded[vi], .Err(.Truncated("consumed")))
+        match move d_res {
+            .Ok(art_i) => {
+                let vi_pf = std.mem.replace(mut validated[vi].prefix_fields, light_cljs.manifest_prefix.ManifestFields {
+                    dependencies: []
+                    coarse: false
+                    declarations: .None
+                    absent: []
+                    inputs: []
+                })
+                let vi_key = std.mem.replace(mut validated[vi].key, light_cljs.cache_key.FrontEndKey { digest: zero_digest(), components: [], dependencies: [] })
+                out.push(BatchCacheHit {
+                    idx: cur_idx + vi
+                    artifact: move art_i
+                    has_macros_hint: validated[vi].has_macros_hint
+                    prefix_fields: move vi_pf
+                    key: move vi_key
+                    artifact_digest: validated[vi].artifact_digest
+                })
+            }
+            .Err(err) => {
+                if vi == 0 {
+                    c.note_miss("undecodable", err.display())
+                }
+                break
+            }
+        }
+    }
+    move out
+}
+
+pub struct BatchShellHit {
+    pub idx: u64
+    pub shell: light_cljs.artifact_codec_decode.DecodedArtifactShell
+    pub has_macros_hint: bool
+    prefix_fields: light_cljs.manifest_prefix.ManifestFields
+    key: light_cljs.cache_key.FrontEndKey
+    artifact_digest: light_cljs.sha256.Digest
+}
+
+pub fn BatchShellHit.split(
+    move h: BatchShellHit
+) -> (light_cljs.artifact_codec_decode.DecodedArtifactShell, BatchCacheHitMeta) {
+    let BatchShellHit {
+        idx
+        shell
+        has_macros_hint
+        prefix_fields
+        key
+        artifact_digest
+    } = move h
+    (move shell, BatchCacheHitMeta {
+        idx
+        has_macros_hint
+        prefix_fields: move prefix_fields
+        key: move key
+        artifact_digest
+    })
+}
+
+priv struct LoadedShellCand {
+    manifest: light_cljs.artifact_codec.Manifest
+    shell: Result<light_cljs.artifact_codec_decode.DecodedArtifactShell, light_cljs.artifact_codec.DecodeError>
+}
+
+pub struct LoadedShellBatch {
+    specs: Vec<light_cljs.artifact_store.Entry>
+    ranges: Vec<(u64, u64)>
+    direct_shells: Vec<Option<LoadedShellCand>>
+    active_win: u64
+    bytes_read: u64
+}
+
+pub fn CompileCache.known_miss(c: CompileCache, name: str) -> bool {
+    c.plan.misses.contains(name)
+}
+
+// Source mismatches invalidate only the edited generation. Runtime
+// interfaces and transitive macro implementations settle at append time.
+// Never compare their digests with speculative front-end misses.
+priv fn MissPlan.propagate(
+    mut plan: MissPlan
+    from: u64
+    prefix: light_cljs.manifest_prefix.ManifestPrefix
+    keys: light_cljs.cache_key.NamespaceKeys
+) {
+    for i in from..plan.rows.len() {
+        let row = plan.rows[i]
+        let all = true
+        let reason: light_cljs.cache_key.Mismatch = .Source
+        for cand in row.candidates {
+            let k = cand.key
+            if plan.stale.contains(k.digest) { continue }
+            let changed = for dep in k.dependencies {
+                if prefix.id(dep.ns_name) is .Some(id) {
+                    if keys.dependency(id.index.to_u64(), dep.kinds) != dep.key {
+                        reason = .Dependency(dep.ns_name.clone())
+                        break true
+                    }
+                }
+            } else { false }
+            if !changed && plan.chain_changed && cand.uses_chain {
+                reason = .View
+                changed = true
+            }
+            if changed {
+                let _ = plan.stale.insert(k.digest)
+            } else {
+                all = false
+            }
+        }
+        if all && !plan.misses.contains(row.name) {
+            plan.misses.insert(row.name.clone(), move reason)
+        }
+    }
+}
+
+// Build a reference declaration chain from one generation per namespace.
+// It need not be a consistent history. Only a candidate whose stored view
+// actually hashes this chain can be excluded when the real prefix differs.
+// Roll back the speculative records before returning to normal validation.
+priv fn CompileCache.plan_suffix(
+    mut c: CompileCache
+    loader: light_cljs.dependency_manifest.LoaderRecord
+    first: u64
+    ranges: [(u64, u64)]
+    shells: [Option<LoadedShellCand>]
+    src: [light_cljs.sha256.Digest]
+    res: [light_cljs.sha256.Digest]
+) {
+    let plan = MissPlan.new()
+    plan.start = c.keys.len()
+    for w in first..ranges.len() {
+        let (lo, hi) = ranges[w]
+        let name = loader.sources[c.keys.len()].name
+        let .Ok(entries) = c.snapshot.candidates(name) else { break }
+        if entries.len() != hi - lo { break }
+        let candidates: Vec<PlannedCandidate> = []
+        for j in lo..hi {
+            let .Some(sc) = shells[j] else { break }
+            let f = sc.manifest.fields
+            let k = f.front_end_key
+            if sc.manifest.ns_name != name || entries[j-lo].key != k.digest { break }
+            if k.component(.Source) != src[w] {
+                let _ = plan.stale.insert(k.digest)
+            }
+            let uses_chain = false
+            let broad = for input in f.inputs {
+                if input is .ViewDeclarations || input is .ViewNamespaces { break true }
+            } else { false }
+            // With no edges, observations or views, the full key is
+            // independent of every unsettled namespace. Validate it now.
+            let config_only = for input in f.inputs {
+                if !(input is .Configuration { .. }) { break false }
+            } else { true }
+            let independent = j == lo && !f.coarse && f.dependencies.is_empty() && config_only
+                && f.absent.is_empty() && !f.no_cache && !f.always && sc.manifest.reqs.is_empty()
+                && !c.is_directly_bypassed(name)
+            if (f.coarse && !broad) || independent {
+                let pf = to_prefix_fields(f)
+                let id = c.prefix.push_stored(loader, pf, false)
+                let check = c.keys.next_on_prefix_with_precomputed_fast(c.environment, c.prefix, id, src[w], res[w])
+                uses_chain = f.coarse && check.component(.View) == k.component(.View)
+                if independent && k.digest == check.digest {
+                    plan.independent.insert(c.keys.len(), entries[0].artifact)
+                }
+                c.prefix.pop()
+            }
+            candidates.push(PlannedCandidate { key: clone_key(k), uses_chain })
+        }
+        if candidates.len() != hi - lo { break }
+        let .Some(head) = shells[lo] else { break }
+        let pf = to_prefix_fields(head.manifest.fields)
+        let id = c.prefix.push_stored(loader, pf, false)
+        c.keys.append(c.prefix.record_view(id), clone_key(head.manifest.fields.front_end_key))
+        plan.rows.push(PlannedNamespace { name: name.clone(), candidates: move candidates, chain_after: c.keys.declaration_chain() })
+    }
+    while c.keys.len() > plan.start {
+        c.keys.pop()
+        c.prefix.pop()
+    }
+    plan.propagate(0, c.prefix, c.keys)
+    c.plan = move plan
+}
+
+// Refresh the remaining work only when a settled key supplies new evidence.
+pub fn CompileCache.refresh_misses(mut c: CompileCache, mut skip: Set<str>, blocked: Set<str>) {
+    if c.keys.len() <= c.plan.start { return }
+    let last = c.keys.len() - 1
+    let i = last - c.plan.start
+    if i >= c.plan.rows.len() { return }
+    let row = c.plan.rows[i]
+    if row.chain_after != c.keys.declaration_chain() { c.plan.chain_changed = true }
+    c.plan.propagate(i + 1, c.prefix, c.keys)
+    for name in c.plan.misses.keys_view() {
+        if !blocked.contains(name) { let _ = skip.remove(name) }
+    }
+}
+
+// Independent providers can be installed at their canonical top-level
+// position without waiting for earlier bodies. Defer just the prefix append
+// until the keys ahead of them have settled.
+pub fn CompileCache.take_independent(mut c: CompileCache, idx: u64) -> Option<BatchCacheHit> {
+    let .Some(digest) = c.plan.independent.remove(idx) else { return .None }
+    let (manifest, artifact) = if c.complete_objects.remove(digest) is .Some(sc) {
+        let .Ok(sh) = move sc.shell else { return .None }
+        (move sc.manifest, move sh.artifact)
+    } else {
+        let .Some(lc) = c.loaded_objects.remove(digest) else { return .None }
+        let decoded = try light_cljs.artifact_codec_decode.decode_sections_from_manifest(lc.bytes.view_of(), move lc.manifest, c.limits, light_cljs.artifact_codec_decode.DecodeSectionFlags { verify_sections: false, check_depth: false })
+        let .Ok(pair) = move decoded else { return .None }
+        move pair
+    }
+    if !artifact.patches.is_empty() || !artifact.declarations.lazy_targets.is_empty() { return .None }
+    if artifact.bodies is .Some(b) {
+        if !b.view().patches.is_empty() || !b.view().declarations.lazy_targets.is_empty() { return .None }
+    }
+    let pf = to_prefix_fields(manifest.fields)
+    .Some(BatchCacheHit {
+        idx
+        artifact: move artifact
+        has_macros_hint: true
+        prefix_fields: move pf
+        key: move manifest.fields.front_end_key
+        artifact_digest: digest
+    })
+}
+
+pub fn CompileCache.defer_independent(mut c: CompileCache, move meta: BatchCacheHitMeta) {
+    let idx = meta.idx
+    c.plan.installed.insert(idx, move meta)
+}
+
+pub fn CompileCache.commit_independent(mut c: CompileCache, loader: light_cljs.dependency_manifest.LoaderRecord) {
+    while c.plan.installed.remove(c.prefix.len()) is .Some(meta) {
+        c.commit_batch_hit_meta(loader, move meta, true)
+    }
+}
+
+priv fn CompileCache.retain_suffix(
+    mut c: CompileCache
+    specs: [light_cljs.artifact_store.Entry]
+    ranges: [(u64, u64)]
+    first: u64
+    mut shells: Vec<Option<LoadedShellCand>>
+) {
+    if first >= ranges.len() { return }
+    for i in ranges[first].0..shells.len() {
+        if std.mem.replace(mut shells[i], .None) is .Some(sc) {
+            if move sc.shell is .Ok(sh) {
+                // Body shells own the original object. With no deferred
+                // bodies the decoder has already materialized the artifact.
+                if sh.body_shell.is_none() {
+                    c.complete_objects.insert(specs[i].artifact, LoadedShellCand { manifest: move sc.manifest, shell: .Ok(move sh) })
+                } else {
+                    c.loaded_objects.insert(specs[i].artifact, LoadedCand { bytes: move sh.raw_bytes, manifest: move sc.manifest })
+                }
+            }
+        }
+    }
+}
+
+pub fn CompileCache.is_direct_shell_ready(c: CompileCache) -> bool {
+    c.slots.count > 1 && c.loaded_objects.is_empty() && c.complete_objects.is_empty()
+}
+
+pub fn CompileCache.collect_batch_shell_specs(
+    c: CompileCache
+    loader: light_cljs.dependency_manifest.LoaderRecord
+    cur_idx: u64
+    max_len: u64
+) -> (Vec<light_cljs.artifact_store.Entry>, Vec<(u64, u64)>, u64) {
+    if c.slots.count <= 1 || max_len <= 1 { return ([], [], 0) }
+    let win_max = if max_len < LOOKUP_WINDOW_MAX_NS { max_len } else { LOOKUP_WINDOW_MAX_NS }
+    let specs: Vec<light_cljs.artifact_store.Entry> = []
+    let ranges: Vec<(u64, u64)> = []
+    let total_bytes: u64 = 0
+    let active_win: u64 = 0
+    for w in 0..win_max {
+        let src_idx = cur_idx + w
+        if src_idx >= loader.sources.len() { break }
+        let name = loader.sources[src_idx].name
+        if c.is_directly_bypassed(name) { break }
+        let cands: Vec<light_cljs.artifact_store.Entry> = match c.snapshot.candidates(name) {
+            .Ok(list) => list
+            .Err(_) => []
+        }
+        if cands.is_empty() { break }
+        let start = specs.len()
+        for ci in 0..cands.len() {
+            if total_bytes >= LOOKUP_WINDOW_MAX_BYTES && !specs.is_empty() { break }
+            let cand = cands[ci]
+            total_bytes += cand.bytes
+            specs.push(cand.clone_entry())
+        }
+        let end = specs.len()
+        if end == start { break }
+        ranges.push((start, end))
+        active_win += 1
+        if total_bytes >= LOOKUP_WINDOW_MAX_BYTES { break }
+    }
+    (move specs, move ranges, active_win)
+}
+
+pub fn read_batch_shells_direct(
+    store_dir: str
+    limits_copy: light_cljs.artifact_codec.DecodeLimits
+    slots: light_cljs.scheduler.Slots
+    move specs: Vec<light_cljs.artifact_store.Entry>
+    move ranges: Vec<(u64, u64)>
+    active_win: u64
+) -> LoadedShellBatch needs { std.sys.Fs, std.tasks.Tasks } {
+    if active_win == 0 || specs.is_empty() {
+        return LoadedShellBatch { specs: move specs, ranges: move ranges, direct_shells: [], active_win: 0, bytes_read: 0 }
+    }
+    let io_w = if slots.count > 16 { 16 } else { slots.count }
+    let n_specs = specs.len()
+    let target_chunks = io_w * 2
+    let num_chunks = if target_chunks < n_specs { target_chunks } else { n_specs }
+    let buckets: Vec<Vec<u64>> = Vec.with_capacity(num_chunks)
+    let bucket_bytes: Vec<u64> = Vec.with_capacity(num_chunks)
+    for _ in 0..num_chunks {
+        buckets.push([])
+        bucket_bytes.push(0)
+    }
+    for i in 0..n_specs {
+        let best: u64 = 0
+        let best_b = bucket_bytes[0]
+        for bi in 1..num_chunks {
+            if bucket_bytes[bi] < best_b {
+                best = bi
+                best_b = bucket_bytes[bi]
+            }
+        }
+        buckets[best].push(i)
+        bucket_bytes[best] = best_b + specs[i].bytes
+    }
+    let chunk_outs = std.tasks.for_n_bounded(num_chunks, io_w) { ci =>
+        let b_idxs = buckets[ci].view_of()
+        let st = light_cljs.artifact_store.Store.open(store_dir)
+        let local_shells: Vec<(u64, Option<LoadedShellCand>)> = Vec.with_capacity(b_idxs.len())
+        let local_bytes: u64 = 0
+        for bi in 0..b_idxs.len() {
+            let i = b_idxs[bi]
+            match st.read_object(specs[i], limits_copy.max_bytes) {
+                .Ok(bs) => {
+                    local_bytes += bs.len()
+                    match try light_cljs.artifact_codec_decode.read_manifest(bs.view_of(), limits_copy) {
+                        .Ok(m) => {
+                            let sres = try light_cljs.artifact_codec_decode.decode_shell_from_manifest_owned(move bs, m, limits_copy, false)
+                            local_shells.push((i, .Some(LoadedShellCand { manifest: move m, shell: move sres })))
+                        }
+                        .Err(_) => local_shells.push((i, .None))
+                    }
+                }
+                .Err(_) => local_shells.push((i, .None))
+            }
+        }
+        (move local_shells, local_bytes)
+    }
+    let direct_shells: Vec<Option<LoadedShellCand>> = Vec.with_capacity(n_specs)
+    for _ in 0..n_specs { direct_shells.push(.None) }
+    let bytes_read: u64 = 0
+    for ch in mut chunk_outs {
+        bytes_read += ch.1
+        let ls = std.mem.take(mut ch.0)
+        std.Vec.drain_with(move ls) { move pair =>
+            direct_shells[pair.0] = move pair.1
+        }
+    }
+    LoadedShellBatch { specs: move specs, ranges: move ranges, direct_shells: move direct_shells, active_win, bytes_read }
+}
+
+pub fn CompileCache.validate_preloaded_shells_keep_prefix(
+    mut c: CompileCache
+    loader: light_cljs.dependency_manifest.LoaderRecord
+    cur_idx: u64
+    src_digests: [light_cljs.sha256.Digest]
+    res_digests: [light_cljs.sha256.Digest]
+    has_macros_hints: [bool]
+    move loaded: LoadedShellBatch
+    backend: light_cljs.source_provider.SourceBackend
+) -> (u64, Vec<BatchShellHit>) needs { std.sys.Fs, std.sys.Clock } {
+    c.clear_prefetch()
+    let t0 = std.sys.Clock.now()
+    let LoadedShellBatch { specs, ranges, direct_shells, active_win, bytes_read } = move loaded
+    c.counts.bytes_read += bytes_read
+    let base_len = c.prefix.len()
+    if active_win == 0 || src_digests.is_empty() || active_win > src_digests.len() || active_win > res_digests.len() {
+        c.counts.validate_time_ns += std.sys.Clock.now() - t0
+        return (base_len, [])
+    }
+    let val_idx: Vec<u64> = Vec.with_capacity(active_win)
+    let val_dig: Vec<light_cljs.sha256.Digest> = Vec.with_capacity(active_win)
+    let val_hint: Vec<bool> = Vec.with_capacity(active_win)
+    for w in 0..active_win {
+        let (r_start, r_end) = ranges[w]
+        let src_idx = cur_idx + w
+        let name = loader.sources[src_idx].name
+        let id = light_cljs.dependency_manifest.NamespaceId { index: (base_len + w).to_u32() }
+        let matched = false
+        let hint = if w < has_macros_hints.len() { has_macros_hints[w] } else { false }
+        for ri in r_start..r_end {
+            let cand = specs[ri]
+            if direct_shells[ri] is .Some(lsc_v) {
+                let m = lsc_v.manifest
+                if m.ns_name == name {
+                    let inputs_ok = if has_resource_input(m.fields.inputs.view_of()) {
+                        light_cljs.cache_key.inputs_unchanged(m.fields.inputs.view_of(), backend).is_ok()
+                    } else {
+                        true
+                    }
+                    if inputs_ok {
+                        let no_cache = m.fields.no_cache
+                        let always = m.fields.always
+                        let pf = to_prefix_fields(m.fields)
+                        let _ = c.prefix.push_stored(loader, pf, hint)
+                        let key = c.keys.next_on_prefix_with_precomputed_fast(c.environment, c.prefix, id, src_digests[w], res_digests[w])
+                        if key.digest == cand.key && m.fields.front_end_key.digest == key.digest {
+                            if no_cache || always || c.reaching(id).is_some() || c.origin(id, false, false).is_some() {
+                                c.prefix.pop()
+                                break
+                            }
+                            let rec = c.prefix.record_view(id)
+                            c.keys.append(rec, move key)
+                            val_idx.push(ri)
+                            val_dig.push(cand.artifact)
+                            val_hint.push(hint)
+                            matched = true
+                            break
+                        } else {
+                            c.prefix.pop()
+                        }
+                    }
+                }
+            }
+        }
+        if !matched { break }
+    }
+    c.counts.validate_time_ns += std.sys.Clock.now() - t0
+    if val_idx.len() < active_win {
+        c.plan_suffix(loader, val_idx.len(), ranges.view_of(), direct_shells.view_of(), src_digests, res_digests)
+        c.retain_suffix(specs.view_of(), ranges.view_of(), val_idx.len(), mut direct_shells)
+    }
+    if val_idx.is_empty() {
+        while c.prefix.len() > base_len { c.prefix.pop() }
+        while c.keys.len() > base_len { c.keys.pop() }
+        return (base_len, [])
+    }
+    let out: Vec<BatchShellHit> = Vec.with_capacity(val_idx.len())
+    for vi in 0..val_idx.len() {
+        let slot = std.mem.replace(mut direct_shells[val_idx[vi]], .None)
+        match move slot {
+            .Some(lsc) => match move lsc.shell {
+                .Ok(shell) => {
+                    out.push(BatchShellHit {
+                        idx: cur_idx + vi
+                        shell: move shell
+                        has_macros_hint: val_hint[vi]
+                        prefix_fields: light_cljs.manifest_prefix.ManifestFields {
+                            dependencies: []
+                            coarse: false
+                            declarations: .None
+                            absent: []
+                            inputs: []
+                        }
+                        key: light_cljs.cache_key.FrontEndKey { digest: zero_digest(), components: [], dependencies: [] }
+                        artifact_digest: val_dig[vi]
+                    })
+                }
+                .Err(err) => {
+                    if vi == 0 { c.note_miss("undecodable", err.display()) }
+                    break
+                }
+            }
+            .None => {
+                if vi == 0 { c.note_miss("undecodable", "missing cached shell") }
+                break
+            }
+        }
+    }
+    while c.prefix.len() > base_len + out.len() { c.prefix.pop() }
+    while c.keys.len() > base_len + out.len() { c.keys.pop() }
+    (base_len, move out)
+}
+
+pub fn CompileCache.finalize_kept_batch_hits(
+    mut c: CompileCache
+    base_len: u64
+    admitted: u64
+    hit_digests: [light_cljs.sha256.Digest]
+    actual_hms: [bool]
+) requires c.keys.len() == c.prefix.len()
+    && base_len <= c.prefix.len() && admitted <= c.prefix.len() - base_len
+    && admitted <= hit_digests.len() && admitted <= actual_hms.len() {
+    let keep = base_len + admitted
+    while c.prefix.len() > keep { c.prefix.pop() }
+    while c.keys.len() > keep { c.keys.pop() }
+    for k in 0..admitted {
+        let idx = base_len + k
+        let id = light_cljs.dependency_manifest.NamespaceId { index: idx.to_u32() }
+        c.prefix.macros[idx] = actual_hms[k]
+        c.count_view(id)
+        c.propagated.push(.None)
+        c.in_use.push(hit_digests[k])
+        c.artifacts.push(.Some(hit_digests[k]))
+        c.counts.hits += 1
+    }
+    c.pending_kind = 0
+}
+
+pub fn CompileCache.peek_batch_window_len(
+    c: CompileCache
+    loader: light_cljs.dependency_manifest.LoaderRecord
+    cur_idx: u64
+    max_len: u64
+) -> u64 {
+    if c.slots.count <= 1 || max_len <= 1 { return 0 }
+    let win_max = if max_len < LOOKUP_WINDOW_MAX_NS { max_len } else { LOOKUP_WINDOW_MAX_NS }
+    let total_bytes: u64 = 0
+    let active_win: u64 = 0
+    for w in 0..win_max {
+        let src_idx = cur_idx + w
+        if src_idx >= loader.sources.len() { break }
+        let name = loader.sources[src_idx].name
+        if c.is_directly_bypassed(name) || c.known_miss(name) { break }
+        if !c.complete_objects.is_empty() {
+            let .Ok(entries) = c.snapshot.candidates(name) else { break }
+            let complete = for e in entries {
+                if c.complete_objects.contains(e.artifact) { break true }
+            } else { false }
+            if complete { break }
+        }
+        let (c_cnt, c_bytes) = c.snapshot.candidate_count_and_bytes(name)
+        if c_cnt == 0 { break }
+        if total_bytes >= LOOKUP_WINDOW_MAX_BYTES && active_win > 0 { break }
+        total_bytes += c_bytes
+        active_win += 1
+        if total_bytes >= LOOKUP_WINDOW_MAX_BYTES { break }
+    }
+    active_win
+}
+
+pub fn CompileCache.lookup_batch_shells_with_digests(
+    mut c: CompileCache
+    loader: light_cljs.dependency_manifest.LoaderRecord
+    cur_idx: u64
+    src_digests: [light_cljs.sha256.Digest]
+    has_macros_hints: [bool]
+    backend: light_cljs.source_provider.SourceBackend
+) -> Vec<BatchShellHit> needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    if src_digests.is_empty() || c.slots.count <= 1 || src_digests.len() <= 1 {
+        return []
+    }
+    c.clear_prefetch()
+    let t0 = std.sys.Clock.now()
+    let win_max = if src_digests.len() < LOOKUP_WINDOW_MAX_NS { src_digests.len() } else { LOOKUP_WINDOW_MAX_NS }
+    let specs: Vec<light_cljs.artifact_store.Entry> = []
+    let ranges: Vec<(u64, u64)> = []
+    let total_bytes: u64 = 0
+    let active_win: u64 = 0
+
+    for w in 0..win_max {
+        let src_idx = cur_idx + w
+        if src_idx >= loader.sources.len() { break }
+        let name = loader.sources[src_idx].name
+        if c.is_directly_bypassed(name) { break }
+        let cands: Vec<light_cljs.artifact_store.Entry> = match c.snapshot.candidates(name) {
+            .Ok(list) => list
+            .Err(_) => []
+        }
+        if cands.is_empty() { break }
+        let start = specs.len()
+        for ci in 0..cands.len() {
+            if total_bytes >= LOOKUP_WINDOW_MAX_BYTES && !specs.is_empty() { break }
+            let cand = cands[ci]
+            total_bytes += cand.bytes
+            specs.push(cand.clone_entry())
+        }
+        let end = specs.len()
+        if end == start { break }
+        ranges.push((start, end))
+        active_win += 1
+        if total_bytes >= LOOKUP_WINDOW_MAX_BYTES { break }
+    }
+    if active_win == 0 || specs.is_empty() {
+        c.counts.validate_time_ns += std.sys.Clock.now() - t0
+        return []
+    }
+
+    let io_w = if c.slots.count > 16 { 16 } else { c.slots.count }
+    let limits_copy = c.limits
+    let store_dir = c.store.dir.clone()
+    let use_direct = c.loaded_objects.is_empty()
+    let direct_shells: Vec<Option<LoadedShellCand>> = []
+    if use_direct {
+        let loaded = std.tasks.for_n_bounded(specs.len(), io_w) { i =>
+            let st = light_cljs.artifact_store.Store.open(store_dir)
+            let res: (Option<LoadedShellCand>, u64) = match st.read_object(specs[i], limits_copy.max_bytes) {
+                .Ok(bs) => {
+                    let blen = bs.len()
+                    match try light_cljs.artifact_codec_decode.read_manifest(bs.view_of(), limits_copy) {
+                        .Ok(m) => {
+                            let sres = try light_cljs.artifact_codec_decode.decode_shell_from_manifest_owned(move bs, m, limits_copy, false)
+                            (.Some(LoadedShellCand { manifest: move m, shell: move sres }), blen)
+                        }
+                        .Err(_) => (.None, blen)
+                    }
+                }
+                .Err(_) => (.None, 0)
+            }
+            move res
+        }
+        direct_shells = Vec.with_capacity(specs.len())
+        for ci in 0..specs.len() {
+            c.counts.bytes_read += loaded[ci].1
+            direct_shells.push(std.mem.replace(mut loaded[ci].0, .None))
+        }
+    } else {
+        let to_read: Vec<light_cljs.artifact_store.Entry> = []
+        let queued_digs: Set<light_cljs.sha256.Digest> = Set.new()
+        for si in 0..specs.len() {
+            let dig = specs[si].artifact
+            if !c.loaded_objects.contains(dig) && queued_digs.insert(dig) {
+                to_read.push(specs[si].clone_entry())
+            }
+        }
+        if !to_read.is_empty() {
+            let loaded = std.tasks.for_n_bounded(to_read.len(), io_w) { i =>
+                let st = light_cljs.artifact_store.Store.open(store_dir)
+                let res: Option<LoadedCand> = match st.read_object(to_read[i], limits_copy.max_bytes) {
+                    .Ok(bs) => match try light_cljs.artifact_codec_decode.read_manifest(bs.view_of(), limits_copy) {
+                        .Ok(m) => .Some(LoadedCand { bytes: move bs, manifest: move m })
+                        .Err(_) => .None
+                    }
+                    .Err(_) => .None
+                }
+                move res
+            }
+            for li in 0..to_read.len() {
+                if std.mem.replace(mut loaded[li], .None) is .Some(lc) {
+                    c.counts.bytes_read += lc.bytes.len()
+                    c.loaded_objects.insert(to_read[li].artifact, move lc)
+                }
+            }
+        }
+    }
+
+    let base_len = c.prefix.len()
+    let validated: Vec<ValidatedCand> = []
+    for w in 0..active_win {
+        let (r_start, r_end) = ranges[w]
+        let src_idx = cur_idx + w
+        let name = loader.sources[src_idx].name
+        let id = light_cljs.dependency_manifest.NamespaceId { index: (base_len + w).to_u32() }
+        let matched = false
+        let hint = if w < has_macros_hints.len() { has_macros_hints[w] } else { false }
+        for ri in r_start..r_end {
+            let cand = specs[ri]
+            let ok_match = false
+            let no_cache = false
+            let always = false
+            let pf_opt: Option<light_cljs.manifest_prefix.ManifestFields> = .None
+            let key_opt: Option<light_cljs.cache_key.FrontEndKey> = .None
+            if use_direct {
+                if direct_shells[ri] is .Some(lsc_v) {
+                    let m = lsc_v.manifest
+                    if m.ns_name == name {
+                        let inputs_ok = if has_resource_input(m.fields.inputs.view_of()) {
+                            light_cljs.cache_key.inputs_unchanged(m.fields.inputs.view_of(), backend).is_ok()
+                        } else {
+                            true
+                        }
+                        if inputs_ok {
+                            no_cache = m.fields.no_cache
+                            always = m.fields.always
+                            let pf = to_prefix_fields(m.fields)
+                            let _ = c.prefix.push_stored(loader, pf, hint)
+                            let key = c.keys.next_on_prefix_with_src_digest(c.environment, c.prefix, id, src_digests[w])
+                            if key.digest == cand.key && m.fields.front_end_key.digest == key.digest {
+                                if no_cache || always || c.reaching(id).is_some() || c.origin(id, false, false).is_some() {
+                                    c.prefix.pop()
+                                    break
+                                }
+                                let rec = c.prefix.record_view(id)
+                                c.keys.append(rec, clone_key(key))
+                                pf_opt = .Some(move pf)
+                                key_opt = .Some(move key)
+                                ok_match = true
+                            } else {
+                                c.prefix.pop()
+                            }
+                        }
+                    }
+                }
+            } else if c.loaded_objects.get_view(cand.artifact) is .Some(lc_v) {
+                let m = lc_v.manifest
+                if m.ns_name == name {
+                    let inputs_ok = if has_resource_input(m.fields.inputs.view_of()) {
+                        light_cljs.cache_key.inputs_unchanged(m.fields.inputs.view_of(), backend).is_ok()
+                    } else {
+                        true
+                    }
+                    if inputs_ok {
+                        no_cache = m.fields.no_cache
+                        always = m.fields.always
+                        let pf = to_prefix_fields(m.fields)
+                        let _ = c.prefix.push_stored(loader, pf, hint)
+                        let key = c.keys.next_on_prefix_with_src_digest(c.environment, c.prefix, id, src_digests[w])
+                        if key.digest == cand.key && m.fields.front_end_key.digest == key.digest {
+                            if no_cache || always || c.reaching(id).is_some() || c.origin(id, false, false).is_some() {
+                                c.prefix.pop()
+                                break
+                            }
+                            let rec = c.prefix.record_view(id)
+                            c.keys.append(rec, clone_key(key))
+                            pf_opt = .Some(move pf)
+                            key_opt = .Some(move key)
+                            ok_match = true
+                        } else {
+                            c.prefix.pop()
+                        }
+                    }
+                }
+            }
+            if ok_match {
+                if move pf_opt is .Some(pf) {
+                    if move key_opt is .Some(key) {
+                        validated.push(ValidatedCand {
+                            cand_buf_idx: ri
+                            prefix_fields: move pf
+                            key: move key
+                            artifact_digest: cand.artifact
+                            has_macros_hint: hint
+                            manifest: light_cljs.artifact_codec.Manifest {
+                                ns_name: ""
+                                path: ""
+                                source_length: 0
+                                extension: .Cljs
+                                reader_conditionals: false
+                                compile_half: .None
+                                entry: false
+                                core_table: zero_digest()
+                                reqs: []
+                                references: []
+                                fields: light_cljs.artifact_codec.ManifestFields {
+                                    front_end_key: light_cljs.cache_key.FrontEndKey { digest: zero_digest(), components: [], dependencies: [] }
+                                    emission_key: zero_digest()
+                                    dependencies: []
+                                    inputs: []
+                                    coarse: false
+                                    declarations: .None
+                                    absent: []
+                                    no_cache: false
+                                    always: false
+                                }
+                                sections: []
+                                length: 0
+                            }
+                        })
+                        matched = true
+                        break
+                    }
+                }
+            }
+        }
+        if !matched { break }
+    }
+    while c.prefix.len() > base_len { c.prefix.pop() }
+    while c.keys.len() > base_len { c.keys.pop() }
+    c.counts.validate_time_ns += std.sys.Clock.now() - t0
+    if use_direct {
+        c.retain_suffix(specs.view_of(), ranges.view_of(), validated.len(), mut direct_shells)
+    }
+    if validated.is_empty() {
+        return []
+    }
+
+    let out: Vec<BatchShellHit> = Vec.with_capacity(validated.len())
+    if use_direct {
+        for vi in 0..validated.len() {
+            let slot = std.mem.replace(mut direct_shells[validated[vi].cand_buf_idx], .None)
+            match move slot {
+                .Some(lsc) => match move lsc.shell {
+                    .Ok(shell) => {
+                        let vi_pf = std.mem.replace(mut validated[vi].prefix_fields, light_cljs.manifest_prefix.ManifestFields {
+                            dependencies: []
+                            coarse: false
+                            declarations: .None
+                            absent: []
+                            inputs: []
+                        })
+                        let vi_key = std.mem.replace(mut validated[vi].key, light_cljs.cache_key.FrontEndKey { digest: zero_digest(), components: [], dependencies: [] })
+                        out.push(BatchShellHit {
+                            idx: cur_idx + vi
+                            shell: move shell
+                            has_macros_hint: validated[vi].has_macros_hint
+                            prefix_fields: move vi_pf
+                            key: move vi_key
+                            artifact_digest: validated[vi].artifact_digest
+                        })
+                    }
+                    .Err(err) => {
+                        if vi == 0 { c.note_miss("undecodable", err.display()) }
+                        break
+                    }
+                }
+                .None => {
+                    if vi == 0 { c.note_miss("undecodable", "missing cached shell") }
+                    break
+                }
+            }
+        }
+    } else {
+        let t_dec = std.sys.Clock.now()
+        let hit_bufs: Vec<Vec<u8>> = Vec.with_capacity(validated.len())
+        for vi in 0..validated.len() {
+            match c.loaded_objects.remove(validated[vi].artifact_digest) {
+                .Some(lc) => {
+                    validated[vi].manifest = move lc.manifest
+                    hit_bufs.push(move lc.bytes)
+                }
+                .None => hit_bufs.push([])
+            }
+        }
+        let decoded: Vec<Result<light_cljs.artifact_codec_decode.DecodedArtifactShell, light_cljs.artifact_codec.DecodeError>> = Vec.with_capacity(hit_bufs.len())
+        for _ in 0..hit_bufs.len() { decoded.push(.Err(.Truncated("pending"))) }
+        let in_ch = std.sync.Channel.unbounded<(u64, Vec<u8>, light_cljs.artifact_codec.Manifest)>()
+        let in_sink = in_ch.sink()
+        let out_ch = std.sync.Channel.unbounded<(u64, Result<light_cljs.artifact_codec_decode.DecodedArtifactShell, light_cljs.artifact_codec.DecodeError>)>()
+        let out_sink = out_ch.sink()
+        for i in 0..hit_bufs.len() {
+            let bs = std.mem.take(mut hit_bufs[i])
+            let m_i = std.mem.replace(mut validated[i].manifest, light_cljs.artifact_codec.Manifest {
+                ns_name: ""
+                path: ""
+                source_length: 0
+                extension: .Cljs
+                reader_conditionals: false
+                compile_half: .None
+                entry: false
+                core_table: zero_digest()
+                reqs: []
+                references: []
+                fields: light_cljs.artifact_codec.ManifestFields {
+                    front_end_key: light_cljs.cache_key.FrontEndKey { digest: zero_digest(), components: [], dependencies: [] }
+                    emission_key: zero_digest()
+                    dependencies: []
+                    inputs: []
+                    coarse: false
+                    declarations: .None
+                    absent: []
+                    no_cache: false
+                    always: false
+                }
+                sections: []
+                length: 0
+            })
+            let _ = in_sink.send((i, move bs, move m_i))
+        }
+        std.sync.Sink.close(in_sink)
+        let n_dec_w = if hit_bufs.len() < io_w { hit_bufs.len() } else { io_w }
+        scope {
+            let tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
+            for _ in 0..n_dec_w {
+                tasks.push_linear(fork {
+                    loop {
+                        let (i, bs, m_i) = in_ch.recv() catch { std.sync.ChannelClosed { .. } => break }
+                        let sres = try light_cljs.artifact_codec_decode.decode_shell_from_manifest_owned(move bs, m_i, limits_copy, false)
+                        let _ = out_sink.send((i, move sres))
+                    }
+                })
+            }
+            std.Vec.drain_with(move tasks) { move t => t.join_ok() }
+            std.sync.Sink.close(out_sink)
+            loop {
+                let (i, sres) = out_ch.recv() catch { std.sync.ChannelClosed { .. } => break }
+                decoded[i] = move sres
+            }
+        }
+        std.sync.Sink.release(move in_sink)
+        std.sync.Channel.close_drain(move in_ch) { move _ => () }
+        std.sync.Sink.release(move out_sink)
+        std.sync.Channel.close_drain(move out_ch) { move _ => () }
+        c.counts.decode_time_ns += std.sys.Clock.now() - t_dec
+        for vi in 0..validated.len() {
+            let d_res = std.mem.replace(mut decoded[vi], .Err(.Truncated("consumed")))
+            match move d_res {
+                .Ok(shell) => {
+                    let vi_pf = std.mem.replace(mut validated[vi].prefix_fields, light_cljs.manifest_prefix.ManifestFields {
+                        dependencies: []
+                        coarse: false
+                        declarations: .None
+                        absent: []
+                        inputs: []
+                    })
+                    let vi_key = std.mem.replace(mut validated[vi].key, light_cljs.cache_key.FrontEndKey { digest: zero_digest(), components: [], dependencies: [] })
+                    out.push(BatchShellHit {
+                        idx: cur_idx + vi
+                        shell: move shell
+                        has_macros_hint: validated[vi].has_macros_hint
+                        prefix_fields: move vi_pf
+                        key: move vi_key
+                        artifact_digest: validated[vi].artifact_digest
+                    })
+                }
+                .Err(err) => {
+                    if vi == 0 { c.note_miss("undecodable", err.display()) }
+                    break
+                }
+            }
+        }
+    }
+    move out
+}
+
+pub struct BatchCacheHitMeta {
+    pub idx: u64
+    pub has_macros_hint: bool
+    prefix_fields: light_cljs.manifest_prefix.ManifestFields
+    key: light_cljs.cache_key.FrontEndKey
+    artifact_digest: light_cljs.sha256.Digest
+}
+
+pub fn BatchCacheHit.split(
+    move h: BatchCacheHit
+) -> (light_cljs.namespace_artifact.NamespaceArtifact, BatchCacheHitMeta) {
+    let BatchCacheHit {
+        idx
+        artifact
+        has_macros_hint
+        prefix_fields
+        key
+        artifact_digest
+    } = move h
+    (move artifact, BatchCacheHitMeta {
+        idx
+        has_macros_hint
+        prefix_fields: move prefix_fields
+        key: move key
+        artifact_digest
+    })
+}
+
+pub fn CompileCache.commit_batch_hit_meta(
+    mut c: CompileCache
+    loader: light_cljs.dependency_manifest.LoaderRecord
+    move meta: BatchCacheHitMeta
+    actual_has_macros: bool
+) requires meta.idx == c.prefix.len() && c.keys.len() == c.prefix.len() {
+    let id = light_cljs.dependency_manifest.NamespaceId { index: c.prefix.len().to_u32() }
+    let _ = c.prefix.push_stored(loader, meta.prefix_fields, actual_has_macros)
+    let rec = c.prefix.record_view(id)
+    c.keys.append(rec, move meta.key)
+    c.count_view(id)
+    c.propagated.push(.None)
+    c.in_use.push(meta.artifact_digest)
+    c.artifacts.push(.Some(meta.artifact_digest))
+    c.counts.hits += 1
+    c.pending_kind = 0
+}
+
+pub fn CompileCache.commit_batch_hit(
+    mut c: CompileCache
+    loader: light_cljs.dependency_manifest.LoaderRecord
+    move hit: BatchCacheHit
+    actual_has_macros: bool
+) {
+    let id = light_cljs.dependency_manifest.NamespaceId { index: c.prefix.len().to_u32() }
+    let _ = c.prefix.push_stored(loader, hit.prefix_fields, actual_has_macros)
+    let rec = c.prefix.record_view(id)
+    c.keys.append(rec, move hit.key)
+    c.count_view(id)
+    c.propagated.push(.None)
+    c.in_use.push(hit.artifact_digest)
+    c.artifacts.push(.Some(hit.artifact_digest))
+    c.counts.hits += 1
+    c.pending_kind = 0
+}
+
+pub fn CompileCache.note_batch_refused(mut c: CompileCache, reason: str) {
+    c.pending_kind = 0
+    c.pending_key = .None
+    c.clear_prefetch()
+    c.note_miss("refused", reason)
+}
+
+pub fn CompileCache.publish_namespace(
+    mut c: CompileCache
+    loader: light_cljs.dependency_manifest.LoaderRecord
+    text: str
+    compile_half_text: Option<str>
+    program_namespaces: [str]
+    has_macros: bool
+    move artifact_res: Result<light_cljs.namespace_artifact.NamespaceArtifact, str>
+) needs { std.sys.Fs, std.sys.Clock } {
+    c.publish_namespace_with_log(
+        loader,
+        text,
+        compile_half_text,
+        program_namespaces,
+        has_macros,
+        light_cljs.dependency_manifest.ObservationLog.empty(),
+        move artifact_res
+    )
+}
+
+pub fn CompileCache.publish_namespace_with_log(
+    mut c: CompileCache
+    loader: light_cljs.dependency_manifest.LoaderRecord
+    text: str
+    compile_half_text: Option<str>
+    program_namespaces: [str]
+    has_macros: bool
+    log: light_cljs.dependency_manifest.ObservationLog
+    move artifact_res: Result<light_cljs.namespace_artifact.NamespaceArtifact, str>
+) needs { std.sys.Fs, std.sys.Clock } {
+    c.publish_namespace_with_view(
+        loader, text, compile_half_text, program_namespaces, has_macros, log, .None, move artifact_res
+    )
+}
+
+pub fn CompileCache.publish_namespace_with_view(
+    mut c: CompileCache
+    loader: light_cljs.dependency_manifest.LoaderRecord
+    text: str
+    compile_half_text: Option<str>
+    program_namespaces: [str]
+    has_macros: bool
+    log: light_cljs.dependency_manifest.ObservationLog
+    move declarations: Option<light_cljs.dependency_manifest.DeclarationView>
+    move artifact_res: Result<light_cljs.namespace_artifact.NamespaceArtifact, str>
+) needs { std.sys.Fs, std.sys.Clock } {
+    c.clear_prefetch()
+    let t0 = std.sys.Clock.now()
+    let name = loader.sources[c.prefix.len()].name.clone()
+    let id = c.prefix.push_analyzed(loader, log, program_namespaces, has_macros)
+    c.prefix.set_declarations(id, move declarations)
+    let cht: Option<str> = match compile_half_text { .Some(t) => .Some(t.clone()), .None => .None }
+    c.keys.push_on_prefix(c.environment, c.prefix, id, text, cht, c.entry)
+    c.count_view(id)
+    let key = clone_key(c.keys.keys[id.index.to_u64()])
+
+    let prop: Option<(light_cljs.cache_policy.Bypass, u32)> = match c.origin(id, false, true) {
+        .Some(reason) => .Some((reason, id.index))
+        .None => c.reaching(id)
+    }
+    if prop.is_some() { c.any_propagated = true }
+    c.propagated.push(prop)
+
+    let was_miss = c.pending_kind == 2
+    let mk = c.pending_miss_kind.clone()
+    let md = c.pending_miss_desc.clone()
+    c.pending_kind = 0
+    c.pending_key = .None
+
+    if prop is .Some((reason, _)) {
+        let path = c.bypass_path(id)
+        c.counts.bypasses.push(light_cljs.compile_stats.CacheBypass {
+            ns_name: name
+            reason: bypass_label(reason)
+            path
+        })
+        c.artifacts.push(.None)
+        c.counts.write_time_ns += std.sys.Clock.now() - t0
+        return
+    }
+    c.counts.misses.push(light_cljs.compile_stats.CacheMiss {
+        ns_name: name.clone()
+        kind: if was_miss { mk } else { "no-artifact" }
+        description: if was_miss { md } else { "no artifact was published" }
+    })
+    let art = match move artifact_res {
+        .Ok(a) => a
+        .Err(reason) => {
+            c.counts.unpublished.push((name, reason))
+            c.artifacts.push(.None)
+            c.counts.write_time_ns += std.sys.Clock.now() - t0
+            return
+        }
+    }
+    let fields = to_codec_fields(c.prefix, id, clone_key(key))
+    let encoded = match try light_cljs.artifact_codec.encode(art, fields) {
+        .Ok(bs) => move bs
+        .Err(err) => {
+            c.counts.unpublished.push((name, err.msg))
+            c.artifacts.push(.None)
+            c.counts.write_time_ns += std.sys.Clock.now() - t0
+            return
+        }
+    }
+    let pub_ts = std.sys.Clock.now() / 1000000000
+    let entry_res = try c.store.publish_raw_object(name, key.digest, encoded.view_of(), art.names, pub_ts)
+    match entry_res {
+        .Ok(entry) => {
+            c.counts.published += 1
+            c.counts.bytes_written += entry.bytes
+            c.in_use.push(entry.artifact)
+            c.artifacts.push(.Some(entry.artifact))
+            c.published_names.push(name.clone())
+        }
+        .Err(_) => {
+            c.counts.unpublished.push((name, "the cache cannot be written"))
+            c.artifacts.push(.None)
+        }
+    }
+    c.counts.write_time_ns += std.sys.Clock.now() - t0
+}
+
+pub struct WrittenObject {
+    slot: u64
+    name: str
+    entry: Result<light_cljs.artifact_store.Entry, light_cljs.artifact_codec.EncodeError>
+}
+
+priv fn encode_object(
+    store: light_cljs.artifact_store.Store
+    item: PendingPublish
+    published: u64
+) -> WrittenObject needs { std.sys.Fs } {
+    let entry = try {
+        item.artifact.validate() catch {
+            light_cljs.namespace_artifact.ArtifactError { msg } => fail light_cljs.artifact_codec.EncodeError { msg }
+        }
+        let bytes = light_cljs.artifact_codec.encode(item.artifact, item.fields)?
+        let artifact = store.write_raw_object_unlocked(bytes.view_of()) catch {
+            std.sys.IoError { .. } => fail light_cljs.artifact_codec.EncodeError { msg: "the cache cannot be written" }
+        }
+        light_cljs.artifact_store.Entry {
+            key: item.key_digest
+            artifact
+            bytes: bytes.len()
+            published
+            names: clone_gen_names(item.artifact.names)
+        }
+    }
+    WrittenObject { slot: item.artifact_slot, name: item.ns_name.clone(), entry: move entry }
+}
+
+// Objects are immutable. Encode and drop each captured IR while the next
+// namespace is being analyzed. Only publish the indexes after joining.
+pub fn publish_worker(
+    dir: str
+    work: std.sync.Channel<PendingPublish>
+    results: std.sync.Sink<WrittenObject>
+) needs { std.sys.Fs, std.sys.Clock } {
+    let store = light_cljs.artifact_store.Store.open(dir)
+    loop {
+        let item = work.recv() catch { std.sync.ChannelClosed { .. } => break }
+        let _ = results.send(encode_object(store, item, std.sys.Clock.now() / 1000000000))
+    }
+}
+
+pub fn CompileCache.prepare_publish(c: CompileCache) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.make_dir_all(c.store.objects_dir())?
+        std.sys.Fs.make_dir_all(c.store.indexes_dir())?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+pub fn CompileCache.dispatch_publish(mut c: CompileCache, work: std.sync.Sink<PendingPublish>) {
+    while !c.pending_publishes.is_empty() {
+        let item = c.pending_publishes.pop() catch { NotFound { .. } => break }
+        match work.send(move item) {
+            .Ok(_) => ()
+            .Err(.Full(back)) | .Err(.Closed(back)) => {
+                c.pending_publishes.push(move back)
+                break
+            }
+        }
+    }
+}
+
+pub fn CompileCache.commit_objects(mut c: CompileCache, move written: Vec<WrittenObject>) needs { std.sys.Fs, std.tasks.Tasks } {
+    written.sort_by({ a, b =>
+        if a.slot < b.slot { .Less } else if a.slot > b.slot { .Greater } else { .Equal }
+    })
+    let idx_items: Vec<(str, light_cljs.artifact_store.Entry)> = []
+    let ok_slots: Vec<u64> = []
+    for obj in mut written {
+        match std.mem.replace(mut obj.entry, .Err(light_cljs.artifact_codec.EncodeError { msg: "" })) {
+            .Ok(entry) => {
+                idx_items.push((std.mem.take(mut obj.name), move entry))
+                ok_slots.push(obj.slot)
+            }
+            .Err(err) => c.counts.unpublished.push((std.mem.take(mut obj.name), move err.msg))
+        }
+    }
+    if idx_items.is_empty() { return }
+    let ok = (try c.store.publish_index_batch(idx_items.view_of(), c.slots)).is_ok()
+    for k in 0..idx_items.len() {
+        let entry = idx_items[k].1
+        let name = idx_items[k].0.clone()
+        if ok {
+            c.counts.published += 1
+            c.counts.bytes_written += entry.bytes
+            c.in_use.push(entry.artifact)
+            c.artifacts[ok_slots[k]] = .Some(entry.artifact)
+            c.published_names.push(move name)
+        } else {
+            c.counts.unpublished.push((move name, "the cache cannot be written"))
+        }
+    }
+}
+
+pub fn CompileCache.flush_publishes(mut c: CompileCache) needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    if c.pending_publishes.is_empty() { return }
+    let t0 = std.sys.Clock.now()
+    let batch = std.mem.take(mut c.pending_publishes)
+    if c.prepare_publish() {
+        let store = light_cljs.artifact_store.Store.open(c.store.dir)
+        let written = std.tasks.for_n_bounded(batch.len(), c.slots.count) { i =>
+            encode_object(store, batch[i], t0 / 1000000000)
+        }
+        c.commit_objects(move written)
+    } else {
+        for item in batch {
+            c.counts.unpublished.push((item.ns_name.clone(), "the cache cannot be written"))
+        }
+    }
+    c.counts.write_time_ns += std.sys.Clock.now() - t0
+}
+
+pub fn CompileCache.publish_namespace_deferred(
+    mut c: CompileCache
+    loader: light_cljs.dependency_manifest.LoaderRecord
+    text: str
+    compile_half_text: Option<str>
+    program_namespaces: [str]
+    has_macros: bool
+    move artifact_res: Result<light_cljs.namespace_artifact.NamespaceArtifact, str>
+) needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    c.publish_namespace_deferred_with_log(
+        loader,
+        text,
+        compile_half_text,
+        program_namespaces,
+        has_macros,
+        light_cljs.dependency_manifest.ObservationLog.empty(),
+        move artifact_res
+    )
+}
+
+pub fn CompileCache.publish_namespace_deferred_with_log(
+    mut c: CompileCache
+    loader: light_cljs.dependency_manifest.LoaderRecord
+    text: str
+    compile_half_text: Option<str>
+    program_namespaces: [str]
+    has_macros: bool
+    log: light_cljs.dependency_manifest.ObservationLog
+    move artifact_res: Result<light_cljs.namespace_artifact.NamespaceArtifact, str>
+) needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    c.publish_namespace_deferred_with_view(
+        loader, text, compile_half_text, program_namespaces, has_macros, log, .None, move artifact_res
+    )
+}
+
+pub fn CompileCache.publish_namespace_deferred_with_view(
+    mut c: CompileCache
+    loader: light_cljs.dependency_manifest.LoaderRecord
+    text: str
+    compile_half_text: Option<str>
+    program_namespaces: [str]
+    has_macros: bool
+    log: light_cljs.dependency_manifest.ObservationLog
+    move declarations: Option<light_cljs.dependency_manifest.DeclarationView>
+    move artifact_res: Result<light_cljs.namespace_artifact.NamespaceArtifact, str>
+) needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    if c.slots.count <= 1 {
+        c.publish_namespace_with_view(loader, text, compile_half_text, program_namespaces, has_macros, log, move declarations, move artifact_res)
+        return
+    }
+    c.clear_prefetch()
+    let t0 = std.sys.Clock.now()
+    let name = loader.sources[c.prefix.len()].name.clone()
+    let id = c.prefix.push_analyzed(loader, log, program_namespaces, has_macros)
+    c.prefix.set_declarations(id, move declarations)
+    let cht: Option<str> = match compile_half_text { .Some(t) => .Some(t.clone()), .None => .None }
+    c.keys.push_on_prefix(c.environment, c.prefix, id, text, cht, c.entry)
+    c.count_view(id)
+    let key = clone_key(c.keys.keys[id.index.to_u64()])
+
+    let prop: Option<(light_cljs.cache_policy.Bypass, u32)> = match c.origin(id, false, true) {
+        .Some(reason) => .Some((reason, id.index))
+        .None => c.reaching(id)
+    }
+    if prop.is_some() { c.any_propagated = true }
+    c.propagated.push(prop)
+
+    if c.pending_kind != 2 {
+        if c.plan.misses.get_view(name) is .Some(reason) {
+            c.pending_kind = 2
+            c.pending_miss_kind = mismatch_kind(reason)
+            c.pending_miss_desc = reason.format()
+        }
+    }
+    let was_miss = c.pending_kind == 2
+    let mk = c.pending_miss_kind.clone()
+    let md = c.pending_miss_desc.clone()
+    c.pending_kind = 0
+    c.pending_key = .None
+
+    if prop is .Some((reason, _)) {
+        let path = c.bypass_path(id)
+        c.counts.bypasses.push(light_cljs.compile_stats.CacheBypass {
+            ns_name: name
+            reason: bypass_label(reason)
+            path
+        })
+        c.artifacts.push(.None)
+        c.counts.write_time_ns += std.sys.Clock.now() - t0
+        return
+    }
+    c.counts.misses.push(light_cljs.compile_stats.CacheMiss {
+        ns_name: name.clone()
+        kind: if was_miss { mk } else { "no-artifact" }
+        description: if was_miss { md } else { "no artifact was published" }
+    })
+    let art = match move artifact_res {
+        .Ok(a) => a
+        .Err(reason) => {
+            c.counts.unpublished.push((name, reason))
+            c.artifacts.push(.None)
+            c.counts.write_time_ns += std.sys.Clock.now() - t0
+            return
+        }
+    }
+    let key_digest = key.digest
+    let fields = to_codec_fields(c.prefix, id, move key)
+    let slot = c.artifacts.len()
+    c.artifacts.push(.None)
+    c.pending_publishes.push(PendingPublish {
+        ns_name: move name
+        key_digest
+        artifact: move art
+        fields: move fields
+        artifact_slot: slot
+    })
+    c.counts.write_time_ns += std.sys.Clock.now() - t0
+    if c.pending_publishes.len() >= PUBLISH_BATCH_MAX {
+        c.flush_publishes()
+    }
+}
+
+pub fn CompileCache.blockers_view(c: CompileCache) -> [str] {
+    c.blockers.view_of()
+}
+
+pub struct OutputCache {
+    store: light_cljs.artifact_store.Store
+    environment: light_cljs.cache_key.KeyEnvironment
+    program: Option<light_cljs.sha256.Digest>
+    unit_keys: Map<str, light_cljs.sha256.Digest>
+    prefix_digest: Option<light_cljs.sha256.Digest>
+    prefix_leaf_ns: str
+    retention: light_cljs.artifact_store.Retention
+    counts: light_cljs.compile_stats.OutputCounts
+}
+
+pub fn OutputCache.key(oc: OutputCache, opts: light_cljs.cache_key.EmissionOptions) -> Option<light_cljs.sha256.Digest> {
+    match oc.program {
+        .Some(prog) => .Some(light_cljs.cache_key.output_key(oc.environment, prog, opts))
+        .None => .None
+    }
+}
+
+pub fn OutputCache.prefix_artifact_digest(oc: OutputCache) -> Option<light_cljs.sha256.Digest> {
+    oc.prefix_digest
+}
+
+pub fn OutputCache.prefix_leaf(oc: OutputCache) -> str {
+    oc.prefix_leaf_ns.clone()
+}
+
+pub fn OutputCache.retention(oc: OutputCache) -> light_cljs.artifact_store.Retention {
+    light_cljs.artifact_store.Retention {
+        per_namespace: oc.retention.per_namespace
+        max_bytes: oc.retention.max_bytes
+        grace_ns: oc.retention.grace_ns
+    }
+}
+
+pub fn OutputCache.load(mut oc: OutputCache, key: light_cljs.sha256.Digest) -> Option<Vec<(str, str)>> needs { std.sys.Fs, std.sys.Clock } {
+    let t0 = std.sys.Clock.now()
+    let files = oc.store.read_output(key, light_cljs.artifact_store.MAX_OUTPUT_BYTES)
+    oc.counts.time_ns += std.sys.Clock.now() - t0
+    if files is .Some(fs) {
+        oc.counts.reused = true
+        let total: u64 = 0
+        for i in 0..fs.len() { total += fs[i].1.len() }
+        oc.counts.bytes_read = total
+    }
+    files
+}
+
+pub fn OutputCache.save(mut oc: OutputCache, key: light_cljs.sha256.Digest, files: [(str, str)]) needs { std.sys.Fs, std.sys.Clock } {
+    let t0 = std.sys.Clock.now()
+    if oc.store.write_output(key, files, oc.retention, light_cljs.artifact_store.MAX_OUTPUT_BYTES) is .Some(bytes) {
+        oc.counts.stored = true
+        oc.counts.bytes_written = bytes
+    }
+    oc.counts.time_ns += std.sys.Clock.now() - t0
+}
+
+pub fn OutputCache.counts(oc: OutputCache) -> light_cljs.compile_stats.OutputCounts {
+    oc.counts
+}
+
+priv fn CompileCache.build_output_cache(c: CompileCache) -> OutputCache {
+    let prefix_digest: Option<light_cljs.sha256.Digest> = .None
+    let prefix_leaf_ns = ""
+    let unit_keys: Map<str, light_cljs.sha256.Digest> = Map.new()
+    let program: Option<light_cljs.sha256.Digest> = if c.artifacts.len() == c.prefix.len() && c.keys.keys.len() == c.prefix.len() {
+        let fp = light_cljs.sha256.Fingerprint.new("light-cljs program")
+        fp.text(c.entry)
+        fp.count(c.artifacts.len())
+        let complete = for at in 0..c.artifacts.len() {
+            match c.artifacts[at] {
+                .Some(art) => {
+                    let id = light_cljs.dependency_manifest.NamespaceId { index: at.to_u32() }
+                    unit_keys.insert(c.prefix.record_view(id).name.clone(), art)
+                    fp.text(c.prefix.record_view(id).name)
+                    fp.digest(c.keys.keys[at].digest)
+                    fp.digest(art)
+                }
+                .None => {
+                    break false
+                }
+            }
+        } else {
+            true
+        }
+        if complete {
+            if c.artifacts.len() >= 2 {
+                let last_idx = c.artifacts.len() - 1
+                let leaf_id = light_cljs.dependency_manifest.NamespaceId { index: last_idx.to_u32() }
+                let leaf_nm = c.prefix.record_view(leaf_id).name.clone()
+                let pfp = light_cljs.sha256.Fingerprint.new("light-cljs inc-prep prefix artifacts")
+                pfp.digest(c.environment.compiler)
+                pfp.digest(c.environment.options)
+                pfp.digest(c.environment.config)
+                pfp.text(leaf_nm)
+                pfp.count(last_idx)
+                for at in 0..last_idx {
+                    if c.artifacts[at] is .Some(art) {
+                        let id = light_cljs.dependency_manifest.NamespaceId { index: at.to_u32() }
+                        pfp.text(c.prefix.record_view(id).name)
+                        pfp.digest(c.keys.keys[at].digest)
+                        pfp.digest(art)
+                    }
+                }
+                prefix_digest = .Some(pfp.finish())
+                prefix_leaf_ns = move leaf_nm
+            }
+            .Some(fp.finish())
+        } else {
+            .None
+        }
+    } else {
+        .None
+    }
+    OutputCache {
+        store: light_cljs.artifact_store.Store.open(c.store.dir)
+        environment: light_cljs.cache_key.KeyEnvironment {
+            compiler: c.environment.compiler
+            options: c.environment.options
+            config: c.environment.config
+        }
+        program
+        unit_keys: move unit_keys
+        prefix_digest
+        prefix_leaf_ns
+        retention: light_cljs.artifact_store.Retention {
+            per_namespace: c.retention.per_namespace
+            max_bytes: c.retention.max_bytes
+            grace_ns: c.retention.grace_ns
+        }
+        counts: light_cljs.compile_stats.OutputCounts {
+            reused: false
+            stored: false
+            bytes_read: 0
+            bytes_written: 0
+            time_ns: 0
+        }
+    }
+}
+
+pub fn CompileCache.collect_observations(c: CompileCache) -> light_cljs.dependency_manifest.ObservationLog {
+    let out = light_cljs.dependency_manifest.ObservationLog.empty()
+    for i in 0..c.prefix.len() {
+        let id = light_cljs.dependency_manifest.NamespaceId { index: i.to_u32() }
+        let rec = c.prefix.record_view(id)
+        for ii in 0..rec.external_inputs.len() {
+            let inp = c.prefix.input_view(rec.external_inputs[ii])
+            out.inputs.push(light_cljs.dependency_manifest.InputRecord {
+                own: i.to_u32()
+                helpers: []
+                initializer: false
+                input: inp.clone_input()
+            })
+        }
+    }
+    move out
+}
+
+pub fn CompileCache.finish_parallel_with_output(mut c: CompileCache) -> (light_cljs.compile_stats.CacheCounts, OutputCache) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    c.flush_publishes()
+    c.loaded_objects.clear()
+    let out_cache = c.build_output_cache()
+    if c.counts.published > 0 || c.saw_damage {
+        let trim_res = if !c.saw_damage && c.counts.published > 0 && c.counts.published <= 16 && c.snapshot_total_bytes + c.counts.bytes_written <= c.retention.max_bytes {
+            try c.store.trim_namespaces(c.retention, c.in_use.view_of(), c.published_names.view_of())
+        } else {
+            try c.store.trim_with_slots(c.retention, c.in_use.view_of(), c.slots)
+        }
+        if trim_res is .Err(std.sys.IoError { kind, .. }) {
+            std.sys.Stdio.eprintln("warning: cannot trim the compiler cache in ${c.store.root}: ${kind.message()}")
+        }
+    }
+    let counts = std.mem.replace(mut c.counts, light_cljs.compile_stats.CacheCounts.zero())
+    (move counts, move out_cache)
+}
+
+pub fn CompileCache.finish_with_output(mut c: CompileCache) -> (light_cljs.compile_stats.CacheCounts, OutputCache) needs { std.sys.Fs, std.sys.Stdio } {
+    c.loaded_objects.clear()
+    let out_cache = c.build_output_cache()
+    if c.counts.published > 0 || c.saw_damage {
+        let trim_res = try c.store.trim(c.retention, c.in_use.view_of())
+        if trim_res is .Err(std.sys.IoError { kind, .. }) {
+            std.sys.Stdio.eprintln("warning: cannot trim the compiler cache in ${c.store.root}: ${kind.message()}")
+        }
+    }
+    let counts = std.mem.replace(mut c.counts, light_cljs.compile_stats.CacheCounts.zero())
+    (move counts, move out_cache)
+}
+
+// Each bit in a mask names one cached generation, newest to oldest. A source
+// mismatch is immediate. A dependency mismatch counts only after that provider
+// has settled, and a changed declaration chain affects only its readers.
+test "cache miss planning keeps every viable generation as dependency evidence arrives" {
+    let env = light_cljs.cache_key.KeyEnvironment {
+        compiler: light_cljs.sha256.digest_str("compiler")
+        options: light_cljs.sha256.digest_str("options")
+        config: light_cljs.sha256.digest_str("configuration")
+    }
+    let tags = [env.compiler, env.options, env.config]
+    let runtime = light_cljs.dependency_manifest.EDGE_RUNTIME
+    let loader = light_cljs.dependency_manifest.LoaderRecord.empty()
+    loader.lookups.push(light_cljs.dependency_manifest.Lookup {
+        ns_name: "lib", requester: "", candidates: [], found: .Some("lib.cljs"), compile_half_found: .None
+    })
+    loader.sources.push(light_cljs.dependency_manifest.LoadedSource {
+        name: "lib", file: "lib.cljs", kind: .Cljs, origin: .Provider,
+        lookup: light_cljs.dependency_manifest.LookupId { index: 0 }, compile_half: .None, reqs: []
+    })
+    let prefix = light_cljs.manifest_prefix.ManifestPrefix.new()
+    let keys = light_cljs.cache_key.NamespaceKeys.new()
+    let id = prefix.push_stored(loader, light_cljs.manifest_prefix.ManifestFields {
+        dependencies: [], coarse: false, declarations: .None, absent: [], inputs: [.ViewDeclarations]
+    }, false)
+    keys.push_on_prefix(env, prefix, id, "(ns lib)", .None, "main")
+    let settled_key = keys.dependency(0, runtime)
+    let unseen = light_cljs.manifest_prefix.ManifestPrefix.new()
+    let empty_keys = light_cljs.cache_key.NamespaceKeys.new()
+    for source_bad in 0..8 {
+        for dep_bad in 0..8 {
+            for uses_chain in 0..8 {
+                for changed in [false, true] {
+                    let plan = MissPlan.new()
+                    plan.chain_changed = changed
+                    let candidates: Vec<PlannedCandidate> = []
+                    for i in 0..3 {
+                        let bit = 1u64 << i
+                        if (source_bad & bit) != 0 { let _ = plan.stale.insert(tags[i]) }
+                        let dep = light_cljs.cache_key.DependencyKey {
+                            ns_name: "lib", kinds: runtime
+                            key: if (dep_bad & bit) != 0 { env.compiler } else { settled_key }
+                        }
+                        candidates.push(PlannedCandidate {
+                            key: light_cljs.cache_key.FrontEndKey {
+                                digest: tags[i], components: [], dependencies: [move dep]
+                            }
+                            uses_chain: (uses_chain & bit) != 0
+                        })
+                    }
+                    plan.rows.push(PlannedNamespace { name: "main", candidates: move candidates, chain_after: env.options })
+                    let rejected = source_bad | (if changed { uses_chain } else { 0 })
+                    for settled in [false, true] {
+                        if settled {
+                            plan.propagate(0, prefix, keys)
+                            rejected |= dep_bad
+                        } else {
+                            plan.propagate(0, unseen, empty_keys)
+                        }
+                        assert plan.misses.contains("main") == (rejected == 7)
+                        for i in 0..3 {
+                            assert plan.stale.contains(tags[i]) == ((rejected & (1u64 << i)) != 0)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

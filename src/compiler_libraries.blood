@@ -1,0 +1,33 @@
+namespace light_cljs.compiler_libraries
+
+priv fn all_names() -> Vec<str> {
+    [
+        "clojure.string",
+        "clojure.set",
+        "clojure.data",
+        "clojure.walk",
+        "clojure.zip",
+        "clojure.template",
+        "cljs.reader",
+        "cljs.test",
+        "cljs.pprint",
+        "clojure.edn",
+        "light.lazy",
+        "light.build",
+        "clojure.core.protocols",
+        "clojure.datafy",
+        "cljs.math"
+    ]
+}
+
+test "all 15 embedded compiler libraries load and parse" {
+    let names = all_names()
+    assert names.len() == 15
+    for i in 0..names.len() {
+        let src = source(names[i]) ?? ""
+        assert !src.is_empty()
+        let tree = light_cljs.parser.parse(src)?
+        assert !tree.roots.is_empty()
+    }
+    assert source("does.not.exist").is_none()
+}

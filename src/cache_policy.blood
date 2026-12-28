@@ -1,0 +1,408 @@
+namespace light_cljs.cache_policy
+
+// Port of `src/cache_policy.rs`: per-ns_name persistent cache bypass policy.
+
+pub struct CacheSettings {
+    pub enabled: bool
+    pub blockers: Vec<str>
+}
+
+pub fn CacheSettings.disabled() -> CacheSettings {
+    CacheSettings { enabled: false, blockers: [] }
+}
+
+pub fn CacheSettings.enabled_with(blockers: [str]) -> CacheSettings {
+    let bs: Vec<str> = Vec.with_capacity(blockers.len())
+    for i in 0..blockers.len() { bs.push(blockers[i].clone()) }
+    CacheSettings { enabled: true, blockers: move bs }
+}
+
+@derive(Copy, Eq, Show)
+pub struct NamespaceMetadata {
+    pub no_cache: bool
+    pub always: bool
+}
+
+pub fn NamespaceMetadata.empty() -> NamespaceMetadata {
+    NamespaceMetadata { no_cache: false, always: false }
+}
+
+pub fn metadata_flag(
+    arena: light_cljs.compiler_data.DatumArena,
+    symbol: light_cljs.compiler_data.DatumId,
+    ns: str,
+    name: str
+) -> bool {
+    let .Some(meta_id) = arena.entries[symbol.index].metadata else {
+        return false
+    }
+    let meta = arena.entries[meta_id.index]
+    let .Map(children) = meta.kind else {
+        return false
+    }
+    let target_kw = light_cljs.compiler_data.Name.new(.Some(ns.clone()), name)
+    let i: u64 = 0
+    while i + 1 < children.len() {
+        let key = arena.entries[children[i].index]
+        if key.kind is .Keyword(kw) {
+            if kw == target_kw {
+                let val = arena.entries[children[i + 1].index]
+                return match val.kind {
+                    .Nil => false
+                    .Boolean(false) => false
+                    _ => true
+                }
+            }
+        }
+        i += 2
+    }
+    false
+}
+
+pub fn NamespaceMetadata.of_symbol(
+    arena: light_cljs.compiler_data.DatumArena,
+    symbol: light_cljs.compiler_data.DatumId
+) -> NamespaceMetadata {
+    NamespaceMetadata {
+        no_cache: metadata_flag(arena, symbol, "light-cljs", "no-cache")
+        always: metadata_flag(arena, symbol, "dev", "always")
+    }
+}
+
+pub struct BlockerReach {
+    blockers: Vec<str>
+    reached: Set<str>
+}
+
+pub fn BlockerReach.new(blockers: [str]) -> BlockerReach {
+    let bs: Vec<str> = Vec.with_capacity(blockers.len())
+    for i in 0..blockers.len() { bs.push(blockers[i].clone()) }
+    BlockerReach { blockers: move bs, reached: Set.new() }
+}
+
+priv fn split_ns_part(sym: str) -> str {
+    let bs: [u8] = sym
+    for i in 0..bs.len() {
+        if bs[i] == '/' && i > 0 {
+            return std.text.from_utf8_slice(bs[0..i]) catch { std.Malformed { .. } => sym.clone() }
+        }
+    }
+    sym.clone()
+}
+
+pub fn BlockerReach.admit(
+    mut r: BlockerReach,
+    name: str,
+    reqs: [str],
+    aliases: [(str, str)],
+    symbols: [str]
+) -> bool {
+    if r.blockers.is_empty() { return false }
+    let hit = for i in 0..r.blockers.len() {
+        if r.blockers[i] == name { break true }
+    } else { false }
+    if !hit {
+        for i in 0..reqs.len() {
+            if r.reached.contains(reqs[i]) { hit = true; break }
+        }
+    }
+    if !hit && !r.reached.is_empty() {
+        for i in 0..symbols.len() {
+            let named = split_ns_part(symbols[i])
+            if r.reached.contains(named) {
+                hit = true
+                break
+            }
+            for ai in 0..aliases.len() {
+                if aliases[ai].0 == named && r.reached.contains(aliases[ai].1) {
+                    hit = true
+                    break
+                }
+            }
+            if hit { break }
+        }
+    }
+    if hit {
+        let _ = r.reached.insert(name.clone())
+    }
+    hit
+}
+
+@derive(Eq, Show)
+pub struct NonCacheableInput {
+    pub ns_name: light_cljs.dependency_manifest.NamespaceId
+    pub description: str
+}
+
+pub fn non_cacheable_inputs(manifest: light_cljs.dependency_manifest.DependencyManifest) -> Vec<NonCacheableInput> {
+    let out: Vec<NonCacheableInput> = []
+    for id in 0..manifest.namespaces.len() {
+        let ns_id = light_cljs.dependency_manifest.NamespaceId { index: id.to_u32() }
+        let rec = manifest.namespaces[id]
+        for ii in 0..rec.external_inputs.len() {
+            let inp = manifest.inputs[rec.external_inputs[ii].index.to_u64()]
+            if inp is .Resource(res) {
+                if !res.stable {
+                    out.push(NonCacheableInput {
+                        ns_name: ns_id
+                        description: "resource ${res.path} from a provider without stable identities"
+                    })
+                }
+            }
+        }
+    }
+    move out
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum Bypass {
+    CacheOff
+    NoCache
+    AlwaysCompile
+    Blocked
+    NonCacheableInput
+}
+
+pub fn Bypass.bit(b: Bypass) -> u8 {
+    match b {
+        .CacheOff => 1
+        .NoCache => 2
+        .AlwaysCompile => 4
+        .Blocked => 8
+        .NonCacheableInput => 16
+    }
+}
+
+pub fn Bypass.propagated(b: Bypass) -> Option<u64> {
+    match b {
+        .AlwaysCompile => .Some(0)
+        .Blocked => .Some(1)
+        .NonCacheableInput => .Some(2)
+        .CacheOff | .NoCache => .None
+    }
+}
+
+priv const UNREACHED: u32 = 0xffff_ffff
+
+pub struct CachePolicy {
+    reasons: Vec<u8>
+    via_always: Vec<u32>
+    via_blocked: Vec<u32>
+    via_input: Vec<u32>
+    always: Vec<light_cljs.dependency_manifest.NamespaceId>
+    inputs: Vec<NonCacheableInput>
+}
+
+priv fn consumers(
+    manifest: light_cljs.dependency_manifest.DependencyManifest,
+    origins: [u32]
+) -> Vec<u32> {
+    let count = manifest.namespaces.len()
+    let via: Vec<u32> = Vec.with_capacity(count)
+    for _ in 0..count { via.push(UNREACHED) }
+    if origins.is_empty() { return move via }
+    let queue: Vec<u32> = []
+    let head: u64 = 0
+    for i in 0..origins.len() {
+        let o = origins[i]
+        if via[o.to_u64()] == UNREACHED {
+            via[o.to_u64()] = o
+            queue.push(o)
+        }
+    }
+    let comp = light_cljs.dependency_manifest.EdgeKinds.compilation()
+    while head < queue.len() {
+        let id = light_cljs.dependency_manifest.NamespaceId { index: queue[head] }
+        head += 1
+        let n = manifest.dependents_len(id)
+        for i in 0..n {
+            let (consumer, kinds) = manifest.dependents_at(id, i)
+            let ci = consumer.index.to_u64()
+            if kinds.intersects(comp) && via[ci] == UNREACHED {
+                via[ci] = id.index
+                queue.push(consumer.index)
+            }
+        }
+    }
+    move via
+}
+
+pub fn evaluate(
+    manifest: light_cljs.dependency_manifest.DependencyManifest,
+    settings: CacheSettings,
+    metadata: [NamespaceMetadata],
+    non_cacheable: [NonCacheableInput]
+) -> CachePolicy {
+    let count = manifest.namespaces.len()
+    let reasons: Vec<u8> = Vec.with_capacity(count)
+    let always_origins: Vec<u32> = []
+    for id in 0..count {
+        let bits: u8 = 0
+        if !settings.enabled {
+            bits |= Bypass.CacheOff.bit()
+        }
+        let meta = if id < metadata.len() { metadata[id] } else { NamespaceMetadata.empty() }
+        if meta.no_cache {
+            bits |= Bypass.NoCache.bit()
+        }
+        if meta.always {
+            always_origins.push(id.to_u32())
+        }
+        reasons.push(bits)
+    }
+    let blocker_origins: Vec<u32> = []
+    for i in 0..settings.blockers.len() {
+        if manifest.id(settings.blockers[i]) is .Some(bid) {
+            blocker_origins.push(bid.index)
+        }
+    }
+    let input_origins: Vec<u32> = []
+    let kept_inputs: Vec<NonCacheableInput> = []
+    for i in 0..non_cacheable.len() {
+        let inp = non_cacheable[i]
+        if inp.ns_name.index.to_u64() < count {
+            input_origins.push(inp.ns_name.index)
+            kept_inputs.push(NonCacheableInput {
+                ns_name: inp.ns_name
+                description: inp.description.clone()
+            })
+        }
+    }
+    let via_always = consumers(manifest, always_origins.view_of())
+    let via_blocked = consumers(manifest, blocker_origins.view_of())
+    let via_input = consumers(manifest, input_origins.view_of())
+    let always: Vec<light_cljs.dependency_manifest.NamespaceId> = []
+    for id in 0..count {
+        if via_always[id] != UNREACHED {
+            reasons[id] |= Bypass.AlwaysCompile.bit()
+            always.push(light_cljs.dependency_manifest.NamespaceId { index: id.to_u32() })
+        }
+        if via_blocked[id] != UNREACHED {
+            reasons[id] |= Bypass.Blocked.bit()
+        }
+        if via_input[id] != UNREACHED {
+            reasons[id] |= Bypass.NonCacheableInput.bit()
+        }
+    }
+    CachePolicy {
+        reasons
+        via_always
+        via_blocked
+        via_input
+        always
+        inputs: move kept_inputs
+    }
+}
+
+pub fn CachePolicy.may_use_cache(p: CachePolicy, id: light_cljs.dependency_manifest.NamespaceId) -> bool {
+    p.reasons[id.index.to_u64()] == 0
+}
+
+pub fn CachePolicy.has(p: CachePolicy, id: light_cljs.dependency_manifest.NamespaceId, reason: Bypass) -> bool {
+    (p.reasons[id.index.to_u64()] & reason.bit()) != 0
+}
+
+pub fn CachePolicy.reasons_of(p: CachePolicy, id: light_cljs.dependency_manifest.NamespaceId) -> Vec<Bypass> {
+    let bits = p.reasons[id.index.to_u64()]
+    let out: Vec<Bypass> = []
+    if (bits & 1) != 0 { out.push(.CacheOff) }
+    if (bits & 2) != 0 { out.push(.NoCache) }
+    if (bits & 4) != 0 { out.push(.AlwaysCompile) }
+    if (bits & 8) != 0 { out.push(.Blocked) }
+    if (bits & 16) != 0 { out.push(.NonCacheableInput) }
+    move out
+}
+
+pub fn CachePolicy.reason(p: CachePolicy, id: light_cljs.dependency_manifest.NamespaceId) -> Option<Bypass> {
+    let bits = p.reasons[id.index.to_u64()]
+    if (bits & 1) != 0 { .Some(.CacheOff) }
+    else if (bits & 2) != 0 { .Some(.NoCache) }
+    else if (bits & 4) != 0 { .Some(.AlwaysCompile) }
+    else if (bits & 8) != 0 { .Some(.Blocked) }
+    else if (bits & 16) != 0 { .Some(.NonCacheableInput) }
+    else { .None }
+}
+
+priv fn path_in_via(via: [u32], id: light_cljs.dependency_manifest.NamespaceId) -> Vec<light_cljs.dependency_manifest.NamespaceId> {
+    let path: Vec<light_cljs.dependency_manifest.NamespaceId> = []
+    let at = id.index
+    if via[at.to_u64()] == UNREACHED { return move path }
+    loop {
+        path.push(light_cljs.dependency_manifest.NamespaceId { index: at })
+        let before = via[at.to_u64()]
+        if before == at { break }
+        at = before
+    }
+    let rev: Vec<light_cljs.dependency_manifest.NamespaceId> = Vec.with_capacity(path.len())
+    let i = path.len()
+    while i > 0 {
+        i -= 1
+        rev.push(path[i])
+    }
+    move rev
+}
+
+pub fn CachePolicy.path(
+    p: CachePolicy,
+    id: light_cljs.dependency_manifest.NamespaceId,
+    reason: Bypass
+) -> Vec<light_cljs.dependency_manifest.NamespaceId> {
+    match reason.propagated() {
+        .Some(0) => path_in_via(p.via_always.view_of(), id)
+        .Some(1) => path_in_via(p.via_blocked.view_of(), id)
+        .Some(2) => path_in_via(p.via_input.view_of(), id)
+        _ => []
+    }
+}
+
+pub fn CachePolicy.always_compile(p: CachePolicy) -> [light_cljs.dependency_manifest.NamespaceId] {
+    p.always.view_of()
+}
+
+pub fn CachePolicy.non_cacheable_for(
+    p: CachePolicy,
+    origin: light_cljs.dependency_manifest.NamespaceId
+) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..p.inputs.len() {
+        if p.inputs[i].ns_name.index == origin.index {
+            out.push(p.inputs[i].description.clone())
+        }
+    }
+    move out
+}
+
+priv fn fmt_policy_path(
+    p: CachePolicy,
+    manifest: light_cljs.dependency_manifest.DependencyManifest,
+    id: light_cljs.dependency_manifest.NamespaceId,
+    r: Bypass
+) -> str {
+    let ps = p.path(id, r)
+    let names: Vec<str> = Vec.with_capacity(ps.len())
+    for i in 0..ps.len() {
+        names.push(manifest.namespaces[ps[i].index.to_u64()].name.clone())
+    }
+    std.text.join(names, " -> ")
+}
+
+pub fn CachePolicy.describe(
+    p: CachePolicy,
+    manifest: light_cljs.dependency_manifest.DependencyManifest,
+    id: light_cljs.dependency_manifest.NamespaceId
+) -> Option<str> {
+    let .Some(reason) = p.reason(id) else { return .None }
+    let desc: str = match reason {
+        .CacheOff => "cache off for the build"
+        .NoCache => "^:light-cljs/no-cache"
+        .AlwaysCompile => "^:dev/always through ${fmt_policy_path(p, manifest, id, .AlwaysCompile)}"
+        .Blocked => "cache blocker through ${fmt_policy_path(p, manifest, id, .Blocked)}"
+        .NonCacheableInput => {
+            let ps = p.path(id, .NonCacheableInput)
+            let origin = ps[0]
+            let descs = p.non_cacheable_for(origin)
+            "input without a stable identity (${std.text.join(descs, ", ")}) through ${fmt_policy_path(p, manifest, id, .NonCacheableInput)}"
+        }
+    }
+    .Some(move desc)
+}

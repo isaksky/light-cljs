@@ -1,0 +1,28 @@
+namespace bbp.vm.unicode_norm
+
+// Pure Unicode NFC composition helper ported from `crates/bbp-vm/src/string_case.rs`.
+
+pub fn unicode_compose(a: i64, b: i64) -> i64 {
+    if a >= 4352 && a < 4371 && b >= 4449 && b < 4470 {
+        return 44032 + ((a - 4352) * 588) + ((b - 4449) * 28)
+    }
+    if a >= 44032 && a <= 55203 && ((a - 44032) % 28) == 0 && b >= 4520 && b < 4547 {
+        return (a + b) - 4519
+    }
+    let key = (a.to_u64() * 2097152) + b.to_u64()
+    let lo: i64 = 0
+    let hi: i64 = 961
+    while lo < hi {
+        let mid = lo + ((hi - lo) / 2)
+        if bbp.tables.unicode_data.COMPOSE_PAIRS[mid.to_u64()] < key {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    if lo < 961 && bbp.tables.unicode_data.COMPOSE_PAIRS[lo.to_u64()] == key {
+        bbp.tables.unicode_data.COMPOSED[lo.to_u64()].to_i64()
+    } else {
+        -1
+    }
+}

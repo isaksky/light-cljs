@@ -1,0 +1,322 @@
+namespace bbp.vm.gs_std_os
+
+priv fn decode_utf8(path: [u8]) -> Option<str> {
+    let s = try {
+        std.text.from_utf8_slice(path)?
+    } catch {
+        std.Malformed { .. } => return .None
+    }
+    .Some(s)
+}
+
+priv fn append_str_bytes(mut out: Vec<u8>, s: str) {
+    let bs: [u8] = s
+    out.reserve(bs.len())
+    for b in bs {
+        out.push(b)
+    }
+}
+
+priv fn append_slice(mut out: Vec<u8>, bs: [u8]) {
+    out.reserve(bs.len())
+    for b in bs {
+        out.push(b)
+    }
+}
+
+/// Note: In Blood, `std.os.args()` excludes `argv[0]`.
+pub fn args() -> Vec<str> needs { std.sys.Env } {
+    std.os.args()
+}
+
+pub fn arg_count() -> i64 needs { std.sys.Env } {
+    std.os.args().len().to_i64()
+}
+
+pub fn arg(i: i64, mut out: Vec<u8>) needs { std.sys.Env } {
+    if i < 0 { return }
+    let a = std.os.args()
+    let idx = i.to_u64()
+    if idx < a.len() {
+        append_str_bytes(mut out, a[idx])
+    }
+}
+
+pub fn env(name: [u8], mut out: Vec<u8>) -> bool needs { std.sys.Env } {
+    let .Some(key) = decode_utf8(name) else { return false }
+    let .Some(val) = std.sys.Env.var(key) else { return false }
+    append_str_bytes(mut out, val)
+    true
+}
+
+pub fn flush_stdout() {}
+
+pub fn write_stdout(s: [u8]) -> bool needs { std.sys.Stdio } {
+    try {
+        std.sys.Stdio.write_out(s)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+pub fn write_stderr(s: [u8]) -> bool needs { std.sys.Stdio } {
+    try {
+        std.sys.Stdio.write_err_bytes_no_sigpipe(s)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+pub fn read_file(path: [u8], mut out: Vec<u8>) -> bool needs { std.sys.Fs } {
+    let .Some(p) = decode_utf8(path) else { return false }
+    let data = try {
+        std.sys.Fs.read(p)?
+    } catch {
+        std.sys.IoError { .. } => return false
+    }
+    append_slice(mut out, data.view_of())
+    true
+}
+
+@overflow(wrap)
+pub fn read_file_range(path: [u8], offset: i64, max: i64, mut out: Vec<u8>) -> i64 needs { std.sys.Fs } {
+    let .Some(p) = decode_utf8(path) else { return -1 }
+    let data = try {
+        std.sys.Fs.read(p)?
+    } catch {
+        std.sys.IoError { .. } => return -1
+    }
+    let len = data.len()
+    let start_raw = if offset < 0 { 0u64 } else { offset.to_u64() }
+    let start = if start_raw > len { len } else { start_raw }
+    let end = if max < 0 {
+        len
+    } else {
+        let m = max.to_u64()
+        let avail = len - start
+        if m > avail { len } else { start + m }
+    }
+    let slice = data.view_of()
+    out.reserve(end - start)
+    for i in start..end {
+        out.push(slice[i])
+    }
+    (end - start).to_i64()
+}
+
+pub fn write_file(path: [u8], data: [u8]) -> bool needs { std.sys.Fs } {
+    let .Some(p) = decode_utf8(path) else { return false }
+    try {
+        let buf: Vec<u8> = []
+        append_slice(mut buf, data)
+        std.sys.Fs.write(p, buf)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+pub fn write_file_atomic(path: [u8], data: [u8]) -> bool needs { std.sys.Fs } {
+    let .Some(p) = decode_utf8(path) else { return false }
+    try {
+        std.sys.Fs.write_atomic(p, data)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+pub fn append_file(path: [u8], data: [u8]) -> bool needs { std.sys.Fs } {
+    let .Some(p) = decode_utf8(path) else { return false }
+    let fd = try {
+        std.sys.Fs.open(p, .Append)?
+    } catch {
+        std.sys.IoError { .. } => return false
+    }
+    let ok = try {
+        std.sys.Fs.write_all(fd, data)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    std.sys.Fs.close_quiet(move fd)
+    ok
+}
+
+pub fn file_exists(path: [u8]) -> bool needs { std.sys.Fs } {
+    let .Some(p) = decode_utf8(path) else { return false }
+    try {
+        let st = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(p))?
+        st.kind is .File
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+pub fn is_dir(path: [u8]) -> bool needs { std.sys.Fs } {
+    let .Some(p) = decode_utf8(path) else { return false }
+    try {
+        let st = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(p))?
+        st.kind is .Dir
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+pub fn delete_file(path: [u8]) -> bool needs { std.sys.Fs } {
+    let .Some(p) = decode_utf8(path) else { return false }
+    try {
+        let st = std.sys.Fs.lstat(p)?
+        if st.kind is .Dir { return false }
+        std.sys.Fs.remove(p)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+pub fn rename_file(from: [u8], to: [u8]) -> bool needs { std.sys.Fs } {
+    let .Some(f) = decode_utf8(from) else { return false }
+    let .Some(t) = decode_utf8(to) else { return false }
+    try {
+        std.sys.Fs.rename(f, t)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+pub fn make_dir(path: [u8]) -> bool needs { std.sys.Fs } {
+    let .Some(p) = decode_utf8(path) else { return false }
+    try {
+        std.sys.Fs.make_dir_all(p)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+pub fn delete_dir(path: [u8]) -> bool needs { std.sys.Fs } {
+    let .Some(p) = decode_utf8(path) else { return false }
+    try {
+        let st = std.sys.Fs.lstat(p)?
+        if !(st.kind is .Dir) { return false }
+        std.sys.Fs.remove(p)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+pub fn list_dir(path: [u8], mut out: Vec<u8>) -> bool needs { std.sys.Fs } {
+    let .Some(p) = decode_utf8(path) else { return false }
+    let entries = try {
+        std.sys.Fs.list(p)?
+    } catch {
+        std.sys.IoError { .. } => return false
+    }
+    for e in entries {
+        append_str_bytes(mut out, e.name)
+        out.push('\n')
+    }
+    true
+}
+
+pub fn read_line(mut out: Vec<u8>) -> bool needs { std.sys.Stdio } {
+    let tmp = std.bytes.Bytes.new()
+    let any = false
+    loop {
+        tmp.clear()
+        let n = try {
+            std.sys.Stdio.read_in_max(mut tmp, 1)?
+        } catch {
+            std.sys.IoError { .. } => return any
+        }
+        if n == 0 { break }
+        any = true
+        let b = tmp.view_of()[0]
+        if b == '\n' {
+            if !out.is_empty() && out[out.len() - 1] == '\r' {
+                let _ = try { out.pop()? } catch { std.NotFound { .. } => 0u8 }
+            }
+            break
+        }
+        out.push(b)
+    }
+    any
+}
+
+pub fn read_stdin(mut out: Vec<u8>) needs { std.sys.Stdio } {
+    let tmp = std.bytes.Bytes.new()
+    loop {
+        tmp.clear()
+        let n = try {
+            std.sys.Stdio.read_in(mut tmp)?
+        } catch {
+            std.sys.IoError { .. } => break
+        }
+        if n == 0 { break }
+        append_slice(mut out, tmp.view_of())
+    }
+}
+
+pub fn read_stdin_max(mut out: Vec<u8>, max: i64) -> bool needs { std.sys.Stdio } {
+    if max <= 0 { return true }
+    let rem = max.to_u64()
+    let read: u64 = 0
+    let tmp = std.bytes.Bytes.new()
+    while read < rem {
+        tmp.clear()
+        let n = try {
+            std.sys.Stdio.read_in_max(mut tmp, rem - read)?
+        } catch {
+            std.sys.IoError { .. } => return false
+        }
+        if n == 0 { break }
+        append_slice(mut out, tmp.view_of())
+        read += n
+    }
+    read > 0
+}
+
+pub fn time_ns() -> i64 needs { std.sys.Clock } {
+    std.sys.Clock.wall().ns
+}
+
+pub fn clock_ns() -> i64 needs { std.sys.Clock } {
+    std.sys.Clock.now().to_i64()
+}
+
+pub fn sleep_ms(ms: i64) needs { std.sys.Clock } {
+    if ms > 0 {
+        std.sys.Clock.sleep(std.time.Duration { ns: ms * 1000000 })
+    }
+}
+
+pub fn random_bytes(mut out: [u8]) -> bool needs { std.sys.Random } {
+    let bs = try {
+        std.sys.Random.bytes(out.len())?
+    } catch {
+        std.os.Errno { .. } => return false
+    }
+    let src = bs.view_of()
+    for i in 0..out.len() {
+        out[i] = src[i]
+    }
+    true
+}
+
+pub fn random_seed() -> u64 needs { std.sys.Random } {
+    let bs = try {
+        std.sys.Random.bytes(8)?
+    } catch {
+        std.os.Errno { .. } => return 0
+    }
+    let (v, _) = bbp.vm.gs_std_binary.read_u64le(bs.view_of(), 0)
+    v
+}
+
+pub fn resource_dir(mut _out: Vec<u8>) -> bool { false }
+pub fn trim_memory() -> bool { false }

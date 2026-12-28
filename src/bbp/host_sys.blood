@@ -1,0 +1,72 @@
+namespace bbp.host.sys
+
+pub shareable extern service BbpHostSys {
+    fn mmap(addr: u64, len: u64, prot: i32, flags: i32, fd: i32, offset: i64) -> u64 = "mmap";
+    fn munmap(addr: u64, len: u64) -> i32 = "munmap";
+    fn madvise(addr: u64, len: u64, advice: i32) -> i32 = "madvise";
+    fn mprotect(addr: u64, len: u64, prot: i32) -> i32 = "mprotect";
+    fn sysconf(name: i32) -> i64 = "sysconf";
+    fn jit_alloc(size: u64) -> u64 = "blood_bbp_host_jit_alloc";
+    fn jit_write(chunk: u64, offset: i64, bytes: [u8]) -> i32 = "blood_bbp_host_jit_write";
+    fn icache_invalidate(start: u64, len: u64) = "blood_bbp_host_icache_invalidate";
+    fn thread_stack_limit(headroom: u64) -> u64 = "blood_bbp_host_thread_stack_limit";
+    fn binary_build_id(mut out: [u8]) -> i32 = "blood_bbp_host_binary_build_id";
+    fn is_arm64() -> i32 = "blood_bbp_host_is_arm64";
+    fn memcpy(dst: u64, src: u64, n: u64) -> u64 = "memcpy";
+    @indirect fn call_ii_i(fp: u64, a: i64, b: i64) -> i64;
+    @indirect fn call_i_i(fp: u64, a: i64) -> i64;
+    @indirect fn call_enter(fp: u64, data: u64, limit: i64) -> i64;
+    @indirect fn call_jit(fp: u64, bank: u64, nodes: u64, values: u64, constants: u64, node_count: i64, value_count: i64) -> i64;
+}
+
+pub const PROT_READ: i32 = 1
+pub const PROT_WRITE: i32 = 2
+pub const PROT_EXEC: i32 = 4
+pub const MAP_PRIVATE: i32 = 2
+pub const MAP_FAILED: u64 = 0xffff_ffff_ffff_ffff
+
+pub fn map_anon_flag() -> i32 {
+    if std.os.target() is .MacOs { 0x1000 } else { 0x20 }
+}
+
+pub fn madv_release_advice() -> i32 {
+    // macOS MADV_FREE_REUSABLE = 7, Linux MADV_DONTNEED = 4
+    if std.os.target() is .MacOs { 7 } else { 4 }
+}
+
+pub fn sc_pagesize() -> i32 {
+    // macOS _SC_PAGESIZE = 29, Linux _SC_PAGESIZE = 30
+    if std.os.target() is .MacOs { 29 } else { 30 }
+}
+
+pub fn read_binary_build_id() -> Option<Vec<u8>> needs { BbpHostSys } {
+    let buf: Vec<u8> = Vec.with_capacity(64)
+    for _ in 0..64 {
+        buf.push(0)
+    }
+    let n = BbpHostSys.binary_build_id(mut buf)
+    if n <= 0 {
+        return .None
+    }
+    let count = if n.to_u64() < buf.len() { n.to_u64() } else { buf.len() }
+    .Some(buf.slice(0, count))
+}
+
+pub fn read_macho_uuid() -> Option<[u8; 16]> needs { BbpHostSys } {
+    if !std.os.macos() {
+        return .None
+    }
+    let buf: Vec<u8> = Vec.with_capacity(16)
+    for _ in 0..16 {
+        buf.push(0)
+    }
+    let n = BbpHostSys.binary_build_id(mut buf)
+    if n != 16 {
+        return .None
+    }
+    let uuid: [u8; 16] = [0u8; 16]
+    for b in 0..16 {
+        uuid[b] = buf[b]
+    }
+    .Some(uuid)
+}

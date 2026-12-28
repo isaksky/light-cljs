@@ -5,7 +5,7 @@
 ;;
 ;; Usage: bb benchmarks/jobs.bb OUTPUT-DIR [option ...] SCENARIO ...
 ;;   --parent BIN      the parent commit's binary, run without --jobs
-;;   --candidate BIN   the binary run at each --jobs value (default target/release/light-cljs)
+;;   --candidate BIN   the binary run at each --jobs value (default target/light-cljs)
 ;;   --jobs 1,2,4,8    the candidate's --jobs values (default 1,2,4,8,12)
 ;;   --rounds N        rounds of every configuration (default 3)
 ;;   --stats           pass --stats and keep each report (adds the trace's cost)
@@ -29,7 +29,7 @@
 
 (defn parse-args [args]
   (loop [[arg & more :as args] args
-         options {:candidate (str (fs/path repo "target/release/light-cljs"))
+         options {:candidate (str (fs/path repo "target/light-cljs"))
                   :jobs [1 2 4 8 12] :rounds 3 :scenarios []}]
     (case arg
       nil options

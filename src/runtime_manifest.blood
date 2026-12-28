@@ -1,0 +1,2884 @@
+namespace light_cljs.runtime_manifest
+
+pub const CORE_CELLS: str = "coreCells"
+pub const CORE_HUB: str = "core"
+pub const CORE_METHOD: str = "coreMethod"
+
+@derive(Copy, Eq, Hash, Show)
+pub struct UnitId {
+    pub index: u64
+}
+
+@derive(Eq, Show)
+pub struct Effect {
+    pub targets: Vec<str>
+    pub install: bool
+    pub when_bindings: Vec<str>
+    pub unless_bindings: Vec<str>
+    pub values: bool
+}
+
+@derive(Copy, Eq, Show)
+pub struct ByteRange {
+    pub start: u64
+    pub end: u64
+}
+
+@derive(Eq, Show)
+pub struct Unit {
+    pub name: str
+    pub header_range: ByteRange
+    pub body_range: ByteRange
+    /// Bindings listed after `requires:` (renamed because `requires` is a Blood keyword).
+    pub req_bindings: Vec<str>
+    pub compile_time: bool
+    pub mutator: bool
+    pub effect: Option<Effect>
+    pub declares: Vec<str>
+    pub references: Vec<str>
+    pub load_time_calls: Vec<str>
+    pub load_time_runs: Vec<str>
+    pub assigns: Vec<str>
+    pub call_time_assigns: Vec<str>
+    pub load_time_appends: Vec<str>
+    pub has_effect_statements: bool
+}
+
+@derive(Eq, Show)
+pub struct Exports {
+    pub header_range: ByteRange
+    pub body_range: ByteRange
+    pub names: Vec<str>
+    pub wrapper: Option<str>
+}
+
+@derive(Eq, Show)
+pub struct ManifestError {
+    pub line: u64
+    pub message: str
+}
+
+@derive(Eq, Show)
+pub struct ManifestErrors {
+    pub items: Vec<ManifestError>
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum CoreRefKind {
+    Binding
+    Member
+    Cell
+}
+
+@derive(Eq, Hash, Show)
+pub struct CoreReference {
+    pub kind: CoreRefKind
+    pub binding: str
+    pub member: str
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum RootUse {
+    Value
+    Call
+    Extend
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct RootDemand {
+    pub unit: UnitId
+    pub root_use: RootUse
+}
+
+pub struct SignatureDemand {
+    pub unit: UnitId
+    pub root_use: RootUse
+    pub roots: Vec<u64>
+}
+
+pub struct RuntimeManifest {
+    pub source: str
+    pub prologue: ByteRange
+    pub units: Vec<Unit>
+    pub exports: Exports
+    bindings: Map<str, UnitId>
+    names: Map<str, UnitId>
+    pub core: Map<str, CoreReference>
+    pub dispatchers: Map<str, str>
+    dispatcher_bindings: Set<str>
+    dependencies: Vec<Vec<UnitId>>
+    runs: Vec<Vec<UnitId>>
+    for_values: Vec<bool>
+    attached: Vec<Vec<UnitId>>
+    installs: Vec<Vec<UnitId>>
+    conditions: Vec<Vec<UnitId>>
+    conditional: Vec<Vec<UnitId>>
+    sharers: Vec<Vec<UnitId>>
+    shared: Vec<Vec<UnitId>>
+    blockers: Vec<Vec<UnitId>>
+    lean: Vec<UnitId>
+}
+
+// ---------------------------------------------------------------------------
+// String / byte helpers
+
+priv fn is_ascii_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == 0x0b || b == 0x0c
+}
+
+priv fn is_ascii_alpha(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+}
+
+priv fn is_ascii_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+priv fn is_ascii_alnum(b: u8) -> bool {
+    is_ascii_alpha(b) || is_ascii_digit(b)
+}
+
+priv fn trim_start_bytes(bs: [u8], start: u64, end: u64) -> u64 {
+    let i = start
+    while i < end && is_ascii_ws(bs[i]) {
+        i += 1
+    }
+    i
+}
+
+priv fn trim_end_bytes(bs: [u8], start: u64, end: u64) -> u64 {
+    let i = end
+    while i > start && is_ascii_ws(bs[i - 1]) {
+        i -= 1
+    }
+    i
+}
+
+pub fn is_header_line(line: str) -> bool {
+    let bs: [u8] = line
+    let i = trim_start_bytes(bs, 0, bs.len())
+    i + 3 <= bs.len() && bs[i] == '/' && bs[i + 1] == '/' && bs[i + 2] == '@'
+}
+
+priv fn line_at(bs: [u8], offset: u64) -> u64 {
+    let limit = if offset < bs.len() { offset } else { bs.len() }
+    let count: u64 = 1
+    for i in 0..limit {
+        if bs[i] == '\n' {
+            count += 1
+        }
+    }
+    count
+}
+
+priv fn is_identifier(word: str) -> bool {
+    let bs: [u8] = word
+    if bs.is_empty() {
+        return false
+    }
+    let first = bs[0]
+    if !(is_ascii_alpha(first) || first == '_' || first == '$') {
+        return false
+    }
+    for i in 1..bs.len() {
+        let c = bs[i]
+        if !(is_ascii_alnum(c) || c == '_' || c == '$') {
+            return false
+        }
+    }
+    true
+}
+
+priv fn is_unit_name(name: str) -> bool {
+    let bs: [u8] = name
+    if bs.is_empty() {
+        return false
+    }
+    for b in bs {
+        if !(is_ascii_alnum(b) || b == '_' || b == '$' || b == '.' || b == '-') {
+            return false
+        }
+    }
+    true
+}
+
+priv fn cmp_str(a: str, b: str) -> Ordering {
+    let ab: [u8] = a
+    let bb: [u8] = b
+    let min_len = if ab.len() < bb.len() { ab.len() } else { bb.len() }
+    for i in 0..min_len {
+        if ab[i] < bb[i] { return .Less }
+        if ab[i] > bb[i] { return .Greater }
+    }
+    if ab.len() < bb.len() { .Less } else if ab.len() > bb.len() { .Greater } else { .Equal }
+}
+
+priv fn cmp_str_ci(a: str, b: str) -> Ordering {
+    let ab: [u8] = a
+    let bb: [u8] = b
+    let min_len = if ab.len() < bb.len() { ab.len() } else { bb.len() }
+    for i in 0..min_len {
+        let ca = if ab[i] >= 'A' && ab[i] <= 'Z' { ab[i] + 32 } else { ab[i] }
+        let cb = if bb[i] >= 'A' && bb[i] <= 'Z' { bb[i] + 32 } else { bb[i] }
+        if ca < cb { return .Less }
+        if ca > cb { return .Greater }
+    }
+    if ab.len() < bb.len() { .Less } else if ab.len() > bb.len() { .Greater } else { cmp_str(a, b) }
+}
+
+priv fn sort_dedup_units(mut xs: Vec<UnitId>) {
+    if xs.len() <= 1 {
+        return
+    }
+    xs.sort_by({ a, b =>
+        if a.index < b.index { .Less } else if a.index > b.index { .Greater } else { .Equal }
+    })
+    let write: u64 = 1
+    for i in 1..xs.len() {
+        if xs[i].index != xs[write - 1].index {
+            xs[write] = xs[i]
+            write += 1
+        }
+    }
+    while xs.len() > write {
+        let _ = xs.pop() catch { std.NotFound { .. } => break }
+    }
+}
+
+priv fn vec_has_unit(xs: [UnitId], target: UnitId) -> bool {
+    for x in xs {
+        if x.index == target.index { return true }
+    }
+    false
+}
+
+priv fn vec_has_str(xs: [str], target: str) -> bool {
+    for x in xs {
+        if x == target { return true }
+    }
+    false
+}
+
+priv fn bsearch_str(xs: [str], target: str) -> bool {
+    let lo: u64 = 0
+    let hi = xs.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let c = cmp_str(xs[mid], target)
+        if c == .Equal { return true }
+        if c == .Less { lo = mid + 1 } else { hi = mid }
+    }
+    false
+}
+
+priv fn slice_str(src: str, start: u64, end: u64) -> str {
+    let v: view str = src[start..end]
+    v.to_owned()
+}
+
+priv fn find_sub(bs: [u8], from: u64, pat: [u8]) -> Option<u64> {
+    if pat.is_empty() || from + pat.len() > bs.len() {
+        return .None
+    }
+    let pos = std.bytes.find(bs, from, bs.len(), pat)
+    if pos < bs.len() { .Some(pos) } else { .None }
+}
+
+priv fn parse_u64_range(bs: [u8], start: u64, end: u64) -> u64 {
+    let val: u64 = 0
+    for i in start..end {
+        val = val * 10 + (bs[i] - '0').to_u64()
+    }
+    val
+}
+
+priv fn word_list_contains(bs: [u8], start: u64, end: u64, needle: [u8]) -> bool {
+    let i = start
+    while i < end {
+        while i < end && is_ascii_ws(bs[i]) { i += 1 }
+        if i >= end { break }
+        let ws = i
+        while i < end && !is_ascii_ws(bs[i]) { i += 1 }
+        if std.bytes.eq(bs[ws..i], needle) { return true }
+    }
+    false
+}
+
+priv fn is_ident_byte_rm(b: u8) -> bool {
+    is_ascii_alnum(b) || b == '_' || b == '$'
+}
+
+// ---------------------------------------------------------------------------
+// Header parsing
+
+priv fn split_ws(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let bs: [u8] = s
+    let n = bs.len()
+    let i: u64 = 0
+    while i < n {
+        while i < n && is_ascii_ws(bs[i]) { i += 1 }
+        if i >= n { break }
+        let start = i
+        while i < n && !is_ascii_ws(bs[i]) { i += 1 }
+        out.push(slice_str(s, start, i))
+    }
+    out
+}
+
+priv fn is_header_kw(word: str) -> bool {
+    word == "effect:" || word == "install:" || word == "when:" || word == "unless:" || word == "requires:"
+}
+
+@derive(Eq, Show)
+priv struct HeaderError {
+    message: str
+}
+
+priv fn parse_header_list(words: [str], mut pos: u64, name: str, what: str, allow_units: bool) -> Vec<str> fails { HeaderError } {
+    let items: Vec<str> = []
+    while pos < words.len() && !is_header_kw(words[pos]) {
+        let word = words[pos]
+        pos += 1
+        let parts = word.split(",")
+        for part in parts {
+            if part.is_empty() { continue }
+            let ok = if is_identifier(part) {
+                true
+            } else if allow_units {
+                let segs = part.split(".")
+                for seg in segs {
+                    if !is_identifier(seg) { break false }
+                } else { true }
+            } else {
+                false
+            }
+            if !ok {
+                fail HeaderError { message: "unit `$name`: invalid $what `$part`" }
+            }
+            items.push(part.clone())
+        }
+        if !word.ends_with(",") {
+            break
+        }
+    }
+    items
+}
+
+priv struct ParsedHeader {
+    is_exports: bool
+    name: str
+    compile_time: bool
+    mutator: bool
+    effect: Option<Effect>
+    req_bindings: Vec<str>
+}
+
+priv fn parse_unit_header(first: str, continued: [str]) -> ParsedHeader fails { HeaderError } {
+    let words: Vec<str> = []
+    for w in split_ws(first) { words.push(w.clone()) }
+    for line in continued {
+        for w in split_ws(line) { words.push(w.clone()) }
+    }
+    let pos: u64 = 0
+    let name = if pos < words.len() {
+        let n = words[pos].clone()
+        pos += 1
+        n
+    } else {
+        ""
+    }
+    if !is_unit_name(name) {
+        fail HeaderError { message: "invalid unit name `$name`" }
+    }
+    let compile_time = false
+    if pos < words.len() && words[pos] == "compile-time" {
+        compile_time = true
+        pos += 1
+    }
+    let mutator = false
+    if pos < words.len() && words[pos] == "mutator" {
+        mutator = true
+        pos += 1
+    }
+    let values = false
+    if pos < words.len() && words[pos] == "values" {
+        values = true
+        pos += 1
+    }
+    let effect: Option<Effect> = .None
+    if pos < words.len() && words[pos] == "effect" {
+        pos += 1
+        effect = .Some(Effect {
+            targets: []
+            install: false
+            when_bindings: []
+            unless_bindings: []
+            values: false
+        })
+    } else if pos < words.len() && (words[pos] == "effect:" || words[pos] == "install:") {
+        let kw = words[pos].clone()
+        pos += 1
+        let install = kw == "install:"
+        let kw_name = if install { "install" } else { "effect" }
+        let targets = parse_header_list(words.view_of(), mut pos, name, "$kw_name target", false)?
+        if targets.is_empty() {
+            fail HeaderError { message: "unit `$name`: `$kw_name:` names no binding" }
+        }
+        effect = .Some(Effect {
+            targets
+            install
+            when_bindings: []
+            unless_bindings: []
+            values
+        })
+    }
+    if values {
+        let ok = match effect {
+            .Some(ef) => ef.values && !ef.install
+            .None => false
+        }
+        if !ok {
+            fail HeaderError { message: "unit `$name`: `values` needs `effect:` with a target" }
+        }
+    }
+    for kw in ["when:", "unless:"] {
+        if pos >= words.len() || words[pos] != kw {
+            continue
+        }
+        pos += 1
+        let is_when = kw == "when:"
+        match effect {
+            .Some(ef) if !ef.install && !ef.targets.is_empty() => {
+                let list = parse_header_list(words.view_of(), mut pos, name, "`$kw` binding", is_when)?
+                if is_when {
+                    effect = .Some(Effect {
+                        targets: ef.targets.clone()
+                        install: ef.install
+                        when_bindings: list
+                        unless_bindings: ef.unless_bindings.clone()
+                        values: ef.values
+                    })
+                } else {
+                    effect = .Some(Effect {
+                        targets: ef.targets.clone()
+                        install: ef.install
+                        when_bindings: ef.when_bindings.clone()
+                        unless_bindings: list
+                        values: ef.values
+                    })
+                }
+            }
+            _ => fail HeaderError { message: "unit `$name`: `$kw` needs `effect:` with a target" }
+        }
+    }
+    let req_bindings: Vec<str> = []
+    if pos < words.len() && words[pos] == "requires:" {
+        pos += 1
+        req_bindings = parse_header_list(words.view_of(), mut pos, name, "required binding", false)?
+    }
+    if pos < words.len() {
+        let rest_b = std.bytes.Bytes.new()
+        for j in pos..words.len() {
+            if j > pos { rest_b.push_byte(' ') }
+            rest_b.push_str(words[j])
+        }
+        let rest = rest_b.to_str() ?? ""
+        fail HeaderError { message: "unit `$name`: unexpected `$rest`; expected `compile-time`, `mutator`, `values`, `effect`, `install:` or `requires:`" }
+    }
+    ParsedHeader { is_exports: false, name, compile_time, mutator, effect, req_bindings }
+}
+
+priv struct PendingHeader {
+    start: u64
+    end: u64
+    line: u64
+    exports: bool
+    first: str
+    continued: Vec<str>
+}
+
+priv struct Section {
+    header: ParsedHeader
+    header_range: ByteRange
+    body: ByteRange
+}
+
+priv fn split_sections_fast(source: str, mut errors: Vec<ManifestError>) -> Option<(u64, Vec<Section>)> {
+    let sb: [u8] = source
+    let n = sb.len()
+    let pending: Vec<PendingHeader> = []
+    let pat: [u8] = "//@"
+    let prev_end: u64 = 0
+    let search_pos: u64 = 0
+    let line_idx: u64 = 1
+    let counted_to: u64 = 0
+    while search_pos < n {
+        let hit = std.bytes.find(sb, search_pos, n, pat)
+        if hit >= n { break }
+        let ls = hit
+        while ls > 0 && sb[ls - 1] != '\n' { ls -= 1 }
+        let line_end = std.bytes.find_byte(sb, hit + 3, n, '\n')
+        let end = if line_end < n { line_end + 1 } else { n }
+        let trim_s = trim_start_bytes(sb, ls, end)
+        if trim_s != hit {
+            search_pos = end
+            continue
+        }
+        // Count lines only between counted_to and ls (rare: only 2,446 header lines!).
+        let cp = counted_to
+        while cp < ls {
+            let nl = std.bytes.find_byte(sb, cp, ls, '\n')
+            if nl >= ls { break }
+            line_idx += 1
+            cp = nl + 1
+        }
+        counted_to = ls
+        let le = trim_end_bytes(sb, hit + 3, end)
+        let rstart = hit + 3
+        let rlen = le - rstart
+        let is_unit = rlen > 4 && sb[rstart] == 'u' && sb[rstart + 1] == 'n' && sb[rstart + 2] == 'i' && sb[rstart + 3] == 't' && is_ascii_ws(sb[rstart + 4])
+        if is_unit {
+            pending.push(PendingHeader {
+                start: ls
+                end
+                line: line_idx
+                exports: false
+                first: slice_str(source, rstart + 4, le)
+                continued: []
+            })
+        } else if rlen == 7 && std.bytes.eq(sb[rstart..le], "exports") {
+            pending.push(PendingHeader {
+                start: ls
+                end
+                line: line_idx
+                exports: true
+                first: ""
+                continued: []
+            })
+        } else if rlen == 0 || is_ascii_ws(sb[rstart]) {
+            if prev_end == ls && !pending.is_empty() && !pending[pending.len() - 1].exports {
+                let last_i = pending.len() - 1
+                pending[last_i].continued.push(slice_str(source, rstart, le))
+                pending[last_i].end = end
+            } else {
+                errors.push(ManifestError {
+                    line: line_idx
+                    message: "a `//@` continuation line must directly follow a `//@unit` header"
+                })
+            }
+        } else {
+            let txt = slice_str(source, trim_s, le)
+            errors.push(ManifestError {
+                line: line_idx
+                message: "unknown manifest header `$txt`; expected `//@unit`, `//@exports` or a `//@ ` continuation"
+            })
+        }
+        prev_end = end
+        search_pos = end
+    }
+    if pending.is_empty() {
+        errors.push(ManifestError { line: 1, message: "the runtime has no `//@unit` headers" })
+        return .None
+    }
+    let prologue_end = pending[0].start
+    let sections: Vec<Section> = Vec.with_capacity(pending.len())
+    for i in 0..pending.len() {
+        let ph = pending[i]
+        let body_end = if i + 1 < pending.len() { pending[i + 1].start } else { n }
+        if ph.exports {
+            if i + 1 != pending.len() {
+                errors.push(ManifestError { line: ph.line, message: "`//@exports` must be the last header" })
+            }
+            sections.push(Section {
+                header: ParsedHeader { is_exports: true, name: "", compile_time: false, mutator: false, effect: .None, req_bindings: [] }
+                header_range: ByteRange { start: ph.start, end: ph.end }
+                body: ByteRange { start: ph.end, end: body_end }
+            })
+        } else {
+            let parsed = try parse_unit_header(ph.first, ph.continued.view_of())
+            match parsed {
+                .Ok(hdr) => sections.push(Section {
+                    header: hdr
+                    header_range: ByteRange { start: ph.start, end: ph.end }
+                    body: ByteRange { start: ph.end, end: body_end }
+                })
+                .Err(msg) => errors.push(ManifestError { line: ph.line, message: msg.message })
+            }
+        }
+    }
+    if !pending[pending.len() - 1].exports {
+        errors.push(ManifestError {
+            line: line_at(sb, n)
+            message: "the runtime must end with an `//@exports` section"
+        })
+    }
+    .Some((prologue_end, sections))
+}
+
+priv fn parse_exports_fast(source: str, range: ByteRange) -> (Vec<str>, Option<str>) {
+    let sb: [u8] = source
+    let open = std.bytes.find_byte(sb, range.start, range.end, '{')
+    let close = std.bytes.find_byte(sb, open + 1, range.end, '}')
+    let names: Vec<str> = []
+    let pos = open + 1
+    while pos < close {
+        while pos < close && (is_ascii_ws(sb[pos]) || sb[pos] == ',') { pos += 1 }
+        if pos >= close { break }
+        let ws = pos
+        while pos < close && is_ident_byte_rm(sb[pos]) { pos += 1 }
+        if pos > ws {
+            names.push(slice_str(source, ws, pos))
+        }
+    }
+    let hp = trim_start_bytes(sb, range.start, open)
+    let wrapper: Option<str> = .None
+    if hp + 6 < open && std.bytes.eq(sb[hp..(hp + 6)], "return") {
+        let wp = trim_start_bytes(sb, hp + 6, open)
+        let we = wp
+        while we < open && is_ident_byte_rm(sb[we]) { we += 1 }
+        if we > wp && !std.bytes.eq(sb[wp..we], "Object") {
+            wrapper = .Some(slice_str(source, wp, we))
+        }
+    }
+    (names, wrapper)
+}
+
+priv fn skip_js_ws_and_comments(sb: [u8], pos_in: u64, end: u64) -> u64 {
+    let pos = pos_in
+    while pos < end {
+        let b = sb[pos]
+        if is_ascii_ws(b) {
+            pos += 1
+        } else if b == '/' && pos + 1 < end && sb[pos + 1] == '/' {
+            pos = std.bytes.find_byte(sb, pos + 2, end, '\n')
+        } else if b == '/' && pos + 1 < end && sb[pos + 1] == '*' {
+            let p = pos + 2
+            while p + 1 < end && !(sb[p] == '*' && sb[p + 1] == '/') { p += 1 }
+            pos = if p + 1 < end { p + 2 } else { end }
+        } else {
+            break
+        }
+    }
+    pos
+}
+
+priv fn parse_core_table_fast(source: str, units: [Unit]) -> Map<str, CoreReference> {
+    let sb: [u8] = source
+    let table: Map<str, CoreReference> = Map.new()
+    let cells_opt: Option<u64> = for i in 0..units.len() {
+        if units[i].name == CORE_CELLS { break .Some(i) }
+    } else { .None }
+    let hub_opt: Option<u64> = for i in 0..units.len() {
+        if units[i].name == CORE_HUB { break .Some(i) }
+    } else { .None }
+    let .Some(cells_i) = cells_opt else { return table }
+    let cells_br = units[cells_i].body_range
+    let pos = std.bytes.find_byte(sb, cells_br.start, cells_br.end, '{') + 1
+    while pos < cells_br.end {
+        pos = skip_js_ws_and_comments(sb, pos, cells_br.end)
+        if pos >= cells_br.end || sb[pos] == '}' { break }
+        let ks = pos
+        while pos < cells_br.end && is_ident_byte_rm(sb[pos]) { pos += 1 }
+        if pos == ks { break }
+        let name = slice_str(source, ks, pos)
+        table.insert(name.clone(), CoreReference { kind: .Cell, binding: name, member: "" })
+        pos = skip_js_ws_and_comments(sb, pos, cells_br.end)
+        if pos < cells_br.end && sb[pos] == ':' {
+            pos += 1
+            let depth: u64 = 0
+            while pos < cells_br.end {
+                let c = sb[pos]
+                if c == '"' || c == '\'' {
+                    let q = c
+                    pos += 1
+                    while pos < cells_br.end && sb[pos] != q {
+                        if sb[pos] == '\\' { pos += 1 }
+                        pos += 1
+                    }
+                    if pos < cells_br.end { pos += 1 }
+                    continue
+                }
+                if c == '(' || c == '[' || c == '{' {
+                    depth += 1
+                } else if c == ')' || c == ']' {
+                    if depth > 0 { depth -= 1 }
+                } else if c == '}' && depth > 0 {
+                    depth -= 1
+                } else if (c == ',' || c == '}') && depth == 0 {
+                    break
+                }
+                pos += 1
+            }
+        }
+        if pos < cells_br.end && sb[pos] == ',' {
+            pos += 1
+        }
+    }
+    let .Some(hub_i) = hub_opt else { return table }
+    let hub_br = units[hub_i].body_range
+    let hpos = std.bytes.find_byte(sb, hub_br.start, hub_br.end, '{') + 1
+    while hpos < hub_br.end {
+        hpos = skip_js_ws_and_comments(sb, hpos, hub_br.end)
+        if hpos >= hub_br.end || sb[hpos] == '}' { break }
+        let ks = hpos
+        while hpos < hub_br.end && is_ident_byte_rm(sb[hpos]) { hpos += 1 }
+        if hpos == ks { break }
+        let name = slice_str(source, ks, hpos)
+        hpos = skip_js_ws_and_comments(sb, hpos, hub_br.end)
+        let ref_val = if hpos < hub_br.end && sb[hpos] == ':' {
+            hpos = skip_js_ws_and_comments(sb, hpos + 1, hub_br.end)
+            let bs_s = hpos
+            while hpos < hub_br.end && is_ident_byte_rm(sb[hpos]) { hpos += 1 }
+            let bname = slice_str(source, bs_s, hpos)
+            hpos = skip_js_ws_and_comments(sb, hpos, hub_br.end)
+            if hpos < hub_br.end && sb[hpos] == '.' {
+                hpos = skip_js_ws_and_comments(sb, hpos + 1, hub_br.end)
+                let ms_s = hpos
+                while hpos < hub_br.end && is_ident_byte_rm(sb[hpos]) { hpos += 1 }
+                let mname = slice_str(source, ms_s, hpos)
+                CoreReference { kind: .Member, binding: bname, member: mname }
+            } else {
+                CoreReference { kind: .Binding, binding: bname, member: "" }
+            }
+        } else {
+            CoreReference { kind: .Binding, binding: name.clone(), member: "" }
+        }
+        table.insert(name, ref_val)
+        hpos = skip_js_ws_and_comments(sb, hpos, hub_br.end)
+        if hpos < hub_br.end && sb[hpos] == ',' {
+            hpos += 1
+        }
+    }
+    table
+}
+
+priv fn parse_dispatchers_fast(source: str, units: [Unit], tsv: str, col4_ranges: [ByteRange]) -> Map<str, str> {
+    let sb: [u8] = source
+    let tb: [u8] = tsv
+    let cm_b: [u8] = CORE_METHOD
+    let table: Map<str, str> = Map.new()
+    for ui in 0..units.len() {
+        let cr = col4_ranges[ui]
+        if !word_list_contains(tb, cr.start, cr.end, cm_b) {
+            continue
+        }
+        let br = units[ui].body_range
+        let pos = br.start
+        while pos < br.end {
+            let hit = std.bytes.find(sb, pos, br.end, cm_b)
+            if hit >= br.end { break }
+            let after = hit + cm_b.len()
+            pos = after
+            // Verify word boundaries around coreMethod
+            if hit > br.start && is_ident_byte_rm(sb[hit - 1]) { continue }
+            if after < br.end && is_ident_byte_rm(sb[after]) { continue }
+            let p_open = skip_js_ws_and_comments(sb, after, br.end)
+            if p_open >= br.end || sb[p_open] != '(' { continue }
+            let p_q = skip_js_ws_and_comments(sb, p_open + 1, br.end)
+            if p_q >= br.end || (sb[p_q] != '"' && sb[p_q] != '\'') { continue }
+            let q = sb[p_q]
+            let ks = p_q + 1
+            let ke = std.bytes.find_byte(sb, ks, br.end, q)
+            if ke >= br.end { continue }
+            // Walk back past whitespace, '=', bname
+            let back = hit
+            while back > br.start && is_ascii_ws(sb[back - 1]) { back -= 1 }
+            if back <= br.start || sb[back - 1] != '=' { continue }
+            back -= 1
+            while back > br.start && is_ascii_ws(sb[back - 1]) { back -= 1 }
+            let b_end = back
+            while back > br.start && is_ident_byte_rm(sb[back - 1]) { back -= 1 }
+            if back == b_end { continue }
+            let bname = slice_str(source, back, b_end)
+            let key = slice_str(source, ks, ke)
+            table.insert(key, bname)
+        }
+    }
+    table
+}
+
+priv fn split_sections(source: str, mut errors: Vec<ManifestError>) -> Option<(u64, Vec<Section>)> {
+    let sb: [u8] = source
+    let n = sb.len()
+    let pending: Vec<PendingHeader> = []
+    let prev_header = false
+    let offset: u64 = 0
+    let line_idx: u64 = 0
+    while offset < n {
+        let start = offset
+        let end = offset
+        while end < n && sb[end] != '\n' { end += 1 }
+        if end < n { end += 1 }
+        offset = end
+        line_idx += 1
+        let line_v: view str = source[start..end]
+        let ls = trim_start_bytes(sb, start, end)
+        let le = trim_end_bytes(sb, ls, end)
+        if !(ls + 3 <= le && sb[ls] == '/' && sb[ls + 1] == '/' && sb[ls + 2] == '@') {
+            prev_header = false
+            continue
+        }
+        let rest = slice_str(source, ls + 3, le)
+        let rb: [u8] = rest
+        let is_unit = rb.len() > 4 && rest.starts_with("unit") && is_ascii_ws(rb[4])
+        if is_unit {
+            let rem = slice_str(rest, 4, rb.len())
+            pending.push(PendingHeader {
+                start
+                end: offset
+                line: line_idx
+                exports: false
+                first: rem
+                continued: []
+            })
+        } else if rest == "exports" {
+            pending.push(PendingHeader {
+                start
+                end: offset
+                line: line_idx
+                exports: true
+                first: ""
+                continued: []
+            })
+        } else if rest.is_empty() || is_ascii_ws(rb[0]) {
+            if prev_header && !pending.is_empty() && !pending[pending.len() - 1].exports {
+                let last_i = pending.len() - 1
+                pending[last_i].continued.push(rest)
+                pending[last_i].end = offset
+            } else {
+                errors.push(ManifestError {
+                    line: line_idx
+                    message: "a `//@` continuation line must directly follow a `//@unit` header"
+                })
+            }
+        } else {
+            let txt = line_v.to_owned().trim()
+            errors.push(ManifestError {
+                line: line_idx
+                message: "unknown manifest header `$txt`; expected `//@unit`, `//@exports` or a `//@ ` continuation"
+            })
+        }
+        prev_header = true
+    }
+    if pending.is_empty() {
+        errors.push(ManifestError { line: 1, message: "the runtime has no `//@unit` headers" })
+        return .None
+    }
+    let prologue_end = pending[0].start
+    let sections: Vec<Section> = []
+    for i in 0..pending.len() {
+        let ph = pending[i]
+        let body_end = if i + 1 < pending.len() { pending[i + 1].start } else { n }
+        if ph.exports {
+            if i + 1 != pending.len() {
+                errors.push(ManifestError { line: ph.line, message: "`//@exports` must be the last header" })
+            }
+            sections.push(Section {
+                header: ParsedHeader { is_exports: true, name: "", compile_time: false, mutator: false, effect: .None, req_bindings: [] }
+                header_range: ByteRange { start: ph.start, end: ph.end }
+                body: ByteRange { start: ph.end, end: body_end }
+            })
+        } else {
+            let parsed = try parse_unit_header(ph.first, ph.continued.view_of())
+            match parsed {
+                .Ok(hdr) => sections.push(Section {
+                    header: hdr
+                    header_range: ByteRange { start: ph.start, end: ph.end }
+                    body: ByteRange { start: ph.end, end: body_end }
+                })
+                .Err(msg) => errors.push(ManifestError { line: ph.line, message: msg.message })
+            }
+        }
+    }
+    if !pending[pending.len() - 1].exports {
+        errors.push(ManifestError {
+            line: line_at(sb, n)
+            message: "the runtime must end with an `//@exports` section"
+        })
+    }
+    .Some((prologue_end, sections))
+}
+
+priv fn parse_exports(source: str, range: ByteRange) -> (Vec<str>, Option<str>) fails { ManifestError } {
+    let sb: [u8] = source
+    let toks = try light_cljs.js_syntax.lex_section(source, range.start, range.end, false)
+    let tokens = match toks {
+        .Ok(t) => t
+        .Err(e) => fail ManifestError { line: line_at(sb, e.offset), message: e.message }
+    }
+    let shape_err = ManifestError {
+        line: line_at(sb, range.start)
+        message: "the export section must be `return Object.freeze({name, ...});` followed by `})()`"
+    }
+    let n = tokens.len()
+    let wrapped = n > 2
+        && tokens[0].text(source) == "return"
+        && tokens[1].kind == .Name
+        && is_identifier(tokens[1].text(source))
+        && tokens[2].text(source) == "("
+    let head_len: u64 = if wrapped { 8 } else { 6 }
+    let tail_len: u64 = if wrapped { 8 } else { 7 }
+    if n < head_len + tail_len {
+        fail shape_err
+    }
+    let head_ok = if wrapped {
+        tokens[0].text(source) == "return"
+            && tokens[2].text(source) == "("
+            && tokens[3].text(source) == "Object"
+            && tokens[4].text(source) == "."
+            && tokens[5].text(source) == "freeze"
+            && tokens[6].text(source) == "("
+            && tokens[7].text(source) == "{"
+    } else {
+        tokens[0].text(source) == "return"
+            && tokens[1].text(source) == "Object"
+            && tokens[2].text(source) == "."
+            && tokens[3].text(source) == "freeze"
+            && tokens[4].text(source) == "("
+            && tokens[5].text(source) == "{"
+    }
+    let ts = n - tail_len
+    let tail_ok = if wrapped {
+        tokens[ts].text(source) == "}"
+            && tokens[ts + 1].text(source) == ")"
+            && tokens[ts + 2].text(source) == ")"
+            && tokens[ts + 3].text(source) == ";"
+            && tokens[ts + 4].text(source) == "}"
+            && tokens[ts + 5].text(source) == ")"
+            && tokens[ts + 6].text(source) == "("
+            && tokens[ts + 7].text(source) == ")"
+    } else {
+        tokens[ts].text(source) == "}"
+            && tokens[ts + 1].text(source) == ")"
+            && tokens[ts + 2].text(source) == ";"
+            && tokens[ts + 3].text(source) == "}"
+            && tokens[ts + 4].text(source) == ")"
+            && tokens[ts + 5].text(source) == "("
+            && tokens[ts + 6].text(source) == ")"
+    }
+    if !head_ok || !tail_ok {
+        fail shape_err
+    }
+    let names: Vec<str> = []
+    let list_len = ts - head_len
+    for idx in 0..list_len {
+        let tok = tokens[head_len + idx]
+        let txt = tok.text(source)
+        if idx % 2 == 0 {
+            if tok.kind == .Name && is_identifier(txt) {
+                names.push(txt)
+            } else {
+                fail shape_err
+            }
+        } else if txt != "," {
+            fail shape_err
+        }
+    }
+    let wrapper: Option<str> = if wrapped { .Some(tokens[1].text(source)) } else { .None }
+    (names, wrapper)
+}
+
+priv fn expect_core_head(source: str, tokens: [light_cljs.js_syntax.Token], head: [str], start: u64) -> u64 fails { ManifestError } {
+    let sb: [u8] = source
+    if tokens.len() <= head.len() {
+        fail ManifestError { line: line_at(sb, start), message: "expected core table header" }
+    }
+    for i in 0..head.len() {
+        if tokens[i].text(source) != head[i] {
+            fail ManifestError { line: line_at(sb, start), message: "expected core table header" }
+        }
+    }
+    head.len()
+}
+
+priv fn parse_core_table(source: str, units: [Unit], bindings: Map<str, UnitId>) -> Map<str, CoreReference> fails { ManifestError } {
+    let sb: [u8] = source
+    let table: Map<str, CoreReference> = Map.new()
+    let cells_opt: Option<u64> = for i in 0..units.len() {
+        if units[i].name == CORE_CELLS { break .Some(i) }
+    } else { .None }
+    let hub_opt: Option<u64> = for i in 0..units.len() {
+        if units[i].name == CORE_HUB { break .Some(i) }
+    } else { .None }
+    let (cells_i, hub_i) = match (cells_opt, hub_opt) {
+        (.None, .None) => return table
+        (.Some(c), .Some(h)) => (c, h)
+        (.Some(c), .None) => (c, c)
+        (.None, .Some(h)) => fail ManifestError {
+            line: line_at(sb, units[h].header_range.start)
+            message: "unit `core` comes with unit `coreCells`"
+        }
+    }
+    let cells = units[cells_i]
+    let ctoks_res = try light_cljs.js_syntax.lex(source, cells.body_range.start, cells.body_range.end)
+    let ctoks = match ctoks_res {
+        .Ok(t) => t
+        .Err(e) => fail ManifestError { line: line_at(sb, e.offset), message: e.message }
+    }
+    let at = expect_core_head(source, ctoks.view_of(), ["const", CORE_CELLS, "=", "{"], cells.body_range.start)?
+    while true {
+        if at >= ctoks.len() || ctoks[at].kind != .Name {
+            fail ManifestError { line: line_at(sb, cells.body_range.start), message: "`coreCells` must be a flat object literal" }
+        }
+        let key_tok = ctoks[at]
+        let name = key_tok.text(source)
+        if table.contains(name) {
+            fail ManifestError { line: line_at(sb, key_tok.start.to_u64()), message: "the core table lists `$name` twice" }
+        }
+        table.insert(name.clone(), CoreReference { kind: .Cell, binding: name.clone(), member: "" })
+        at += 1
+        if at < ctoks.len() && ctoks[at].text(source) == ":" {
+            let depth: u64 = 0
+            at += 1
+            while at < ctoks.len() {
+                let txt = ctoks[at].text(source)
+                if txt == "(" || txt == "[" || txt == "{" {
+                    depth += 1
+                } else if txt == ")" || txt == "]" {
+                    if depth > 0 { depth -= 1 }
+                } else if txt == "}" && depth > 0 {
+                    depth -= 1
+                } else if (txt == "," || txt == "}") && depth == 0 {
+                    break
+                }
+                at += 1
+            }
+        }
+        if at < ctoks.len() && ctoks[at].text(source) == "," {
+            at += 1
+        } else if at < ctoks.len() && ctoks[at].text(source) == "}" {
+            break
+        } else {
+            fail ManifestError { line: line_at(sb, key_tok.start.to_u64()), message: "`coreCells` must be a flat object literal" }
+        }
+    }
+    if at + 1 >= ctoks.len() || ctoks[at].text(source) != "}" || ctoks[at + 1].text(source) != ";" {
+        fail ManifestError { line: line_at(sb, cells.body_range.start), message: "`coreCells` must be a flat object literal" }
+    }
+    if hub_i == cells_i {
+        return table
+    }
+    let hub = units[hub_i]
+    let htoks_res = try light_cljs.js_syntax.lex(source, hub.body_range.start, hub.body_range.end)
+    let htoks = match htoks_res {
+        .Ok(t) => t
+        .Err(e) => fail ManifestError { line: line_at(sb, e.offset), message: e.message }
+    }
+    let hat = expect_core_head(
+        source
+        htoks.view_of()
+        ["const", CORE_HUB, "=", "Object", ".", "assign", "(", CORE_CELLS, ",", "{"]
+        hub.body_range.start
+    )?
+    while true {
+        if hat >= htoks.len() || htoks[hat].kind != .Name {
+            fail ManifestError { line: line_at(sb, hub.body_range.start), message: "bad `core` hub shape" }
+        }
+        let key_tok = htoks[hat]
+        let name = key_tok.text(source)
+        hat += 1
+        let ref_val = if hat < htoks.len() && htoks[hat].text(source) == ":" {
+            if hat + 1 >= htoks.len() || htoks[hat + 1].kind != .Name {
+                fail ManifestError { line: line_at(sb, key_tok.start.to_u64()), message: "bad `core` hub shape" }
+            }
+            let bname = htoks[hat + 1].text(source)
+            hat += 2
+            if hat < htoks.len() && htoks[hat].text(source) == "." {
+                if hat + 1 >= htoks.len() || htoks[hat + 1].kind != .Name {
+                    fail ManifestError { line: line_at(sb, key_tok.start.to_u64()), message: "bad `core` hub shape" }
+                }
+                let mname = htoks[hat + 1].text(source)
+                hat += 2
+                CoreReference { kind: .Member, binding: bname, member: mname }
+            } else {
+                CoreReference { kind: .Binding, binding: bname, member: "" }
+            }
+        } else {
+            CoreReference { kind: .Binding, binding: name.clone(), member: "" }
+        }
+        if !bindings.contains(ref_val.binding) {
+            fail ManifestError {
+                line: line_at(sb, key_tok.start.to_u64())
+                message: "the core table reads `${ref_val.binding}` for `$name`, which no unit declares"
+            }
+        }
+        if table.contains(name) {
+            fail ManifestError { line: line_at(sb, key_tok.start.to_u64()), message: "the core table lists `$name` twice" }
+        }
+        table.insert(name, ref_val)
+        if hat < htoks.len() && htoks[hat].text(source) == "," {
+            hat += 1
+        } else if hat < htoks.len() && htoks[hat].text(source) == "}" {
+            break
+        } else {
+            fail ManifestError { line: line_at(sb, key_tok.start.to_u64()), message: "bad `core` hub shape" }
+        }
+    }
+    if hat + 3 != htoks.len() || htoks[hat].text(source) != "}" || htoks[hat + 1].text(source) != ")" || htoks[hat + 2].text(source) != ";" {
+        fail ManifestError { line: line_at(sb, hub.body_range.start), message: "bad `core` hub shape" }
+    }
+    table
+}
+
+priv fn parse_dispatchers(source: str, units: [Unit]) -> Map<str, str> fails { ManifestErrors } {
+    let sb: [u8] = source
+    let table: Map<str, str> = Map.new()
+    let errors: Vec<ManifestError> = []
+    for unit in units {
+        if !bsearch_str(unit.references.view_of(), CORE_METHOD) {
+            continue
+        }
+        let toks_res = try light_cljs.js_syntax.lex(source, unit.body_range.start, unit.body_range.end)
+        let tokens = match toks_res {
+            .Ok(t) => t
+            .Err(e) => {
+                errors.push(ManifestError { line: line_at(sb, e.offset), message: e.message })
+                continue
+            }
+        }
+        for idx in 0..tokens.len() {
+            let tok = tokens[idx]
+            if tok.kind != .Name || tok.text(source) != CORE_METHOD {
+                continue
+            }
+            let ok_decl = idx >= 3
+                && (tokens[idx - 3].text(source) == "const" || tokens[idx - 3].text(source) == ",")
+                && tokens[idx - 2].kind == .Name
+                && tokens[idx - 1].text(source) == "="
+                && idx + 2 < tokens.len()
+                && tokens[idx + 1].text(source) == "("
+                && tokens[idx + 2].kind == .Str
+            if ok_decl {
+                let bname = tokens[idx - 2].text(source)
+                let ktok = tokens[idx + 2]
+                let key = slice_str(source, ktok.start.to_u64() + 1, ktok.end.to_u64() - 1)
+                if !key.contains("\\") {
+                    if table.contains(key) {
+                        errors.push(ManifestError {
+                            line: line_at(sb, tok.start.to_u64())
+                            message: "`coreMethod` registers a dispatcher for `$key` twice"
+                        })
+                    } else {
+                        table.insert(key, bname)
+                    }
+                    continue
+                }
+            }
+            errors.push(ManifestError {
+                line: line_at(sb, tok.start.to_u64())
+                message: "unit `${unit.name}`: invalid `coreMethod` call"
+            })
+        }
+    }
+    if !errors.is_empty() {
+        fail ManifestErrors { items: errors }
+    }
+    table
+}
+
+// ---------------------------------------------------------------------------
+// Parsing from compiled facts or live lexing
+
+priv struct CompiledFactsRow {
+    declares: Vec<str>
+    references: Vec<str>
+    load_time_calls: Vec<str>
+    load_time_runs: Vec<str>
+    assigns: Vec<str>
+    call_time_assigns: Vec<str>
+    load_time_appends: Vec<str>
+    has_effect_statements: bool
+}
+
+priv fn split_ws_slice(s: str) -> Vec<str> {
+    if s.is_empty() { return [] }
+    split_ws(s)
+}
+
+priv fn parse_compiled_facts_row(row: str, body: ByteRange) -> CompiledFactsRow {
+    let cols = row.split("\t")
+    let rstart = std.num.parse_u64(cols[0]) ?? 0
+    let rend = std.num.parse_u64(cols[1]) ?? 0
+    assert rstart == body.start && rend == body.end
+    let has_effect = (std.num.parse_u64(cols[2]) ?? 0) != 0
+    CompiledFactsRow {
+        declares: split_ws_slice(cols[3])
+        references: split_ws_slice(cols[4])
+        load_time_calls: split_ws_slice(cols[5])
+        load_time_runs: split_ws_slice(cols[6])
+        assigns: split_ws_slice(cols[7])
+        call_time_assigns: split_ws_slice(cols[8])
+        load_time_appends: split_ws_slice(cols[9])
+        has_effect_statements: has_effect
+    }
+}
+
+priv fn build_manifest_embedded_inner(source: str, slim: bool) -> RuntimeManifest fails { ManifestErrors } {
+    let errors: Vec<ManifestError> = []
+    let split_opt = split_sections_fast(source, mut errors)
+    if !errors.is_empty() {
+        fail ManifestErrors { items: errors }
+    }
+    let (prologue_end, sections) = match split_opt {
+        .Some(p) => p
+        .None => fail ManifestErrors { items: errors }
+    }
+    let tsv = light_cljs.runtime_facts_data.runtime_facts_tsv()
+    let tb: [u8] = tsv
+    let tlen = tb.len()
+    let tpos: u64 = 0
+    let units: Vec<Unit> = Vec.with_capacity(sections.len())
+    let col4_ranges: Vec<ByteRange> = Vec.with_capacity(sections.len())
+    let col6_ranges: Vec<ByteRange> = Vec.with_capacity(sections.len())
+    let col7_ranges: Vec<ByteRange> = Vec.with_capacity(sections.len())
+    let col8_ranges: Vec<ByteRange> = Vec.with_capacity(sections.len())
+    let col9_ranges: Vec<ByteRange> = Vec.with_capacity(sections.len())
+    let exports_opt: Option<Exports> = .None
+
+    for sec in sections {
+        if sec.header.is_exports {
+            let (names, wrapper) = if slim {
+                parse_exports_fast(source, sec.body)
+            } else {
+                let exp_res = try parse_exports(source, sec.body)
+                match exp_res {
+                    .Ok(p) => p
+                    .Err(e) => {
+                        errors.push(e)
+                        let empty_names: Vec<str> = []
+                        let no_wrap: Option<str> = .None
+                        (empty_names, no_wrap)
+                    }
+                }
+            }
+            exports_opt = .Some(Exports {
+                header_range: sec.header_range
+                body_range: sec.body
+                names
+                wrapper
+            })
+        } else {
+            let line_end = std.bytes.find_byte(tb, tpos, tlen, '\n')
+            let row_end = if line_end < tlen && line_end > tpos && tb[line_end - 1] == '\r' { line_end - 1 } else { line_end }
+            let rs = tpos
+            tpos = if line_end < tlen { line_end + 1 } else { tlen }
+
+            let c0_e = std.bytes.find_byte(tb, rs, row_end, '\t')
+            let c1_s = c0_e + 1
+            let c1_e = std.bytes.find_byte(tb, c1_s, row_end, '\t')
+            let c2_s = c1_e + 1
+            let c2_e = std.bytes.find_byte(tb, c2_s, row_end, '\t')
+            let c3_s = c2_e + 1
+            let c3_e = std.bytes.find_byte(tb, c3_s, row_end, '\t')
+            let c4_s = c3_e + 1
+            let c4_e = std.bytes.find_byte(tb, c4_s, row_end, '\t')
+            let c5_s = c4_e + 1
+            let c5_e = std.bytes.find_byte(tb, c5_s, row_end, '\t')
+            let c6_s = c5_e + 1
+            let c6_e = std.bytes.find_byte(tb, c6_s, row_end, '\t')
+            let c7_s = c6_e + 1
+            let c7_e = std.bytes.find_byte(tb, c7_s, row_end, '\t')
+            let c8_s = c7_e + 1
+            let c8_e = std.bytes.find_byte(tb, c8_s, row_end, '\t')
+            let c9_s = c8_e + 1
+            let c9_e = row_end
+
+            assert parse_u64_range(tb, rs, c0_e) == sec.body.start && parse_u64_range(tb, c1_s, c1_e) == sec.body.end
+            let has_effect = parse_u64_range(tb, c2_s, c2_e) != 0
+            let declares: Vec<str> = if c3_e > c3_s { split_ws(slice_str(tsv, c3_s, c3_e)) } else { [] }
+            let references: Vec<str> = if !slim && c4_e > c4_s { split_ws(slice_str(tsv, c4_s, c4_e)) } else { [] }
+            let load_time_calls: Vec<str> = if !slim && c5_e > c5_s { split_ws(slice_str(tsv, c5_s, c5_e)) } else { [] }
+            let load_time_runs: Vec<str> = if !slim && c6_e > c6_s { split_ws(slice_str(tsv, c6_s, c6_e)) } else { [] }
+            let assigns: Vec<str> = if !slim && c7_e > c7_s { split_ws(slice_str(tsv, c7_s, c7_e)) } else { [] }
+            let call_time_assigns: Vec<str> = if !slim && c8_e > c8_s { split_ws(slice_str(tsv, c8_s, c8_e)) } else { [] }
+            let load_time_appends: Vec<str> = if !slim && c9_e > c9_s { split_ws(slice_str(tsv, c9_s, c9_e)) } else { [] }
+
+            col4_ranges.push(ByteRange { start: c4_s, end: c4_e })
+            col6_ranges.push(ByteRange { start: c6_s, end: c6_e })
+            col7_ranges.push(ByteRange { start: c7_s, end: c7_e })
+            col8_ranges.push(ByteRange { start: c8_s, end: c8_e })
+            col9_ranges.push(ByteRange { start: c9_s, end: c9_e })
+
+            units.push(Unit {
+                name: sec.header.name.clone()
+                header_range: sec.header_range
+                body_range: sec.body
+                req_bindings: sec.header.req_bindings.clone()
+                compile_time: sec.header.compile_time
+                mutator: sec.header.mutator
+                effect: sec.header.effect.clone()
+                declares
+                references
+                load_time_calls
+                load_time_runs
+                assigns
+                call_time_assigns
+                load_time_appends
+                has_effect_statements: has_effect
+            })
+        }
+    }
+
+    let bindings: Map<str, UnitId> = Map.new()
+    let names: Map<str, UnitId> = Map.new()
+    for i in 0..units.len() {
+        let uname = units[i].name.clone()
+        names.insert(uname, UnitId { index: i })
+        for b in units[i].declares {
+            bindings.insert(b.clone(), UnitId { index: i })
+        }
+    }
+    let core: Map<str, CoreReference> = if slim {
+        parse_core_table_fast(source, units.view_of())
+    } else {
+        let core_res = try parse_core_table(source, units.view_of(), bindings)
+        match core_res {
+            .Ok(c) => c
+            .Err(e) => { errors.push(e); Map.new() }
+        }
+    }
+    let dispatchers: Map<str, str> = if slim {
+        parse_dispatchers_fast(source, units.view_of(), tsv, col4_ranges.view_of())
+    } else {
+        let disp_res = try parse_dispatchers(source, units.view_of())
+        match disp_res {
+            .Ok(d) => d
+            .Err(errs) => {
+                for e in errs.items { errors.push(e.clone()) }
+                Map.new()
+            }
+        }
+    }
+    let dispatcher_bindings: Set<str> = Set.new()
+    for v in dispatchers.values_view() {
+        let _ = dispatcher_bindings.insert(v.clone())
+    }
+    let exports = match exports_opt {
+        .Some(ex) if errors.is_empty() => ex
+        _ => fail ManifestErrors { items: errors }
+    }
+
+    let nunits = units.len()
+    let dependencies: Vec<Vec<UnitId>> = Vec.with_capacity(nunits)
+    let runs: Vec<Vec<UnitId>> = Vec.with_capacity(nunits)
+    let attached: Vec<Vec<UnitId>> = Vec.with_capacity(nunits)
+    let installs: Vec<Vec<UnitId>> = Vec.with_capacity(nunits)
+    let conditions: Vec<Vec<UnitId>> = Vec.with_capacity(nunits)
+    let conditional: Vec<Vec<UnitId>> = Vec.with_capacity(nunits)
+    let blockers: Vec<Vec<UnitId>> = Vec.with_capacity(nunits)
+    let sharers: Vec<Vec<UnitId>> = Vec.with_capacity(nunits)
+    let shared: Vec<Vec<UnitId>> = Vec.with_capacity(nunits)
+    for _ in 0..nunits {
+        attached.push([])
+        installs.push([])
+        conditions.push([])
+        conditional.push([])
+        blockers.push([])
+        sharers.push([])
+        shared.push([])
+    }
+    for i in 0..nunits {
+        let reqs: Vec<UnitId> = []
+        for rname in units[i].req_bindings {
+            if bindings.lookup(rname) is .Some(owner) {
+                reqs.push(owner)
+            }
+        }
+        sort_dedup_units(mut reqs)
+        let uruns: Vec<UnitId> = []
+        let r6 = col6_ranges[i]
+        if r6.end > r6.start {
+            let p = r6.start
+            while p < r6.end {
+                while p < r6.end && is_ascii_ws(tb[p]) { p += 1 }
+                if p >= r6.end { break }
+                let ws = p
+                while p < r6.end && !is_ascii_ws(tb[p]) { p += 1 }
+                if bindings.lookup(slice_str(tsv, ws, p)) is .Some(bo) {
+                    if vec_has_unit(reqs.view_of(), bo) && !vec_has_unit(uruns.view_of(), bo) {
+                        uruns.push(bo)
+                    }
+                }
+            }
+            sort_dedup_units(mut uruns)
+        }
+        dependencies.push(reqs)
+        runs.push(uruns)
+        if units[i].effect is .Some(ef) {
+            for target in ef.targets {
+                if bindings.lookup(target) is .Some(owner) {
+                    if ef.install {
+                        installs[owner.index].push(UnitId { index: i })
+                    } else {
+                        attached[owner.index].push(UnitId { index: i })
+                    }
+                }
+            }
+            for wb in ef.when_bindings {
+                let owner_opt: Option<UnitId> = match bindings.lookup(wb) {
+                    .Some(id) => .Some(id)
+                    .None => names.lookup(wb)
+                }
+                if owner_opt is .Some(owner) {
+                    conditions[i].push(owner)
+                    conditional[owner.index].push(UnitId { index: i })
+                }
+            }
+            let ci = conditions[i].clone()
+            sort_dedup_units(mut ci)
+            conditions[i] = ci
+            let bi: Vec<UnitId> = []
+            for ub in ef.unless_bindings {
+                if bindings.lookup(ub) is .Some(owner) {
+                    bi.push(owner)
+                }
+            }
+            sort_dedup_units(mut bi)
+            blockers[i] = bi
+        }
+    }
+    let volatile: Set<str> = Set.new()
+    for i in 0..nunits {
+        let r7 = col7_ranges[i]
+        if r7.end > r7.start {
+            let p = r7.start
+            while p < r7.end {
+                while p < r7.end && is_ascii_ws(tb[p]) { p += 1 }
+                if p >= r7.end { break }
+                let ws = p
+                while p < r7.end && !is_ascii_ws(tb[p]) { p += 1 }
+                if bindings.lookup(slice_str(tsv, ws, p)) is .Some(owner) {
+                    if owner.index != i {
+                        sharers[owner.index].push(UnitId { index: i })
+                        shared[i].push(owner)
+                    }
+                }
+            }
+        }
+        let r9 = col9_ranges[i]
+        if r9.end > r9.start {
+            let p = r9.start
+            while p < r9.end {
+                while p < r9.end && is_ascii_ws(tb[p]) { p += 1 }
+                if p >= r9.end { break }
+                let ws = p
+                while p < r9.end && !is_ascii_ws(tb[p]) { p += 1 }
+                if bindings.lookup(slice_str(tsv, ws, p)) is .Some(owner) {
+                    if owner.index != i {
+                        sharers[owner.index].push(UnitId { index: i })
+                        shared[i].push(owner)
+                    }
+                }
+            }
+        }
+        let r8 = col8_ranges[i]
+        if r8.end > r8.start {
+            let p = r8.start
+            while p < r8.end {
+                while p < r8.end && is_ascii_ws(tb[p]) { p += 1 }
+                if p >= r8.end { break }
+                let ws = p
+                while p < r8.end && !is_ascii_ws(tb[p]) { p += 1 }
+                let b = slice_str(tsv, ws, p)
+                if bindings.contains(b) {
+                    let _ = volatile.insert(b)
+                }
+            }
+        }
+    }
+    if !volatile.is_empty() {
+        for i in 0..nunits {
+            let r4 = col4_ranges[i]
+            if r4.end > r4.start {
+                let p = r4.start
+                while p < r4.end {
+                    while p < r4.end && is_ascii_ws(tb[p]) { p += 1 }
+                    if p >= r4.end { break }
+                    let ws = p
+                    while p < r4.end && !is_ascii_ws(tb[p]) { p += 1 }
+                    let b = slice_str(tsv, ws, p)
+                    if volatile.contains(b) {
+                        if bindings.lookup(b) is .Some(owner) {
+                            if owner.index != i {
+                                sharers[owner.index].push(UnitId { index: i })
+                                shared[i].push(owner)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for i in 0..nunits {
+        let s1 = sharers[i].clone()
+        sort_dedup_units(mut s1)
+        sharers[i] = s1
+        let s2 = shared[i].clone()
+        sort_dedup_units(mut s2)
+        shared[i] = s2
+    }
+    let lean: Vec<UnitId> = []
+    let for_values: Vec<bool> = Vec.with_capacity(nunits)
+    for i in 0..nunits {
+        if !blockers[i].is_empty() {
+            lean.push(UnitId { index: i })
+        }
+        let fv = match units[i].effect {
+            .Some(ef) => {
+                if ef.values {
+                    true
+                } else if !ef.when_bindings.is_empty() {
+                    let r7 = col7_ranges[i]
+                    let assigns_target = for t in ef.targets {
+                        let tbytes: [u8] = t
+                        if word_list_contains(tb, r7.start, r7.end, tbytes) { break true }
+                    } else { false }
+                    !assigns_target
+                } else {
+                    false
+                }
+            }
+            .None => false
+        }
+        for_values.push(fv)
+    }
+    RuntimeManifest {
+        source: source.clone()
+        prologue: ByteRange { start: 0, end: prologue_end }
+        units
+        exports
+        bindings
+        names
+        core
+        dispatchers
+        dispatcher_bindings
+        dependencies
+        runs
+        for_values
+        attached
+        installs
+        conditions
+        conditional
+        sharers
+        shared
+        blockers
+        lean
+    }
+}
+
+priv fn build_manifest(source: str, use_compiled_facts: bool) -> RuntimeManifest fails { ManifestErrors } {
+    let sb: [u8] = source
+    let errors: Vec<ManifestError> = []
+    let split_opt = split_sections(source, mut errors)
+    if !errors.is_empty() {
+        fail ManifestErrors { items: errors }
+    }
+    let (prologue_end, sections) = match split_opt {
+        .Some(p) => p
+        .None => fail ManifestErrors { items: errors }
+    }
+    // Check prologue shape
+    let ptoks_res = try light_cljs.js_syntax.lex_section(source, 0, prologue_end, false)
+    match ptoks_res {
+        .Ok(toks) => {
+            let ok = toks.len() == 7
+                && toks[0].text(source) == "("
+                && toks[1].text(source) == "("
+                && toks[2].text(source) == ")"
+                && toks[3].text(source) == "=>"
+                && toks[4].text(source) == "{"
+                && toks[5].kind == .Str
+                && toks[6].text(source) == ";"
+            if !ok {
+                errors.push(ManifestError { line: 1, message: "bad prologue shape" })
+            }
+        }
+        .Err(e) => errors.push(ManifestError { line: line_at(sb, e.offset), message: e.message })
+    }
+
+    let facts_lines: Vec<str> = if use_compiled_facts {
+        light_cljs.runtime_facts_data.runtime_facts_tsv().lines()
+    } else {
+        []
+    }
+    let facts_idx: u64 = 0
+    let units: Vec<Unit> = []
+    let exports_opt: Option<Exports> = .None
+
+    for sec in sections {
+        if sec.header.is_exports {
+            let exp_res = try parse_exports(source, sec.body)
+            match exp_res {
+                .Ok((names, wrapper)) => {
+                    exports_opt = .Some(Exports {
+                        header_range: sec.header_range
+                        body_range: sec.body
+                        names
+                        wrapper
+                    })
+                }
+                .Err(e) => errors.push(e)
+            }
+        } else {
+            let frow_opt: Option<CompiledFactsRow> = if use_compiled_facts {
+                let row = facts_lines[facts_idx]
+                facts_idx += 1
+                .Some(parse_compiled_facts_row(row, sec.body))
+            } else {
+                let lres = try light_cljs.js_syntax.lex(source, sec.body.start, sec.body.end)
+                match lres {
+                    .Err(e) => {
+                        errors.push(ManifestError { line: line_at(sb, e.offset), message: "unit `${sec.header.name}`: ${e.message}" })
+                        .None
+                    }
+                    .Ok(toks) => {
+                        let ares = try light_cljs.js_syntax.analyze(source, toks.view_of())
+                        match ares {
+                            .Err(e) => {
+                                errors.push(ManifestError { line: line_at(sb, e.offset), message: "unit `${sec.header.name}`: ${e.message}" })
+                                .None
+                            }
+                            .Ok(f) => .Some(CompiledFactsRow {
+                                declares: f.declares
+                                references: f.references
+                                load_time_calls: f.load_time_calls
+                                load_time_runs: f.load_time_runs
+                                assigns: f.assigns
+                                call_time_assigns: f.call_time_assigns
+                                load_time_appends: f.load_time_appends
+                                has_effect_statements: f.has_effect_statements
+                            })
+                        }
+                    }
+                }
+            }
+            if frow_opt is .Some(fr) {
+                units.push(Unit {
+                    name: sec.header.name.clone()
+                    header_range: sec.header_range
+                    body_range: sec.body
+                    req_bindings: sec.header.req_bindings.clone()
+                    compile_time: sec.header.compile_time
+                    mutator: sec.header.mutator
+                    effect: sec.header.effect.clone()
+                    declares: fr.declares
+                    references: fr.references
+                    load_time_calls: fr.load_time_calls
+                    load_time_runs: fr.load_time_runs
+                    assigns: fr.assigns
+                    call_time_assigns: fr.call_time_assigns
+                    load_time_appends: fr.load_time_appends
+                    has_effect_statements: fr.has_effect_statements
+                })
+            }
+        }
+    }
+
+    let bindings: Map<str, UnitId> = Map.new()
+    let names: Map<str, UnitId> = Map.new()
+    for i in 0..units.len() {
+        let uname = units[i].name.clone()
+        if names.contains(uname) {
+            errors.push(ManifestError { line: line_at(sb, units[i].header_range.start), message: "duplicate unit name `$uname`" })
+        } else {
+            names.insert(uname.clone(), UnitId { index: i })
+        }
+        for b in units[i].declares {
+            if bindings.lookup(b) is .Some(prev) {
+                errors.push(ManifestError {
+                    line: line_at(sb, units[i].header_range.start)
+                    message: "unit `$uname` redeclares `$b`, already declared by unit `${units[prev.index].name}`"
+                })
+            } else {
+                bindings.insert(b.clone(), UnitId { index: i })
+            }
+        }
+    }
+    for i in 0..units.len() {
+        if bindings.lookup(units[i].name) is .Some(owner) {
+            if units[owner.index].name != units[i].name {
+                errors.push(ManifestError {
+                    line: line_at(sb, units[i].header_range.start)
+                    message: "unit name `${units[i].name}` is a binding declared by unit `${units[owner.index].name}`"
+                })
+            }
+        }
+    }
+    let core_res = try parse_core_table(source, units.view_of(), bindings)
+    let core: Map<str, CoreReference> = match core_res {
+        .Ok(c) => c
+        .Err(e) => {
+            errors.push(e)
+            Map.new()
+        }
+    }
+    let disp_res = try parse_dispatchers(source, units.view_of())
+    let dispatchers: Map<str, str> = match disp_res {
+        .Ok(d) => d
+        .Err(errs) => {
+            for e in errs.items { errors.push(e.clone()) }
+            Map.new()
+        }
+    }
+    let dispatcher_bindings: Set<str> = Set.new()
+    for v in dispatchers.values_view() {
+        let _ = dispatcher_bindings.insert(v.clone())
+    }
+    let exports = match exports_opt {
+        .Some(ex) if errors.is_empty() => ex
+        _ => fail ManifestErrors { items: errors }
+    }
+
+    let nunits = units.len()
+    let dependencies: Vec<Vec<UnitId>> = Vec.with_capacity(nunits)
+    let runs: Vec<Vec<UnitId>> = Vec.with_capacity(nunits)
+    let attached: Vec<Vec<UnitId>> = Vec.with_capacity(nunits)
+    let installs: Vec<Vec<UnitId>> = Vec.with_capacity(nunits)
+    let conditions: Vec<Vec<UnitId>> = Vec.with_capacity(nunits)
+    let conditional: Vec<Vec<UnitId>> = Vec.with_capacity(nunits)
+    let blockers: Vec<Vec<UnitId>> = Vec.with_capacity(nunits)
+    let sharers: Vec<Vec<UnitId>> = Vec.with_capacity(nunits)
+    let shared: Vec<Vec<UnitId>> = Vec.with_capacity(nunits)
+    for _ in 0..nunits {
+        attached.push([])
+        installs.push([])
+        conditions.push([])
+        conditional.push([])
+        blockers.push([])
+        sharers.push([])
+        shared.push([])
+    }
+    for i in 0..nunits {
+        let reqs: Vec<UnitId> = []
+        for rname in units[i].req_bindings {
+            if bindings.lookup(rname) is .Some(owner) {
+                reqs.push(owner)
+            }
+        }
+        sort_dedup_units(mut reqs)
+        let uruns: Vec<UnitId> = []
+        for owner in reqs {
+            let hit = for rb in units[i].load_time_runs {
+                if bindings.lookup(rb) is .Some(bo) {
+                    if bo.index == owner.index { break true }
+                }
+            } else { false }
+            if hit {
+                uruns.push(owner)
+            }
+        }
+        dependencies.push(reqs)
+        runs.push(uruns)
+        if units[i].effect is .Some(ef) {
+            for target in ef.targets {
+                if bindings.lookup(target) is .Some(owner) {
+                    if ef.install {
+                        installs[owner.index].push(UnitId { index: i })
+                    } else {
+                        attached[owner.index].push(UnitId { index: i })
+                    }
+                }
+            }
+            for wb in ef.when_bindings {
+                let owner_opt: Option<UnitId> = match bindings.lookup(wb) {
+                    .Some(id) => .Some(id)
+                    .None => names.lookup(wb)
+                }
+                if owner_opt is .Some(owner) {
+                    conditions[i].push(owner)
+                    conditional[owner.index].push(UnitId { index: i })
+                }
+            }
+            let ci = conditions[i].clone()
+            sort_dedup_units(mut ci)
+            conditions[i] = ci
+            let bi: Vec<UnitId> = []
+            for ub in ef.unless_bindings {
+                if bindings.lookup(ub) is .Some(owner) {
+                    bi.push(owner)
+                }
+            }
+            sort_dedup_units(mut bi)
+            blockers[i] = bi
+        }
+    }
+    // Sharers & shared
+    for i in 0..nunits {
+        for b in units[i].assigns {
+            if bindings.lookup(b) is .Some(owner) {
+                if owner.index != i {
+                    sharers[owner.index].push(UnitId { index: i })
+                    shared[i].push(owner)
+                }
+            }
+        }
+        for b in units[i].load_time_appends {
+            if bindings.lookup(b) is .Some(owner) {
+                if owner.index != i {
+                    sharers[owner.index].push(UnitId { index: i })
+                    shared[i].push(owner)
+                }
+            }
+        }
+    }
+    let volatile: Set<str> = Set.new()
+    for i in 0..nunits {
+        for b in units[i].call_time_assigns {
+            if bindings.contains(b) {
+                let _ = volatile.insert(b.clone())
+            }
+        }
+    }
+    for i in 0..nunits {
+        for b in units[i].references {
+            if volatile.contains(b) {
+                if bindings.lookup(b) is .Some(owner) {
+                    if owner.index != i {
+                        sharers[owner.index].push(UnitId { index: i })
+                        shared[i].push(owner)
+                    }
+                }
+            }
+        }
+    }
+    for i in 0..nunits {
+        let s1 = sharers[i].clone()
+        sort_dedup_units(mut s1)
+        sharers[i] = s1
+        let s2 = shared[i].clone()
+        sort_dedup_units(mut s2)
+        shared[i] = s2
+    }
+    let lean: Vec<UnitId> = []
+    let for_values: Vec<bool> = Vec.with_capacity(nunits)
+    for i in 0..nunits {
+        if !blockers[i].is_empty() {
+            lean.push(UnitId { index: i })
+        }
+        let fv = match units[i].effect {
+            .Some(ef) => {
+                if ef.values {
+                    true
+                } else if !ef.when_bindings.is_empty() {
+                    let assigns_target = for t in ef.targets {
+                        if bsearch_str(units[i].assigns.view_of(), t) { break true }
+                    } else { false }
+                    !assigns_target
+                } else {
+                    false
+                }
+            }
+            .None => false
+        }
+        for_values.push(fv)
+    }
+    RuntimeManifest {
+        source: source.clone()
+        prologue: ByteRange { start: 0, end: prologue_end }
+        units
+        exports
+        bindings
+        names
+        core
+        dispatchers
+        dispatcher_bindings
+        dependencies
+        runs
+        for_values
+        attached
+        installs
+        conditions
+        conditional
+        sharers
+        shared
+        blockers
+        lean
+    }
+}
+
+pub fn RuntimeManifest.parse(source: str) -> RuntimeManifest fails { ManifestErrors } {
+    build_manifest(source, false)?
+}
+
+pub fn RuntimeManifest.embedded() -> RuntimeManifest {
+    let src = light_cljs.runtime_source_data.annotated_runtime()
+    let res = try build_manifest_embedded_inner(src, false)
+    match res {
+        .Ok(m) => m
+        .Err(_) => {
+            assert false
+            build_manifest(src, true) ?? RuntimeManifest.empty_dummy()
+        }
+    }
+}
+
+pub fn RuntimeManifest.embedded_slim() -> RuntimeManifest {
+    let src = light_cljs.runtime_source_data.annotated_runtime()
+    let res = try build_manifest_embedded_inner(src, true)
+    match res {
+        .Ok(m) => m
+        .Err(_) => {
+            assert false
+            RuntimeManifest.empty_dummy()
+        }
+    }
+}
+
+pub fn RuntimeManifest.empty() -> RuntimeManifest {
+    RuntimeManifest.empty_dummy()
+}
+
+priv fn RuntimeManifest.empty_dummy() -> RuntimeManifest {
+    RuntimeManifest {
+        source: ""
+        prologue: ByteRange { start: 0, end: 0 }
+        units: []
+        exports: Exports { header_range: ByteRange { start: 0, end: 0 }, body_range: ByteRange { start: 0, end: 0 }, names: [], wrapper: .None }
+        bindings: Map.new()
+        names: Map.new()
+        core: Map.new()
+        dispatchers: Map.new()
+        dispatcher_bindings: Set.new()
+        dependencies: []
+        runs: []
+        for_values: []
+        attached: []
+        installs: []
+        conditions: []
+        conditional: []
+        sharers: []
+        shared: []
+        blockers: []
+        lean: []
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Queries
+
+pub fn RuntimeManifest.unit_count(m: RuntimeManifest) -> u64 {
+    m.units.len()
+}
+
+pub fn RuntimeManifest.unit_of(m: RuntimeManifest, binding: str) -> Option<UnitId> {
+    m.bindings.lookup(binding)
+}
+
+pub fn RuntimeManifest.unit_named(m: RuntimeManifest, name: str) -> Option<UnitId> {
+    m.names.lookup(name)
+}
+
+pub fn RuntimeManifest.core_reference(m: RuntimeManifest, name: str) -> Option<CoreReference> {
+    m.core.lookup(name)
+}
+
+pub fn RuntimeManifest.dependencies(m: RuntimeManifest, unit: UnitId) -> [UnitId] {
+    m.dependencies[unit.index].view_of()
+}
+
+pub fn RuntimeManifest.attached_effects(m: RuntimeManifest, unit: UnitId) -> [UnitId] {
+    m.attached[unit.index].view_of()
+}
+
+pub fn RuntimeManifest.attached_installs(m: RuntimeManifest, unit: UnitId) -> [UnitId] {
+    m.installs[unit.index].view_of()
+}
+
+pub fn RuntimeManifest.conditions(m: RuntimeManifest, unit: UnitId) -> [UnitId] {
+    m.conditions[unit.index].view_of()
+}
+
+pub fn RuntimeManifest.sharers(m: RuntimeManifest, unit: UnitId) -> [UnitId] {
+    m.sharers[unit.index].view_of()
+}
+
+pub fn RuntimeManifest.blockers(m: RuntimeManifest, unit: UnitId) -> [UnitId] {
+    m.blockers[unit.index].view_of()
+}
+
+pub fn RuntimeManifest.core_dispatcher(m: RuntimeManifest, key: str) -> Option<str> {
+    m.dispatchers.lookup(key)
+}
+
+pub fn RuntimeManifest.is_core_dispatcher(m: RuntimeManifest, binding: str) -> bool {
+    m.dispatcher_bindings.contains(binding)
+}
+
+pub fn RuntimeManifest.is_core_protocol(m: RuntimeManifest, binding: str) -> bool {
+    match m.unit_named("coreProtocolNames") {
+        .Some(uid) => vec_has_str(m.units[uid.index].req_bindings.view_of(), binding)
+        .None => false
+    }
+}
+
+pub fn RuntimeManifest.export_roots(m: RuntimeManifest) -> Vec<UnitId> {
+    let roots: Vec<UnitId> = []
+    for nm in m.exports.names {
+        if m.unit_of(nm) is .Some(id) {
+            roots.push(id)
+        }
+    }
+    if m.exports.wrapper is .Some(w) {
+        if m.unit_of(w) is .Some(id) {
+            roots.push(id)
+        }
+    }
+    sort_dedup_units(mut roots)
+    roots
+}
+
+// ---------------------------------------------------------------------------
+// Reachability
+
+@derive(Copy, Eq, Show)
+priv struct CloseItem {
+    unit: UnitId
+    escapes: bool
+    whole: bool
+}
+
+priv struct Reach {
+    first: Vec<Option<u64>>
+    escaped: Vec<bool>
+    whole: Vec<bool>
+}
+
+priv fn lean_ready_fn(m: RuntimeManifest, effect: UnitId, kept: [bool]) -> bool {
+    let conds = m.conditions[effect.index].view_of()
+    let cond_ok = conds.is_empty() || for c in conds {
+        if kept[c.index] { break true }
+    } else { false }
+    if !cond_ok { return false }
+    for b in m.blockers[effect.index] {
+        if kept[b.index] { return false }
+    }
+    true
+}
+
+priv fn lean_ready_opt(m: RuntimeManifest, effect: UnitId, first: [Option<u64>]) -> bool {
+    let conds = m.conditions[effect.index].view_of()
+    let cond_ok = conds.is_empty() || for c in conds {
+        if first[c.index].is_some() { break true }
+    } else { false }
+    if !cond_ok { return false }
+    for b in m.blockers[effect.index] {
+        if first[b.index].is_some() { return false }
+    }
+    true
+}
+
+priv fn close_reach(m: RuntimeManifest, mut stack: Vec<CloseItem>, root_idx: u64, mut reach: Reach) {
+    while !stack.is_empty() {
+        let item = stack.pop() catch { std.NotFound { .. } => break }
+        let u = item.unit.index
+        let was_kept = reach.first[u].is_some()
+        let was_whole = reach.whole[u]
+        let whole = item.whole || was_whole
+        let prev_escaped = reach.escaped[u]
+        let newly_escaped = item.escapes && !prev_escaped
+        if item.escapes {
+            reach.escaped[u] = true
+        }
+        if newly_escaped || (whole && !was_whole && reach.escaped[u]) {
+            for inst in m.installs[u] {
+                stack.push(CloseItem { unit: inst, escapes: true, whole })
+            }
+        }
+        if was_kept && (was_whole || !whole) {
+            continue
+        }
+        if !was_kept {
+            reach.first[u] = .Some(root_idx)
+        }
+        reach.whole[u] = whole
+        for dep in m.dependencies[u] {
+            let dep_whole = whole || vec_has_unit(m.runs[u].view_of(), dep)
+            stack.push(CloseItem { unit: dep, escapes: true, whole: dep_whole })
+        }
+        for eff in m.attached[u] {
+            if !m.blockers[eff.index].is_empty() {
+                continue
+            }
+            let conds = m.conditions[eff.index].view_of()
+            if !conds.is_empty() {
+                let any_c = for c in conds {
+                    if reach.first[c.index].is_some() { break true }
+                } else { false }
+                if !any_c { continue }
+            }
+            if whole || !m.for_values[eff.index] {
+                stack.push(CloseItem { unit: eff, escapes: true, whole })
+            }
+        }
+        for eff in m.conditional[u] {
+            if !m.blockers[eff.index].is_empty() {
+                continue
+            }
+            let any_whole = false
+            let any_kept = false
+            if m.units[eff.index].effect is .Some(ef) {
+                for t in ef.targets {
+                    if m.unit_of(t) is .Some(owner) {
+                        if reach.whole[owner.index] { any_whole = true }
+                        if reach.first[owner.index].is_some() { any_kept = true }
+                    }
+                }
+            }
+            if any_whole {
+                stack.push(CloseItem { unit: eff, escapes: true, whole: true })
+            } else if !m.for_values[eff.index] && any_kept {
+                stack.push(CloseItem { unit: eff, escapes: true, whole: false })
+            }
+        }
+    }
+}
+
+priv fn lean_keep_check(m: RuntimeManifest, eff: UnitId, reach: Reach) -> Option<(UnitId, u64, bool)> {
+    if reach.whole[eff.index] || !lean_ready_opt(m, eff, reach.first.view_of()) {
+        return .None
+    }
+    let min_whole_opt: Option<u64> = .None
+    let min_any_opt: Option<u64> = .None
+    if m.units[eff.index].effect is .Some(ef) {
+        for t in ef.targets {
+            if m.unit_of(t) is .Some(owner) {
+                if reach.first[owner.index] is .Some(fi) {
+                    min_any_opt = match min_any_opt {
+                        .None => .Some(fi)
+                        .Some(prev) => .Some(if fi < prev { fi } else { prev })
+                    }
+                    if reach.whole[owner.index] {
+                        min_whole_opt = match min_whole_opt {
+                            .None => .Some(fi)
+                            .Some(prev) => .Some(if fi < prev { fi } else { prev })
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if min_whole_opt is .Some(idx) {
+        return .Some((eff, idx, true))
+    }
+    if reach.first[eff.index].is_some() || m.for_values[eff.index] {
+        return .None
+    }
+    match min_any_opt {
+        .Some(idx) => .Some((eff, idx, false))
+        .None => .None
+    }
+}
+
+pub fn RuntimeManifest.reached_by_uses(m: RuntimeManifest, roots: [RootDemand]) -> Vec<Option<u64>> {
+    let count = m.units.len()
+    let first: Vec<Option<u64>> = Vec.with_capacity(count)
+    let escaped: Vec<bool> = Vec.with_capacity(count)
+    let whole: Vec<bool> = Vec.with_capacity(count)
+    for _ in 0..count {
+        first.push(.None)
+        escaped.push(false)
+        whole.push(false)
+    }
+    let reach = Reach { first, escaped, whole }
+    let stack: Vec<CloseItem> = []
+    for i in 0..roots.len() {
+        let r = roots[i]
+        stack.push(CloseItem {
+            unit: r.unit
+            escapes: r.root_use != .Call
+            whole: r.root_use != .Extend
+        })
+        close_reach(m, mut stack, i, mut reach)
+    }
+    while true {
+        let ready: Vec<(UnitId, u64, bool)> = []
+        for eff in m.lean {
+            if lean_keep_check(m, eff, reach) is .Some(item) {
+                ready.push(item)
+            }
+        }
+        if ready.is_empty() {
+            return reach.first
+        }
+        for (eff, idx, is_w) in ready {
+            let blocked = for b in m.blockers[eff.index] {
+                if reach.first[b.index].is_some() { break true }
+            } else { false }
+            if blocked { continue }
+            stack.push(CloseItem { unit: eff, escapes: true, whole: is_w })
+            close_reach(m, mut stack, idx, mut reach)
+        }
+    }
+    reach.first
+}
+
+pub fn RuntimeManifest.reached_by(m: RuntimeManifest, roots: [UnitId]) -> Vec<Option<u64>> {
+    let demands: Vec<RootDemand> = Vec.with_capacity(roots.len())
+    for r in roots {
+        demands.push(RootDemand { unit: r, root_use: .Value })
+    }
+    m.reached_by_uses(demands.view_of())
+}
+
+pub fn RuntimeManifest.reachable(m: RuntimeManifest, roots: [UnitId]) -> Vec<bool> {
+    let by = m.reached_by(roots)
+    let out: Vec<bool> = Vec.with_capacity(by.len())
+    for opt in by {
+        out.push(opt.is_some())
+    }
+    out
+}
+
+priv fn or_words(mut dst: Vec<u64>, src: [u64]) -> bool {
+    let changed = false
+    for i in 0..src.len() {
+        let more = src[i]
+        let prev = dst[i]
+        if (more & (prev ^ 0xFFFFFFFFFFFFFFFF)) != 0 {
+            changed = true
+        }
+        dst[i] = prev | more
+    }
+    changed
+}
+
+priv fn any_nonzero(words: [u64]) -> bool {
+    for w in words {
+        if w != 0 { return true }
+    }
+    false
+}
+
+priv fn grow_sig(
+    mut needed: Vec<Vec<u64>>
+    mut whole: Vec<Vec<u64>>
+    mut escaped: Vec<Vec<u64>>
+    mut queued: Vec<bool>
+    mut queue: Vec<UnitId>
+    unit: UnitId
+    roots: [u64]
+    wroots: [u64]
+    is_val: bool
+) {
+    let u = unit.index
+    let c1 = or_words(mut needed[u], roots)
+    let c2 = or_words(mut needed[u], wroots)
+    let c3 = or_words(mut whole[u], wroots)
+    let c4 = if is_val { or_words(mut escaped[u], roots) } else { false }
+    if (c1 || c2 || c3 || c4) && !queued[u] {
+        queued[u] = true
+        queue.push(unit)
+    }
+}
+
+priv fn sig_conditional(m: RuntimeManifest, needed: [Vec<u64>], whole: [Vec<u64>], eff: UnitId, words: u64) -> (Vec<u64>, Vec<u64>) {
+    let wholes: Vec<u64> = Vec.with_capacity(words)
+    let nds: Vec<u64> = Vec.with_capacity(words)
+    for _ in 0..words {
+        wholes.push(0)
+        nds.push(0)
+    }
+    if m.units[eff.index].effect is .Some(ef) {
+        for t in ef.targets {
+            if m.unit_of(t) is .Some(owner) {
+                let _ = or_words(mut wholes, whole[owner.index].view_of())
+                let _ = or_words(mut nds, needed[owner.index].view_of())
+            }
+        }
+    }
+    let values = m.for_values[eff.index]
+    let targets = if values { wholes.clone() } else { nds.clone() }
+    let kept: Vec<u64> = if m.conditions[eff.index].is_empty() {
+        targets.clone()
+    } else {
+        let conds: Vec<u64> = Vec.with_capacity(words)
+        for _ in 0..words { conds.push(0) }
+        for c in m.conditions[eff.index] {
+            let _ = or_words(mut conds, needed[c.index].view_of())
+        }
+        let elsewhere = for i in 0..words {
+            if (conds[i] & (targets[i] ^ 0xFFFFFFFFFFFFFFFF)) != 0 { break true }
+        } else { false }
+        let out: Vec<u64> = Vec.with_capacity(words)
+        for i in 0..words {
+            out.push(if elsewhere { targets[i] } else { targets[i] & conds[i] })
+        }
+        out
+    }
+    if !values {
+        let w: Vec<u64> = Vec.with_capacity(words)
+        for i in 0..words { w.push(kept[i] & wholes[i]) }
+        (kept, w)
+    } else if any_nonzero(kept.view_of()) {
+        let r: Vec<u64> = Vec.with_capacity(words)
+        for i in 0..words {
+            r.push(kept[i] | (nds[i] & (wholes[i] ^ 0xFFFFFFFFFFFFFFFF)))
+        }
+        (r, kept)
+    } else {
+        (kept.clone(), kept)
+    }
+}
+
+pub fn RuntimeManifest.signatures(m: RuntimeManifest, demands: [SignatureDemand], words: u64) -> Vec<Vec<u64>> {
+    let count = m.units.len()
+    let needed: Vec<Vec<u64>> = Vec.with_capacity(count)
+    let whole: Vec<Vec<u64>> = Vec.with_capacity(count)
+    let escaped: Vec<Vec<u64>> = Vec.with_capacity(count)
+    let queued: Vec<bool> = Vec.with_capacity(count)
+    let zero: Vec<u64> = Vec.with_capacity(words)
+    for _ in 0..words { zero.push(0) }
+    for _ in 0..count {
+        needed.push(zero.clone())
+        whole.push(zero.clone())
+        escaped.push(zero.clone())
+        queued.push(false)
+    }
+    let queue: Vec<UnitId> = []
+    let qhead: u64 = 0
+    for d in demands {
+        let w = if d.root_use == .Extend { zero.view_of() } else { d.roots.view_of() }
+        grow_sig(mut needed, mut whole, mut escaped, mut queued, mut queue, d.unit, d.roots.view_of(), w, d.root_use != .Call)
+    }
+    while true {
+        while qhead < queue.len() {
+            let unit = queue[qhead]
+            qhead += 1
+            let u = unit.index
+            queued[u] = false
+            let r_u = needed[u].clone()
+            let w_u = whole[u].clone()
+            let v_u = escaped[u].clone()
+            for dep in m.dependencies[u] {
+                let dw = if vec_has_unit(m.runs[u].view_of(), dep) { r_u.view_of() } else { w_u.view_of() }
+                grow_sig(mut needed, mut whole, mut escaped, mut queued, mut queue, dep, r_u.view_of(), dw, true)
+            }
+            let both_vw: Vec<u64> = Vec.with_capacity(words)
+            for i in 0..words { both_vw.push(v_u[i] & w_u[i]) }
+            for inst in m.installs[u] {
+                grow_sig(mut needed, mut whole, mut escaped, mut queued, mut queue, inst, v_u.view_of(), both_vw.view_of(), true)
+            }
+            for eff in m.attached[u] {
+                if !m.blockers[eff.index].is_empty() { continue }
+                if m.conditions[eff.index].is_empty() && !m.for_values[eff.index] {
+                    grow_sig(mut needed, mut whole, mut escaped, mut queued, mut queue, eff, r_u.view_of(), w_u.view_of(), true)
+                } else {
+                    let (er, ew) = sig_conditional(m, needed.view_of(), whole.view_of(), eff, words)
+                    grow_sig(mut needed, mut whole, mut escaped, mut queued, mut queue, eff, er.view_of(), ew.view_of(), true)
+                }
+            }
+            for eff in m.conditional[u] {
+                if !m.blockers[eff.index].is_empty() { continue }
+                let (er, ew) = sig_conditional(m, needed.view_of(), whole.view_of(), eff, words)
+                grow_sig(mut needed, mut whole, mut escaped, mut queued, mut queue, eff, er.view_of(), ew.view_of(), true)
+            }
+            for sh in m.sharers[u] {
+                if any_nonzero(needed[sh.index].view_of()) {
+                    grow_sig(mut needed, mut whole, mut escaped, mut queued, mut queue, sh, r_u.view_of(), w_u.view_of(), true)
+                }
+            }
+            for owner in m.shared[u] {
+                let or_u = needed[owner.index].clone()
+                let ow_u = whole[owner.index].clone()
+                grow_sig(mut needed, mut whole, mut escaped, mut queued, mut queue, unit, or_u.view_of(), ow_u.view_of(), true)
+            }
+        }
+        let kept_flags: Vec<bool> = Vec.with_capacity(count)
+        for i in 0..count { kept_flags.push(any_nonzero(needed[i].view_of())) }
+        for eff in m.lean {
+            if !lean_ready_fn(m, eff, kept_flags.view_of()) { continue }
+            if m.conditions[eff.index].is_empty() && !m.for_values[eff.index] {
+                let tgts = zero.clone()
+                let ws = zero.clone()
+                if m.units[eff.index].effect is .Some(ef) {
+                    for t in ef.targets {
+                        if m.unit_of(t) is .Some(owner) {
+                            let _ = or_words(mut tgts, needed[owner.index].view_of())
+                            let _ = or_words(mut ws, whole[owner.index].view_of())
+                        }
+                    }
+                }
+                grow_sig(mut needed, mut whole, mut escaped, mut queued, mut queue, eff, tgts.view_of(), ws.view_of(), true)
+            } else {
+                let (er, ew) = sig_conditional(m, needed.view_of(), whole.view_of(), eff, words)
+                grow_sig(mut needed, mut whole, mut escaped, mut queued, mut queue, eff, er.view_of(), ew.view_of(), true)
+            }
+        }
+        if qhead >= queue.len() {
+            return needed
+        }
+    }
+    needed
+}
+
+// ---------------------------------------------------------------------------
+// Text slicing & reconstruction
+
+priv fn slice_with_return(m: RuntimeManifest, kept: [bool], names: [str], open: str, close: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let p: view str = m.source[m.prologue.start..m.prologue.end]
+    out.push_str(p.to_owned())
+    for i in 0..m.units.len() {
+        if kept[i] {
+            let br = m.units[i].body_range
+            let b: view str = m.source[br.start..br.end]
+            out.push_str(b.to_owned())
+        }
+    }
+    let wrapper_opt: Option<str> = match m.exports.wrapper {
+        .Some(w) => match m.unit_of(w) {
+            .Some(id) if kept[id.index] => .Some(w.clone())
+            _ => .None
+        }
+        .None => .None
+    }
+    out.push_str("  return ")
+    if wrapper_opt is .Some(w) {
+        out.push_str(w)
+        out.push_byte('(')
+    }
+    out.push_str(open)
+    for i in 0..names.len() {
+        if i > 0 { out.push_str(", ") }
+        out.push_str(names[i])
+    }
+    out.push_str(close)
+    if wrapper_opt.is_some() {
+        out.push_byte(')')
+    }
+    out.push_str(";\n})()\n")
+    out.to_str() ?? ""
+}
+
+pub fn RuntimeManifest.sliced_text(m: RuntimeManifest, kept: [bool], exports: [str]) -> str {
+    slice_with_return(m, kept, exports, "Object.freeze({", "})")
+}
+
+pub fn RuntimeManifest.sliced_bindings_text(m: RuntimeManifest, kept: [bool], bindings: [str]) -> str {
+    slice_with_return(m, kept, bindings, "[", "]")
+}
+
+pub fn RuntimeManifest.chunk_factory_text(m: RuntimeManifest, kept: [bool], params: [str], returned: [str]) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("((")
+    for i in 0..params.len() {
+        if i > 0 { out.push_str(", ") }
+        out.push_str(params[i])
+    }
+    out.push_str(") => {\n")
+    for i in 0..m.units.len() {
+        if kept[i] {
+            let br = m.units[i].body_range
+            let b: view str = m.source[br.start..br.end]
+            out.push_str(b.to_owned())
+        }
+    }
+    if !returned.is_empty() {
+        out.push_str("  return [")
+        for i in 0..returned.len() {
+            if i > 0 { out.push_str(", ") }
+            out.push_str(returned[i])
+        }
+        out.push_str("];\n")
+    }
+    out.push_str("})")
+    out.to_str() ?? ""
+}
+
+pub fn RuntimeManifest.annotated_text(m: RuntimeManifest) -> str {
+    let out = std.bytes.Bytes.with_capacity(m.source.len())
+    let p: view str = m.source[m.prologue.start..m.prologue.end]
+    out.push_str(p.to_owned())
+    for u in m.units {
+        let h: view str = m.source[u.header_range.start..u.header_range.end]
+        out.push_str(h.to_owned())
+        let b: view str = m.source[u.body_range.start..u.body_range.end]
+        out.push_str(b.to_owned())
+    }
+    let eh: view str = m.source[m.exports.header_range.start..m.exports.header_range.end]
+    out.push_str(eh.to_owned())
+    let eb: view str = m.source[m.exports.body_range.start..m.exports.body_range.end]
+    out.push_str(eb.to_owned())
+    out.to_str() ?? ""
+}
+
+pub fn RuntimeManifest.runtime_text_trimmed(m: RuntimeManifest) -> str {
+    let out = std.bytes.Bytes.with_capacity(927011)
+    let sb: [u8] = m.source
+    let started = false
+    let ps = m.prologue.start
+    let pe = m.prologue.end
+    if pe > ps {
+        let s = trim_start_bytes(sb, ps, pe)
+        if s < pe {
+            out.push_bytes(sb[s..pe])
+            started = true
+        }
+    }
+    for u in m.units {
+        let br = u.body_range
+        if br.end > br.start {
+            if started {
+                out.push_bytes(sb[br.start..br.end])
+            } else {
+                let s = trim_start_bytes(sb, br.start, br.end)
+                if s < br.end {
+                    out.push_bytes(sb[s..br.end])
+                    started = true
+                }
+            }
+        }
+    }
+    let ebr = m.exports.body_range
+    if ebr.end > ebr.start {
+        if started {
+            out.push_bytes(sb[ebr.start..ebr.end])
+        } else {
+            let s = trim_start_bytes(sb, ebr.start, ebr.end)
+            if s < ebr.end {
+                out.push_bytes(sb[s..ebr.end])
+                started = true
+            }
+        }
+    }
+    let trimmed_end = trim_end_bytes(out.view_of(), 0, out.len())
+    out.truncate(trimmed_end)
+    std.bytes.Bytes.into_str(move out) ?? ""
+}
+
+pub fn RuntimeManifest.runtime_text(m: RuntimeManifest) -> str {
+    let out = std.bytes.Bytes.with_capacity(m.source.len())
+    let p: view str = m.source[m.prologue.start..m.prologue.end]
+    out.push_str(p.to_owned())
+    for u in m.units {
+        let b: view str = m.source[u.body_range.start..u.body_range.end]
+        out.push_str(b.to_owned())
+    }
+    let eb: view str = m.source[m.exports.body_range.start..m.exports.body_range.end]
+    out.push_str(eb.to_owned())
+    out.to_str() ?? ""
+}
+
+pub fn RuntimeManifest.computed_requires(m: RuntimeManifest, unit: UnitId) -> Vec<str> {
+    let req: Vec<str> = []
+    for r in m.units[unit.index].references {
+        if m.unit_of(r) is .Some(owner) {
+            if owner.index != unit.index {
+                req.push(r.clone())
+            }
+        }
+    }
+    req.sort_by({ a, b => cmp_str_ci(a, b) })
+    req
+}
+
+priv fn is_placeholder_name_byte(b: u8) -> bool {
+    is_ascii_alnum(b) || b == '_' || b == '$'
+}
+
+pub fn placeholder_errors(source: str) -> Vec<(u64, str)> {
+    let sb: [u8] = source
+    let errors: Vec<(u64, str)> = []
+    let key_b: [u8] = light_cljs.runtime_key.KEY_PLACEHOLDER
+    let pos: u64 = 0
+    while find_sub(sb, pos, key_b) is .Some(at) {
+        pos = at + key_b.len()
+        let before_ok = at > 0 && (is_placeholder_name_byte(sb[at - 1]) || sb[at - 1] == '"' || sb[at - 1] == '\'')
+        let after_at = at + key_b.len()
+        let after_ok = after_at >= sb.len() || !is_placeholder_name_byte(sb[after_at])
+        if !before_ok || !after_ok {
+            errors.push((at, "`$$LKEY` appears other than as a keyed name's suffix"))
+        }
+    }
+    let hash_b: [u8] = light_cljs.runtime_key.HASH_PLACEHOLDER
+    let hashes: Vec<u64> = []
+    pos = 0
+    while find_sub(sb, pos, hash_b) is .Some(at) {
+        hashes.push(at)
+        pos = at + hash_b.len()
+        let q_ok = at > 0 && sb[at - 1] == '"' && at + hash_b.len() < sb.len() && sb[at + hash_b.len()] == '"'
+        if !q_ok {
+            errors.push((at, "`$$LHASH` appears other than as a whole string literal"))
+        }
+    }
+    if hashes.len() > 1 {
+        errors.push((hashes[1], "`$$LHASH` appears again: only the `runtimeKey` unit holds it"))
+    }
+    let names_b: [u8] = light_cljs.runtime_key.NAMES_PLACEHOLDER
+    let tables: Vec<u64> = []
+    pos = 0
+    while find_sub(sb, pos, names_b) is .Some(at) {
+        tables.push(at)
+        pos = at + names_b.len()
+        let q_ok = at > 0 && sb[at - 1] == '"' && at + names_b.len() < sb.len() && sb[at + names_b.len()] == '"'
+        if !q_ok {
+            errors.push((at, "`$$LNAMES` appears other than as a whole string literal"))
+        }
+    }
+    if tables.len() > 1 {
+        errors.push((tables[1], "`$$LNAMES` appears again: only the `protocolSlotCodes` unit holds it"))
+    }
+    errors
+}
+
+pub fn RuntimeManifest.validate_allowing(m: RuntimeManifest, globals: [str]) -> () fails { ManifestErrors } {
+    let sb: [u8] = m.source
+    let errors: Vec<ManifestError> = []
+    for index in 0..m.units.len() {
+        let unit = m.units[index]
+        let id = UnitId { index }
+        let line = line_at(sb, unit.header_range.start)
+        let prefix = "unit `${unit.name}`: "
+        if !unit.declares.is_empty() && unit.name != unit.declares[0] {
+            errors.push(ManifestError {
+                line
+                message: "${prefix}declares bindings, so it must be named `${unit.declares[0]}`, its first"
+            })
+        }
+        for rname in unit.references {
+            match m.unit_of(rname) {
+                .Some(owner) => {
+                    if !vec_has_str(unit.req_bindings.view_of(), rname) {
+                        errors.push(ManifestError {
+                            line
+                            message: "${prefix}references `$rname` (declared by unit `${m.units[owner.index].name}`) but does not require it"
+                        })
+                    }
+                }
+                .None => {
+                    if !light_cljs.js_syntax.is_ecmascript_global(rname) && !vec_has_str(globals, rname) {
+                        errors.push(ManifestError {
+                            line
+                            message: "${prefix}references `$rname`, which is neither a runtime binding nor an ECMAScript global"
+                        })
+                    }
+                }
+            }
+        }
+        for pos in 0..unit.req_bindings.len() {
+            let required = unit.req_bindings[pos]
+            if vec_has_str(unit.req_bindings.view_of()[..pos], required) {
+                errors.push(ManifestError { line, message: "${prefix}requires `$required` twice" })
+            } else {
+                match m.unit_of(required) {
+                    .Some(owner) if owner.index == id.index => {
+                        errors.push(ManifestError { line, message: "${prefix}requires its own binding `$required`" })
+                    }
+                    .None => {
+                        errors.push(ManifestError { line, message: "${prefix}requires `$required`, which no unit declares" })
+                    }
+                    .Some(_) => {
+                        if !bsearch_str(unit.references.view_of(), required) {
+                            errors.push(ManifestError { line, message: "${prefix}requires `$required` but never references it" })
+                        }
+                    }
+                }
+            }
+        }
+        if unit.mutator && unit.declares.is_empty() {
+            errors.push(ManifestError { line, message: "${prefix}is marked `mutator` but declares no function" })
+        }
+        let mutators: Vec<str> = []
+        for ltc in unit.load_time_calls {
+            if m.unit_of(ltc) is .Some(owner) {
+                if owner.index != id.index && m.units[owner.index].mutator {
+                    mutators.push(ltc.clone())
+                }
+            }
+        }
+        match unit.effect {
+            .None => {
+                if unit.has_effect_statements {
+                    errors.push(ManifestError { line, message: "${prefix}has top-level statements other than declarations but is not marked `effect`" })
+                } else if !mutators.is_empty() {
+                    errors.push(ManifestError { line, message: "${prefix}calls mutator `${mutators[0]}` while loading but is not marked `effect`" })
+                }
+            }
+            .Some(ef) => {
+                if !unit.has_effect_statements && mutators.is_empty() {
+                    errors.push(ManifestError { line, message: "${prefix}is marked `effect` but only declares bindings and calls no mutator" })
+                } else if ef.install && !unit.declares.is_empty() {
+                    errors.push(ManifestError { line, message: "${prefix}is marked `install:` but declares bindings" })
+                } else {
+                    if ef.targets.is_empty() && unit.declares.is_empty() {
+                        errors.push(ManifestError { line, message: "${prefix}declares nothing, so its `effect` must name the bindings it mutates" })
+                    }
+                    for pos in 0..ef.when_bindings.len() {
+                        let wb = ef.when_bindings[pos]
+                        if vec_has_str(ef.when_bindings.view_of()[..pos], wb) {
+                            errors.push(ManifestError { line, message: "${prefix}names `when:` binding `$wb` twice" })
+                        } else if m.unit_of(wb).is_none() {
+                            let ok_eff = match m.unit_named(wb) {
+                                .Some(uid) => match m.units[uid.index].effect {
+                                    .Some(uef) => !uef.targets.is_empty()
+                                    .None => false
+                                }
+                                .None => false
+                            }
+                            if !ok_eff {
+                                errors.push(ManifestError { line, message: "${prefix}`when:` binding `$wb` is neither a runtime binding nor an effect unit" })
+                            }
+                        }
+                    }
+                    let closure: Vec<bool> = if !ef.unless_bindings.is_empty() { m.reachable([id]) } else { [] }
+                    for pos in 0..ef.unless_bindings.len() {
+                        let ub = ef.unless_bindings[pos]
+                        let owner_opt = m.unit_of(ub)
+                        if vec_has_str(ef.unless_bindings.view_of()[..pos], ub) {
+                            errors.push(ManifestError { line, message: "${prefix}names `unless:` binding `$ub` twice" })
+                        } else if owner_opt.is_none() {
+                            errors.push(ManifestError { line, message: "${prefix}`unless:` binding `$ub` is not a runtime binding" })
+                        } else if vec_has_str(unit.req_bindings.view_of(), ub) {
+                            errors.push(ManifestError { line, message: "${prefix}requires its `unless:` binding `$ub`, so it is never kept" })
+                        } else if owner_opt is .Some(ow) {
+                            if closure[ow.index] {
+                                errors.push(ManifestError { line, message: "${prefix}keeps its `unless:` binding `$ub` through what it requires" })
+                            }
+                        }
+                    }
+                    for pos in 0..ef.targets.len() {
+                        let tgt = ef.targets[pos]
+                        if vec_has_str(ef.targets.view_of()[..pos], tgt) {
+                            errors.push(ManifestError { line, message: "${prefix}names effect target `$tgt` twice" })
+                        }
+                        match m.unit_of(tgt) {
+                            .None => errors.push(ManifestError { line, message: "${prefix}effect target `$tgt` is not a runtime binding" })
+                            .Some(ow) if ow.index == id.index => errors.push(ManifestError { line, message: "${prefix}effect target `$tgt` is its own binding; write bare `effect`" })
+                            .Some(_) => {}
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let exp_line = line_at(sb, m.exports.body_range.start)
+    for nm in m.exports.names {
+        if m.unit_of(nm).is_none() {
+            errors.push(ManifestError { line: exp_line, message: "exports `$nm`, which no unit declares" })
+        }
+    }
+    if m.exports.wrapper is .Some(w) {
+        if m.unit_of(w).is_none() {
+            errors.push(ManifestError { line: exp_line, message: "returns the exports through `$w`, which no unit declares" })
+        }
+    }
+    for (off, msg) in placeholder_errors(m.source) {
+        errors.push(ManifestError { line: line_at(sb, off), message: msg.clone() })
+    }
+    if !errors.is_empty() {
+        fail ManifestErrors { items: errors }
+    }
+}
+
+pub fn RuntimeManifest.validate(m: RuntimeManifest) -> () fails { ManifestErrors } {
+    m.validate_allowing([])?
+}
+
+priv fn push_header_kw_list(mut words: Vec<str>, kw: str, items: [str]) {
+    words.push(kw.clone())
+    for i in 0..items.len() {
+        if i + 1 < items.len() {
+            words.push("${items[i]},")
+        } else {
+            words.push(items[i].clone())
+        }
+    }
+}
+
+pub fn RuntimeManifest.with_computed_requires(m: RuntimeManifest) -> str {
+    let out = std.bytes.Bytes.with_capacity(m.source.len())
+    let p: view str = m.source[m.prologue.start..m.prologue.end]
+    out.push_str(p.to_owned())
+    let sb: [u8] = m.source
+    for index in 0..m.units.len() {
+        let unit = m.units[index]
+        let hs = unit.header_range.start
+        let he = unit.header_range.end
+        let indent_end = trim_start_bytes(sb, hs, he)
+        let indent = slice_str(m.source, hs, indent_end)
+        let words: Vec<str> = ["//@unit ${unit.name}"]
+        if unit.compile_time { words.push("compile-time") }
+        if unit.mutator { words.push("mutator") }
+        if unit.effect is .Some(ef) {
+            if ef.values { words.push("values") }
+            if ef.targets.is_empty() {
+                words.push("effect")
+            } else {
+                push_header_kw_list(mut words, if ef.install { "install:" } else { "effect:" }, ef.targets.view_of())
+                if !ef.when_bindings.is_empty() {
+                    push_header_kw_list(mut words, "when:", ef.when_bindings.view_of())
+                }
+                if !ef.unless_bindings.is_empty() {
+                    push_header_kw_list(mut words, "unless:", ef.unless_bindings.view_of())
+                }
+            }
+        }
+        let req = m.computed_requires(UnitId { index })
+        if !req.is_empty() {
+            push_header_kw_list(mut words, "requires:", req.view_of())
+        }
+        let line = std.bytes.Bytes.new()
+        line.push_str(indent)
+        line.push_str(words[0])
+        for wi in 1..words.len() {
+            let w = words[wi]
+            let lb = line.view_of()
+            let t_end = trim_end_bytes(lb, 0, lb.len())
+            let ends_colon = t_end > 0 && lb[t_end - 1] == ':'
+            if line.len() + 1 + w.len() > 100 && !ends_colon {
+                out.push_bytes(line.view_of())
+                out.push_byte('\n')
+                line.clear()
+                line.push_str(indent)
+                line.push_str("//@")
+            }
+            line.push_byte(' ')
+            line.push_str(w)
+        }
+        out.push_bytes(line.view_of())
+        out.push_byte('\n')
+        let body: view str = m.source[unit.body_range.start..unit.body_range.end]
+        out.push_str(body.to_owned())
+    }
+    let eh: view str = m.source[m.exports.header_range.start..m.exports.header_range.end]
+    out.push_str(eh.to_owned())
+    let eb: view str = m.source[m.exports.body_range.start..m.exports.body_range.end]
+    out.push_str(eb.to_owned())
+    out.to_str() ?? ""
+}
+
+pub fn readable_slice_marks(mut marks: light_cljs.source_map.Marks, text: str, at: u64) {
+    let manifest = RuntimeManifest.embedded()
+    let offset: u64 = 0
+    let tb: [u8] = text
+    let pslen = manifest.prologue.end - manifest.prologue.start
+    if pslen > 0 && offset + pslen <= tb.len() {
+        let copied: view str = manifest.source[manifest.prologue.start..manifest.prologue.end]
+        let tail: view str = text[offset..(offset + pslen)]
+        if tail == copied {
+            marks.verbatim_runtime(copied.to_owned(), at + offset, manifest.prologue.start)
+            offset += pslen
+        }
+    }
+    for u in manifest.units {
+        let slen = u.body_range.end - u.body_range.start
+        if slen > 0 && offset + slen <= tb.len() {
+            let copied: view str = manifest.source[u.body_range.start..u.body_range.end]
+            let tail: view str = text[offset..(offset + slen)]
+            if tail == copied {
+                marks.verbatim_runtime(copied.to_owned(), at + offset, u.body_range.start)
+                offset += slen
+            }
+        }
+    }
+}
+
+test "embedded runtime manifest parses cleanly" {
+    let m = RuntimeManifest.embedded()
+    assert m.unit_count() == 2467
+    assert m.unit_of("add").is_some()
+    assert m.core_reference("add").is_some()
+    assert m.core_dispatcher("ICounted/-count").is_some()
+    assert m.export_roots().len() > 0
+}

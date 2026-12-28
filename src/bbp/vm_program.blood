@@ -1,0 +1,831 @@
+namespace bbp.vm.program
+
+@derive(Copy, Eq, Show)
+pub enum Error {
+    None
+    Header
+    Version
+    Limits
+    Truncated
+    Source
+    Range
+    Reference
+    Operation
+    Branch
+    Trailing
+}
+
+@derive(Copy, Eq)
+pub struct Pattern {
+    pub op: u32
+    pub literal: bool
+    pub flags: u8
+    pub failure: u8
+    pub captures: u32
+    pub repeats: u32
+    pub start: u32
+    pub instructions: u32
+    pub members: u32
+    pub names: u32
+    pub units: u32
+    pub unit_count: u32
+}
+
+@derive(Copy, Eq)
+pub struct PatternOp {
+    pub kind: u8
+    pub flags: u8
+    pub a: u32
+    pub b: u32
+    pub c: u32
+    pub d: u32
+}
+
+pub struct Image {
+    pub bytes: Vec<u8>
+    pub valid: bool
+}
+
+pub fn Image.new() -> Image {
+    Image { bytes: [], valid: false }
+}
+
+pub struct Layout {
+    pub source: i64
+    pub functions: i64
+    pub constants: i64
+    pub children: i64
+    pub instructions: i64
+    pub units: i64
+    pub tail: i64
+    pub sites: i64
+    pub sources: i64
+    pub records: i64
+    pub patterns: i64
+    pub end: i64
+}
+
+@derive(Copy, Eq)
+pub struct PatternLayout {
+    pub counts: i64
+    pub rows: i64
+    pub ops: i64
+    pub units: i64
+    pub end: i64
+}
+
+pub fn word(bytes: [u8], offset: i64) -> i64 {
+    let base = offset.to_u64()
+    let n: i64 = 0
+    for i in 0..4 {
+        n |= bytes[base + i].to_i64() << (8 * i.to_i64())
+    }
+    n
+}
+
+pub fn range(start: i64, length: i64, count: i64) -> bool {
+    start <= count && length <= count.wrapping_sub(start)
+}
+
+pub fn unit(bytes: [u8], units: i64, index: i64) -> i64 {
+    let at = (units + index * 2).to_u64()
+    bytes[at].to_i64() | (bytes[at + 1].to_i64() << 8)
+}
+
+pub fn pattern_layout(bytes: [u8], at: i64) -> PatternLayout {
+    let blen = bytes.len().to_i64()
+    if at < 0 || at > blen - 12 {
+        return PatternLayout { counts: at, rows: at + 12, ops: at + 12, units: at + 12, end: at + 12 }
+    }
+    let rows = at + 12
+    let ops = rows + (word(bytes, at) * 11 * 4)
+    let units = ops + (word(bytes, at + 4) * 20)
+    PatternLayout { counts: at, rows, ops, units, end: units + (word(bytes, at + 8) * 2) }
+}
+
+pub fn layout(bytes: [u8]) -> Layout {
+    let blen = bytes.len().to_i64()
+    let functions = 32 + word(bytes, 8)
+    let constants = functions + (word(bytes, 12) * 60)
+    let children = constants + (word(bytes, 16) * 12)
+    let instructions = children + (word(bytes, 20) * 4)
+    let units = instructions + (word(bytes, 24) * 20)
+    let tail = units + (word(bytes, 28) * 2)
+    if tail < 0 || tail > blen - 12 {
+        return Layout {
+            source: 32, functions, constants, children, instructions, units, tail
+            sites: tail + 12, sources: tail + 12, records: tail + 12, patterns: tail + 12, end: tail + 12
+        }
+    }
+    let sites = tail + 12
+    let sources = sites + (word(bytes, tail) * 20)
+    let records = sources + (word(bytes, tail + 4) * 12)
+    let patterns = records + word(bytes, tail + 8)
+    let pl = pattern_layout(bytes, patterns)
+    Layout { source: 32, functions, constants, children, instructions, units, tail, sites, sources, records, patterns, end: pl.end }
+}
+
+pub fn source_text(bytes: [u8]) -> bool {
+    let remaining: i64 = 0
+    let cp: i64 = 0
+    let minimum: i64 = 0
+    let high = false
+    for byte in bytes {
+        if remaining == 0 {
+            if byte < 128 {
+                high = false
+                continue
+            }
+            if byte >= 194 && byte <= 223 {
+                remaining = 1
+                cp = (byte & 31).to_i64()
+                minimum = 128
+            } else if byte >= 224 && byte <= 239 {
+                remaining = 2
+                cp = (byte & 15).to_i64()
+                minimum = 2048
+            } else if byte >= 240 && byte <= 244 {
+                remaining = 3
+                cp = (byte & 7).to_i64()
+                minimum = 65536
+            } else {
+                return false
+            }
+        } else {
+            if (byte & 192) != 128 {
+                return false
+            }
+            cp = (cp * 64) + (byte & 63).to_i64()
+            remaining -= 1
+            if remaining == 0 {
+                if cp < minimum || cp > 1114111 || (high && cp >= 56320 && cp <= 57343) {
+                    return false
+                }
+                high = cp >= 55296 && cp <= 56319
+            }
+        }
+    }
+    remaining == 0
+}
+
+priv fn boundary(source: [u8], offset: i64) -> bool {
+    let slen = source.len().to_i64()
+    offset <= slen && (offset == slen || (source[offset.to_u64()] & 192) != 128)
+}
+
+priv fn site_sources_valid(bytes: [u8], l: Layout, start: i64, count: i64) -> bool {
+    let last: i64 = -1
+    let receivers: i64 = 0
+    for j in 0..count {
+        let at = l.sources + ((start + j) * 12)
+        let kind = word(bytes, at)
+        let index = word(bytes, at + 4)
+        let role_word = word(bytes, at + 8)
+        let role = role_word & 255
+        let cell = (role_word & 256) != 0
+        if kind > 5 || (role_word & -512) != 0 || role > 5 || role < last {
+            return false
+        }
+        if role == last && role != 0 && role != 3 {
+            return false
+        }
+        if cell && role != 0 && role != 5 {
+            return false
+        }
+        if kind != 0 && kind != 1 && index != 0 || index > 65535 {
+            return false
+        }
+        if role == 1 {
+            receivers += 1
+        }
+        last = role
+    }
+    receivers == 1
+}
+
+pub fn pattern_at(bytes: [u8], p: PatternLayout, r: i64) -> Pattern {
+    let at = p.rows + (r * 11 * 4)
+    let op_w = word(bytes, at)
+    Pattern {
+        op: op_w.to_u32()
+        literal: op_w != 4294967295
+        flags: word(bytes, at + 4).to_u8()
+        failure: word(bytes, at + 8).to_u8()
+        captures: word(bytes, at + 12).to_u32()
+        repeats: word(bytes, at + 16).to_u32()
+        start: word(bytes, at + 20).to_u32()
+        instructions: word(bytes, at + 24).to_u32()
+        members: word(bytes, at + 28).to_u32()
+        names: word(bytes, at + 32).to_u32()
+        units: word(bytes, at + 36).to_u32()
+        unit_count: word(bytes, at + 40).to_u32()
+    }
+}
+
+pub fn pattern_op(bytes: [u8], p: PatternLayout, i: i64) -> PatternOp {
+    let at = p.ops + (i * 20)
+    let head = word(bytes, at)
+    PatternOp {
+        kind: (head & 255).to_u8()
+        flags: ((head >> 8) & 255).to_u8()
+        a: word(bytes, at + 4).to_u32()
+        b: word(bytes, at + 8).to_u32()
+        c: word(bytes, at + 12).to_u32()
+        d: word(bytes, at + 16).to_u32()
+    }
+}
+
+priv fn op_flags(kind: i64) -> i64 {
+    match kind {
+        0 | 4 | 26 => 1
+        1 => 4
+        2 => 9
+        3 => 3
+        11 => 16
+        14 => 32
+        _ => 0
+    }
+}
+
+priv fn valid_set(ops: [PatternOp], start: u64, count: u64, mut set_rows: Vec<bool>, own_offset: u64) -> bool {
+    for j in 0..count {
+        if set_rows[own_offset + j] {
+            return false
+        }
+        set_rows[own_offset + j] = true
+    }
+    let strings: Vec<bool> = []
+    let i: u64 = 0
+    while i < count {
+        let x = ops[start + i]
+        i += 1
+        let k: i64 = x.kind.to_i64()
+        let a: i64 = x.a.to_i64()
+        if x.flags != 0 || x.c != 0 || x.d != 0 || (k != 17 && x.b != 0) {
+            return false
+        }
+        match k {
+            17 => {
+                if a > x.b.to_i64() || x.b > 1114111 {
+                    return false
+                }
+                strings.push(false)
+            }
+            18 => {
+                if a > 5 {
+                    return false
+                }
+                strings.push(false)
+            }
+            31 => {
+                if a >= 7 {
+                    return false
+                }
+                strings.push(true)
+            }
+            29 | 28 => {
+                if a > (count - i).to_i64() {
+                    return false
+                }
+                let last: i64 = -1
+                let au = a.to_u64()
+                for j in 0..au {
+                    let row = ops[start + i + j]
+                    if row.flags != 0 || row.c != 0 || row.d != 0 {
+                        return false
+                    }
+                    if k == 29 {
+                        if row.kind != 30 || row.a > 1114111 || row.b != 0 {
+                            return false
+                        }
+                    } else {
+                        if row.kind != 17 || row.a.to_i64() <= last || row.a > row.b || row.b > 1114111 {
+                            return false
+                        }
+                        last = row.b.to_i64()
+                    }
+                }
+                strings.push(k == 29 && a != 1)
+                i += au
+            }
+            35 => {
+                if a != 0 || strings.len() == 0 || strings[strings.len() - 1] {
+                    return false
+                }
+            }
+            32 | 34 | 33 => {
+                if a != 0 || strings.len() < 2 {
+                    return false
+                }
+                let right = strings.pop() catch { std.NotFound { .. } => false }
+                let left = strings.pop() catch { std.NotFound { .. } => false }
+                strings.push(
+                    if k == 32 {
+                        left || right
+                    } else if k == 33 {
+                        left && right
+                    } else {
+                        left
+                    }
+                )
+            }
+            _ => return false
+        }
+    }
+    strings.len() == 1
+}
+
+pub fn pattern_valid(p: Pattern, ops: [PatternOp], units: [u16]) -> bool {
+    if (p.flags & 32) != 0 && (p.flags & 64) != 0 {
+        return false
+    }
+    if p.failure != 0 {
+        return p.failure <= 3 && p.captures == 0 && p.repeats == 0 && p.instructions == 0 && p.members == 0 && p.names == 0 && ops.len() == 0 && units.len() == p.unit_count.to_u64()
+    }
+    let n: i64 = p.instructions.to_i64()
+    let members: i64 = p.members.to_i64()
+    let captures: i64 = p.captures.to_i64()
+    let repeats: i64 = p.repeats.to_i64()
+    if n == 0 || captures == 0 || p.names.to_i64() != captures - 1 || ops.len().to_i64() != ((n + members) + captures) - 1 || units.len().to_i64() != p.unit_count.to_i64() || captures > 1048576 || repeats > 1048576 {
+        return false
+    }
+    if ops[(n - 1).to_u64()].kind.to_i64() != 16 {
+        return false
+    }
+    let set_rows: Vec<bool> = []
+    for i in 0..ops.len() {
+        let ii = i.to_i64()
+        let x = ops[i]
+        let raw: i64 = x.kind.to_i64()
+        let a: i64 = x.a.to_i64()
+        let b: i64 = x.b.to_i64()
+        let c: i64 = x.c.to_i64()
+        let d: i64 = x.d.to_i64()
+        if ii < n {
+            let kind: i64 = match raw {
+                21 => 0
+                22 => 1
+                23 => 2
+                27 => 26
+                24 => 4
+                25 => 6
+                _ => raw
+            }
+            if (kind > 16 && kind != 26) || (x.flags.to_i64() & (-1 ^ op_flags(kind))) != 0 {
+                return false
+            }
+            let ok = match kind {
+                0 => a <= 1114111 && b == 0 && c == 0 && d == 0
+                26 => {
+                    if (p.flags & 64) == 0 || a < n || b == 0 || b > (n + members) - a || c != 0 || d != 0 {
+                        return false
+                    }
+                    if set_rows.len() == 0 {
+                        let mu = members.to_u64()
+                        set_rows.reserve(mu)
+                        for _ in 0..mu {
+                            set_rows.push(false)
+                        }
+                    }
+                    valid_set(ops, a.to_u64(), b.to_u64(), mut set_rows, (a - n).to_u64())
+                }
+                2 | 4 => {
+                    let fits = a >= n && b <= (n + members) - a && c == 0 && d == 0 && (kind == 2 || b > 0)
+                    if fits {
+                        let au = a.to_u64()
+                        let bu = b.to_u64()
+                        for j in 0..bu {
+                            let mk = ops[au + j].kind.to_i64()
+                            if (if kind == 2 { mk != 17 && mk != 18 } else { mk != 19 }) {
+                                fits = false
+                            }
+                        }
+                    }
+                    fits
+                }
+                3 => a <= 3 && b == 0 && c == 0 && d == 0
+                5 | 6 => a >= 1 && a < captures && b == 0 && c == 0 && d == 0
+                7 => a >= 1 && a <= b && b < captures && c == 0 && d == 0
+                8 | 9 | 14 => a < n && b == 0 && c == 0 && d == 0
+                10 | 12 => a < repeats && b == 0 && c == 0 && d == 0
+                11 => a < repeats && b <= c && d < n && (ii + 1) < n
+                13 => a < repeats && c < n && d == 0
+                _ => a == 0 && b == 0 && c == 0 && d == 0
+            }
+            if !ok {
+                return false
+            }
+        } else if ii < n + members {
+            if set_rows.len() != 0 && set_rows[(ii - n).to_u64()] {
+                continue
+            }
+            if x.flags != 0 || c != 0 || d != 0 {
+                return false
+            }
+            let ok = match raw {
+                17 => a <= b && b <= 1114111
+                18 => a <= 5 && b == 0
+                19 => a >= 1 && a < captures && b == 0
+                _ => false
+            }
+            if !ok {
+                return false
+            }
+        } else if raw != 20 || x.flags != 0 || d != 0 || c > 1 || (c == 0 && (a != 0 || b != 0)) || !range(a, b, units.len().to_i64()) {
+            return false
+        }
+    }
+    true
+}
+
+pub fn validate_patterns(bytes: [u8], p: PatternLayout, ni: i64, image: bool) -> Error {
+    let blen = bytes.len().to_i64()
+    if p.counts < 0 || p.rows > blen {
+        return .Truncated
+    }
+    let np = word(bytes, p.counts)
+    let nops = word(bytes, p.counts + 4)
+    let nu = word(bytes, p.counts + 8)
+    if np > 16777216 || nops > 16777216 || nu > 16777216 {
+        return .Limits
+    }
+    if p.end > blen {
+        return .Truncated
+    }
+    if p.end < blen {
+        return .Trailing
+    }
+    if !image && np != 1 {
+        return .Range
+    }
+    let ops: i64 = 0
+    let units: i64 = 0
+    let previous: i64 = -1
+    let run: Vec<PatternOp> = []
+    let text: Vec<u16> = []
+    for i in 0..nops {
+        if word(bytes, p.ops + (i * 20)) > 65535 {
+            return .Operation
+        }
+    }
+    for r in 0..np {
+        let at = p.rows + (r * 11 * 4)
+        if word(bytes, at + 4) > 255 || word(bytes, at + 8) > 3 {
+            return .Operation
+        }
+        let x = pattern_at(bytes, p, r)
+        let xop = x.op.to_i64()
+        if (image && (!x.literal || xop <= previous || xop >= ni)) || (!image && x.literal) {
+            return .Reference
+        }
+        previous = xop
+        let total: i64 = ((x.instructions + x.members) + x.names).to_i64()
+        if x.start.to_i64() != ops || x.units.to_i64() != units || !range(ops, total, nops) || !range(units, x.unit_count.to_i64(), nu) {
+            return .Range
+        }
+        run.clear()
+        for i in 0..total {
+            run.push(pattern_op(bytes, p, ops + i))
+        }
+        text.clear()
+        for i in 0..x.unit_count.to_i64() {
+            text.push(unit(bytes, p.units, units + i).to_u16())
+        }
+        if !pattern_valid(x, run.view_of(), text.view_of()) {
+            return .Operation
+        }
+        ops += total
+        units += x.unit_count.to_i64()
+    }
+    if ops != nops || units != nu {
+        return .Range
+    }
+    .None
+}
+
+pub fn site_row(bytes: [u8], l: Layout, op: i64) -> i64 {
+    let ns = word(bytes, l.tail)
+    let lo: i64 = 0
+    let hi: i64 = ns
+    while lo < hi {
+        let mid = lo + ((hi - lo) / 2)
+        if word(bytes, l.sites + (mid * 20)) < op {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    if lo < ns && word(bytes, l.sites + (lo * 20)) == op { lo } else { -1 }
+}
+
+priv fn selector(op: i64, arg: i64) -> bool {
+    let count = bbp.tables.export_schema.export_selector_count(op)
+    count < 0 || arg < count
+}
+
+priv fn branch(bytes: [u8], base: i64, count: i64, target: i64) -> bool {
+    let lo: i64 = 0
+    let hi: i64 = count
+    while lo < hi {
+        let mid = lo + ((hi - lo) / 2)
+        let offset = word(bytes, (base + (mid * 20)) + 16)
+        if offset < target {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    lo < count && word(bytes, (base + (lo * 20)) + 16) == target
+}
+
+pub fn literal_pattern(bytes: [u8], p: PatternLayout, op: i64) -> i64 {
+    let np = word(bytes, p.counts)
+    let lo: i64 = 0
+    let hi: i64 = np
+    while lo < hi {
+        let mid = lo + ((hi - lo) / 2)
+        if word(bytes, p.rows + (mid * 11 * 4)) < op {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    if lo < np && word(bytes, p.rows + (lo * 11 * 4)) == op { lo } else { -1 }
+}
+
+pub fn validate(bytes: [u8]) -> Error {
+    let blen = bytes.len().to_i64()
+    if blen < 32 {
+        return .Truncated
+    }
+    if bytes[0] != 71 || bytes[1] != 83 || bytes[2] != 80 || bytes[3] != 0 { // "GSP\0"
+        return .Header
+    }
+    if word(bytes, 4) != 7 {
+        return .Version
+    }
+    let src_len = word(bytes, 8)
+    let nf = word(bytes, 12)
+    if src_len > 67108864 || nf == 0 || nf > 1048576 {
+        return .Limits
+    }
+    let nc = word(bytes, 16)
+    let nch = word(bytes, 20)
+    let ni = word(bytes, 24)
+    let nu = word(bytes, 28)
+    if nc > 16777216 || nch > 16777216 || ni > 16777216 || nu > 16777216 {
+        return .Limits
+    }
+    let l = layout(bytes)
+    if l.sites > blen {
+        return .Truncated
+    }
+    let ns = word(bytes, l.tail)
+    let total_sources = word(bytes, l.tail + 4)
+    let total_records = word(bytes, l.tail + 8)
+    if ns > 16777216 || total_sources > 16777216 || total_records > 67108864 {
+        return .Limits
+    }
+    if l.end > blen {
+        return .Truncated
+    }
+    if l.end < blen {
+        return .Trailing
+    }
+    let source = bytes[l.source.to_u64()..l.functions.to_u64()]
+    if !source_text(source) {
+        return .Source
+    }
+    for i in 0..nc {
+        let at = l.constants + (i * 12)
+        let tag = word(bytes, at)
+        let a = word(bytes, at + 4)
+        let b = word(bytes, at + 8)
+        if (tag > 4 && tag < 6) || tag > 7 {
+            return .Operation
+        }
+        if (tag == 0 || tag == 1) && (a != 0 || b != 0) {
+            return .Operation
+        }
+        if tag == 2 && (a > 1 || b != 0) {
+            return .Operation
+        }
+        if tag == 4 && !range(a, b, nu) {
+            return .Reference
+        }
+        if tag == 6 && (bbp.tables.export_schema.export_well_known_symbol(a).len() == 0 || b != 0) {
+            return .Operation
+        }
+        if tag == 7 {
+            if b == 0 || !range(a, b, nu) {
+                return .Reference
+            }
+            let sign = unit(bytes, l.units, a)
+            let high = unit(bytes, l.units, (a + b) - 1)
+            if sign > 1 || (b > 1 && high == 0) || (b == 1 && sign != 0) {
+                return .Operation
+            }
+        }
+    }
+    for i in 0..nch {
+        if word(bytes, l.children + (i * 4)) >= nf {
+            return .Reference
+        }
+    }
+    let sources: i64 = 0
+    let records: i64 = 0
+    let previous: i64 = -1
+    for s in 0..ns {
+        let at = l.sites + (s * 20)
+        let op = word(bytes, at)
+        if op <= previous || op >= ni {
+            return .Reference
+        }
+        let s_first = word(bytes, at + 4)
+        let s_count = word(bytes, at + 8)
+        let s_rec_off = word(bytes, at + 12)
+        let s_rec_len = word(bytes, at + 16)
+        if s_first != sources || s_rec_off != records || s_rec_len == 0 {
+            return .Range
+        }
+        if s_count > 65535 || !range(sources, s_count, total_sources) || !range(records, s_rec_len, total_records) {
+            return .Range
+        }
+        if !site_sources_valid(bytes, l, sources, s_count) {
+            return .Operation
+        }
+        previous = op
+        sources += s_count
+        records += s_rec_len
+    }
+    if sources != total_sources || records != total_records {
+        return .Range
+    }
+    let pl = pattern_layout(bytes, l.patterns)
+    let patterns = validate_patterns(bytes, pl, ni, true)
+    if patterns != .None {
+        return patterns
+    }
+    let literals: i64 = 0
+    let ni_u = ni.to_u64()
+    let nf_u = nf.to_u64()
+    let used: Vec<bool> = Vec.with_capacity<bool>(ni_u)
+    for _ in 0..ni_u {
+        used.push(false)
+    }
+    let child_used: Vec<bool> = Vec.with_capacity<bool>(nf_u)
+    for _ in 0..nf_u {
+        child_used.push(false)
+    }
+    child_used[0] = true
+    let depths: Vec<i64> = Vec.with_capacity<i64>(nf_u)
+    for _ in 0..nf_u {
+        depths.push(0)
+    }
+    for id in 0..nf {
+        let f = l.functions + (id * 60)
+        let start = word(bytes, f)
+        let count = word(bytes, f + 4)
+        let constants = word(bytes, f + 8)
+        let constant_count = word(bytes, f + 12)
+        let children = word(bytes, f + 16)
+        let child_count = word(bytes, f + 20)
+        let params = word(bytes, f + 24)
+        let locals = word(bytes, f + 28)
+        let captures = word(bytes, f + 32)
+        if count == 0 || !range(start, count, ni) || !range(constants, constant_count, nc) || !range(children, child_count, nch) || !range(word(bytes, f + 36), word(bytes, f + 40), nu) {
+            return .Range
+        }
+        if params > locals || locals > 65535 || captures > 65535 || constant_count > 65536 || child_count > 65536 || word(bytes, f + 44) > 65535 {
+            return .Limits
+        }
+        let flags = word(bytes, f + 48)
+        if (flags & 255) > 1 || ((flags >> 8) & 255) > 4 || (flags >> 16) > 15 {
+            return .Operation
+        }
+        let text_start = word(bytes, f + 52)
+        let text_end = word(bytes, f + 56)
+        if (flags & 262144) == 0 {
+            if text_start != 0 || text_end != 0 {
+                return .Source
+            }
+        } else if text_start >= text_end || !boundary(source, text_start) || !boundary(source, text_end) {
+            return .Source
+        }
+        for child in 0..child_count {
+            let target = word(bytes, l.children + ((children + child) * 4))
+            let tu = target.to_u64()
+            if target <= id || target >= nf || child_used[tu] {
+                return .Reference
+            }
+            child_used[tu] = true
+            let nd = depths[id.to_u64()] + 1
+            depths[tu] = nd
+            if nd > 256 {
+                return .Limits
+            }
+        }
+        let base = l.instructions + (start * 20)
+        let expected_offset: i64 = 0
+        for i in 0..count {
+            let abs_i = start + i
+            let au = abs_i.to_u64()
+            if used[au] {
+                return .Range
+            }
+            used[au] = true
+            let at = base + (i * 20)
+            let w0 = word(bytes, at)
+            let site = w0 >> 24
+            let descriptor = w0 & 16777215
+            let op = descriptor & 255
+            if bbp.tables.export_schema.export_descriptor(op) != descriptor || site > 1 || (site == 1 && !bbp.tables.export_schema.export_direct_eval_call(op)) {
+                return .Operation
+            }
+            let row = if ns > 0 { site_row(bytes, l, abs_i) } else { -1 }
+            if (row >= 0) != (site == 1) {
+                return .Reference
+            }
+            if row >= 0 {
+                let row_at = l.sites + (row * 20)
+                let first = word(bytes, row_at + 4)
+                let cnt = word(bytes, row_at + 8)
+                for j in 0..cnt {
+                    let src = l.sources + ((first + j) * 12)
+                    let kind = word(bytes, src)
+                    let index = word(bytes, src + 4)
+                    if (kind == 0 && index >= locals) || (kind == 1 && index >= captures) {
+                        return .Reference
+                    }
+                }
+            }
+            let arg = word(bytes, at + 4)
+            if op == 194 && bbp.tables.export_schema.export_form_arity(arg) < 0 {
+                return .Operation
+            }
+            let kind = (descriptor >> 8) & 255
+            let size = descriptor >> 16
+            if kind == 6 && !selector(op, arg) {
+                return .Operation
+            }
+            if word(bytes, at + 16) != expected_offset {
+                return .Range
+            }
+            expected_offset += size + 1
+            if expected_offset > 4294967295 {
+                return .Limits
+            }
+            let span_start = word(bytes, at + 8)
+            let span_end = word(bytes, at + 12)
+            if span_start > span_end || !boundary(source, span_start) || !boundary(source, span_end) {
+                return .Source
+            }
+            if (size == 0 && arg != 0) || (size == 2 && arg > 65535) {
+                return .Limits
+            }
+            if (kind == 1 && arg >= constant_count) || (kind == 2 && arg >= locals) || (kind == 4 && arg >= child_count) || (kind == 5 && arg >= captures) {
+                return .Reference
+            }
+            if kind == 1 && bbp.tables.export_schema.export_name_operand(op) && word(bytes, l.constants + ((constants + arg) * 12)) != 4 {
+                return .Reference
+            }
+            if kind == 3 && !branch(bytes, base, count, arg) {
+                return .Branch
+            }
+            if op == 115 {
+                if literal_pattern(bytes, pl, abs_i) < 0 {
+                    return .Reference
+                }
+                literals += 1
+            }
+        }
+    }
+    if literals != word(bytes, pl.counts) {
+        return .Reference
+    }
+    for flag in used {
+        if !flag {
+            return .Range
+        }
+    }
+    for flag in child_used {
+        if !flag {
+            return .Reference
+        }
+    }
+    .None
+}
+
+pub fn install(mut image: Image, bytes: [u8]) -> Error {
+    let result = validate(bytes)
+    if result != .None {
+        return result
+    }
+    image.bytes.clear()
+    image.bytes.reserve(bytes.len())
+    for b in bytes {
+        image.bytes.push(b)
+    }
+    image.valid = true
+    .None
+}

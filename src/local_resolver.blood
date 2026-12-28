@@ -1,0 +1,739 @@
+namespace light_cljs.local_resolver
+
+// Port of `src/local_resolver.rs`.
+
+@derive(Eq, Hash)
+pub enum LibraryOwner {
+    Project
+    Library(light_cljs.library_manifest.LibraryName)
+}
+
+pub fn LibraryOwner.clone_owner(o: LibraryOwner) -> LibraryOwner {
+    match o {
+        .Project => .Project
+        .Library(n) => .Library(n.clone_lib())
+    }
+}
+
+pub fn LibraryOwner.format(o: LibraryOwner) -> str {
+    match o {
+        .Project => "project"
+        .Library(n) => n.format()
+    }
+}
+
+@derive(Eq, Hash)
+pub enum LibrarySource {
+    Manifest(str)
+    SourceOnly
+}
+
+@derive(Eq, Hash)
+pub struct DependencyStep {
+    pub library: light_cljs.library_manifest.LibraryName
+    pub declared_root: str
+    pub declared_in: str
+    pub span: light_cljs.library_manifest.ManifestSpan
+}
+
+pub fn DependencyStep.clone_step(s: DependencyStep) -> DependencyStep {
+    DependencyStep {
+        library: s.library.clone_lib()
+        declared_root: s.declared_root.clone()
+        declared_in: s.declared_in.clone()
+        span: s.span
+    }
+}
+
+priv fn clone_steps(vs: [DependencyStep]) -> Vec<DependencyStep> {
+    let out: Vec<DependencyStep> = Vec.with_capacity(vs.len())
+    for i in 0..vs.len() { out.push(vs[i].clone_step()) }
+    out
+}
+
+@derive(Eq, Hash)
+pub enum PathDeclaration {
+    Explicit {
+        declared_path: str
+        manifest: str
+        span: light_cljs.library_manifest.ManifestSpan
+    }
+    ManifestDefault { manifest: str }
+    SourceOnlyDefault
+}
+
+pub fn PathDeclaration.clone_decl(d: PathDeclaration) -> PathDeclaration {
+    match d {
+        .Explicit { declared_path, manifest, span } => .Explicit {
+            declared_path: declared_path.clone()
+            manifest: manifest.clone()
+            span
+        }
+        .ManifestDefault { manifest } => .ManifestDefault { manifest: manifest.clone() }
+        .SourceOnlyDefault => .SourceOnlyDefault
+    }
+}
+
+pub fn PathDeclaration.format(d: PathDeclaration) -> str {
+    match d {
+        .Explicit { declared_path, manifest, span } => {
+            let (ln, col) = span.line_column()
+            "${light_cljs.build_config.debug_quote(declared_path)}, $manifest:$ln:$col"
+        }
+        .ManifestDefault { manifest } => {
+            "default ${light_cljs.build_config.debug_quote(light_cljs.library_manifest.DEFAULT_SOURCE_PATH)}, $manifest"
+        }
+        .SourceOnlyDefault => {
+            "source-only ${light_cljs.build_config.debug_quote(light_cljs.library_manifest.DEFAULT_SOURCE_PATH)}"
+        }
+    }
+}
+
+pub struct RootProvenance {
+    pub owner: LibraryOwner
+    pub library_dir: str
+    pub via: Vec<DependencyStep>
+    pub declaration: PathDeclaration
+}
+
+pub fn format_via(via: [DependencyStep]) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("project")
+    for i in 0..via.len() {
+        b.push_str(" -> ")
+        b.push_str(via[i].library.format())
+    }
+    b.to_str() ?? "project"
+}
+
+pub fn RootProvenance.format(p: RootProvenance) -> str {
+    if p.via.is_empty() {
+        "${p.owner.format()} (${p.declaration.format()})"
+    } else {
+        "${format_via(p.via.view_of())} (${p.declaration.format()})"
+    }
+}
+
+pub struct ResolvedSourceRoot {
+    pub path: str
+    pub provenance: RootProvenance
+    pub duplicate_provenance: Vec<RootProvenance>
+}
+
+pub struct ResolvedLocalLibrary {
+    pub owner: LibraryOwner
+    pub dir: str
+    pub source: LibrarySource
+    pub source_roots: Vec<str>
+    pub via: Vec<DependencyStep>
+    pub duplicate_via: Vec<Vec<DependencyStep>>
+}
+
+pub struct ResolvedLocalLibraries {
+    pub root_manifest: str
+    pub root_dir: str
+    pub roots: Vec<ResolvedSourceRoot>
+    pub libraries: Vec<ResolvedLocalLibrary>
+}
+
+@derive(Eq, Hash)
+pub struct CycleNode {
+    pub owner: LibraryOwner
+    pub dir: str
+}
+
+pub fn CycleNode.clone_node(n: CycleNode) -> CycleNode {
+    CycleNode { owner: n.owner.clone_owner(), dir: n.dir.clone() }
+}
+
+pub fn CycleNode.format(n: CycleNode) -> str {
+    "${n.owner.format()} (${n.dir})"
+}
+
+// Flat error enum (avoids nested Box<*ErrorKind> tag-remap chains in Blood v0.0.22).
+pub enum LocalResolveError {
+    Manifest(light_cljs.library_manifest.ManifestError)
+    Io { path: str, message: str }
+    MissingLocalRoot {
+        library: light_cljs.library_manifest.LibraryName
+        declared_root: str
+        resolved_path: str
+        manifest: str
+        span: light_cljs.library_manifest.ManifestSpan
+        via: Vec<DependencyStep>
+    }
+    LocalRootNotDirectory {
+        library: light_cljs.library_manifest.LibraryName
+        declared_root: str
+        resolved_path: str
+        manifest: str
+        span: light_cljs.library_manifest.ManifestSpan
+        via: Vec<DependencyStep>
+    }
+    MissingSourceOnlySrc {
+        library: light_cljs.library_manifest.LibraryName
+        library_dir: str
+        expected_src: str
+        manifest: str
+        span: light_cljs.library_manifest.ManifestSpan
+        via: Vec<DependencyStep>
+    }
+    MissingSourceRoot {
+        owner: LibraryOwner
+        declared_path: str
+        resolved_path: str
+        manifest: str
+        span: light_cljs.library_manifest.ManifestSpan
+        via: Vec<DependencyStep>
+    }
+    SourceRootNotDirectory {
+        owner: LibraryOwner
+        declared_path: str
+        resolved_path: str
+        manifest: Option<str>
+        span: Option<light_cljs.library_manifest.ManifestSpan>
+        via: Vec<DependencyStep>
+    }
+    Cycle {
+        cycle: Vec<CycleNode>
+        via: Vec<DependencyStep>
+        manifest: str
+        span: light_cljs.library_manifest.ManifestSpan
+    }
+    ConflictingLocalRoot {
+        library: light_cljs.library_manifest.LibraryName
+        first_dir: str
+        first_via: Vec<DependencyStep>
+        second_dir: str
+        second_via: Vec<DependencyStep>
+    }
+    UnsupportedCoordinate {
+        library: light_cljs.library_manifest.LibraryName
+        coordinate: light_cljs.library_manifest.Coordinate
+        manifest: str
+        span: light_cljs.library_manifest.ManifestSpan
+        via: Vec<DependencyStep>
+    }
+}
+
+priv fn via_suffix(via: [DependencyStep]) -> str {
+    if via.is_empty() { "" } else { " (via ${format_via(via)})" }
+}
+
+pub fn LocalResolveError.format(e: LocalResolveError) -> str {
+    match e {
+        .Manifest(me) => me.format()
+        .Io { path, message } => "$path: $message"
+        .MissingLocalRoot { library, declared_root, resolved_path, manifest, span, via } => {
+            let (ln, col) = span.line_column()
+            "$manifest:$ln:$col: local root ${light_cljs.build_config.debug_quote(declared_root)} for ${library.format()} does not exist (resolved to $resolved_path)${via_suffix(via.view_of())}"
+        }
+        .LocalRootNotDirectory { library, declared_root, resolved_path, manifest, span, via } => {
+            let (ln, col) = span.line_column()
+            "$manifest:$ln:$col: local root ${light_cljs.build_config.debug_quote(declared_root)} for ${library.format()} is not a directory (resolved to $resolved_path)${via_suffix(via.view_of())}"
+        }
+        .MissingSourceOnlySrc { library, library_dir, expected_src, manifest, span, via } => {
+            let (ln, col) = span.line_column()
+            "$manifest:$ln:$col: local library ${library.format()} at $library_dir has no ${light_cljs.library_manifest.FILE_NAME} and no ${light_cljs.library_manifest.DEFAULT_SOURCE_PATH} directory (expected $expected_src)${via_suffix(via.view_of())}"
+        }
+        .MissingSourceRoot { owner, declared_path, resolved_path, manifest, span, via } => {
+            let (ln, col) = span.line_column()
+            "$manifest:$ln:$col: source path ${light_cljs.build_config.debug_quote(declared_path)} for ${owner.format()} does not exist (resolved to $resolved_path)${via_suffix(via.view_of())}"
+        }
+        .SourceRootNotDirectory { owner, declared_path, resolved_path, manifest, span, via } => {
+            let prefix = match manifest {
+                .Some(path) => match span {
+                    .Some(sp) => {
+                        let (ln, col) = sp.line_column()
+                        "$path:$ln:$col: "
+                    }
+                    .None => "$path: "
+                }
+                .None => {
+                    if !via.is_empty() {
+                        let last = via[via.len() - 1]
+                        let (ln, col) = last.span.line_column()
+                        "${last.declared_in}:$ln:$col: "
+                    } else {
+                        ""
+                    }
+                }
+            }
+            "${prefix}source path ${light_cljs.build_config.debug_quote(declared_path)} for ${owner.format()} is not a directory (resolved to $resolved_path)${via_suffix(via.view_of())}"
+        }
+        .Cycle { cycle, via, manifest, span } => {
+            let (ln, col) = span.line_column()
+            let b = std.bytes.Bytes.new()
+            b.push_str("$manifest:$ln:$col: local dependency cycle: ")
+            for i in 0..cycle.len() {
+                if i > 0 { b.push_str(" -> ") }
+                b.push_str(cycle[i].format())
+            }
+            let first_is_proj = !cycle.is_empty() && cycle[0].owner is .Project
+            if !first_is_proj && !via.is_empty() {
+                b.push_str(" (via ${format_via(via.view_of())})")
+            }
+            b.to_str() ?? ""
+        }
+        .ConflictingLocalRoot { library, first_dir, first_via, second_dir, second_via } => {
+            "conflicting local roots for ${library.format()}: $first_dir (via ${format_via(first_via.view_of())}) vs $second_dir (via ${format_via(second_via.view_of())})"
+        }
+        .UnsupportedCoordinate { library, coordinate, manifest, span, via } => {
+            let (ln, col) = span.line_column()
+            let kind = match coordinate {
+                .Local(_) => "local"
+                .Git(_) => "Git"
+                .Maven(_) => "Maven"
+            }
+            "$manifest:$ln:$col: $kind dependency ${library.format()} is not supported by the local library resolver${via_suffix(via.view_of())}"
+        }
+    }
+}
+
+pub fn canonicalize_manifest_path(manifest_path: str) -> (str, str) needs { std.sys.Fs } fails { LocalResolveError } {
+    match light_cljs.library_manifest.stat_metadata(manifest_path) {
+        .Ok(st) => {
+            if st.kind != .File {
+                fail .Manifest(light_cljs.library_manifest.ManifestError {
+                    path: manifest_path.clone(), has_location: false, line: 0, column: 0,
+                    message: "manifest path is not a file"
+                })
+            }
+        }
+        .Err(err) => {
+            fail .Manifest(light_cljs.library_manifest.ManifestError {
+                path: manifest_path.clone(), has_location: false, line: 0, column: 0,
+                message: "cannot read manifest file: ${light_cljs.config_file.format_io_kind(err.kind)}"
+            })
+        }
+    }
+    let flavor = std.path.host_flavor()
+    let par_res = try std.path.parent_in(flavor, manifest_path)
+    let parent = match par_res {
+        .Ok(p) => if p.is_empty() { "." } else { move p }
+        .Err(_) => "."
+    }
+    let canonical_dir = light_cljs.library_manifest.canonicalize_path(parent) catch {
+        err => fail .Io { path: move parent, message: "cannot canonicalize manifest directory: ${light_cljs.config_file.format_io_kind(err.kind)}" }
+    }
+    let fname = std.path.file_name_in(flavor, manifest_path) catch {
+        std.NotFound { .. } => fail .Manifest(light_cljs.library_manifest.ManifestError {
+            path: manifest_path.clone(), has_location: false, line: 0, column: 0,
+            message: "manifest path has no file name"
+        })
+    }
+    let joined = std.path.join_in(flavor, canonical_dir, fname)
+    (move joined, move canonical_dir)
+}
+
+struct CachedDependencyEdge {
+    step: DependencyStep
+    target_dir: str
+}
+
+struct ResolvedDirEntry {
+    library_index: u64
+    direct_roots: Vec<(u64, PathDeclaration)>
+    edges: Vec<CachedDependencyEdge>
+}
+
+struct Resolver {
+    roots: Vec<ResolvedSourceRoot>
+    root_indices: Map<str, u64>
+    libraries: Vec<ResolvedLocalLibrary>
+    resolved_dirs: Map<str, ResolvedDirEntry>
+    library_dirs: Map<light_cljs.library_manifest.LibraryName, (str, Vec<DependencyStep>)>
+    active_stack: Vec<CycleNode>
+}
+
+priv fn Resolver.new() -> Resolver {
+    Resolver {
+        roots: []
+        root_indices: Map.new()
+        libraries: []
+        resolved_dirs: Map.new()
+        library_dirs: Map.new()
+        active_stack: []
+    }
+}
+
+priv fn propagate_duplicate_visit(
+    resolved_dirs: Map<str, ResolvedDirEntry>,
+    mut libraries: Vec<ResolvedLocalLibrary>,
+    mut roots: Vec<ResolvedSourceRoot>,
+    library_dir: str,
+    owner_library: light_cljs.library_manifest.LibraryName,
+    via: Vec<DependencyStep>
+) {
+    let .Some(existing) = resolved_dirs.get_view(library_dir) else { return }
+    libraries[existing.library_index].duplicate_via.push(clone_steps(via.view_of()))
+    for i in 0..existing.direct_roots.len() {
+        let root_index = existing.direct_roots[i].0
+        let decl = existing.direct_roots[i].1.clone_decl()
+        roots[root_index].duplicate_provenance.push(RootProvenance {
+            owner: .Library(owner_library.clone_lib())
+            library_dir: library_dir.clone()
+            via: clone_steps(via.view_of())
+            declaration: move decl
+        })
+    }
+    for i in 0..existing.edges.len() {
+        let edge_step = existing.edges[i].step.clone_step()
+        let child_lib = edge_step.library.clone_lib()
+        let child_dir = existing.edges[i].target_dir.clone()
+        let child_via = clone_steps(via.view_of())
+        child_via.push(move edge_step)
+        propagate_duplicate_visit(resolved_dirs, mut libraries, mut roots, child_dir, child_lib, child_via)
+    }
+}
+
+priv fn Resolver.record_library(
+    mut r: Resolver,
+    owner: LibraryOwner,
+    library_dir: str,
+    source: LibrarySource,
+    declared_roots: Vec<(str, PathDeclaration)>,
+    via: Vec<DependencyStep>
+) {
+    let lib_src_roots: Vec<str> = []
+    let direct_roots: Vec<(u64, PathDeclaration)> = []
+    for i in 0..declared_roots.len() {
+        let canon_root = declared_roots[i].0.clone()
+        let decl = declared_roots[i].1.clone_decl()
+        let prov = RootProvenance {
+            owner: owner.clone_owner()
+            library_dir: library_dir.clone()
+            via: clone_steps(via.view_of())
+            declaration: decl.clone_decl()
+        }
+        let root_index = match r.root_indices.lookup(canon_root) {
+            .Some(idx) => {
+                r.roots[idx].duplicate_provenance.push(move prov)
+                idx
+            }
+            .None => {
+                let idx = r.roots.len()
+                r.root_indices.insert(canon_root.clone(), idx)
+                r.roots.push(ResolvedSourceRoot {
+                    path: canon_root.clone()
+                    provenance: move prov
+                    duplicate_provenance: []
+                })
+                idx
+            }
+        }
+        let seen = for di in 0..direct_roots.len() {
+            if direct_roots[di].0 == root_index { break true }
+        } else { false }
+        if !seen {
+            direct_roots.push((root_index, move decl))
+            lib_src_roots.push(move canon_root)
+        }
+    }
+    let lib_idx = r.libraries.len()
+    let src_copy: LibrarySource = match source {
+        .Manifest(p) => .Manifest(p.clone())
+        .SourceOnly => .SourceOnly
+    }
+    r.libraries.push(ResolvedLocalLibrary {
+        owner: owner.clone_owner()
+        dir: library_dir.clone()
+        source: move src_copy
+        source_roots: move lib_src_roots
+        via: clone_steps(via.view_of())
+        duplicate_via: []
+    })
+    r.resolved_dirs.insert(library_dir.clone(), ResolvedDirEntry {
+        library_index: lib_idx
+        direct_roots: move direct_roots
+        edges: []
+    })
+}
+
+priv fn Resolver.visit_dependency(
+    mut r: Resolver,
+    declaring_dir: str,
+    declaring_manifest: str,
+    dep: light_cljs.library_manifest.Dependency,
+    parent_via: [DependencyStep]
+) -> CachedDependencyEdge needs { std.sys.Fs } fails { LocalResolveError } {
+    let local_root = match dep.coordinate {
+        .Local(l) => l.root.clone()
+        _ => fail .UnsupportedCoordinate {
+            library: dep.library.clone_lib()
+            coordinate: dep.coordinate.clone_coord()
+            manifest: declaring_manifest.clone()
+            span: dep.coordinate_span
+            via: clone_steps(parent_via)
+        }
+    }
+    let step = DependencyStep {
+        library: dep.library.clone_lib()
+        declared_root: local_root.clone()
+        declared_in: declaring_manifest.clone()
+        span: dep.coordinate_span
+    }
+    let next_via = clone_steps(parent_via)
+    next_via.push(step.clone_step())
+    let flavor = std.path.host_flavor()
+    let candidate = std.path.join_in(flavor, declaring_dir, local_root)
+    match light_cljs.library_manifest.stat_metadata(candidate) {
+        .Ok(st) => {
+            if st.kind != .Dir {
+                fail .LocalRootNotDirectory {
+                    library: dep.library.clone_lib()
+                    declared_root: move local_root
+                    resolved_path: move candidate
+                    manifest: declaring_manifest.clone()
+                    span: dep.coordinate_span
+                    via: move next_via
+                }
+            }
+        }
+        .Err(err) => {
+            if err.kind == .NotFound {
+                fail .MissingLocalRoot {
+                    library: dep.library.clone_lib()
+                    declared_root: move local_root
+                    resolved_path: move candidate
+                    manifest: declaring_manifest.clone()
+                    span: dep.coordinate_span
+                    via: move next_via
+                }
+            }
+            fail .Io { path: move candidate, message: "cannot inspect local root: ${light_cljs.config_file.format_io_kind(err.kind)}" }
+        }
+    }
+    let canonical_dir = light_cljs.library_manifest.canonicalize_path(candidate) catch {
+        err => fail .Io { path: move candidate, message: "cannot canonicalize local root: ${light_cljs.config_file.format_io_kind(err.kind)}" }
+    }
+    let cycle_start: Option<u64> = for i in 0..r.active_stack.len() {
+        let node = r.active_stack[i]
+        let name_hit = match node.owner {
+            .Project => false
+            .Library(nm) => nm == dep.library
+        }
+        if node.dir == canonical_dir || name_hit { break .Some(i) }
+    } else { .None }
+    if cycle_start is .Some(cs) {
+        let cycle: Vec<CycleNode> = []
+        for i in cs..r.active_stack.len() { cycle.push(r.active_stack[i].clone_node()) }
+        cycle.push(CycleNode { owner: .Library(dep.library.clone_lib()), dir: move canonical_dir })
+        fail .Cycle { cycle: move cycle, via: move next_via, manifest: declaring_manifest.clone(), span: dep.coordinate_span }
+    }
+    if r.library_dirs.get_view(dep.library) is .Some(pair) {
+        if pair.0 != canonical_dir {
+            fail .ConflictingLocalRoot {
+                library: dep.library.clone_lib()
+                first_dir: pair.0.clone()
+                first_via: clone_steps(pair.1.view_of())
+                second_dir: move canonical_dir
+                second_via: move next_via
+            }
+        }
+    } else {
+        r.library_dirs.insert(dep.library.clone_lib(), (canonical_dir.clone(), clone_steps(next_via.view_of())))
+    }
+    if r.resolved_dirs.contains(canonical_dir) {
+        propagate_duplicate_visit(r.resolved_dirs, mut r.libraries, mut r.roots, canonical_dir, dep.library.clone_lib(), next_via)
+        return CachedDependencyEdge { step: move step, target_dir: move canonical_dir }
+    }
+    let manifest_path = std.path.join_in(flavor, canonical_dir, light_cljs.library_manifest.FILE_NAME)
+    match light_cljs.library_manifest.stat_lstat(manifest_path) {
+        .Ok(_) => {
+            let manifest = light_cljs.library_manifest.LibraryManifest.read(manifest_path) catch {
+                me => fail .Manifest(move me)
+            }
+            r.visit_manifest(.Library(dep.library.clone_lib()), canonical_dir, manifest, next_via)?
+            CachedDependencyEdge { step: move step, target_dir: move canonical_dir }
+        }
+        .Err(err) => {
+            if err.kind != .NotFound {
+                fail .Io { path: move manifest_path, message: "cannot inspect manifest file: ${light_cljs.config_file.format_io_kind(err.kind)}" }
+            }
+            let src_path = std.path.join_in(flavor, canonical_dir, light_cljs.library_manifest.DEFAULT_SOURCE_PATH)
+            match light_cljs.library_manifest.stat_metadata(src_path) {
+                .Ok(st) => {
+                    if st.kind != .Dir {
+                        fail .SourceRootNotDirectory {
+                            owner: .Library(dep.library.clone_lib())
+                            declared_path: light_cljs.library_manifest.DEFAULT_SOURCE_PATH
+                            resolved_path: move src_path
+                            manifest: .None
+                            span: .None
+                            via: move next_via
+                        }
+                    }
+                    let canon_src = light_cljs.library_manifest.canonicalize_path(src_path) catch {
+                        cerr => fail .Io { path: move src_path, message: "cannot canonicalize source root: ${light_cljs.config_file.format_io_kind(cerr.kind)}" }
+                    }
+                    let declared: Vec<(str, PathDeclaration)> = [(move canon_src, .SourceOnlyDefault)]
+                    r.record_library(.Library(dep.library.clone_lib()), canonical_dir, .SourceOnly, declared, next_via)
+                    CachedDependencyEdge { step: move step, target_dir: move canonical_dir }
+                }
+                .Err(serr) => {
+                    if serr.kind == .NotFound {
+                        fail .MissingSourceOnlySrc {
+                            library: dep.library.clone_lib()
+                            library_dir: move canonical_dir
+                            expected_src: move src_path
+                            manifest: declaring_manifest.clone()
+                            span: dep.coordinate_span
+                            via: move next_via
+                        }
+                    }
+                    fail .Io { path: move src_path, message: "cannot inspect source directory: ${light_cljs.config_file.format_io_kind(serr.kind)}" }
+                }
+            }
+        }
+    }
+}
+
+priv fn Resolver.visit_manifest(
+    mut r: Resolver,
+    owner: LibraryOwner,
+    library_dir: str,
+    manifest: light_cljs.library_manifest.LibraryManifest,
+    via: Vec<DependencyStep>
+) needs { std.sys.Fs } fails { LocalResolveError } {
+    r.active_stack.push(CycleNode { owner: owner.clone_owner(), dir: library_dir.clone() })
+    let res = try {
+        let declared = resolve_manifest_source_roots(owner, library_dir, manifest, via.view_of())?
+        r.record_library(owner.clone_owner(), library_dir, .Manifest(manifest.path.clone()), declared, clone_steps(via.view_of()))
+        let sorted_idx: Vec<u64> = Vec.with_capacity(manifest.deps.len())
+        for i in 0..manifest.deps.len() { sorted_idx.push(i) }
+        sorted_idx.sort_by({ a, b => light_cljs.library_manifest.cmp_library_name(manifest.deps[a].library, manifest.deps[b].library) })
+        let edges: Vec<CachedDependencyEdge> = Vec.with_capacity(sorted_idx.len())
+        for si in 0..sorted_idx.len() {
+            let dep = manifest.deps[sorted_idx[si]]
+            edges.push(r.visit_dependency(library_dir, manifest.path, dep, via.view_of())?)
+        }
+        if r.resolved_dirs.get_view(library_dir) is .Some(_) {
+            let entry_opt = r.resolved_dirs.remove(library_dir)
+            if entry_opt is .Some(entry) {
+                entry.edges = move edges
+                r.resolved_dirs.insert(library_dir.clone(), move entry)
+            }
+        }
+    }
+    let popped = try r.active_stack.pop()
+    assert popped.is_ok()
+    if res is .Err(err) { fail err }
+}
+
+pub fn resolve_manifest(manifest_path: str) -> ResolvedLocalLibraries needs { std.sys.Fs } fails { LocalResolveError } {
+    let (canonical_manifest, root_dir) = canonicalize_manifest_path(manifest_path)?
+    let manifest = light_cljs.library_manifest.LibraryManifest.read(canonical_manifest) catch {
+        me => fail .Manifest(move me)
+    }
+    let r = Resolver.new()
+    r.visit_manifest(.Project, root_dir, manifest, [])?
+    ResolvedLocalLibraries {
+        root_manifest: move canonical_manifest
+        root_dir: move root_dir
+        roots: move r.roots
+        libraries: move r.libraries
+    }
+}
+
+pub fn resolve_project_dir(project_dir: str) -> ResolvedLocalLibraries needs { std.sys.Fs } fails { LocalResolveError } {
+    let path = std.path.join_in(std.path.host_flavor(), project_dir, light_cljs.library_manifest.FILE_NAME)
+    resolve_manifest(path)?
+}
+
+pub fn resolve_manifest_source_roots(
+    owner: LibraryOwner,
+    library_dir: str,
+    manifest: light_cljs.library_manifest.LibraryManifest,
+    via: [DependencyStep]
+) -> Vec<(str, PathDeclaration)> needs { std.sys.Fs } fails { LocalResolveError } {
+    let entries = resolve_manifest_source_roots_with_aliases(owner, library_dir, manifest, via)?
+    let out: Vec<(str, PathDeclaration)> = Vec.with_capacity(entries.len())
+    for i in 0..entries.len() {
+        out.push((entries[i].0.clone(), entries[i].1.clone_decl()))
+    }
+    out
+}
+
+pub fn resolve_manifest_source_roots_with_aliases(
+    owner: LibraryOwner,
+    library_dir: str,
+    manifest: light_cljs.library_manifest.LibraryManifest,
+    via: [DependencyStep]
+) -> Vec<(str, PathDeclaration, Option<str>)> needs { std.sys.Fs } fails { LocalResolveError } {
+    let flavor = std.path.host_flavor()
+    let roots: Vec<(str, PathDeclaration, Option<str>)> = Vec.with_capacity(manifest.paths.len())
+    for i in 0..manifest.paths.len() {
+        let entry = manifest.paths[i]
+        let candidate = std.path.join_in(flavor, library_dir, entry.path)
+        let alias_copy: Option<str> = match entry.alias { .Some(a) => .Some(a.clone()), .None => .None }
+        match entry.span {
+            .None => {
+                match light_cljs.library_manifest.stat_metadata(candidate) {
+                    .Ok(st) => {
+                        if st.kind != .Dir {
+                            fail .SourceRootNotDirectory {
+                                owner: owner.clone_owner()
+                                declared_path: entry.path.clone()
+                                resolved_path: move candidate
+                                manifest: .Some(manifest.path.clone())
+                                span: .None
+                                via: clone_steps(via)
+                            }
+                        }
+                        let canon = light_cljs.library_manifest.canonicalize_path(candidate) catch {
+                            cerr => fail .Io { path: move candidate, message: "cannot canonicalize source root: ${light_cljs.config_file.format_io_kind(cerr.kind)}" }
+                        }
+                        roots.push((move canon, .ManifestDefault { manifest: manifest.path.clone() }, move alias_copy))
+                    }
+                    .Err(err) => {
+                        if err.kind != .NotFound {
+                            fail .Io { path: move candidate, message: "cannot inspect source directory: ${light_cljs.config_file.format_io_kind(err.kind)}" }
+                        }
+                    }
+                }
+            }
+            .Some(sp) => {
+                match light_cljs.library_manifest.stat_metadata(candidate) {
+                    .Ok(st) => {
+                        if st.kind != .Dir {
+                            fail .SourceRootNotDirectory {
+                                owner: owner.clone_owner()
+                                declared_path: entry.path.clone()
+                                resolved_path: move candidate
+                                manifest: .Some(manifest.path.clone())
+                                span: .Some(sp)
+                                via: clone_steps(via)
+                            }
+                        }
+                        let canon = light_cljs.library_manifest.canonicalize_path(candidate) catch {
+                            cerr => fail .Io { path: move candidate, message: "cannot canonicalize source root: ${light_cljs.config_file.format_io_kind(cerr.kind)}" }
+                        }
+                        roots.push((move canon, .Explicit { declared_path: entry.path.clone(), manifest: manifest.path.clone(), span: sp }, move alias_copy))
+                    }
+                    .Err(err) => {
+                        if err.kind == .NotFound {
+                            fail .MissingSourceRoot {
+                                owner: owner.clone_owner()
+                                declared_path: entry.path.clone()
+                                resolved_path: move candidate
+                                manifest: manifest.path.clone()
+                                span: sp
+                                via: clone_steps(via)
+                            }
+                        }
+                        fail .Io { path: move candidate, message: "cannot inspect source directory: ${light_cljs.config_file.format_io_kind(err.kind)}" }
+                    }
+                }
+            }
+        }
+    }
+    roots
+}
+
+test "local_resolver resolves chain and detects missing manifest" {
+    provide { std.sys.Host } {
+        let r = try resolve_manifest("/nonexistent/blood-local-resolver-missing/deps.edn")
+        assert r.is_err()
+    }
+}
