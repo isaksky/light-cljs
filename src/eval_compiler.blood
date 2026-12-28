@@ -1528,9 +1528,19 @@ pub fn InteractiveCompiler.dev_hooks(
     ordered_hooks(p, c.hook_definitions, namespaces)
 }
 
+priv fn syntax_tree_has_syntax_quote(tree: light_cljs.parser.SyntaxTree) -> bool {
+    for i in 0..tree.nodes.len() {
+        if tree.nodes[i].kind is .Prefix { kind: .SyntaxQuote, .. } {
+            return true
+        }
+    }
+    false
+}
+
 priv fn InteractiveCompiler.build_reader_view(
     mut c: InteractiveCompiler
     source_id: light_cljs.compiler_data.SourceId
+    has_sq: bool
 ) -> light_cljs.compiler_reader.NamespaceView {
     let view_ns = light_cljs.compiler_reader.NamespaceView.new(c.ns_name, source_id)
     let seen_ns = std.mem.replace(mut c.reader_namespaces, Set.new())
@@ -1545,6 +1555,9 @@ priv fn InteractiveCompiler.build_reader_view(
             light_cljs.compiler_data.Name.new(.None, c.aliases[i].alias),
             light_cljs.compiler_data.Name.new(.None, c.aliases[i].target)
         )
+    }
+    if !has_sq {
+        return view_ns
     }
     for i in 0..c.resolution.refers.len() {
         let r = c.resolution.refers[i]
@@ -1921,7 +1934,8 @@ pub fn InteractiveCompiler.next_form_with_warnings_sh(
             continue
         }
         let chosen = sel_tree.roots[0]
-        let view_ns = c.build_reader_view(src.id)
+        let has_sq = syntax_tree_has_syntax_quote(sel_tree)
+        let view_ns = c.build_reader_view(src.id, has_sq)
         let ngen = light_cljs.compiler_reader.NameGen.new()
         let lower_res = if c.state.macro_host.data_reader_count() > 0 {
             c.state.macro_host.set_analyzing_site(0, c.ns_name.clone(), .Some(input.file.clone()))
@@ -3776,4 +3790,47 @@ pub fn run_dev1_oracle_cmd(args: [str]) -> u8 needs { std.sys.Stdio } {
     } catch {
         std.sys.IoError { .. } => 1
     }
+}
+
+test "InteractiveCompiler skips full reader view without backtick and qualifies syntax-quote" {
+    let c = InteractiveCompiler.new()
+    let r_lib = dev1_run_all_forms(mut c, "demo/lib.cljs", "(ns demo.lib)\n(def helper 42)\n")
+    assert r_lib.is_ok()
+    let r_app = dev1_run_all_forms(
+        mut c,
+        "demo/app.cljs",
+        "(ns demo.app (:refer-clojure :exclude [+]) (:require [demo.lib :as lib :refer [helper]]))\n(def local-val 7)\n(defmacro local-mac [x] x)\n"
+    )
+    assert r_app.is_ok()
+
+    // Non-syntax-quoted forms still auto-resolve keywords and namespaced maps via ns + aliases.
+    let .Ok(kw_res) = dev1_read_one(mut c, "demo/app.cljs", "[::self ::lib/k #::lib{:a 1}]") else {
+        assert false
+        return
+    }
+    let kw_edn = datum_to_edn(kw_res.form.arena, kw_res.form.data[kw_res.form.root.index])
+    assert kw_edn.contains(":demo.app/self")
+    assert kw_edn.contains(":demo.lib/k")
+    assert kw_edn.contains(":demo.lib/a")
+
+    // Verify build_reader_view with has_sq=false leaves refers/excludes/bindings/macro_bindings empty.
+    let slim = c.build_reader_view(light_cljs.compiler_data.SourceId { id: 99 }, false)
+    assert slim.aliases.len() > 0
+    assert slim.refers.len() == 0
+    assert slim.excludes.len() == 0
+    assert slim.bindings.len() == 0
+    assert slim.macro_bindings.len() == 0
+    c.reader_namespaces = move slim.session_namespaces ?? Set.new()
+
+    // Syntax-quoted form qualifies own globals, own macros, refers, and respects excludes.
+    let .Ok(sq_res) = dev1_read_one(mut c, "demo/app.cljs", "`[local-val local-mac helper + inc]") else {
+        assert false
+        return
+    }
+    let sq_edn = datum_to_edn(sq_res.form.arena, sq_res.form.data[sq_res.form.root.index])
+    assert sq_edn.contains("demo.app/local-val")
+    assert sq_edn.contains("demo.app/local-mac")
+    assert sq_edn.contains("demo.lib/helper")
+    assert sq_edn.contains("demo.app/+")
+    assert sq_edn.contains("cljs.core/inc")
 }
