@@ -292,6 +292,18 @@ rl.on('line', (line) => {
   (when (map? m)
     (into (sorted-map) (for [[k v] m] [(name k) (parse-long (str v))]))))
 
+(defn expected-reader-error?
+  "The generated broken form ends inside an unclosed parameter vector.
+  A timeout, failed checksum, unrelated compile error, or crashed watcher
+  is never a successful broken watch edit."
+  [{:keys [event lines alive? error]}]
+  (let [text (or error
+                 (str/join "\n" (keep identity (cons (:line event) lines))))]
+    (and (not= false alive?)
+         (or (nil? event) (= :error (:type event)))
+         (boolean (re-find #"(?i)(?:\bread/eof\b|EOF while reading|unexpected end of (?:input|file))"
+                           (or text ""))))))
+
 (defn lifecycle-error [stream boot? expected-seq event]
   (cond
     (= "reload-page" (:type event)) "Unexpected reload-page instead of hot reload"
@@ -415,7 +427,8 @@ rl.on('line', (line) => {
                         ev (:event er)
                         total-ms (when ev (/ (- (:ts-ns ev) t-write) 1e6))
                         ;; Drain trailing lines of multi-line diagnostic.
-                        _ (drain-queue! wq 80)
+                        trailing (drain-queue! wq 80)
+                        err-lines (vec (keep :line (cons ev trailing)))
                         ;; An invalid edit must leave the last good program and hook state intact.
                         snapshot (when client (eval-live! client idx timeout-ms))
                         live-got (parse-results-map (:results snapshot))
@@ -423,9 +436,13 @@ rl.on('line', (line) => {
                         live-ok? (or (not client) (and (= "eval" (:type snapshot)) (nil? live-err)
                                                        (= expected live-got)))
                         rss (process-rss-mb pid)
-                        ok? (and live-ok? (= :error (:type ev)) (.isAlive ^Process (:proc wp)))
+                        alive? (.isAlive ^Process (:proc wp))
+                        reader-err? (and (some? ev)
+                                         (expected-reader-error? {:event ev :lines (map :line trailing) :alive? alive?}))
+                        ok? (and live-ok? reader-err?)
                         rec {:step idx :tier tier :expect-error true :ok ok?
                              :live-ok live-ok? :live-got live-got :expected expected :live-err live-err
+                             :error-lines err-lines
                              :reload-seq (:reloadSeq snapshot) :boot-count (:bootCount snapshot)
                              :total-ms total-ms :rss-mb rss :desc desc}]
                     (swap! step-results conj rec)
@@ -433,7 +450,9 @@ rl.on('line', (line) => {
                       (swap! failures conj (assoc rec :event ev :reason
                                                    (cond live-err live-err
                                                          (not live-ok?) "Last good program unavailable after error"
-                                                         :else "Expected syntax error diagnostic from live watcher"))))
+                                                         (not alive?) "Watcher exited on broken edit"
+                                                         :else (str "Expected reader/EOF error diagnostic from live watcher, got: "
+                                                                    (pr-str (:line ev)))))))
                     (printf "[%2d/%d] %-17s %s  total=%5.1fms  rss=%5.1fMB  (%s)\n"
                             (inc idx) (count steps) (name tier)
                             (if ok? "ERR-OK  " "ERR-FAIL") (or total-ms -1.0) (or rss 0.0) desc)

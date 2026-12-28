@@ -283,7 +283,7 @@ priv fn parse_cmd_flags(cmd: str, kind: ConfigCmd, builds_len: u64, args: [str],
             f.no_nrepl = true
         } else if is_watch && flag == "--reload-dependents" {
             f.reload_dependents = true
-        } else if is_watch && (flag == "--jobs" || flag == "--stats-file") {
+        } else if is_watch && flag == "--stats-file" {
             fail fail_words(words, "$flag is not a flag of watch; see light-cljs --help")
         } else if !is_watch && is_watch_flag(flag) {
             fail refused_flag(words, flag, args, mut i, "$flag is a flag of light-cljs watch, which serves and watches the build; $cmd builds once")
@@ -1629,6 +1629,11 @@ priv fn watch_options_from_settings(
     } else {
         .Host
     }
+    let watch_jobs: Option<u64> = if f.jobs_set {
+        .Some(f.jobs.get())
+    } else {
+        setting_count(s, .CompileThreads)
+    }
     light_cljs.dev_watch_cli.WatchOptions {
         entry
         module: move mod_plan
@@ -1654,6 +1659,7 @@ priv fn watch_options_from_settings(
         cache_retention: cache_ret
         macro_limits: light_cljs.cli_help.MacroLimitFlags { memory_limit: if f.macro_memory_limit.is_some() { f.macro_memory_limit } else { setting_count(s, .MacroMemoryLimit) } }
         test_build: move test_opt
+        jobs: watch_jobs
     }
 }
 

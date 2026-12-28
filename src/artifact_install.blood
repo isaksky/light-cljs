@@ -17,20 +17,118 @@ priv fn js_path_key(path: [str]) -> str {
     b.to_str() ?? ""
 }
 
-priv fn u16_key(units: [u16]) -> str {
-    let b = std.bytes.Bytes.with_capacity(units.len() * 4)
+@overflow(wrap)
+priv fn hash_u16_slice(units: [u16]) -> u64 {
+    let h: u64 = 14695981039346656037
     for i in 0..units.len() {
-        b.push_u16_le(units[i])
+        h ^= units[i].to_u64()
+        h *= 1099511628211
     }
-    let hex: [u8] = "0123456789abcdef"
-    let raw = b.view_of()
-    let h = std.bytes.Bytes.with_capacity(raw.len() * 2)
-    for i in 0..raw.len() {
-        let x = raw[i]
-        h.push_byte(hex[((x >> 4) & 0xF).to_u64()])
-        h.push_byte(hex[(x & 0xF).to_u64()])
+    h ^= units.len()
+    h *= 1099511628211
+    h
+}
+
+priv fn u16_slice_eq(a: [u16], b: [u16]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i] != b[i] { return false }
     }
-    h.to_str() ?? ""
+    true
+}
+
+pub struct U16Set {
+    primary: Map<u64, u64>
+    overflow: Map<u64, Vec<u64>>
+    items: Vec<Vec<u16>>
+}
+
+pub fn U16Set.new() -> U16Set {
+    U16Set {
+        primary: Map.new()
+        overflow: Map.new()
+        items: []
+    }
+}
+
+pub fn U16Set.contains(s: U16Set, units: [u16]) -> bool {
+    let h = hash_u16_slice(units)
+    match s.primary.lookup(h) {
+        .None => false
+        .Some(idx) => {
+            if u16_slice_eq(s.items[idx].view_of(), units) {
+                return true
+            }
+            if s.overflow.get_view(h) is .Some(bucket) {
+                for i in 0..bucket.len() {
+                    if u16_slice_eq(s.items[bucket[i]].view_of(), units) {
+                        return true
+                    }
+                }
+            }
+            false
+        }
+    }
+}
+
+pub fn U16Set.insert(mut s: U16Set, units: [u16]) -> bool {
+    let h = hash_u16_slice(units)
+    match s.primary.lookup(h) {
+        .None => {
+            let new_idx = s.items.len()
+            s.items.push(clone_u16s(units))
+            s.primary.insert(h, new_idx)
+            true
+        }
+        .Some(idx) => {
+            if u16_slice_eq(s.items[idx].view_of(), units) {
+                return false
+            }
+            if s.overflow.get_view(h) is .Some(bucket) {
+                for i in 0..bucket.len() {
+                    if u16_slice_eq(s.items[bucket[i]].view_of(), units) {
+                        return false
+                    }
+                }
+            }
+            let new_idx = s.items.len()
+            s.items.push(clone_u16s(units))
+            let b = s.overflow.remove(h) ?? []
+            b.push(new_idx)
+            s.overflow.insert(h, move b)
+            true
+        }
+    }
+}
+
+pub fn U16Set.insert_owned(mut s: U16Set, move units: Vec<u16>) -> bool {
+    let h = hash_u16_slice(units.view_of())
+    match s.primary.lookup(h) {
+        .None => {
+            let new_idx = s.items.len()
+            s.items.push(move units)
+            s.primary.insert(h, new_idx)
+            true
+        }
+        .Some(idx) => {
+            if u16_slice_eq(s.items[idx].view_of(), units.view_of()) {
+                return false
+            }
+            if s.overflow.get_view(h) is .Some(bucket) {
+                for i in 0..bucket.len() {
+                    if u16_slice_eq(s.items[bucket[i]].view_of(), units.view_of()) {
+                        return false
+                    }
+                }
+            }
+            let new_idx = s.items.len()
+            s.items.push(move units)
+            let b = s.overflow.remove(h) ?? []
+            b.push(new_idx)
+            s.overflow.insert(h, move b)
+            true
+        }
+    }
 }
 
 priv fn clone_u16s(src: [u16]) -> Vec<u16> {
@@ -67,6 +165,7 @@ priv fn check_warning_kind(kind: str) -> Result<str, str> {
 pub struct InstallIndex {
     namespaces: Map<str, u64>
     indexed_namespaces: u64
+    js_globals_single: Map<str, u64>
     js_globals: Map<str, u64>
     indexed_js_globals: u64
     lazy_namespaces: Map<str, u64>
@@ -76,13 +175,14 @@ pub struct InstallIndex {
     indexed_globals: u64
     pub taken: light_cljs.generated_names.Taken
     pub fresh_from: Option<light_cljs.generated_names.Counters>
-    pub gensyms: Set<str>
+    pub gensyms: U16Set
 }
 
 pub fn InstallIndex.new() -> InstallIndex {
     InstallIndex {
         namespaces: Map.new()
         indexed_namespaces: 0
+        js_globals_single: Map.new()
         js_globals: Map.new()
         indexed_js_globals: 0
         lazy_namespaces: Map.new()
@@ -92,7 +192,66 @@ pub fn InstallIndex.new() -> InstallIndex {
         indexed_globals: 0
         taken: light_cljs.generated_names.Taken.new()
         fresh_from: .None
-        gensyms: Set.new()
+        gensyms: U16Set.new()
+    }
+}
+
+priv fn InstallIndex.intern_js_global_borrowed(
+    mut idx: InstallIndex
+    path: [str]
+    mut program: light_cljs.ir.Program
+) -> u64 {
+    if path.len() == 1 {
+        let seg = path[0]
+        return match idx.js_globals_single.lookup(seg) {
+            .Some(existing) => existing
+            .None => {
+                let next = program.js_globals.len()
+                program.js_globals.push(light_cljs.ir.JsGlobal { path: [seg.clone()] })
+                idx.js_globals_single.insert(seg.clone(), next)
+                next
+            }
+        }
+    }
+    let k = js_path_key(path)
+    match idx.js_globals.lookup(k) {
+        .Some(existing) => existing
+        .None => {
+            let next = program.js_globals.len()
+            program.js_globals.push(light_cljs.ir.JsGlobal { path: clone_strs(path) })
+            idx.js_globals.insert(move k, next)
+            next
+        }
+    }
+}
+
+priv fn InstallIndex.intern_js_global_owned(
+    mut idx: InstallIndex
+    move path: Vec<str>
+    mut program: light_cljs.ir.Program
+) -> u64 {
+    if path.len() == 1 {
+        let seg = path[0]
+        return match idx.js_globals_single.lookup(seg) {
+            .Some(existing) => existing
+            .None => {
+                let key = seg.clone()
+                let next = program.js_globals.len()
+                program.js_globals.push(light_cljs.ir.JsGlobal { path: move path })
+                idx.js_globals_single.insert(move key, next)
+                next
+            }
+        }
+    }
+    let k = js_path_key(path.view_of())
+    match idx.js_globals.lookup(k) {
+        .Some(existing) => existing
+        .None => {
+            let next = program.js_globals.len()
+            program.js_globals.push(light_cljs.ir.JsGlobal { path: move path })
+            idx.js_globals.insert(move k, next)
+            next
+        }
     }
 }
 
@@ -172,9 +331,16 @@ pub fn InstallIndex.extend(mut idx: InstallIndex, program: light_cljs.ir.Program
     }
     idx.indexed_namespaces = program.namespaces.len()
     for i in idx.indexed_js_globals..program.js_globals.len() {
-        let k = js_path_key(program.js_globals[i].path.view_of())
-        if !idx.js_globals.contains(k) {
-            idx.js_globals.insert(move k, i)
+        let pv = program.js_globals[i].path.view_of()
+        if pv.len() == 1 {
+            if !idx.js_globals_single.contains(pv[0]) {
+                idx.js_globals_single.insert(pv[0].clone(), i)
+            }
+        } else {
+            let k = js_path_key(pv)
+            if !idx.js_globals.contains(k) {
+                idx.js_globals.insert(move k, i)
+            }
         }
     }
     idx.indexed_js_globals = program.js_globals.len()
@@ -375,8 +541,7 @@ priv fn resolve_artifact_len_inner(
     }
     if check_gensyms {
         for gi in 0..artifact.names.gensyms.len() {
-            let gk = u16_key(artifact.names.gensyms[gi].view_of())
-            if index.gensyms.contains(gk) {
+            if index.gensyms.contains(artifact.names.gensyms[gi].view_of()) {
                 let spelled = light_cljs.compiler_data.utf16_to_utf8_lossy(artifact.names.gensyms[gi].view_of())
                 return .Err("its gensym $spelled is an installed namespace's")
             }
@@ -1100,17 +1265,7 @@ priv fn install_semantic_ir(
     }
     let jsg_ids: Vec<light_cljs.ir.JsGlobalId> = Vec.with_capacity(sir.js_globals.len())
     for ji in 0..sir.js_globals.len() {
-        let p = sir.js_globals[ji]
-        let k = js_path_key(p.view_of())
-        let id = match index.js_globals.lookup(k) {
-            .Some(existing) => existing
-            .None => {
-                let next = program.js_globals.len()
-                program.js_globals.push(light_cljs.ir.JsGlobal { path: clone_strs(p.view_of()) })
-                index.js_globals.insert(move k, next)
-                next
-            }
-        }
+        let id = index.intern_js_global_borrowed(sir.js_globals[ji].view_of(), mut program)
         jsg_ids.push(light_cljs.ir.JsGlobalId { index: id })
     }
     index.indexed_js_globals = program.js_globals.len()
@@ -1407,7 +1562,7 @@ priv fn install_inner(
     // Phase 2: mutate only after validation & resolution succeeded completely.
     index.taken.take(artifact.names.from, artifact.names.to)
     for gi in 0..artifact.names.gensyms.len() {
-        let _ = index.gensyms.insert(u16_key(artifact.names.gensyms[gi].view_of()))
+        let _ = index.gensyms.insert(artifact.names.gensyms[gi].view_of())
     }
     if res.new_namespace {
         program.namespaces.push(artifact.header.ns_name.clone())
@@ -1822,16 +1977,7 @@ priv fn install_semantic_ir_owned(
     let jsg_ids: Vec<light_cljs.ir.JsGlobalId> = Vec.with_capacity(sir.js_globals.len())
     for jg in mut sir.js_globals {
         let p = std.mem.take(mut jg)
-        let k = js_path_key(p.view_of())
-        let id = match index.js_globals.lookup(k) {
-            .Some(existing) => existing
-            .None => {
-                let next = program.js_globals.len()
-                program.js_globals.push(light_cljs.ir.JsGlobal { path: move p })
-                index.js_globals.insert(move k, next)
-                next
-            }
-        }
+        let id = index.intern_js_global_owned(move p, mut program)
         jsg_ids.push(light_cljs.ir.JsGlobalId { index: id })
     }
     index.indexed_js_globals = program.js_globals.len()
@@ -2148,7 +2294,7 @@ pub fn install_owned_validated_with_macros(
     let res = resolve_artifact(program, store, names, index, source_index, artifact, source, true, .WithMacros)?
     index.taken.take(artifact.names.from, artifact.names.to)
     for gi in 0..artifact.names.gensyms.len() {
-        let _ = index.gensyms.insert(u16_key(artifact.names.gensyms[gi].view_of()))
+        let _ = index.gensyms.insert(artifact.names.gensyms[gi].view_of())
     }
     let ns_name = artifact.header.ns_name
     if res.new_namespace {
@@ -2904,7 +3050,7 @@ pub fn install_owned_batch_validated_len_with_macros(
 
         index.taken.take(art.names.from, art.names.to)
         for gi in 0..art.names.gensyms.len() {
-            let _ = index.gensyms.insert(u16_key(art.names.gensyms[gi].view_of()))
+            let _ = index.gensyms.insert(art.names.gensyms[gi].view_of())
         }
         let ns_name = art.header.ns_name.clone()
         if top_res.new_namespace {
@@ -2948,16 +3094,7 @@ pub fn install_owned_batch_validated_len_with_macros(
         let top_jsg: Vec<light_cljs.ir.JsGlobalId> = Vec.with_capacity(art.ir.js_globals.len())
         for jg in mut art.ir.js_globals {
             let p = std.mem.take(mut jg)
-            let jk = js_path_key(p.view_of())
-            let id = match index.js_globals.lookup(jk) {
-                .Some(existing) => existing
-                .None => {
-                    let next = program.js_globals.len()
-                    program.js_globals.push(light_cljs.ir.JsGlobal { path: move p })
-                    index.js_globals.insert(move jk, next)
-                    next
-                }
-            }
+            let id = index.intern_js_global_owned(move p, mut program)
             top_jsg.push(light_cljs.ir.JsGlobalId { index: id })
         }
         index.indexed_js_globals = program.js_globals.len()
@@ -3104,17 +3241,7 @@ pub fn install_owned_batch_validated_len_with_macros(
             }
             let b_jsg: Vec<light_cljs.ir.JsGlobalId> = Vec.with_capacity(bv.ir.js_globals.len())
             for ji in 0..bv.ir.js_globals.len() {
-                let p_v = bv.ir.js_globals[ji].view_of()
-                let jk = js_path_key(p_v)
-                let id = match index.js_globals.lookup(jk) {
-                    .Some(existing) => existing
-                    .None => {
-                        let next = program.js_globals.len()
-                        program.js_globals.push(light_cljs.ir.JsGlobal { path: clone_strs(p_v) })
-                        index.js_globals.insert(move jk, next)
-                        next
-                    }
-                }
+                let id = index.intern_js_global_borrowed(bv.ir.js_globals[ji].view_of(), mut program)
                 b_jsg.push(light_cljs.ir.JsGlobalId { index: id })
             }
             index.indexed_js_globals = program.js_globals.len()
@@ -4007,13 +4134,11 @@ pub fn install_owned_batch_shells_with_macros(
     let orig_idx_js = index.indexed_js_globals
     let orig_idx_lazy = index.indexed_lazy_namespaces
     let orig_idx_globals = index.indexed_globals
-    let added_js_keys: Vec<str> = []
     let saved_existing_globals: Vec<(u64, light_cljs.ir.GlobalBinding)> = []
     let saved_existing_set: Set<u64> = Set.new()
     let batch_taken = light_cljs.generated_names.Taken.new()
     let batch_taken_ranges: Vec<(light_cljs.generated_names.Counters, light_cljs.generated_names.Counters)> = []
-    let batch_gensyms: Set<str> = Set.new()
-    let batch_gensyms_list: Vec<str> = []
+    let batch_gensyms = U16Set.new()
 
     let cur_exprs = program.exprs.len()
     let cur_locals = program.locals.len()
@@ -4069,15 +4194,13 @@ pub fn install_owned_batch_shells_with_macros(
             break
         }
         let gs_err: Option<str> = .None
-        let item_gks: Vec<str> = if shell.artifact.names.gensyms.is_empty() { [] } else { Vec.with_capacity(shell.artifact.names.gensyms.len()) }
         for gi in 0..shell.artifact.names.gensyms.len() {
-            let gk = u16_key(shell.artifact.names.gensyms[gi].view_of())
-            if index.gensyms.contains(gk) || batch_gensyms.contains(gk) {
-                let spelled = light_cljs.compiler_data.utf16_to_utf8_lossy(shell.artifact.names.gensyms[gi].view_of())
+            let gs = shell.artifact.names.gensyms[gi].view_of()
+            if index.gensyms.contains(gs) || batch_gensyms.contains(gs) {
+                let spelled = light_cljs.compiler_data.utf16_to_utf8_lossy(gs)
                 gs_err = .Some("its gensym $spelled is an installed namespace's")
                 break
             }
-            item_gks.push(move gk)
         }
         if gs_err is .Some(reason) {
             refused = .Some((k, move reason))
@@ -4102,10 +4225,8 @@ pub fn install_owned_batch_shells_with_macros(
 
         batch_taken.take(shell.artifact.names.from, shell.artifact.names.to)
         batch_taken_ranges.push((shell.artifact.names.from, shell.artifact.names.to))
-        std.Vec.drain_with(move item_gks) { move gk =>
-            if batch_gensyms.insert(gk.clone()) {
-                batch_gensyms_list.push(move gk)
-            }
+        for gi in 0..shell.artifact.names.gensyms.len() {
+            let _ = batch_gensyms.insert(shell.artifact.names.gensyms[gi].view_of())
         }
         let ns_name = shell.artifact.header.ns_name.clone()
         if top_res.new_namespace {
@@ -4153,17 +4274,7 @@ pub fn install_owned_batch_shells_with_macros(
         let top_jsg: Vec<light_cljs.ir.JsGlobalId> = Vec.with_capacity(shell.artifact.ir.js_globals.len())
         for jg in mut shell.artifact.ir.js_globals {
             let p = std.mem.take(mut jg)
-            let jk = js_path_key(p.view_of())
-            let id = match index.js_globals.lookup(jk) {
-                .Some(existing) => existing
-                .None => {
-                    let next = program.js_globals.len()
-                    program.js_globals.push(light_cljs.ir.JsGlobal { path: move p })
-                    index.js_globals.insert(jk.clone(), next)
-                    added_js_keys.push(move jk)
-                    next
-                }
-            }
+            let id = index.intern_js_global_owned(move p, mut program)
             top_jsg.push(light_cljs.ir.JsGlobalId { index: id })
         }
         index.indexed_js_globals = program.js_globals.len()
@@ -4339,18 +4450,7 @@ pub fn install_owned_batch_shells_with_macros(
             }
             let b_jsg: Vec<light_cljs.ir.JsGlobalId> = Vec.with_capacity(bv.js_globals.len())
             for ji in 0..bv.js_globals.len() {
-                let p_v = bv.js_globals[ji].view_of()
-                let jk = js_path_key(p_v)
-                let id = match index.js_globals.lookup(jk) {
-                    .Some(existing) => existing
-                    .None => {
-                        let next = program.js_globals.len()
-                        program.js_globals.push(light_cljs.ir.JsGlobal { path: clone_strs(p_v) })
-                        index.js_globals.insert(jk.clone(), next)
-                        added_js_keys.push(move jk)
-                        next
-                    }
-                }
+                let id = index.intern_js_global_borrowed(bv.js_globals[ji].view_of(), mut program)
                 b_jsg.push(light_cljs.ir.JsGlobalId { index: id })
             }
             index.indexed_js_globals = program.js_globals.len()
@@ -4595,7 +4695,14 @@ pub fn install_owned_batch_shells_with_macros(
     if move chunk_err is .Some(err_pair) {
         // Full transactional rollback of all Step 1 mutations (zero-clone from program tails).
         for ki in orig_ns_len..program.namespaces.len() { let _ = index.namespaces.remove(program.namespaces[ki]) }
-        for ki in 0..added_js_keys.len() { let _ = index.js_globals.remove(added_js_keys[ki]) }
+        for ki in orig_js_len..program.js_globals.len() {
+            let pv = program.js_globals[ki].path.view_of()
+            if pv.len() == 1 {
+                let _ = index.js_globals_single.remove(pv[0])
+            } else {
+                let _ = index.js_globals.remove(js_path_key(pv))
+            }
+        }
         for ki in orig_lazy_ns_len..program.lazy_namespaces.len() { let _ = index.lazy_namespaces.remove(program.lazy_namespaces[ki]) }
         if defer_name_index {
             for ki in orig_globals_len..program.globals.len() {
@@ -4630,8 +4737,9 @@ pub fn install_owned_batch_shells_with_macros(
     for ri in 0..batch_taken_ranges.len() {
         index.taken.take(batch_taken_ranges[ri].0, batch_taken_ranges[ri].1)
     }
-    std.Vec.drain_with(move batch_gensyms_list) { move gk =>
-        let _ = index.gensyms.insert(move gk)
+    let commit_gs = std.mem.take(mut batch_gensyms.items)
+    std.Vec.drain_with(move commit_gs) { move gs =>
+        let _ = index.gensyms.insert_owned(move gs)
     }
 
     // Step 3: Parallel span-shift + multi-vector `append_move` splice, then serial side-table merge in canonical order.

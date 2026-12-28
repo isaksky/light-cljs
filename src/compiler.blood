@@ -181,6 +181,10 @@ priv struct NamespaceSource {
     header_only: bool
     precomputed_desc: Option<light_cljs.parallel_top_level.TopLevelFileDesc>
     load_ns: u64 = 0
+    discovery_only: bool = false
+    has_raw_digest: bool = false
+    raw_source_digest: light_cljs.sha256.Digest = light_cljs.sha256.Digest { d0: 0, d1: 0, d2: 0, d3: 0, d4: 0, d5: 0, d6: 0, d7: 0 }
+    raw_compile_half_digest: light_cljs.sha256.Digest = light_cljs.sha256.Digest { d0: 0, d1: 0, d2: 0, d3: 0, d4: 0, d5: 0, d6: 0, d7: 0 }
 }
 
 priv struct ParsedTrees {
@@ -2015,7 +2019,138 @@ pub fn scan_header_only_eligible(source: str) -> Option<u64> {
     .Some(ns_end)
 }
 
+priv fn materialize_discovery_file(f: NamespaceSource) -> NamespaceSource fails { NamespaceCompileError } {
+    let ch_opt: Option<light_cljs.source_provider.CompileHalfText> = match f.compile_half {
+        .Some(ch) => .Some(light_cljs.source_provider.CompileHalfText {
+            file: ch.path.clone()
+            source: ch.source.clone()
+        })
+        .None => .None
+    }
+    let raw = RawLoadedSource {
+        name: f.name.clone()
+        path: f.path.clone()
+        source: f.source.clone()
+        compile_half: move ch_opt
+        bundled: f.resolution.bundled
+        warning_mode: f.warning_mode
+    }
+    let parsed = match parse_loaded_source_opt(raw, false) {
+        .Ok(fl) => move fl
+        .Err(e) => fail e
+    }
+    parsed.validate_two_file_refers()?
+    if parsed.name != "light.lazy" && !parsed.reqs.contains("light.lazy") {
+        if parsed.spells_loadable() is .Some((half, sp)) {
+            parsed.reqs.push("light.lazy")
+            parsed.require_spans.push((half, sp))
+        }
+    }
+    parsed.has_raw_digest = f.has_raw_digest
+    parsed.raw_source_digest = f.raw_source_digest
+    parsed.raw_compile_half_digest = f.raw_compile_half_digest
+    parsed.load_ns = f.load_ns
+    move parsed
+}
+
+priv fn make_discovery_source(
+    item: RawLoadedSource
+    raw_dig: light_cljs.sha256.Digest
+    ch_dig: light_cljs.sha256.Digest
+    move meta: light_cljs.artifact_store.DiscoveryMeta
+) -> NamespaceSource {
+    let compile_half: Option<CompileTimeHalf> = match item.compile_half {
+        .Some(ch) => .Some(CompileTimeHalf {
+            path: ch.file.clone()
+            source: ch.source.clone()
+            syntax: light_cljs.parser.SyntaxTree { nodes: [], roots: [] }
+            inert_packages: []
+            reader_warnings: []
+        })
+        .None => .None
+    }
+    let rc = light_cljs.source_provider.allows_reader_conditionals(item.path)
+    let res = light_cljs.analyzer.NamespaceResolution.empty()
+    res.source_name = .Some(item.path.clone())
+    res.reader_conditionals = rc
+    res.bundled = item.bundled
+    let tb = item.source.len() + match compile_half {
+        .Some(ch) => ch.source.len()
+        .None => 0
+    }
+    NamespaceSource {
+        name: item.name.clone()
+        name_span: light_cljs.tokenizer.Span { start: 0, end: 0 }
+        path: item.path.clone()
+        source: item.source.clone()
+        signatures: []
+        syntax: light_cljs.parser.SyntaxTree { nodes: [], roots: [] }
+        compile_half: move compile_half
+        aliases: []
+        reqs: move meta.reqs
+        require_spans: []
+        runtime_specs: []
+        resolution: move res
+        warning_mode: item.warning_mode
+        inert_packages: []
+        reader_warnings: []
+        two_file_origins: .None
+        has_defmacro: meta.file_has_defmacro
+        form_spans: []
+        mutated_syntax: false
+        tree_bytes: tb
+        tree_released: false
+        header_only: true
+        precomputed_desc: .None
+        load_ns: 0
+        discovery_only: true
+        has_raw_digest: true
+        raw_source_digest: raw_dig
+        raw_compile_half_digest: ch_dig
+    }
+}
+
+priv fn build_discovery_meta_for(
+    f: NamespaceSource
+    entry_ns: str
+    ns_has_macros: bool
+) -> Option<light_cljs.artifact_store.DiscoveryMeta> {
+    if f.resolution.bundled || !f.resolution.packages.is_empty() || !f.inert_packages.is_empty() {
+        return .None
+    }
+    if f.source.contains("goog.") || f.source.contains("clojure.") {
+        return .None
+    }
+    let has_ch = false
+    let ch_path = ""
+    let ch_dig = light_cljs.sha256.Digest { d0: 0, d1: 0, d2: 0, d3: 0, d4: 0, d5: 0, d6: 0, d7: 0 }
+    if f.compile_half is .Some(ch) {
+        if !ch.inert_packages.is_empty() || ch.source.contains("goog.") || ch.source.contains("clojure.") {
+            return .None
+        }
+        has_ch = true
+        ch_path = ch.path.clone()
+        ch_dig = if f.has_raw_digest { f.raw_compile_half_digest } else { light_cljs.cache_key.fast_digest_str(ch.source) }
+    }
+    let raw_dig = if f.has_raw_digest { f.raw_source_digest } else { light_cljs.cache_key.fast_digest_str(f.source) }
+    .Some(light_cljs.artifact_store.DiscoveryMeta {
+        raw_source_digest: raw_dig
+        has_compile_half: has_ch
+        compile_half_digest: ch_dig
+        entry_ns: entry_ns.clone()
+        path: f.path.clone()
+        compile_half_path: move ch_path
+        reqs: clone_strs(f.reqs.view_of())
+        file_has_defmacro: f.has_defmacro || ns_has_macros
+    })
+}
+
 priv fn NamespaceSource.ensure_full_syntax(mut f: NamespaceSource) fails { NamespaceCompileError } {
+    if f.discovery_only {
+        let full = materialize_discovery_file(f)?
+        f = move full
+        return
+    }
     if !f.header_only { return }
     let rc = light_cljs.source_provider.allows_reader_conditionals(f.path)
     let (full_syntax, reader_warnings) = parse_file_syntax(f.path, f.source, rc, f.warning_mode)?
@@ -2194,7 +2329,7 @@ priv fn parse_loaded_source_opt(item: RawLoadedSource, try_header_only: bool) ->
 }
 
 priv fn fetch_raw_source(
-    backend: light_cljs.source_provider.SourceBackend,
+    mut backend: light_cljs.source_provider.SourceBackend,
     name: str,
     warning_mode: bool,
     mut raw_cache: Map<str, Option<light_cljs.source_provider.SourceInput>>,
@@ -2226,7 +2361,7 @@ priv fn fetch_raw_source(
             .None => .None
         }
         .None => {
-            let loaded = try backend.load(name)
+            let loaded = try backend.load_indexed(name)
             match loaded {
                 .Ok(opt) => {
                     let copy_opt: Option<light_cljs.source_provider.SourceInput> = match opt {
@@ -2286,7 +2421,7 @@ priv fn fetch_raw_source(
 }
 
 priv fn provider_exists_cached(
-    backend: light_cljs.source_provider.SourceBackend,
+    mut backend: light_cljs.source_provider.SourceBackend,
     name: str,
     mut raw_cache: Map<str, Option<light_cljs.source_provider.SourceInput>>,
     mut raw_exists: Map<str, bool>,
@@ -2314,7 +2449,7 @@ priv fn provider_exists_cached(
         raw_exists.insert(name.clone(), ex)
         return ex
     }
-    match try backend.load(name) {
+    match try backend.load_indexed(name) {
         .Ok(opt) => {
             let exists = opt.is_some()
             raw_exists.insert(name.clone(), exists)
@@ -2424,7 +2559,7 @@ priv fn run_finalize_chunk_worker(
 
 priv fn finalize_parsed_source(
     move file: NamespaceSource,
-    backend: light_cljs.source_provider.SourceBackend,
+    mut backend: light_cljs.source_provider.SourceBackend,
     mut raw_cache: Map<str, Option<light_cljs.source_provider.SourceInput>>,
     mut raw_exists: Map<str, bool>,
     mut raw_err_cache: Map<str, NamespaceCompileError>
@@ -2434,7 +2569,7 @@ priv fn finalize_parsed_source(
     for si in 0..specs_len {
         let ns_n = file.runtime_specs[si].import.ns_name.clone()
         if !ns_n.starts_with("goog.") { continue }
-        let exists = provider_exists_cached(backend, ns_n, mut raw_cache, mut raw_exists, mut raw_err_cache)?
+        let exists = provider_exists_cached(mut backend, ns_n, mut raw_cache, mut raw_exists, mut raw_err_cache)?
         if !exists {
             let spec_copy = clone_require_spec(file.runtime_specs[si])
             file.bind_host_namespace(spec_copy)?
@@ -2447,10 +2582,10 @@ priv fn finalize_parsed_source(
     for dep in mut file.reqs {
         if strip_leading_prefix(dep, "clojure.") is .Some(suffix) {
             if dep != "clojure.core" {
-                let dep_exists = provider_exists_cached(backend, dep, mut raw_cache, mut raw_exists, mut raw_err_cache)?
+                let dep_exists = provider_exists_cached(mut backend, dep, mut raw_cache, mut raw_exists, mut raw_err_cache)?
                 if !dep_exists {
                     let rewritten = "cljs.$suffix"
-                    let rw_exists = provider_exists_cached(backend, rewritten, mut raw_cache, mut raw_exists, mut raw_err_cache)?
+                    let rw_exists = provider_exists_cached(mut backend, rewritten, mut raw_cache, mut raw_exists, mut raw_err_cache)?
                     if rw_exists || bundled_rewrite(dep, rewritten) {
                         rewrites.push((dep.clone(), rewritten.clone()))
                         dep = move rewritten
@@ -2527,6 +2662,43 @@ priv struct Loader {
     build_top_level_desc: bool
     header_only_candidates: Set<str>
     header_only_all: bool
+    discovery_snapshot: Option<light_cljs.artifact_store.Snapshot> = .None
+    discovery_entry: str = ""
+}
+
+priv fn parse_or_discover_raw(
+    rsrc: RawLoadedSource
+    try_ho: bool
+    has_disc: bool
+    disc_snap: light_cljs.artifact_store.Snapshot
+    disc_entry: str
+) -> Result<NamespaceSource, NamespaceCompileError> {
+    if has_disc {
+        let raw_dig = light_cljs.cache_key.fast_digest_str(rsrc.source)
+        let has_ch = false
+        let ch_path = ""
+        let ch_dig = light_cljs.sha256.Digest { d0: 0, d1: 0, d2: 0, d3: 0, d4: 0, d5: 0, d6: 0, d7: 0 }
+        if rsrc.compile_half is .Some(ch) {
+            has_ch = true
+            ch_path = ch.file.clone()
+            ch_dig = light_cljs.cache_key.fast_digest_str(ch.source)
+        }
+        if !rsrc.bundled && !rsrc.warning_mode {
+            if disc_snap.lookup_discovery(rsrc.name, raw_dig, has_ch, ch_dig, disc_entry, rsrc.path, ch_path) is .Some(meta) {
+                return .Ok(make_discovery_source(rsrc, raw_dig, ch_dig, move meta))
+            }
+        }
+        match parse_loaded_source_opt(rsrc, try_ho) {
+            .Ok(file) => {
+                file.has_raw_digest = true
+                file.raw_source_digest = raw_dig
+                file.raw_compile_half_digest = ch_dig
+                return .Ok(move file)
+            }
+            .Err(e) => return .Err(move e)
+        }
+    }
+    parse_loaded_source_opt(rsrc, try_ho)
 }
 
 priv fn Loader.discover(mut ld: Loader, root: str) needs { std.sys.Fs, std.tasks.Tasks } {
@@ -2599,16 +2771,23 @@ priv fn Loader.discover(mut ld: Loader, root: str) needs { std.sys.Fs, std.tasks
         }
         let ho_all = ld.header_only_all
         let ho_cands = std.sync.Shared.new(move ho_copy)
+        let has_disc = ld.discovery_snapshot.is_some() && !wm
+        let disc_entry = ld.discovery_entry.clone()
+        let disc_snap_for_shared: light_cljs.artifact_store.Snapshot = match ld.discovery_snapshot {
+            .Some(sn) => if !wm { sn.clone_snapshot() } else { light_cljs.artifact_store.Snapshot { indexes: [], by_name: Map.new(), reservation: light_cljs.generated_names.Reservation.empty() } }
+            .None => light_cljs.artifact_store.Snapshot { indexes: [], by_name: Map.new(), reservation: light_cljs.generated_names.Reservation.empty() }
+        }
+        let shared_disc = std.sync.Shared.new(move disc_snap_for_shared)
         if !uncached_names.is_empty() && ld.slots.workers() > 1 && uncached_names.len() > 1 {
-            let shared_backend = std.sync.Shared.new(ld.backend.clone_backend())
-            let io_cap: u64 = if !ld.header_only_candidates.is_empty() || ld.header_only_all { 10 } else { 16 }
+            let shared_backend = std.sync.Shared.new(ld.backend.clone_backend_with_index())
+            let io_cap: u64 = if !ld.header_only_candidates.is_empty() || ld.header_only_all || has_disc { 10 } else { 16 }
             let io_w = if ld.slots.count > io_cap { io_cap } else { ld.slots.count }
             let n_unc = uncached_names.len()
             let num_chunks = if io_w < n_unc { io_w } else { n_unc }
             let chunk_outs = std.tasks.for_n_bounded(num_chunks, io_w) { ci =>
                 let local_outs: Vec<(u64, WaveLoadOutcome)> = {
                     let b_opt: Option<light_cljs.source_provider.SourceBackend> = .None
-                    std.sync.Shared.with(shared_backend) { b => b_opt = .Some(b.clone_backend()) }
+                    std.sync.Shared.with(shared_backend) { b => b_opt = .Some(b.clone_backend_with_index()) }
                     let out_v: Vec<(u64, WaveLoadOutcome)> = Vec.with_capacity((n_unc + num_chunks - 1) / num_chunks)
                     match move b_opt {
                         .None => {
@@ -2627,7 +2806,7 @@ priv fn Loader.discover(mut ld: Loader, root: str) needs { std.sys.Fs, std.tasks
                                 if !try_ho {
                                     std.sync.Shared.with(ho_cands) { s => try_ho = s.contains(nm) }
                                 }
-                                let out: WaveLoadOutcome = match try b.load(nm) {
+                                let out: WaveLoadOutcome = match try b.load_indexed(nm) {
                                     .Err(le) => {
                                         let ce = NamespaceCompileError.new(le.message())
                                         WaveLoadOutcome { name: nm.clone(), raw_exists: false, parsed: .None, err: .Some(move ce) }
@@ -2661,10 +2840,21 @@ priv fn Loader.discover(mut ld: Loader, root: str) needs { std.sys.Fs, std.tasks
                                         match move raw_src_opt {
                                             .None => WaveLoadOutcome { name: nm.clone(), raw_exists: r_ex, parsed: .None, err: .None }
                                             .Some(rsrc) => {
-                                                let pres: Result<NamespaceSource, NamespaceCompileError> = match parse_loaded_source_opt(rsrc, try_ho) {
+                                                let parsed_res: Result<NamespaceSource, NamespaceCompileError> = if has_disc {
+                                                    let r_out: Result<NamespaceSource, NamespaceCompileError> = .Err(NamespaceCompileError.new(""))
+                                                    std.sync.Shared.with(shared_disc) { dsn =>
+                                                        r_out = parse_or_discover_raw(rsrc, try_ho, true, dsn, disc_entry)
+                                                    }
+                                                    move r_out
+                                                } else {
+                                                    parse_loaded_source_opt(rsrc, try_ho)
+                                                }
+                                                let pres: Result<NamespaceSource, NamespaceCompileError> = match move parsed_res {
                                                     .Err(e) => .Err(move e)
                                                     .Ok(file) => {
-                                                        if !has_goog_or_clojure_req(file.reqs.view_of()) {
+                                                        if file.discovery_only {
+                                                            .Ok(move file)
+                                                        } else if !has_goog_or_clojure_req(file.reqs.view_of()) {
                                                             match try file.validate_two_file_refers() {
                                                                 .Err(e) => .Err(move e)
                                                                 .Ok(_) => {
@@ -2757,9 +2947,9 @@ priv fn Loader.discover(mut ld: Loader, root: str) needs { std.sys.Fs, std.tasks
                     let probe_outs = std.tasks.for_n_bounded(pn_len, io_w) { pi =>
                         let pnm = probe_names[pi]
                         let b_opt: Option<light_cljs.source_provider.SourceBackend> = .None
-                        std.sync.Shared.with(shared_backend) { b => b_opt = .Some(b.clone_backend()) }
+                        std.sync.Shared.with(shared_backend) { b => b_opt = .Some(b.clone_backend_with_index()) }
                         let res: Result<Option<light_cljs.source_provider.SourceInput>, NamespaceCompileError> = match move b_opt {
-                            .Some(b) => match try b.load(pnm) {
+                            .Some(b) => match try b.load_indexed(pnm) {
                                 .Ok(opt) => .Ok(move opt)
                                 .Err(le) => .Err(NamespaceCompileError.new(le.message()))
                             }
@@ -2782,7 +2972,7 @@ priv fn Loader.discover(mut ld: Loader, root: str) needs { std.sys.Fs, std.tasks
                     }
                 } else {
                     for pi in 0..probe_names.len() {
-                        match try provider_exists_cached(ld.backend, probe_names[pi], mut ld.raw_cache, mut ld.raw_exists, mut ld.raw_err_cache) {
+                        match try provider_exists_cached(mut ld.backend, probe_names[pi], mut ld.raw_cache, mut ld.raw_exists, mut ld.raw_err_cache) {
                             .Ok(_) => ()
                             .Err(_) => ()
                         }
@@ -2921,8 +3111,8 @@ priv fn Loader.discover(mut ld: Loader, root: str) needs { std.sys.Fs, std.tasks
                         ld.parses.insert(nm.clone(), .Err(move e))
                     }
                     .Some(.Ok(file)) => {
-                        let fin_res: Result<NamespaceSource, NamespaceCompileError> = if has_probe_err && has_goog_or_clojure_req(file.reqs.view_of()) {
-                            let f2 = try finalize_parsed_source(move file, ld.backend, mut ld.raw_cache, mut ld.raw_exists, mut ld.raw_err_cache)
+                        let fin_res: Result<NamespaceSource, NamespaceCompileError> = if !file.discovery_only && has_probe_err && has_goog_or_clojure_req(file.reqs.view_of()) {
+                            let f2 = try finalize_parsed_source(move file, mut ld.backend, mut ld.raw_cache, mut ld.raw_exists, mut ld.raw_err_cache)
                             match f2 {
                                 .Ok(ready) => {
                                     if want_desc && !ready.header_only && ready.precomputed_desc.is_none() {
@@ -2954,7 +3144,7 @@ priv fn Loader.discover(mut ld: Loader, root: str) needs { std.sys.Fs, std.tasks
         } else {
             for wi in 0..uncached_names.len() {
                 let name = uncached_names[wi]
-                let fetched = try fetch_raw_source(ld.backend, name, ld.warning_mode, mut ld.raw_cache, mut ld.raw_err_cache)
+                let fetched = try fetch_raw_source(mut ld.backend, name, ld.warning_mode, mut ld.raw_cache, mut ld.raw_err_cache)
                 match fetched {
                     .Ok(.Some(raw)) => {
                         cached_names.push(name.clone())
@@ -2967,9 +3157,19 @@ priv fn Loader.discover(mut ld: Loader, root: str) needs { std.sys.Fs, std.tasks
         }
         if !cached_raw.is_empty() {
             let parsed_results = light_cljs.scheduler.map_indexed(cached_raw.view_of(), ld.slots) { item =>
-                let try_ho = false
-                std.sync.Shared.with(ho_cands) { s => try_ho = s.contains(item.name) }
-                parse_loaded_source_opt(item, try_ho)
+                let try_ho = ho_all && item.name != root
+                if !try_ho {
+                    std.sync.Shared.with(ho_cands) { s => try_ho = s.contains(item.name) }
+                }
+                if has_disc {
+                    let r_out: Result<NamespaceSource, NamespaceCompileError> = .Err(NamespaceCompileError.new(""))
+                    std.sync.Shared.with(shared_disc) { dsn =>
+                        r_out = parse_or_discover_raw(item, try_ho, true, dsn, disc_entry)
+                    }
+                    move r_out
+                } else {
+                    parse_loaded_source_opt(item, try_ho)
+                }
             }
             for pi in 0..parsed_results.len() {
                 let name = cached_names[pi]
@@ -2977,7 +3177,11 @@ priv fn Loader.discover(mut ld: Loader, root: str) needs { std.sys.Fs, std.tasks
                 match pr {
                     .Err(e) => ld.parses.insert(name.clone(), .Err(move e))
                     .Ok(file) => {
-                        let fin = try finalize_parsed_source(move file, ld.backend, mut ld.raw_cache, mut ld.raw_exists, mut ld.raw_err_cache)
+                        let fin: Result<NamespaceSource, NamespaceCompileError> = if file.discovery_only {
+                            .Ok(move file)
+                        } else {
+                            try finalize_parsed_source(move file, mut ld.backend, mut ld.raw_cache, mut ld.raw_exists, mut ld.raw_err_cache)
+                        }
                         match fin {
                             .Err(e) => ld.parses.insert(name.clone(), .Err(move e))
                             .Ok(ready) => {
@@ -2998,6 +3202,7 @@ priv fn Loader.discover(mut ld: Loader, root: str) needs { std.sys.Fs, std.tasks
                 }
             }
         }
+        std.sync.Shared.release(move shared_disc)
         std.sync.Shared.release(move ho_cands)
     }
 }
@@ -3023,15 +3228,25 @@ priv fn Loader.visit(mut ld: Loader, name: str) needs { std.sys.Fs } fails { Nam
         .Some(.Err(e)) => fail e
         .None => {
             let tl0 = std.perf.now_ns()
-            let raw_opt = fetch_raw_source(ld.backend, name, ld.warning_mode, mut ld.raw_cache, mut ld.raw_err_cache)?
+            let raw_opt = fetch_raw_source(mut ld.backend, name, ld.warning_mode, mut ld.raw_cache, mut ld.raw_err_cache)?
             let .Some(raw) = raw_opt else {
                 fail missing_ns_error(name)
             }
-            let parsed = match parse_loaded_source(raw) {
-                .Ok(f) => move f
-                .Err(e) => fail e
+            let parsed = match ld.discovery_snapshot {
+                .Some(sn) if !ld.warning_mode => match parse_or_discover_raw(raw, false, true, sn, ld.discovery_entry) {
+                    .Ok(f) => move f
+                    .Err(e) => fail e
+                }
+                _ => match parse_loaded_source(raw) {
+                    .Ok(f) => move f
+                    .Err(e) => fail e
+                }
             }
-            let fin = finalize_parsed_source(move parsed, ld.backend, mut ld.raw_cache, mut ld.raw_exists, mut ld.raw_err_cache)?
+            let fin = if parsed.discovery_only {
+                move parsed
+            } else {
+                finalize_parsed_source(move parsed, mut ld.backend, mut ld.raw_cache, mut ld.raw_exists, mut ld.raw_err_cache)?
+            }
             let tl1 = std.perf.now_ns()
             if tl1 > tl0 { fin.load_ns = tl1 - tl0 }
             move fin
@@ -3047,9 +3262,18 @@ priv fn Loader.visit(mut ld: Loader, name: str) needs { std.sys.Fs } fails { Nam
         let vres = try ld.visit(dep)
         if vres is .Err(e) {
             let _ = ld.stack.pop() catch { std.NotFound { .. } => { assert false; "" } }
-            if e.path.is_none() && i < spans_copy.len() {
-                let (half, sp) = spans_copy[i]
-                fail e.at(file.half_path(half), file.half_source(half), sp)
+            if e.path.is_none() {
+                if file.discovery_only && spans_copy.is_empty() {
+                    if (try file.ensure_full_syntax()).is_ok() {
+                        if i < file.require_spans.len() {
+                            let (half, sp) = file.require_spans[i]
+                            fail e.at(file.half_path(half), file.half_source(half), sp)
+                        }
+                    }
+                } else if i < spans_copy.len() {
+                    let (half, sp) = spans_copy[i]
+                    fail e.at(file.half_path(half), file.half_source(half), sp)
+                }
             }
             fail e
         }
@@ -3079,7 +3303,7 @@ priv fn Loader.visit_lazy(mut ld: Loader, name: str, requester: u64) needs { std
     }
     let req_ns = ld.ordered[requester].name.clone()
     ld.stack.push(move req_ns)
-    let check = try fetch_raw_source(ld.backend, name, ld.warning_mode, mut ld.raw_cache, mut ld.raw_err_cache)
+    let check = try fetch_raw_source(mut ld.backend, name, ld.warning_mode, mut ld.raw_cache, mut ld.raw_err_cache)
     let load_res: Result<(), NamespaceCompileError> = match check {
         .Ok(.None) => {
             let rel = light_cljs.source_provider.namespace_to_relative(name)
@@ -5730,6 +5954,14 @@ priv fn analyze_entry_with_backend_config_parallel(
                         .Some(cur_wave_val) => {
                             for ci in 0..chosen.len() {
                                 let (j, needs_engine) = chosen[ci]
+                                let ens_j = try ensure_syntax_loaded(mut ld.ordered[j], j, mut parsed_trees)
+                                if ens_j.is_err() {
+                                    pt.reap_one(index, light_cljs.parallel_top_level.TopLevelResultMsg {
+                                        source_index: j
+                                        outcome: .NeedCoordinator { retry: false }
+                                    })
+                                    continue
+                                }
                                 let prep_res = try prepare_source(ld.ordered[j])
                                 match prep_res {
                                     .Ok(resolution) => {
@@ -6873,6 +7105,99 @@ priv fn sync_skip_names(
     }
 }
 
+@overflow(wrap)
+priv fn fast_fp_hdr(mut h: std.crypto.Sha256, kind: u8, len: u64) requires !h.is_wiped() {
+    let hdr: [u8; 9] = [
+        kind,
+        (len & 0xff).to_u8(),
+        ((len >> 8) & 0xff).to_u8(),
+        ((len >> 16) & 0xff).to_u8(),
+        ((len >> 24) & 0xff).to_u8(),
+        ((len >> 32) & 0xff).to_u8(),
+        ((len >> 40) & 0xff).to_u8(),
+        ((len >> 48) & 0xff).to_u8(),
+        ((len >> 56) & 0xff).to_u8()
+    ]
+    h.update(hdr)
+}
+
+priv fn fast_fp_text(mut h: std.crypto.Sha256, s: str) requires !h.is_wiped() {
+    let bs: [u8] = s
+    fast_fp_hdr(mut h, 3, bs.len())
+    h.update(bs)
+}
+
+@overflow(wrap)
+priv fn fast_fp_number(mut h: std.crypto.Sha256, n: u64) requires !h.is_wiped() {
+    fast_fp_hdr(mut h, 4, 8)
+    let buf: [u8; 8] = [
+        (n & 0xff).to_u8(),
+        ((n >> 8) & 0xff).to_u8(),
+        ((n >> 16) & 0xff).to_u8(),
+        ((n >> 24) & 0xff).to_u8(),
+        ((n >> 32) & 0xff).to_u8(),
+        ((n >> 40) & 0xff).to_u8(),
+        ((n >> 48) & 0xff).to_u8(),
+        ((n >> 56) & 0xff).to_u8()
+    ]
+    h.update(buf)
+}
+
+@overflow(wrap)
+priv fn fast_fp_digest(mut h: std.crypto.Sha256, d: light_cljs.sha256.Digest) requires !h.is_wiped() {
+    fast_fp_hdr(mut h, 5, 32)
+    let buf: [u8; 32] = [0u8; 32]
+    for i in 0..8 {
+        let w = d.word(i)
+        let o = i * 4
+        buf[o] = ((w >> 24) & 0xff).to_u8()
+        buf[o + 1] = ((w >> 16) & 0xff).to_u8()
+        buf[o + 2] = ((w >> 8) & 0xff).to_u8()
+        buf[o + 3] = (w & 0xff).to_u8()
+    }
+    h.update(buf)
+}
+
+priv fn source_digest_from_raw(
+    src_rec: light_cljs.dependency_manifest.LoadedSource
+    raw_text_digest: light_cljs.sha256.Digest
+    has_half_text: bool
+    raw_half_digest: light_cljs.sha256.Digest
+    entry: str
+) -> light_cljs.sha256.Digest {
+    let h = std.crypto.Sha256.new()
+    assert !h.is_wiped()
+    let dom: [u8] = "light-cljs source"
+    fast_fp_hdr(mut h, 1, dom.len())
+    h.update(dom)
+    fast_fp_text(mut h, src_rec.name)
+    fast_fp_number(mut h, if src_rec.name == entry { 1 } else { 0 })
+    fast_fp_text(mut h, src_rec.file)
+    fast_fp_number(mut h, if src_rec.kind.allows_reader_conditionals() { 1 } else { 0 })
+    fast_fp_number(mut h, if src_rec.origin == .Bundled { 1 } else { 0 })
+    fast_fp_digest(mut h, raw_text_digest)
+    if has_half_text {
+        if src_rec.compile_half is .Some(half) {
+            let pres: [u8; 9] = [8, 0, 0, 0, 0, 0, 0, 0, 0]
+            h.update(pres)
+            fast_fp_text(mut h, half.file)
+            fast_fp_number(mut h, half.kind.tag())
+            fast_fp_digest(mut h, raw_half_digest)
+        }
+    }
+    let out = h.finish()
+    light_cljs.sha256.Digest {
+        d0: std.bytes.load_u32_be(out, 0)
+        d1: std.bytes.load_u32_be(out, 4)
+        d2: std.bytes.load_u32_be(out, 8)
+        d3: std.bytes.load_u32_be(out, 12)
+        d4: std.bytes.load_u32_be(out, 16)
+        d5: std.bytes.load_u32_be(out, 20)
+        d6: std.bytes.load_u32_be(out, 24)
+        d7: std.bytes.load_u32_be(out, 28)
+    }
+}
+
 priv fn compute_window_src_digests_parallel(
     ordered: [NamespaceSource]
     loader_rec: light_cljs.dependency_manifest.LoaderRecord
@@ -6918,9 +7243,13 @@ priv fn compute_window_src_digests_parallel(
             let s_idx = cur_idx + w
             let f = ordered[s_idx]
             let srec = loader_rec.sources[s_idx]
-            let dig = match f.compile_half {
-                .Some(ch) => light_cljs.cache_key.source_digest_loaded_borrowed(srec, f.source, true, ch.source, entry_s)
-                .None => light_cljs.cache_key.source_digest_loaded_borrowed(srec, f.source, false, "", entry_s)
+            let dig = if f.has_raw_digest {
+                source_digest_from_raw(srec, f.raw_source_digest, f.compile_half.is_some(), f.raw_compile_half_digest, entry_s)
+            } else {
+                match f.compile_half {
+                    .Some(ch) => light_cljs.cache_key.source_digest_loaded_borrowed(srec, f.source, true, ch.source, entry_s)
+                    .None => light_cljs.cache_key.source_digest_loaded_borrowed(srec, f.source, false, "", entry_s)
+                }
             }
             let rdig = light_cljs.cache_key.resolution_digest_loaded(loader_rec, s_idx, seen_pos)
             out_v.push((w, dig, rdig, file_has_defmacro(f)))
@@ -7040,18 +7369,25 @@ priv struct PendingCachedCapture {
     top_end: u64
     start_globals: u64
     has_macros: bool
+    discovery: Option<light_cljs.artifact_store.DiscoveryMeta>
     top_obs: light_cljs.dependency_manifest.ObservationLog
     art_res: Result<light_cljs.namespace_artifact.NamespaceArtifact, str>
 }
 
-priv fn parse_dirty_header(f: NamespaceSource) -> (
-    light_cljs.parser.SyntaxTree,
-    Vec<light_cljs.compiler_reader.ReaderWarning>,
-    light_cljs.parallel_top_level.TopLevelFileDesc
-) fails { NamespaceCompileError } {
+priv enum DirtyHeaderParsed {
+    Body(light_cljs.parser.SyntaxTree, Vec<light_cljs.compiler_reader.ReaderWarning>, light_cljs.parallel_top_level.TopLevelFileDesc)
+    Full(NamespaceSource)
+}
+
+priv fn parse_dirty_header(f: NamespaceSource) -> DirtyHeaderParsed fails { NamespaceCompileError } {
+    if f.discovery_only {
+        let full = materialize_discovery_file(f)?
+        full.precomputed_desc = .Some(build_top_level_file_desc(full))
+        return .Full(move full)
+    }
     let (syn, warnings) = parse_file_syntax(f.path, f.source, light_cljs.source_provider.allows_reader_conditionals(f.path), f.warning_mode)?
     let desc = describe_syntax(f, syn)
-    (move syn, move warnings, move desc)
+    .Body(move syn, move warnings, move desc)
 }
 
 priv fn parse_dirty_headers(
@@ -7068,12 +7404,21 @@ priv fn parse_dirty_headers(
     std.Vec.drain_with(move parses) { move parsed =>
         let i = dirty_headers[k]
         // Leave errors for the coordinator to report in source order.
-        if move parsed is .Ok((syn, warnings, desc)) {
-            ordered[i].set_full_syntax(move syn, move warnings)
-            ordered[i].precomputed_desc = .Some(move desc)
-            parsed_trees.held -= parsed_trees.bytes[i]
-            parsed_trees.bytes[i] = ordered[i].tree_bytes
-            parsed_trees.held += parsed_trees.bytes[i]
+        match move parsed {
+            .Ok(.Body(syn, warnings, desc)) => {
+                ordered[i].set_full_syntax(move syn, move warnings)
+                ordered[i].precomputed_desc = .Some(move desc)
+                parsed_trees.held -= parsed_trees.bytes[i]
+                parsed_trees.bytes[i] = ordered[i].tree_bytes
+                parsed_trees.held += parsed_trees.bytes[i]
+            }
+            .Ok(.Full(full)) => {
+                ordered[i] = move full
+                parsed_trees.held -= parsed_trees.bytes[i]
+                parsed_trees.bytes[i] = ordered[i].tree_bytes
+                parsed_trees.held += parsed_trees.bytes[i]
+            }
+            .Err(_) => ()
         }
         k += 1
     }
@@ -7300,7 +7645,14 @@ priv fn drain_one_cached_capture(
         has_global_patch
     }
     let decl_view = cache.declaration_view(na.program, dsrc)
-    cache.publish_namespace_deferred_with_view(
+    let disc_meta: Option<light_cljs.artifact_store.DiscoveryMeta> = match move pc.discovery {
+        .Some(dm) => {
+            if ns_has_macros { dm.file_has_defmacro = true }
+            .Some(move dm)
+        }
+        .None => .None
+    }
+    cache.publish_namespace_deferred_with_view_and_discovery(
         loader_rec,
         dsrc.text,
         pc.cht_pub,
@@ -7308,6 +7660,7 @@ priv fn drain_one_cached_capture(
         ns_has_macros,
         pc.top_obs,
         move decl_view,
+        move disc_meta,
         move final_art_res
     )
     if streaming { cache.dispatch_publish(publish_sink) }
@@ -7832,7 +8185,8 @@ priv fn analyze_entry_with_backend_cached_parallel(
                         if na.macro_host_call_count() > host_mc_before {
                             ns_obs.executes_ns(index)
                         }
-                        cache.publish_namespace_with_view(
+                        let disc_meta = build_discovery_meta_for(ld.ordered[index], cache.entry, ns_has_macros)
+                        cache.publish_namespace_with_view_and_discovery(
                             loader_rec,
                             ld.ordered[index].source,
                             cht_pub,
@@ -7840,6 +8194,7 @@ priv fn analyze_entry_with_backend_cached_parallel(
                             ns_has_macros,
                             ns_obs,
                             move decl_view,
+                            move disc_meta,
                             move art_res
                         )
                         install_idx.extend(na.program)
@@ -8415,6 +8770,14 @@ priv fn analyze_entry_with_backend_cached_parallel(
                         .Some(cur_wave_val) => {
                             for ci in 0..chosen.len() {
                                 let (j, needs_engine) = chosen[ci]
+                                let ens_j = try ensure_syntax_loaded(mut ld.ordered[j], j, mut parsed_trees)
+                                if ens_j.is_err() {
+                                    pt.reap_one(index, light_cljs.parallel_top_level.TopLevelResultMsg {
+                                        source_index: j
+                                        outcome: .NeedCoordinator { retry: false }
+                                    })
+                                    continue
+                                }
                                 let prep_res = try prepare_source(ld.ordered[j])
                                 match prep_res {
                                     .Ok(resolution) => {
@@ -8507,6 +8870,11 @@ priv fn analyze_entry_with_backend_cached_parallel(
                 if loop_err.is_some() { break }
 
                 // Prepare capture metadata for `index`.
+                let ens_cur = try ensure_syntax_loaded(mut ld.ordered[index], index, mut parsed_trees)
+                if ens_cur is .Err(e) {
+                    loop_err = .Some(move e)
+                    break
+                }
                 na.trace_push_frame(.PrepareSource, index.to_u32())
                 let res_res = try prepare_source(ld.ordered[index])
                 na.trace_pop_frame()
@@ -8665,6 +9033,8 @@ priv fn analyze_entry_with_backend_cached_parallel(
                 if is_blocked && na.pending_len() > pending_before_ns {
                     let _ = blocked_pending.insert(na.pending_len() - 1)
                 }
+                let ns_has_macros_top = has_macros || na.program.declares_macros(cur_name)
+                let disc_meta_top = build_discovery_meta_for(ld.ordered[index], cache.entry, ns_has_macros_top)
                 release_namespace_tree(mut ld.ordered, index, mut parsed_trees)
                 ld.ordered[index].reqs = []
                 ld.ordered[index].aliases = []
@@ -8696,7 +9066,6 @@ priv fn analyze_entry_with_backend_cached_parallel(
                     .Some(ch) => .Some(ch.source.clone())
                     .None => .None
                 }
-                let ns_has_macros_top = has_macros || na.program.declares_macros(cur_name)
                 pending_caps.push(.Some(PendingCachedCapture {
                     index
                     ns_name: cur_name.clone()
@@ -8711,6 +9080,7 @@ priv fn analyze_entry_with_backend_cached_parallel(
                     top_exprs: start_exprs
                     start_globals
                     has_macros: ns_has_macros_top
+                    discovery: move disc_meta_top
                     top_obs: move top_obs
                     art_res: move top_art_res
                 }))
@@ -8896,7 +9266,10 @@ pub fn analyze_entry_with_backend_cached_config(
     if !light_cljs.source_provider.valid_namespace(entry) {
         fail NamespaceCompileError.new("invalid entry namespace: use dot-separated ASCII names; js is reserved")
     }
-    let cache_exists = !cfg.trace_enabled && cfg.slots.count > 1 && !cfg.options.warning_mode && light_cljs.artifact_store.Store.open(cache_opts.dir).has_indexes_dir()
+    let store_probe = light_cljs.artifact_store.Store.open(cache_opts.dir)
+    let has_catalog = store_probe.has_catalog()
+    let has_indexes = if has_catalog { true } else { store_probe.has_indexes_dir() }
+    let header_only_all = !cfg.trace_enabled && cfg.slots.count > 1 && !cfg.options.warning_mode && has_indexes
     let t_trace_start = std.perf.now_ns()
     let ld = Loader {
         backend: move backend,
@@ -8912,11 +9285,36 @@ pub fn analyze_entry_with_backend_cached_config(
         resolve_parse_ns: 0,
         build_top_level_desc: false,
         header_only_candidates: Set.new(),
-        header_only_all: cache_exists
+        header_only_all
     }
     let cache_opt: Option<light_cljs.compile_cache.CompileCache> = .None
-    let load_res: Result<(), NamespaceCompileError> = .Ok(())
-    if cache_exists {
+    if has_catalog && !cfg.trace_enabled {
+        // Consolidated v1/catalog.bin opens in a single read+checksum: load it before discovery
+        // so Loader.discover can skip header scanning/parsing on warm raw-source-digest hits.
+        let pre_cache = light_cljs.compile_cache.CompileCache.open_with_config_slots(
+            cache_opts, cfg.options, cfg.assertions_enabled, build_cfg.fingerprint(), entry, cfg.slots
+        )
+        if !cfg.options.warning_mode {
+            ld.discovery_snapshot = .Some(pre_cache.clone_snapshot())
+            ld.discovery_entry = entry.clone()
+        }
+        cache_opt = .Some(move pre_cache)
+        if module_opt is .Some(m) {
+            let m_entry = m.entry() catch {
+                light_cljs.module.ModuleError.Bad { message } => fail NamespaceCompileError.new(message)
+            }
+            if m_entry != entry {
+                fail NamespaceCompileError.new("module entry mismatch")
+            }
+            let roots = m.roots()
+            for ri in 0..roots.len() {
+                ld.load(roots[ri])?
+            }
+        } else {
+            ld.load(entry)?
+        }
+    } else if has_indexes && !cfg.trace_enabled && cfg.slots.count > 1 {
+        let load_res: Result<(), NamespaceCompileError> = .Ok(())
         let cfg_dig = build_cfg.fingerprint()
         let entry_c = entry.clone()
         let opts_c = cfg.options
@@ -9078,6 +9476,11 @@ pub fn analyze_entry_with_backend_cached_config(
                 continue
             }
 
+            let ens_ser = try ensure_syntax_loaded(mut ld.ordered[index], index, mut parsed_trees)
+            if ens_ser is .Err(e) {
+                loop_err = .Some(move e)
+                break
+            }
             na.trace_push_frame(.PrepareSource, index.to_u32())
             let res_res = try prepare_source(ld.ordered[index])
             na.trace_pop_frame()
@@ -9193,7 +9596,8 @@ pub fn analyze_entry_with_backend_cached_config(
                     if na.macro_host_call_count() > host_mc_before {
                         ns_obs.executes_ns(index)
                     }
-                    cache.publish_namespace_with_view(
+                    let disc_meta = build_discovery_meta_for(ld.ordered[index], cache.entry, ns_has_macros)
+                    cache.publish_namespace_with_view_and_discovery(
                         loader_rec,
                         ld.ordered[index].source,
                         cht_pub,
@@ -9201,6 +9605,7 @@ pub fn analyze_entry_with_backend_cached_config(
                         ns_has_macros,
                         ns_obs,
                         move decl_view,
+                        move disc_meta,
                         move art_res
                     )
                     install_idx.extend(na.program)
@@ -9377,4 +9782,41 @@ test "clojure fallback and spells_loadable skip quoted forms" {
     assert spells_loadable_tree(t1, "(ns a) '(light.lazy/loadable b/x)").is_none()
     let t2 = light_cljs.parser.parse("(ns a) (light.lazy/loadable b/x)")?
     assert spells_loadable_tree(t2, "(ns a) (light.lazy/loadable b/x)").is_some()
+}
+
+test "source_digest_from_raw matches source_digest_loaded_borrowed" {
+    let text1 = "(ns app.core (:require [app.dep :as d])) (defn main [] (d/go))"
+    let half1 = "(ns app.core) (defmacro m [x] x)"
+    let raw1 = light_cljs.cache_key.fast_digest_str(text1)
+    let raw_h1 = light_cljs.cache_key.fast_digest_str(half1)
+    let zero_d = light_cljs.sha256.Digest { d0: 0, d1: 0, d2: 0, d3: 0, d4: 0, d5: 0, d6: 0, d7: 0 }
+
+    let srec_single = light_cljs.dependency_manifest.LoadedSource {
+        name: "app.core"
+        file: "src/app/core.cljs"
+        kind: .Cljs
+        origin: .Provider
+        lookup: light_cljs.dependency_manifest.LookupId { index: 0 }
+        compile_half: .None
+        reqs: []
+    }
+    assert source_digest_from_raw(srec_single, raw1, false, zero_d, "app.core") ==
+        light_cljs.cache_key.source_digest_loaded_borrowed(srec_single, text1, false, "", "app.core")
+    assert source_digest_from_raw(srec_single, raw1, false, zero_d, "app.other") ==
+        light_cljs.cache_key.source_digest_loaded_borrowed(srec_single, text1, false, "", "app.other")
+
+    let srec_two = light_cljs.dependency_manifest.LoadedSource {
+        name: "app.core"
+        file: "src/app/core.cljc"
+        kind: .Cljc
+        origin: .Bundled
+        lookup: light_cljs.dependency_manifest.LookupId { index: 1 }
+        compile_half: .Some(light_cljs.dependency_manifest.CompileHalfIdentity {
+            file: "src/app/core.lcljs"
+            kind: .Lcljs
+        })
+        reqs: []
+    }
+    assert source_digest_from_raw(srec_two, raw1, true, raw_h1, "app.core") ==
+        light_cljs.cache_key.source_digest_loaded_borrowed(srec_two, text1, true, half1, "app.core")
 }
