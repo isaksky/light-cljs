@@ -255,6 +255,29 @@ priv fn split_relative_dir_stem(relative: str) -> (str, str) {
     }
 }
 
+priv fn join_canonical_rel(base: str, rel: str) -> str {
+    if rel.is_empty() {
+        return base.clone()
+    }
+    if base.is_empty() {
+        return rel.clone()
+    }
+    let use_backslash = base.contains("\\") || (!base.contains("/") && (std.path.host_flavor() is .Windows))
+    if !use_backslash {
+        return if base.ends_with("/") { "$base$rel" } else { "$base/$rel" }
+    }
+    let out = std.bytes.Bytes.with_capacity(base.len() + 1 + rel.len())
+    out.push_str(base)
+    if !base.ends_with("\\") && !base.ends_with("/") {
+        out.push_byte('\\')
+    }
+    let rb: [u8] = rel
+    for i in 0..rb.len() {
+        out.push_byte(if rb[i] == '/' { '\\' } else { rb[i] })
+    }
+    out.to_str() ?? ""
+}
+
 priv fn ensure_dir_listed(
     roots: [str]
     mut idx: DirIndex
@@ -267,12 +290,7 @@ priv fn ensure_dir_listed(
     if idx.roots[root_idx].contains(rel_dir) {
         return
     }
-    let flavor = std.path.host_flavor()
-    let dir_path = if rel_dir.is_empty() {
-        roots[root_idx].clone()
-    } else {
-        std.path.join_in(flavor, roots[root_idx], rel_dir)
-    }
+    let dir_path = join_canonical_rel(roots[root_idx], rel_dir)
     match try std.sys.Fs.list(dir_path) {
         .Err(err) => {
             if err.kind == .NotFound || err.kind == .NotDir {
@@ -345,9 +363,8 @@ priv fn locate_fs_extension(
     trace: bool
 ) -> Vec<str> needs { std.sys.Fs } fails { LoadError } {
     let candidates: Vec<str> = []
-    let flavor = std.path.host_flavor()
     for i in 0..p.roots.len() {
-        let path = std.path.join_in(flavor, p.roots[i], "$relative.$ext")
+        let path = join_canonical_rel(p.roots[i], "$relative.$ext")
         let inspected = stat_follow_symlink(path)?
         match inspected {
             .None => {
@@ -431,8 +448,7 @@ priv fn inspect_single_root_fallback(
     ext: str
     mut candidates: Vec<str>
 ) needs { std.sys.Fs } fails { LoadError } {
-    let flavor = std.path.host_flavor()
-    let path = std.path.join_in(flavor, root, "$relative.$ext")
+    let path = join_canonical_rel(root, "$relative.$ext")
     let inspected = stat_follow_symlink(path)?
     if inspected is .Some((kind, resolved_sym)) {
         if kind == .File {
@@ -465,7 +481,6 @@ priv fn locate_fs_extension_indexed(
     ext: str
 ) -> Vec<str> needs { std.sys.Fs } fails { LoadError } {
     let candidates: Vec<str> = []
-    let flavor = std.path.host_flavor()
     let filename = "${target.stem}.$ext"
     for i in 0..roots.len() {
         ensure_dir_listed(roots, mut idx, i, target.rel_dir)
@@ -490,7 +505,7 @@ priv fn locate_fs_extension_indexed(
             action = 2
         }
         if action == 1 {
-            let canon_hit = std.path.join_in(flavor, canon_dir_copy, filename)
+            let canon_hit = join_canonical_rel(canon_dir_copy, filename)
             if !candidates.contains(canon_hit) {
                 candidates.push(move canon_hit)
             }
@@ -1157,6 +1172,10 @@ pub fn exercise_file_source_provider() needs { std.sys.Env, std.sys.Fs } fails {
 }
 
 test "directory-indexed FileSourceProvider matches unindexed and respects invalidation" {
+    assert join_canonical_rel("/root-a", "app/sub") == "/root-a/app/sub"
+    assert join_canonical_rel("/", "a.cljs") == "/a.cljs"
+    assert join_canonical_rel("C:\\src", "app/sub") == "C:\\src\\app\\sub"
+    assert join_canonical_rel("C:\\", "a.cljs") == "C:\\a.cljs"
     provide { std.sys.MemFs } {
         std.sys.Fs.make_dir_all("root-a/app")?
         std.sys.Fs.make_dir_all("root-b/app")?
@@ -1172,6 +1191,8 @@ test "directory-indexed FileSourceProvider matches unindexed and respects invali
         let sh = p.load_indexed("app.shadow")? ?? SourceInput.new("", "")
         assert sh.file.ends_with("app/shadow.lcljs")
         assert sh.compile_half.is_none()
+        let sh_un = p.load("app.shadow")? ?? SourceInput.new("", "")
+        assert sh_un.file == sh.file
 
         let pr = p.load_indexed("app.pair")? ?? SourceInput.new("", "")
         assert pr.file.ends_with("app/pair.cljs")
