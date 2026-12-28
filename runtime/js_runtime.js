@@ -9608,9 +9608,7 @@
     const has = (entries, key) => Array.isArray(entries) ? entryIndex(entries, key) >= 0 : trieEntry(entries, key) != null;
     return distinctUsing(coll, arguments.length,
       () => [], has, (entries, key) => putMember(copyEntries(entries), key),
-      () => ({entries: [], edit: {}}),
-      (state, key) => has(state.entries, key),
-      (state, key) => { state.entries = putMember(state.entries, key, state.edit); return state; });
+      () => [], has, putMember);
   }
   //@unit distinctUsing requires: arrayChunk, chunkCons, chunkFirst, chunkItem, chunkRest, chunkStore,
   //@ cons, count, first, fixedFn2, invalidArity, isChunkedSeq, lazySequence, reducingFunction,
@@ -9618,10 +9616,11 @@
   function distinctUsing(coll, arity, emptySeen, has, add, emptyMut, hasMut, addMut) {
     if (arity === 0) return transform(rf => {
       let seen = emptyMut();
+      const edit = {};
       const r2 = fixedFn2(rf);
       return reducingFunction(rf, (result, input) => {
         if (hasMut(seen, input)) return result;
-        seen = addMut(seen, input);
+        seen = addMut(seen, input, edit);
         return r2 ? r2(result, input) : rf.call(null, result, input);
       });
     });

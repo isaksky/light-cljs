@@ -2622,6 +2622,7 @@ priv fn folder_visit_let(
         let local = b.local
         let init = b.init
         folder_visit(prog, facts, ops, tables, built, mut f, init, false)
+        let rewritten_meta_call: Option<light_cljs.ir.ExprId> = .None
         if !shared
             && !tables.pinned.contains(local.index)
             && !tables.assignable.contains(local.index)
@@ -2632,21 +2633,23 @@ priv fn folder_visit_let(
             if extract_with_meta_pair(prog, facts, f.ov, init) is .Some((wm_val, wm_meta)) {
                 if is_proven_standard_with_meta(prog, facts, tables, f, wm_val, 8) {
                     if single_meta_use_of_local(prog, f.ov, tables, bindings_sp, bi + 1, body, local) is .Some(meta_call_id) {
-                        let replaced_init = false
-                        if light_cljs.folding_eval.effect_free_ov(prog, f.ov, light_cljs.folding_eval.overlay_kind(prog, f.ov, wm_val)) {
-                            if folder_adopt(prog, tables, built, mut f, init, wm_meta) is .Some(mk) {
-                                folder_set_kind(mut f, init, move mk)
+                        if meta_call_id.index < f.ov.base_exprs && !folder_has_visited(f, meta_call_id.index) {
+                            let replaced_init = false
+                            if light_cljs.folding_eval.effect_free_ov(prog, f.ov, light_cljs.folding_eval.overlay_kind(prog, f.ov, wm_val)) {
+                                if folder_adopt(prog, tables, built, mut f, init, wm_meta) is .Some(mk) {
+                                    folder_set_kind(mut f, init, move mk)
+                                    replaced_init = true
+                                }
+                            } else {
+                                let pair: [light_cljs.ir.ExprId; 2] = [wm_val, wm_meta]
+                                let do_sp = light_cljs.folding_eval.overlay_push_exprs(mut f.ov, pair)
+                                folder_set_kind(mut f, init, .Do(do_sp))
+                                f.folded += 1
                                 replaced_init = true
                             }
-                        } else {
-                            let pair: [light_cljs.ir.ExprId; 2] = [wm_val, wm_meta]
-                            let do_sp = light_cljs.folding_eval.overlay_push_exprs(mut f.ov, pair)
-                            folder_set_kind(mut f, init, .Do(do_sp))
-                            f.folded += 1
-                            replaced_init = true
-                        }
-                        if replaced_init {
-                            folder_set_kind(mut f, meta_call_id, .Local(local))
+                            if replaced_init {
+                                rewritten_meta_call = .Some(meta_call_id)
+                            }
                         }
                     }
                 }
@@ -2687,6 +2690,15 @@ priv fn folder_visit_let(
                 folder_push_truth(mut f, local)
             }
             keep_binding = true
+        }
+        if rewritten_meta_call is .Some(mc_id) {
+            let _ = folder_set_visited(mut f, mc_id.index)
+            if keep_binding {
+                folder_set_kind(mut f, mc_id, .Local(local))
+            } else {
+                let repl = light_cljs.folding_eval.overlay_clone_kind(prog, mut f.ov, init)
+                folder_set_kind(mut f, mc_id, move repl)
+            }
         }
         if keep_binding {
             if has_kept {

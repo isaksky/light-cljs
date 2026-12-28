@@ -505,6 +505,14 @@ test "stage14 meta copy elision and name/namespace constant folding with negativ
           let-eff (let [v (with-meta (do (swap! log conj :let-val) [1]) (do (swap! log conj :let-meta) {:m 2}))]
                     (swap! log conj :between)
                     (meta v))
+          via-let-meta (fn [i] (let [x (with-meta [1 2 i] {:k i})] (meta x)))
+          via-let-kw (fn [i] (let [x (with-meta [1 2 i] {:k i})] (:k (meta x))))
+          via-let-const (fn [i] (let [x (with-meta [1 2 i] {:k 7})] (meta x)))
+          let-meta-loop (loop [i 0 acc 0]
+                          (if (< i 10)
+                            (let [x (with-meta [1 2 i] {:k i})]
+                              (recur (inc i) (+ acc (:k (meta x)))))
+                            acc))
           cm (CustomMeta. {:init 1})
           cm-m (meta (with-meta cm {:x 9}))
           ;; Atom does NOT implement IWithMeta -> must still throw!
@@ -525,6 +533,10 @@ test "stage14 meta copy elision and name/namespace constant folding with negativ
        (nullable false)
        eff-val
        let-eff
+       (via-let-meta 5)
+       (via-let-kw 6)
+       (via-let-const 9)
+       let-meta-loop
        @log
        cm-m
        atom-threw
@@ -537,7 +549,7 @@ test "stage14 meta copy elision and name/namespace constant folding with negativ
        (namespace 'a/b)
        (namespace 'b)])
     """
-    let expected = "[nil nil nil nil nil nil nil nil nil {:tag :vec} {:tag :fn} nil {:a 1} nil {:ok true} {:m 2} [:val-effect :let-val :let-meta :between] {:custom {:x 9, :wrapped true}} true \"bar\" \"bar\" \"b\" \"str\" \"foo\" nil \"a\" nil]"
+    let expected = "[nil nil nil nil nil nil nil nil nil {:tag :vec} {:tag :fn} nil {:a 1} nil {:ok true} {:m 2} {:k 5} 6 {:k 7} 45 [:val-effect :let-val :let-meta :between] {:custom {:x 9, :wrapped true}} true \"bar\" \"bar\" \"b\" \"str\" \"foo\" nil \"a\" nil]"
     provide { std.sys.Host } {
         assert_node_parity(e2e, expected)
     }
