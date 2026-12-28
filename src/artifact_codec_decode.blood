@@ -312,7 +312,8 @@ priv fn read_manifest_charged(
     bytes: [u8],
     length: u64,
     limits: light_cljs.artifact_codec.DecodeLimits,
-    mut budget: Budget
+    mut budget: Budget,
+    verify_manifest_hash: bool
 ) -> light_cljs.artifact_codec.Manifest fails { light_cljs.artifact_codec.DecodeError } {
     assert bytes.len() <= length
     if length > limits.max_bytes {
@@ -333,9 +334,11 @@ priv fn read_manifest_charged(
         fail .ByteOrder
     }
     let mlen = light_cljs.artifact_codec.manifest_len_of(bytes)?
-    let mhash = light_cljs.artifact_codec.manifest_hash_of(bytes, mlen)
-    if mhash != digest_from_slice(bytes, light_cljs.artifact_codec.PREFIX_LEN) {
-        fail .Integrity("manifest")
+    if verify_manifest_hash {
+        let mhash = light_cljs.artifact_codec.manifest_hash_of(bytes, mlen)
+        if mhash != digest_from_slice(bytes, light_cljs.artifact_codec.PREFIX_LEN) {
+            fail .Integrity("manifest")
+        }
     }
     let body = bytes[light_cljs.artifact_codec.MANIFEST_START..light_cljs.artifact_codec.MANIFEST_START + mlen]
     let inp = Input { position: 0, part: "manifest", limits }
@@ -484,7 +487,7 @@ pub fn read_manifest_prefix(
     limits: light_cljs.artifact_codec.DecodeLimits
 ) -> light_cljs.artifact_codec.Manifest fails { light_cljs.artifact_codec.DecodeError } {
     let budget = Budget.new(limits.max_decoded_bytes)
-    read_manifest_charged(prefix, length, limits, mut budget)?
+    read_manifest_charged(prefix, length, limits, mut budget, true)?
 }
 
 pub fn read_manifest(
@@ -492,6 +495,15 @@ pub fn read_manifest(
     limits: light_cljs.artifact_codec.DecodeLimits
 ) -> light_cljs.artifact_codec.Manifest fails { light_cljs.artifact_codec.DecodeError } {
     read_manifest_prefix(bytes, bytes.len(), limits)?
+}
+
+// Fast path for content-addressed objects whose full SHA-256 was already verified by `Store.read_object`.
+pub fn read_manifest_verified(
+    bytes: [u8],
+    limits: light_cljs.artifact_codec.DecodeLimits
+) -> light_cljs.artifact_codec.Manifest fails { light_cljs.artifact_codec.DecodeError } {
+    let budget = Budget.new(limits.max_decoded_bytes)
+    read_manifest_charged(bytes, bytes.len(), limits, mut budget, false)?
 }
 
 // ---------------------------------------------------------------------------
@@ -1907,7 +1919,7 @@ priv fn decode_inner(
     verify_sections: bool
 ) -> (light_cljs.artifact_codec.Manifest, light_cljs.namespace_artifact.NamespaceArtifact) fails { light_cljs.artifact_codec.DecodeError } {
     let budget = Budget.new(limits.max_decoded_bytes)
-    let manifest = read_manifest_charged(bytes, bytes.len(), limits, mut budget)?
+    let manifest = read_manifest_charged(bytes, bytes.len(), limits, mut budget, true)?
     let artifact = decode_sections_inner(bytes, manifest, limits, mut budget, verify_sections, true)?
     (move manifest, move artifact)
 }

@@ -6,10 +6,43 @@ namespace light_cljs.artifact_store
 pub const STORE_VERSION: u32 = 1
 pub const MAX_OUTPUT_BYTES: u64 = 1u64 << 30
 priv const MAX_INDEX_BYTES: u64 = 64u64 << 20
+priv const MAX_CATALOG_BYTES: u64 = 128u64 << 20
+priv const INDEX_FORMAT_VERSION: u32 = 2
+priv const CATALOG_FORMAT_VERSION: u32 = 1
 priv const INDEX_MAGIC: str = "LCLJSIDX"
+priv const CATALOG_MAGIC: str = "LCLJSCAT"
 priv const OUTPUT_MAGIC: str = "LCLJSOUT"
 priv const TEMP_PREFIX: str = ".tmp-"
 priv const LEASE_PREFIX: str = ".lease-"
+
+@derive(Eq, Show)
+pub struct DiscoveryMeta {
+    pub raw_source_digest: light_cljs.sha256.Digest
+    pub has_compile_half: bool
+    pub compile_half_digest: light_cljs.sha256.Digest
+    pub entry_ns: str
+    pub path: str
+    pub compile_half_path: str
+    pub reqs: Vec<str>
+    pub file_has_defmacro: bool
+}
+
+pub fn DiscoveryMeta.clone_meta(m: DiscoveryMeta) -> DiscoveryMeta {
+    let reqs: Vec<str> = Vec.with_capacity(m.reqs.len())
+    for i in 0..m.reqs.len() {
+        reqs.push(m.reqs[i].clone())
+    }
+    DiscoveryMeta {
+        raw_source_digest: m.raw_source_digest
+        has_compile_half: m.has_compile_half
+        compile_half_digest: m.compile_half_digest
+        entry_ns: m.entry_ns.clone()
+        path: m.path.clone()
+        compile_half_path: m.compile_half_path.clone()
+        reqs: move reqs
+        file_has_defmacro: m.file_has_defmacro
+    }
+}
 
 @derive(Eq, Show)
 pub struct Entry {
@@ -18,15 +51,21 @@ pub struct Entry {
     pub bytes: u64
     pub published: u64
     pub names: light_cljs.generated_names.GeneratedNames
+    pub discovery: Option<DiscoveryMeta> = .None
 }
 
 pub fn Entry.clone_entry(e: Entry) -> Entry {
+    let disc: Option<DiscoveryMeta> = match e.discovery {
+        .Some(d) => .Some(d.clone_meta())
+        .None => .None
+    }
     Entry {
         key: e.key
         artifact: e.artifact
         bytes: e.bytes
         published: e.published
         names: e.names.clone_names()
+        discovery: move disc
     }
 }
 
@@ -224,40 +263,169 @@ priv fn matches_magic(bytes: [u8], magic: str) -> bool {
     true
 }
 
+priv fn Reader.read_u8(mut r: Reader) -> Option<u8> {
+    let .Some(b) = r.take_slice(1) else { return .None }
+    .Some(b[0])
+}
+
+priv fn Reader.read_str(mut r: Reader) -> Option<str> {
+    let .Some(len_u32) = r.read_u32() else { return .None }
+    let .Some(raw) = r.take_slice(len_u32.to_u64()) else { return .None }
+    let s = std.text.from_utf8_slice(raw) catch { std.Malformed { .. } => return .None }
+    .Some(move s)
+}
+
+priv fn push_len_str(mut out: std.bytes.Bytes, s: str) {
+    let sb: [u8] = s
+    out.push_u32_le(sb.len().to_u32())
+    out.push_bytes(sb)
+}
+
+priv fn encode_entry_into(mut out: std.bytes.Bytes, e: Entry) {
+    push_digest(mut out, e.key)
+    push_digest(mut out, e.artifact)
+    out.push_u64_le(e.bytes)
+    out.push_u64_le(e.published)
+    let n = e.names
+    out.push_u64_le(n.from.syntax_quote)
+    out.push_u64_le(n.from.anonymous)
+    out.push_u64_le(n.from.binding)
+    out.push_u64_le(n.from.destructure)
+    out.push_u64_le(n.to.syntax_quote)
+    out.push_u64_le(n.to.anonymous)
+    out.push_u64_le(n.to.binding)
+    out.push_u64_le(n.to.destructure)
+    out.push_u64_le(n.gensym_to)
+    out.push_u32_le(n.gensyms.len().to_u32())
+    for gi in 0..n.gensyms.len() {
+        let g = n.gensyms[gi]
+        out.push_u32_le(g.len().to_u32())
+        for ui in 0..g.len() {
+            out.push_u16_le(g[ui])
+        }
+    }
+    match e.discovery {
+        .None => out.push_byte(0)
+        .Some(d) => {
+            out.push_byte(1)
+            push_digest(mut out, d.raw_source_digest)
+            let flags: u8 = (if d.has_compile_half { 1u8 } else { 0u8 })
+                | (if d.file_has_defmacro { 2u8 } else { 0u8 })
+            out.push_byte(flags)
+            if d.has_compile_half {
+                push_digest(mut out, d.compile_half_digest)
+                push_len_str(mut out, d.compile_half_path)
+            }
+            push_len_str(mut out, d.entry_ns)
+            push_len_str(mut out, d.path)
+            out.push_u32_le(d.reqs.len().to_u32())
+            for ri in 0..d.reqs.len() {
+                push_len_str(mut out, d.reqs[ri])
+            }
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn decode_entry(mut r: Reader, with_discovery: bool) -> Option<Entry> {
+    let .Some(key) = r.read_digest() else { return .None }
+    let .Some(artifact) = r.read_digest() else { return .None }
+    let .Some(size) = r.read_u64() else { return .None }
+    let .Some(published) = r.read_u64() else { return .None }
+    let .Some(fsq) = r.read_u64() else { return .None }
+    let .Some(fan) = r.read_u64() else { return .None }
+    let .Some(fb) = r.read_u64() else { return .None }
+    let .Some(fd) = r.read_u64() else { return .None }
+    let .Some(tsq) = r.read_u64() else { return .None }
+    let .Some(tan) = r.read_u64() else { return .None }
+    let .Some(tb) = r.read_u64() else { return .None }
+    let .Some(td) = r.read_u64() else { return .None }
+    let .Some(gto) = r.read_u64() else { return .None }
+    let .Some(sp_u32) = r.read_u32() else { return .None }
+    let spellings = sp_u32.to_u64()
+    if spellings > r.rem() / 4 { return .None }
+    let gensyms: Vec<Vec<u16>> = Vec.with_capacity(spellings)
+    for _ in 0..spellings {
+        let .Some(ulen_u32) = r.read_u32() else { return .None }
+        let ulen = ulen_u32.to_u64()
+        if ulen > r.rem() / 2 { return .None }
+        let .Some(raw) = r.take_slice(ulen * 2) else { return .None }
+        let units: Vec<u16> = Vec.with_capacity(ulen)
+        for ui in 0..ulen {
+            let u = raw[ui * 2].to_u16() | (raw[ui * 2 + 1].to_u16() << 8)
+            units.push(u)
+        }
+        gensyms.push(move units)
+    }
+    let discovery: Option<DiscoveryMeta> = if !with_discovery {
+        .None
+    } else {
+        let .Some(tag) = r.read_u8() else { return .None }
+        if tag == 0 {
+            .None
+        } else if tag == 1 {
+            let .Some(raw_source_digest) = r.read_digest() else { return .None }
+            let .Some(flags) = r.read_u8() else { return .None }
+            if (flags >> 2) != 0 { return .None }
+            let has_compile_half = (flags & 1) != 0
+            let file_has_defmacro = (flags & 2) != 0
+            let compile_half_digest = light_cljs.sha256.Digest { d0: 0, d1: 0, d2: 0, d3: 0, d4: 0, d5: 0, d6: 0, d7: 0 }
+            let compile_half_path = ""
+            if has_compile_half {
+                let .Some(chd) = r.read_digest() else { return .None }
+                let .Some(chp) = r.read_str() else { return .None }
+                compile_half_digest = chd
+                compile_half_path = move chp
+            }
+            let .Some(entry_ns) = r.read_str() else { return .None }
+            let .Some(path) = r.read_str() else { return .None }
+            let .Some(rc_u32) = r.read_u32() else { return .None }
+            let rc = rc_u32.to_u64()
+            if rc > r.rem() / 4 { return .None }
+            let reqs: Vec<str> = Vec.with_capacity(rc)
+            for _ in 0..rc {
+                let .Some(rq) = r.read_str() else { return .None }
+                reqs.push(move rq)
+            }
+            .Some(DiscoveryMeta {
+                raw_source_digest
+                has_compile_half
+                compile_half_digest
+                entry_ns: move entry_ns
+                path: move path
+                compile_half_path: move compile_half_path
+                reqs: move reqs
+                file_has_defmacro
+            })
+        } else {
+            return .None
+        }
+    }
+    .Some(Entry {
+        key
+        artifact
+        bytes: size
+        published
+        names: light_cljs.generated_names.GeneratedNames {
+            from: light_cljs.generated_names.Counters { syntax_quote: fsq, anonymous: fan, binding: fb, destructure: fd }
+            to: light_cljs.generated_names.Counters { syntax_quote: tsq, anonymous: tan, binding: tb, destructure: td }
+            gensym_to: gto
+            gensyms: move gensyms
+        }
+        discovery: move discovery
+    })
+}
+
 // -- Index binary codec (`LCLJSIDX`) ----------------------------------------
 
 pub fn encode_index(index: Index) -> Vec<u8> {
     let out = std.bytes.Bytes.new()
     out.push_str(INDEX_MAGIC)
-    out.push_u32_le(STORE_VERSION)
-    let nb: [u8] = index.ns_name
-    out.push_u32_le(nb.len().to_u32())
-    out.push_bytes(nb)
+    out.push_u32_le(INDEX_FORMAT_VERSION)
+    push_len_str(mut out, index.ns_name)
     out.push_u32_le(index.entries.len().to_u32())
     for i in 0..index.entries.len() {
-        let e = index.entries[i]
-        push_digest(mut out, e.key)
-        push_digest(mut out, e.artifact)
-        out.push_u64_le(e.bytes)
-        out.push_u64_le(e.published)
-        let n = e.names
-        out.push_u64_le(n.from.syntax_quote)
-        out.push_u64_le(n.from.anonymous)
-        out.push_u64_le(n.from.binding)
-        out.push_u64_le(n.from.destructure)
-        out.push_u64_le(n.to.syntax_quote)
-        out.push_u64_le(n.to.anonymous)
-        out.push_u64_le(n.to.binding)
-        out.push_u64_le(n.to.destructure)
-        out.push_u64_le(n.gensym_to)
-        out.push_u32_le(n.gensyms.len().to_u32())
-        for gi in 0..n.gensyms.len() {
-            let g = n.gensyms[gi]
-            out.push_u32_le(g.len().to_u32())
-            for ui in 0..g.len() {
-                out.push_u16_le(g[ui])
-            }
-        }
+        encode_entry_into(mut out, index.entries[i])
     }
     let h = fast_sha256(out.view_of())
     push_digest(mut out, h)
@@ -278,60 +446,76 @@ pub fn decode_index(bytes: [u8]) -> Option<Index> {
     let .Some(magic) = r.take_slice(8) else { return .None }
     if !matches_magic(magic, INDEX_MAGIC) { return .None }
     let .Some(ver) = r.read_u32() else { return .None }
-    if ver != STORE_VERSION { return .None }
-    let .Some(ns_len_u32) = r.read_u32() else { return .None }
-    let .Some(ns_raw) = r.take_slice(ns_len_u32.to_u64()) else { return .None }
-    let ns_name = std.text.from_utf8_slice(ns_raw) catch { std.Malformed { .. } => return .None }
+    if ver != STORE_VERSION && ver != INDEX_FORMAT_VERSION { return .None }
+    let with_disc = ver == INDEX_FORMAT_VERSION
+    let .Some(ns_name) = r.read_str() else { return .None }
     let .Some(count_u32) = r.read_u32() else { return .None }
     let count = count_u32.to_u64()
     if count > r.rem() / 156 { return .None }
 
     let entries: Vec<Entry> = Vec.with_capacity(count)
     for _ in 0..count {
-        let .Some(key) = r.read_digest() else { return .None }
-        let .Some(artifact) = r.read_digest() else { return .None }
-        let .Some(size) = r.read_u64() else { return .None }
-        let .Some(published) = r.read_u64() else { return .None }
-        let .Some(fsq) = r.read_u64() else { return .None }
-        let .Some(fan) = r.read_u64() else { return .None }
-        let .Some(fb) = r.read_u64() else { return .None }
-        let .Some(fd) = r.read_u64() else { return .None }
-        let .Some(tsq) = r.read_u64() else { return .None }
-        let .Some(tan) = r.read_u64() else { return .None }
-        let .Some(tb) = r.read_u64() else { return .None }
-        let .Some(td) = r.read_u64() else { return .None }
-        let .Some(gto) = r.read_u64() else { return .None }
-        let .Some(sp_u32) = r.read_u32() else { return .None }
-        let spellings = sp_u32.to_u64()
-        if spellings > r.rem() / 4 { return .None }
-        let gensyms: Vec<Vec<u16>> = Vec.with_capacity(spellings)
-        for _ in 0..spellings {
-            let .Some(ulen_u32) = r.read_u32() else { return .None }
-            let ulen = ulen_u32.to_u64()
-            if ulen > r.rem() / 2 { return .None }
-            let .Some(raw) = r.take_slice(ulen * 2) else { return .None }
-            let units: Vec<u16> = Vec.with_capacity(ulen)
-            for ui in 0..ulen {
-                let u = raw[ui * 2].to_u16() | (raw[ui * 2 + 1].to_u16() << 8)
-                units.push(u)
-            }
-            gensyms.push(move units)
-        }
-        entries.push(Entry {
-            key
-            artifact
-            bytes: size
-            published
-            names: light_cljs.generated_names.GeneratedNames {
-                from: light_cljs.generated_names.Counters { syntax_quote: fsq, anonymous: fan, binding: fb, destructure: fd }
-                to: light_cljs.generated_names.Counters { syntax_quote: tsq, anonymous: tan, binding: tb, destructure: td }
-                gensym_to: gto
-                gensyms: move gensyms
-            }
-        })
+        let .Some(e) = decode_entry(mut r, with_disc) else { return .None }
+        entries.push(move e)
     }
     if r.rem() != 0 { return .None }
     .Some(Index { ns_name: move ns_name, entries: move entries })
+}
+
+// -- Consolidated catalog binary codec (`LCLJSCAT`) -------------------------
+
+pub fn encode_catalog(indexes: [Index]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(64 + indexes.len() * 256)
+    out.push_str(CATALOG_MAGIC)
+    out.push_u32_le(CATALOG_FORMAT_VERSION)
+    out.push_u32_le(indexes.len().to_u32())
+    for i in 0..indexes.len() {
+        let idx = indexes[i]
+        push_len_str(mut out, idx.ns_name)
+        out.push_u32_le(idx.entries.len().to_u32())
+        for j in 0..idx.entries.len() {
+            encode_entry_into(mut out, idx.entries[j])
+        }
+    }
+    let h = fast_sha256(out.view_of())
+    push_digest(mut out, h)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+@overflow(wrap)
+pub fn decode_catalog(bytes: [u8]) -> Option<Vec<Index>> {
+    if bytes.len() < 48 { return .None }
+    let body_len = bytes.len() - 32
+    let body = bytes[0..body_len]
+    let tail = bytes[body_len..bytes.len()]
+    let tr = Reader { data: tail, pos: 0 }
+    let .Some(expected_hash) = tr.read_digest() else { return .None }
+    if fast_sha256(body) != expected_hash { return .None }
+
+    let r = Reader { data: body, pos: 0 }
+    let .Some(magic) = r.take_slice(8) else { return .None }
+    if !matches_magic(magic, CATALOG_MAGIC) { return .None }
+    let .Some(ver) = r.read_u32() else { return .None }
+    if ver != CATALOG_FORMAT_VERSION { return .None }
+    let .Some(ns_count_u32) = r.read_u32() else { return .None }
+    let ns_count = ns_count_u32.to_u64()
+    if ns_count > r.rem() / 8 { return .None }
+
+    let indexes: Vec<Index> = Vec.with_capacity(ns_count)
+    for _ in 0..ns_count {
+        let .Some(ns_name) = r.read_str() else { return .None }
+        let .Some(ec_u32) = r.read_u32() else { return .None }
+        let ec = ec_u32.to_u64()
+        if ec > r.rem() / 156 { return .None }
+        let entries: Vec<Entry> = Vec.with_capacity(ec)
+        for _ in 0..ec {
+            let .Some(e) = decode_entry(mut r, true) else { return .None }
+            entries.push(move e)
+        }
+        indexes.push(Index { ns_name: move ns_name, entries: move entries })
+    }
+    if r.rem() != 0 { return .None }
+    .Some(move indexes)
 }
 
 // -- Output binary codec (`LCLJSOUT`) ---------------------------------------
@@ -409,8 +593,15 @@ pub fn Store.open(dir: str) -> Store {
 
 pub fn Store.objects_dir(s: Store) -> str { join_path(s.root, "objects") }
 pub fn Store.indexes_dir(s: Store) -> str { join_path(s.root, "index") }
+pub fn Store.catalog_path(s: Store) -> str { join_path(s.root, "catalog.bin") }
+pub fn Store.has_catalog(s: Store) -> bool needs { std.sys.Fs } {
+    std.sys.Fs.exists(s.catalog_path()) catch { std.sys.IoError { .. } => false }
+}
 pub fn Store.has_indexes_dir(s: Store) -> bool needs { std.sys.Fs } {
     std.sys.Fs.exists(s.indexes_dir()) catch { std.sys.IoError { .. } => false }
+}
+pub fn Store.has_catalog_or_indexes(s: Store) -> bool needs { std.sys.Fs } {
+    s.has_catalog() || s.has_indexes_dir()
 }
 pub fn Store.outputs_dir(s: Store) -> str { join_path(s.root, "outputs") }
 pub fn Store.lock_path(s: Store) -> str { join_path(s.root, "lock") }
@@ -545,7 +736,133 @@ pub fn Store.read_object(s: Store, entry: Entry, max_bytes: u64) -> Result<Vec<u
     .Ok(std.bytes.Bytes.into_vec(move bytes))
 }
 
+priv fn read_catalog_file(path: str) -> Result<Vec<Index>, IndexError> needs { std.sys.Fs } {
+    let bytes = std.sys.Fs.read_regular_bounded(path, MAX_CATALOG_BYTES) catch {
+        err => {
+            if err.kind == .NotFound { return .Err(.Missing) }
+            let st_res = try std.sys.Fs.lstat(path)
+            if st_res is .Ok(st) {
+                if st.len > MAX_CATALOG_BYTES { return .Err(.Damaged) }
+            }
+            return .Err(.Io(light_cljs.config_file.format_io_kind(err.kind)))
+        }
+    }
+    match decode_catalog(bytes.view_of()) {
+        .Some(idxs) => .Ok(move idxs)
+        .None => .Err(.Damaged)
+    }
+}
+
+priv fn write_catalog_locked(s: Store, indexes: [Index]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(s.root)?
+    let bytes = encode_catalog(indexes)
+    std.sys.Fs.write_atomic(s.catalog_path(), bytes.view_of())?
+}
+
+priv fn scan_indexes_dir_serial(s: Store) -> Vec<Index> needs { std.sys.Fs } {
+    let idx_dir = s.indexes_dir()
+    let entries = std.sys.Fs.list(idx_dir) catch {
+        std.sys.IoError { .. } => return []
+    }
+    let names: Vec<str> = Vec.with_capacity(entries.len())
+    for i in 0..entries.len() {
+        let name = entries[i].name
+        if !name.starts_with(TEMP_PREFIX) && is_lower_hex_64(name) {
+            names.push(name.clone())
+        }
+    }
+    names.sort_by({ a, b => light_cljs.build_config.cmp_str_bytes(a, b) })
+    let out: Vec<Index> = Vec.with_capacity(names.len())
+    for i in 0..names.len() {
+        let p = join_path(idx_dir, names[i])
+        if read_index_file(p) is .Ok(idx) {
+            if light_cljs.sha256.hex(fast_sha256_str(idx.ns_name)) == names[i] && !idx.entries.is_empty() {
+                out.push(move idx)
+            }
+        }
+    }
+    out
+}
+
+priv fn merge_catalog_updates_locked(
+    s: Store
+    updates: [Index]
+    removals: [str]
+) needs { std.sys.Fs } fails { std.sys.IoError } {
+    match read_catalog_file(s.catalog_path()) {
+        .Ok(existing) => {
+            let remove_set: Set<str> = Set.new()
+            for ri in 0..removals.len() {
+                let _ = remove_set.insert(removals[ri].clone())
+            }
+            let upd_pos: Map<str, u64> = Map.new()
+            for ui in 0..updates.len() {
+                upd_pos.insert(updates[ui].ns_name.clone(), ui)
+            }
+            let merged: Vec<Index> = Vec.with_capacity(existing.len() + updates.len())
+            let emitted: Set<str> = Set.new()
+            for ei in 0..existing.len() {
+                let cur = existing[ei]
+                if remove_set.contains(cur.ns_name) {
+                    continue
+                }
+                match upd_pos.lookup(cur.ns_name) {
+                    .Some(ui) => {
+                        let u = updates[ui]
+                        let _ = emitted.insert(u.ns_name.clone())
+                        if !u.entries.is_empty() {
+                            merged.push(u.clone_index())
+                        }
+                    }
+                    .None => {
+                        if !cur.entries.is_empty() {
+                            merged.push(cur.clone_index())
+                        }
+                    }
+                }
+            }
+            for ui in 0..updates.len() {
+                let u = updates[ui]
+                if !u.entries.is_empty() && !remove_set.contains(u.ns_name) && !emitted.contains(u.ns_name) {
+                    merged.push(u.clone_index())
+                }
+            }
+            write_catalog_locked(s, merged.view_of())?
+        }
+        .Err(_) => {
+            let rebuilt = scan_indexes_dir_serial(s)
+            write_catalog_locked(s, rebuilt.view_of())?
+        }
+    }
+}
+
+priv fn try_self_heal_catalog(s: Store) -> bool needs { std.sys.Fs } {
+    std.sys.Fs.with_lock(s.lock_path(), .Exclusive) {
+        if read_catalog_file(s.catalog_path()).is_err() {
+            let rebuilt = scan_indexes_dir_serial(s)
+            if !rebuilt.is_empty() {
+                write_catalog_locked(s, rebuilt.view_of())?
+            }
+        }
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
 pub fn Store.publish_raw_object(s: Store, ns_name: str, key: light_cljs.sha256.Digest, bytes: [u8], names: light_cljs.generated_names.GeneratedNames, published: u64) -> Entry needs { std.sys.Fs } fails { std.sys.IoError } {
+    s.publish_raw_object_with_discovery(ns_name, key, bytes, names, published, .None)?
+}
+
+pub fn Store.publish_raw_object_with_discovery(
+    s: Store
+    ns_name: str
+    key: light_cljs.sha256.Digest
+    bytes: [u8]
+    names: light_cljs.generated_names.GeneratedNames
+    published: u64
+    move discovery: Option<DiscoveryMeta>
+) -> Entry needs { std.sys.Fs } fails { std.sys.IoError } {
     let artifact = fast_sha256(bytes)
     let entry = Entry {
         key
@@ -553,6 +870,7 @@ pub fn Store.publish_raw_object(s: Store, ns_name: str, key: light_cljs.sha256.D
         bytes: bytes.len()
         published
         names: names.clone_names()
+        discovery: move discovery
     }
     std.sys.Fs.make_dir_all(s.objects_dir())?
     std.sys.Fs.make_dir_all(s.indexes_dir())?
@@ -576,6 +894,9 @@ pub fn Store.publish_raw_object(s: Store, ns_name: str, key: light_cljs.sha256.D
         std.sys.Fs.write_atomic(s.object_path(entry.artifact), bytes)?
         let idx_bytes = encode_index(idx)
         std.sys.Fs.write_atomic(s.index_path(ns_name), idx_bytes.view_of())?
+        let upd: [Index; 1] = [move idx]
+        let no_rm: [str; 0] = []
+        merge_catalog_updates_locked(s, upd, no_rm)?
     }?
     move entry
 }
@@ -614,6 +935,7 @@ pub fn Store.publish_index_batch(
     let store_dir = s.dir.clone()
     let batch_err: Option<std.sys.IoError> = .None
     std.sys.Fs.with_lock(s.lock_path(), .Exclusive) {
+        let updated_indexes: Vec<Index> = Vec.with_capacity(deduped.len())
         if slots.count <= 1 || deduped.len() <= 1 {
             for bi in 0..deduped.len() {
                 let ns_name = deduped[bi].0
@@ -636,13 +958,14 @@ pub fn Store.publish_index_batch(
                 idx.entries = move kept
                 let idx_bytes = encode_index(idx)
                 std.sys.Fs.write_atomic(s.index_path(ns_name), idx_bytes.view_of())?
+                updated_indexes.push(move idx)
             }
         } else {
             let results = std.tasks.for_n_bounded(deduped.len(), slots.count) { bi =>
                 let st = Store.open(store_dir)
                 let ns_name = deduped[bi].0
                 let entry = deduped[bi].1
-                try {
+                let r: Result<Index, std.sys.IoError> = try {
                     let idx: Index = match read_index_file(st.index_path(ns_name)) {
                         .Ok(existing) => move existing
                         .Err(_) => {
@@ -661,14 +984,24 @@ pub fn Store.publish_index_batch(
                     idx.entries = move kept
                     let idx_bytes = encode_index(idx)
                     std.sys.Fs.write_atomic(st.index_path(ns_name), idx_bytes.view_of())?
+                    move idx
+                }
+                move r
+            }
+            for slot in mut results {
+                match std.mem.replace(mut slot, .Ok(Index.empty())) {
+                    .Ok(idx) => updated_indexes.push(move idx)
+                    .Err(err) => {
+                        if batch_err.is_none() {
+                            batch_err = .Some(move err)
+                        }
+                    }
                 }
             }
-            for ri in 0..results.len() {
-                if std.mem.replace(mut results[ri], .Ok(())) is .Err(err) {
-                    batch_err = .Some(move err)
-                    break
-                }
-            }
+        }
+        if batch_err.is_none() {
+            let no_rm: [str; 0] = []
+            merge_catalog_updates_locked(s, updated_indexes.view_of(), no_rm)?
         }
     }?
     if batch_err is .Some(err) {
@@ -797,6 +1130,7 @@ pub fn Store.trim(s: Store, retention: Retention, in_use: [light_cljs.sha256.Dig
 
         let referenced: Set<light_cljs.sha256.Digest> = Set.new()
         let evicted_set: Set<light_cljs.sha256.Digest> = Set.new()
+        let catalog_live: Vec<Index> = Vec.with_capacity(after_indexes.len())
         for ii in 0..after_indexes.len() {
             let bef = before_indexes[ii]
             let aft = after_indexes[ii]
@@ -804,10 +1138,14 @@ pub fn Store.trim(s: Store, retention: Retention, in_use: [light_cljs.sha256.Dig
             for ei in 0..aft.entries.len() { let _ = referenced.insert(aft.entries[ei].artifact) }
             if aft.entries.is_empty() {
                 if !try_remove_file(s.index_path(aft.ns_name)) { continue }
-            } else if bef != aft {
-                s.write_index_unlocked(aft)?
+            } else {
+                if bef != aft {
+                    s.write_index_unlocked(aft)?
+                }
+                catalog_live.push(aft.clone_index())
             }
         }
+        write_catalog_locked(s, catalog_live.view_of())?
         let okv = objects.keys_view()
         for ki in 0..okv.len() {
             let art = okv[ki]
@@ -982,6 +1320,7 @@ pub fn Store.trim_with_slots(
 
         let referenced: Set<light_cljs.sha256.Digest> = Set.new()
         let evicted_set: Set<light_cljs.sha256.Digest> = Set.new()
+        let catalog_live: Vec<Index> = Vec.with_capacity(after_indexes.len())
         for ii in 0..after_indexes.len() {
             let bef = before_indexes[ii]
             let aft = after_indexes[ii]
@@ -989,10 +1328,14 @@ pub fn Store.trim_with_slots(
             for ei in 0..aft.entries.len() { let _ = referenced.insert(aft.entries[ei].artifact) }
             if aft.entries.is_empty() {
                 if !try_remove_file(s.index_path(aft.ns_name)) { continue }
-            } else if bef != aft {
-                s.write_index_unlocked(aft)?
+            } else {
+                if bef != aft {
+                    s.write_index_unlocked(aft)?
+                }
+                catalog_live.push(aft.clone_index())
             }
         }
+        write_catalog_locked(s, catalog_live.view_of())?
         let okv = objects.keys_view()
         for ki in 0..okv.len() {
             let art = okv[ki]
@@ -1072,7 +1415,65 @@ pub fn Snapshot.lookup(sn: Snapshot, ns_name: str, key: light_cljs.sha256.Digest
     }
 }
 
+pub fn Snapshot.lookup_discovery(
+    sn: Snapshot
+    ns_name: str
+    raw_source_digest: light_cljs.sha256.Digest
+    has_compile_half: bool
+    compile_half_digest: light_cljs.sha256.Digest
+    entry_ns: str
+    path: str
+    compile_half_path: str
+) -> Option<DiscoveryMeta> {
+    match sn.by_name.lookup(ns_name) {
+        .Some(i) => {
+            let es = sn.indexes[i].entries
+            for j in 0..es.len() {
+                if es[j].discovery is .Some(d) {
+                    if d.raw_source_digest == raw_source_digest
+                        && d.has_compile_half == has_compile_half
+                        && (!has_compile_half || (d.compile_half_digest == compile_half_digest && d.compile_half_path == compile_half_path))
+                        && d.entry_ns == entry_ns
+                        && d.path == path {
+                        return .Some(d.clone_meta())
+                    }
+                }
+            }
+            .None
+        }
+        .None => .None
+    }
+}
+
+pub fn Snapshot.clone_snapshot(sn: Snapshot) -> Snapshot {
+    let indexes: Vec<Index> = Vec.with_capacity(sn.indexes.len())
+    let by_name: Map<str, u64> = Map.new()
+    for i in 0..sn.indexes.len() {
+        by_name.insert(sn.indexes[i].ns_name.clone(), i)
+        indexes.push(sn.indexes[i].clone_index())
+    }
+    Snapshot {
+        indexes
+        by_name
+        reservation: light_cljs.generated_names.Reservation.empty()
+    }
+}
+
 pub fn Store.snapshot_all(s: Store) -> Snapshot needs { std.sys.Fs } {
+    if read_catalog_file(s.catalog_path()) is .Ok(cat_indexes) {
+        let indexes: Vec<Index> = Vec.with_capacity(cat_indexes.len())
+        let by_name: Map<str, u64> = Map.new()
+        let all_gen: Vec<light_cljs.generated_names.GeneratedNames> = []
+        for idx in move cat_indexes {
+            for j in 0..idx.entries.len() {
+                all_gen.push(idx.entries[j].names.clone_names())
+            }
+            by_name.insert(idx.ns_name.clone(), indexes.len())
+            indexes.push(move idx)
+        }
+        let reservation = light_cljs.generated_names.Reservation.of(all_gen.view_of())
+        return Snapshot { indexes, by_name, reservation }
+    }
     let entries = std.sys.Fs.list(s.indexes_dir()) catch {
         std.sys.IoError { .. } => return Snapshot { indexes: [], by_name: Map.new(), reservation: light_cljs.generated_names.Reservation.empty() }
     }
@@ -1099,11 +1500,28 @@ pub fn Store.snapshot_all(s: Store) -> Snapshot needs { std.sys.Fs } {
             }
         }
     }
+    if !indexes.is_empty() {
+        let _ = try_self_heal_catalog(s)
+    }
     let reservation = light_cljs.generated_names.Reservation.of(all_gen.view_of())
     Snapshot { indexes, by_name, reservation }
 }
 
 pub fn Store.snapshot_all_with_slots(s: Store, slots: light_cljs.scheduler.Slots) -> Snapshot needs { std.sys.Fs, std.tasks.Tasks } {
+    if read_catalog_file(s.catalog_path()) is .Ok(cat_indexes) {
+        let indexes: Vec<Index> = Vec.with_capacity(cat_indexes.len())
+        let by_name: Map<str, u64> = Map.new()
+        let all_gen: Vec<light_cljs.generated_names.GeneratedNames> = []
+        for idx in move cat_indexes {
+            for j in 0..idx.entries.len() {
+                all_gen.push(idx.entries[j].names.clone_names())
+            }
+            by_name.insert(idx.ns_name.clone(), indexes.len())
+            indexes.push(move idx)
+        }
+        let reservation = light_cljs.generated_names.Reservation.of(all_gen.view_of())
+        return Snapshot { indexes, by_name, reservation }
+    }
     if slots.count <= 1 {
         return s.snapshot_all()
     }
@@ -1134,6 +1552,9 @@ pub fn Store.snapshot_all_with_slots(s: Store, slots: light_cljs.scheduler.Slots
                     indexes.push(move idx)
                 }
             }
+        }
+        if !indexes.is_empty() {
+            try_self_heal_catalog(s)
         }
         let reservation = light_cljs.generated_names.Reservation.of(all_gen.view_of())
         return Snapshot { indexes, by_name, reservation }
@@ -1166,11 +1587,27 @@ pub fn Store.snapshot_all_with_slots(s: Store, slots: light_cljs.scheduler.Slots
             indexes.push(move idx)
         }
     }
+    if !indexes.is_empty() {
+        let _ = try_self_heal_catalog(s)
+    }
     let reservation = light_cljs.generated_names.Reservation.of(all_gen.view_of())
     Snapshot { indexes, by_name, reservation }
 }
 
 pub fn Store.snapshot_fast_with_slots(s: Store, slots: light_cljs.scheduler.Slots) -> (Snapshot, u64) needs { std.sys.Fs, std.tasks.Tasks } {
+    if read_catalog_file(s.catalog_path()) is .Ok(cat_indexes) {
+        let total_bytes: u64 = 0
+        let indexes: Vec<Index> = Vec.with_capacity(cat_indexes.len())
+        let by_name: Map<str, u64> = Map.new()
+        for idx in move cat_indexes {
+            for j in 0..idx.entries.len() {
+                total_bytes += idx.entries[j].bytes
+            }
+            by_name.insert(idx.ns_name.clone(), indexes.len())
+            indexes.push(move idx)
+        }
+        return (Snapshot { indexes, by_name, reservation: light_cljs.generated_names.Reservation.empty() }, total_bytes)
+    }
     let idx_dir = s.indexes_dir()
     let entries = std.sys.Fs.list(idx_dir) catch {
         std.sys.IoError { .. } => return (Snapshot { indexes: [], by_name: Map.new(), reservation: light_cljs.generated_names.Reservation.empty() }, 0)
@@ -1197,6 +1634,9 @@ pub fn Store.snapshot_fast_with_slots(s: Store, slots: light_cljs.scheduler.Slot
                     indexes.push(move idx)
                 }
             }
+        }
+        if !indexes.is_empty() {
+            try_self_heal_catalog(s)
         }
         return (Snapshot { indexes, by_name, reservation: light_cljs.generated_names.Reservation.empty() }, total_bytes)
     }
@@ -1231,6 +1671,9 @@ pub fn Store.snapshot_fast_with_slots(s: Store, slots: light_cljs.scheduler.Slot
             indexes.push(move idx)
         }
     }
+    if !indexes.is_empty() {
+        let _ = try_self_heal_catalog(s)
+    }
     (Snapshot { indexes, by_name, reservation: light_cljs.generated_names.Reservation.empty() }, total_bytes)
 }
 
@@ -1257,6 +1700,8 @@ pub fn Store.trim_namespaces(
         let checked_sizes: Map<light_cljs.sha256.Digest, u64> = Map.new()
         let referenced: Set<light_cljs.sha256.Digest> = Set.new()
         let evicted_set: Set<light_cljs.sha256.Digest> = Set.new()
+        let cat_updates: Vec<Index> = []
+        let cat_removals: Vec<str> = []
         for ni in 0..unique_ns.len() {
             let nm = unique_ns[ni]
             let ip = s.index_path(nm)
@@ -1309,18 +1754,25 @@ pub fn Store.trim_namespaces(
                         let aft = Index { ns_name: idx.ns_name.clone(), entries: move kept }
                         if aft.entries.is_empty() {
                             let _ = try_remove_file(ip)
+                            cat_removals.push(nm.clone())
                         } else if bef != aft {
                             s.write_index_unlocked(aft)?
+                            cat_updates.push(move aft)
                         }
                     } else {
                         let _ = try_remove_file(ip)
+                        cat_removals.push(nm.clone())
                     }
                 }
                 .Err(.Missing) => ()
                 .Err(_) => {
                     let _ = try_remove_file(ip)
+                    cat_removals.push(nm.clone())
                 }
             }
+        }
+        if !cat_updates.is_empty() || !cat_removals.is_empty() {
+            merge_catalog_updates_locked(s, cat_updates.view_of(), cat_removals.view_of())?
         }
         let ev_items = evicted_set.items_view()
         for ki in 0..ev_items.len() {
@@ -1339,4 +1791,63 @@ pub fn Store.trim_namespaces(
         }
     }?
     trimmed
+}
+
+test "consolidated catalog roundtrip, missing fallback, and corrupt self-heal" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let s = Store.open("cache")
+        let disc = DiscoveryMeta {
+            raw_source_digest: light_cljs.sha256.digest_str("(ns app.a)")
+            has_compile_half: false
+            compile_half_digest: light_cljs.sha256.Digest { d0: 0, d1: 0, d2: 0, d3: 0, d4: 0, d5: 0, d6: 0, d7: 0 }
+            entry_ns: "app.main"
+            path: "src/app/a.cljs"
+            compile_half_path: ""
+            reqs: ["app.b"]
+            file_has_defmacro: false
+        }
+        std.sys.Fs.make_dir_all(s.objects_dir())?
+        let a1 = s.write_raw_object_unlocked("obj1")?
+        let a2 = s.write_raw_object_unlocked("obj22")?
+        let e1 = Entry {
+            key: light_cljs.sha256.digest_str("k1")
+            artifact: a1
+            bytes: 4
+            published: 100
+            names: light_cljs.generated_names.GeneratedNames.empty()
+            discovery: .Some(disc.clone_meta())
+        }
+        let e2 = Entry {
+            key: light_cljs.sha256.digest_str("k2")
+            artifact: a2
+            bytes: 5
+            published: 101
+            names: light_cljs.generated_names.GeneratedNames.empty()
+            discovery: .None
+        }
+        s.publish_index_batch([("app.a", e1.clone_entry()), ("app.b", e2.clone_entry())], light_cljs.scheduler.SLOTS_ONE)?
+        assert s.has_catalog()
+
+        let (sn1, tot1) = s.snapshot_fast_with_slots(light_cljs.scheduler.SLOTS_ONE)
+        assert tot1 == 9
+        assert sn1.lookup("app.a", e1.key) is .Some(got1) && got1 == e1
+        assert sn1.lookup_discovery("app.a", disc.raw_source_digest, false, disc.compile_half_digest, "app.main", "src/app/a.cljs", "") is .Some(dm) && dm == disc
+        assert sn1.lookup_discovery("app.a", disc.raw_source_digest, false, disc.compile_half_digest, "app.other", "src/app/a.cljs", "").is_none()
+
+        // Corrupt catalog.bin: snapshot_fast_with_slots must fall back to v1/index/* and self-heal.
+        std.sys.Fs.write_atomic(s.catalog_path(), "corrupt-catalog-bytes")?
+        let (sn2, tot2) = s.snapshot_fast_with_slots(light_cljs.scheduler.SLOTS_ONE)
+        assert tot2 == 9
+        assert sn2.lookup("app.a", e1.key) is .Some(got2) && got2 == e1
+        // Verify catalog.bin was self-healed to valid LCLJSCAT bytes.
+        assert read_catalog_file(s.catalog_path()).is_ok()
+
+        // Missing catalog.bin: falls back to v1/index/* and recreates catalog.bin.
+        std.sys.Fs.remove(s.catalog_path())?
+        assert !s.has_catalog()
+        let (sn3, tot3) = s.snapshot_fast_with_slots(light_cljs.scheduler.Slots { count: 4 })
+        assert tot3 == 9
+        assert sn3.lookup("app.b", e2.key) is .Some(got3) && got3 == e2
+        assert s.has_catalog()
+    }
 }

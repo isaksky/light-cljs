@@ -155,12 +155,69 @@ priv fn io_err_msg(err: std.sys.IoError) -> str {
     err.kind.message()
 }
 
+priv enum DirEntryState {
+    Missing
+    Fallback
+    Listed {
+        canonical_dir: str
+        entries: Map<str, std.sys.FileKind>
+    }
+}
+
+pub struct DirIndex {
+    roots: Vec<Map<str, DirEntryState>>
+}
+
+pub fn DirIndex.new() -> DirIndex {
+    DirIndex { roots: [] }
+}
+
+pub fn DirIndex.clear(mut idx: DirIndex) {
+    idx.roots.clear()
+}
+
+pub fn DirIndex.clone_index(idx: DirIndex) -> DirIndex {
+    let roots: Vec<Map<str, DirEntryState>> = Vec.with_capacity(idx.roots.len())
+    for ri in 0..idx.roots.len() {
+        let m: Map<str, DirEntryState> = Map.new()
+        let ks = idx.roots[ri].keys_view()
+        for ki in 0..ks.len() {
+            let k = ks[ki]
+            if idx.roots[ri].get_view(k) is .Some(st) {
+                let copy: DirEntryState = match st {
+                    .Missing => .Missing
+                    .Fallback => .Fallback
+                    .Listed { canonical_dir, entries } => {
+                        let em: Map<str, std.sys.FileKind> = Map.new()
+                        let eks = entries.keys_view()
+                        for ei in 0..eks.len() {
+                            let ek = eks[ei]
+                            if entries.lookup(ek) is .Some(kind) {
+                                em.insert(ek.clone(), kind)
+                            }
+                        }
+                        .Listed { canonical_dir: canonical_dir.clone(), entries: move em }
+                    }
+                }
+                m.insert(k.clone(), move copy)
+            }
+        }
+        roots.push(move m)
+    }
+    DirIndex { roots: move roots }
+}
+
 pub struct FileSourceProvider {
     pub roots: Vec<str>
+    dir_index: DirIndex = DirIndex.new()
 }
 
 pub fn FileSourceProvider.new(move roots: Vec<str>) -> FileSourceProvider {
-    FileSourceProvider { roots }
+    FileSourceProvider { roots, dir_index: DirIndex.new() }
+}
+
+pub fn FileSourceProvider.invalidate_dir_index(mut p: FileSourceProvider) {
+    p.dir_index.clear()
 }
 
 pub fn FileSourceProvider.from_roots(roots: [str]) -> FileSourceProvider needs { std.sys.Fs } fails { LoadError } {
@@ -183,7 +240,65 @@ pub fn FileSourceProvider.from_roots(roots: [str]) -> FileSourceProvider needs {
             out.push(move canonical)
         }
     }
-    FileSourceProvider { roots: out }
+    FileSourceProvider { roots: out, dir_index: DirIndex.new() }
+}
+
+priv fn split_relative_dir_stem(relative: str) -> (str, str) {
+    let bs: [u8] = relative
+    let last_slash: Option<u64> = .None
+    for i in 0..bs.len() {
+        if bs[i] == '/' { last_slash = .Some(i) }
+    }
+    match last_slash {
+        .Some(pos) => (relative[0..pos].clone(), relative[(pos + 1)..relative.len()].clone())
+        .None => ("", relative.clone())
+    }
+}
+
+priv fn ensure_dir_listed(
+    roots: [str]
+    mut idx: DirIndex
+    root_idx: u64
+    rel_dir: str
+) needs { std.sys.Fs } {
+    while idx.roots.len() <= root_idx {
+        idx.roots.push(Map.new())
+    }
+    if idx.roots[root_idx].contains(rel_dir) {
+        return
+    }
+    let flavor = std.path.host_flavor()
+    let dir_path = if rel_dir.is_empty() {
+        roots[root_idx].clone()
+    } else {
+        std.path.join_in(flavor, roots[root_idx], rel_dir)
+    }
+    match try std.sys.Fs.list(dir_path) {
+        .Err(err) => {
+            if err.kind == .NotFound || err.kind == .NotDir {
+                idx.roots[root_idx].insert(rel_dir.clone(), .Missing)
+            } else {
+                idx.roots[root_idx].insert(rel_dir.clone(), .Fallback)
+            }
+        }
+        .Ok(list) => {
+            match try std.sys.Fs.resolve(dir_path) {
+                .Err(_) => {
+                    idx.roots[root_idx].insert(rel_dir.clone(), .Fallback)
+                }
+                .Ok(canon_dir) => {
+                    let entries: Map<str, std.sys.FileKind> = Map.new()
+                    for i in 0..list.len() {
+                        entries.insert(list[i].name.clone(), list[i].kind)
+                    }
+                    idx.roots[root_idx].insert(rel_dir.clone(), .Listed {
+                        canonical_dir: move canon_dir
+                        entries: move entries
+                    })
+                }
+            }
+        }
+    }
 }
 
 priv fn stat_follow_symlink(path: str) -> Option<(std.sys.FileKind, str)> needs { std.sys.Fs } fails { LoadError } {
@@ -310,6 +425,133 @@ priv fn FileSourceProvider.locate_halves_inner(
     .Some(LocatedHalves { primary, compile_half })
 }
 
+priv fn inspect_single_root_fallback(
+    root: str
+    relative: str
+    ext: str
+    mut candidates: Vec<str>
+) needs { std.sys.Fs } fails { LoadError } {
+    let flavor = std.path.host_flavor()
+    let path = std.path.join_in(flavor, root, "$relative.$ext")
+    let inspected = stat_follow_symlink(path)?
+    if inspected is .Some((kind, resolved_sym)) {
+        if kind == .File {
+            let canonical = if !resolved_sym.is_empty() {
+                move resolved_sym
+            } else {
+                std.sys.Fs.resolve(path) catch {
+                    err => fail .Provider("cannot resolve $path: ${io_err_msg(err)}")
+                }
+            }
+            if !candidates.contains(canonical) {
+                candidates.push(move canonical)
+            }
+        } else {
+            fail .Provider("namespace source is not a file: $path")
+        }
+    }
+}
+
+priv struct RelTarget {
+    relative: str
+    rel_dir: str
+    stem: str
+}
+
+priv fn locate_fs_extension_indexed(
+    roots: [str]
+    mut idx: DirIndex
+    target: RelTarget
+    ext: str
+) -> Vec<str> needs { std.sys.Fs } fails { LoadError } {
+    let candidates: Vec<str> = []
+    let flavor = std.path.host_flavor()
+    let filename = "${target.stem}.$ext"
+    for i in 0..roots.len() {
+        ensure_dir_listed(roots, mut idx, i, target.rel_dir)
+        let action: u8 = 0
+        let canon_dir_copy = ""
+        if idx.roots[i].get_view(target.rel_dir) is .Some(st) {
+            match st {
+                .Missing => { action = 0 }
+                .Fallback => { action = 2 }
+                .Listed { canonical_dir, entries } => {
+                    match entries.lookup(filename) {
+                        .None => { action = 0 }
+                        .Some(.File) => {
+                            action = 1
+                            canon_dir_copy = canonical_dir.clone()
+                        }
+                        .Some(_) => { action = 2 }
+                    }
+                }
+            }
+        } else {
+            action = 2
+        }
+        if action == 1 {
+            let canon_hit = std.path.join_in(flavor, canon_dir_copy, filename)
+            if !candidates.contains(canon_hit) {
+                candidates.push(move canon_hit)
+            }
+        } else if action == 2 {
+            inspect_single_root_fallback(roots[i], target.relative, ext, mut candidates)?
+        }
+    }
+    candidates
+}
+
+priv fn locate_halves_indexed_inner(
+    roots: [str]
+    mut idx: DirIndex
+    ns_name: str
+) -> Option<LocatedHalves> needs { std.sys.Fs } fails { LoadError } {
+    if !valid_namespace(ns_name) {
+        fail .Provider("invalid namespace $ns_name")
+    }
+    let relative = namespace_to_relative(ns_name)
+    let (rel_dir, stem) = split_relative_dir_stem(relative)
+    let target = RelTarget { relative, rel_dir, stem }
+    let exts: [str; 3] = [SOURCE_EXT_LCLJS, SOURCE_EXT_CLJS, SOURCE_EXT_CLJC]
+    let primary_opt: Option<str> = .None
+    for ei in 0..3 {
+        let cands = locate_fs_extension_indexed(roots, mut idx, target, exts[ei])?
+        if cands.len() > 1 {
+            let joined = join_strings(cands.view_of(), ", ")
+            fail .Provider("ambiguous namespace $ns_name: $joined")
+        }
+        if cands.len() == 1 {
+            primary_opt = .Some(cands[0].clone())
+            break
+        }
+    }
+    let .Some(primary) = primary_opt else {
+        return .None
+    }
+    let compile_half: Option<str> = if is_cljc_path(primary) {
+        .None
+    } else {
+        let cands = locate_fs_extension_indexed(roots, mut idx, target, SOURCE_EXT_CLJC)?
+        if cands.len() > 1 {
+            let joined = join_strings(cands.view_of(), ", ")
+            fail .Provider("ambiguous namespace $ns_name: $joined")
+        }
+        if cands.len() == 1 {
+            .Some(cands[0].clone())
+        } else {
+            .None
+        }
+    }
+    .Some(LocatedHalves { primary, compile_half })
+}
+
+pub fn FileSourceProvider.locate_halves_indexed(
+    mut p: FileSourceProvider
+    ns_name: str
+) -> Option<LocatedHalves> needs { std.sys.Fs } fails { LoadError } {
+    locate_halves_indexed_inner(p.roots.view_of(), mut p.dir_index, ns_name)?
+}
+
 pub fn FileSourceProvider.locate_halves(
     p: FileSourceProvider
     ns_name: str
@@ -331,6 +573,24 @@ priv fn read_utf8_file(path: str) -> str needs { std.sys.Fs } fails { LoadError 
         std.sys.IoError { kind, .. } => fail .Provider("$path: ${kind.message()}")
         std.Malformed { .. } => fail .Provider("$path: invalid UTF-8")
     }
+}
+
+pub fn FileSourceProvider.load_indexed(
+    mut p: FileSourceProvider
+    ns_name: str
+) -> Option<SourceInput> needs { std.sys.Fs } fails { LoadError } {
+    let .Some(halves) = p.locate_halves_indexed(ns_name)? else {
+        return .None
+    }
+    let source = read_utf8_file(halves.primary)?
+    let compile_half: Option<CompileHalfText> = match halves.compile_half {
+        .Some(cljc_path) => {
+            let cljc_source = read_utf8_file(cljc_path)?
+            .Some(CompileHalfText { file: move cljc_path, source: move cljc_source })
+        }
+        .None => .None
+    }
+    .Some(SourceInput { file: move halves.primary, source, compile_half })
 }
 
 pub fn FileSourceProvider.load(
@@ -449,6 +709,57 @@ pub enum SourceBackend {
     Files(FileSourceProvider)
     Memory(MemorySourceProvider)
     Overlay { entry_ns: str, entry_input: SourceInput, base: FileSourceProvider }
+}
+
+pub fn SourceBackend.load_indexed(
+    mut b: SourceBackend
+    ns_name: str
+) -> Option<SourceInput> needs { std.sys.Fs } fails { LoadError } {
+    let taken = std.mem.replace(mut b, .Memory(MemorySourceProvider { files: [], index: Map.new() }))
+    match move taken {
+        .Files(p) => {
+            let res = try p.load_indexed(ns_name)
+            b = .Files(move p)
+            res?
+        }
+        .Memory(p) => {
+            let res = try p.load(ns_name)
+            b = .Memory(move p)
+            res?
+        }
+        .Overlay { entry_ns, entry_input, base } => {
+            if ns_name == entry_ns {
+                let out: Option<SourceInput> = .Some(SourceInput {
+                    file: entry_input.file.clone(),
+                    source: entry_input.source.clone(),
+                    compile_half: .None
+                })
+                b = .Overlay { entry_ns: move entry_ns, entry_input: move entry_input, base: move base }
+                move out
+            } else {
+                let res = try base.load_indexed(ns_name)
+                b = .Overlay { entry_ns: move entry_ns, entry_input: move entry_input, base: move base }
+                res?
+            }
+        }
+    }
+}
+
+pub fn SourceBackend.invalidate_dir_index(mut b: SourceBackend) {
+    let taken = std.mem.replace(mut b, .Memory(MemorySourceProvider { files: [], index: Map.new() }))
+    match move taken {
+        .Files(p) => {
+            p.invalidate_dir_index()
+            b = .Files(move p)
+        }
+        .Memory(p) => {
+            b = .Memory(move p)
+        }
+        .Overlay { entry_ns, entry_input, base } => {
+            base.invalidate_dir_index()
+            b = .Overlay { entry_ns: move entry_ns, entry_input: move entry_input, base: move base }
+        }
+    }
 }
 
 pub fn SourceBackend.load(
@@ -646,7 +957,13 @@ pub fn MemorySourceProvider.directory(p: MemorySourceProvider, file: str) -> Opt
 pub fn FileSourceProvider.clone_provider(p: FileSourceProvider) -> FileSourceProvider {
     let rs: Vec<str> = Vec.with_capacity(p.roots.len())
     for i in 0..p.roots.len() { rs.push(p.roots[i].clone()) }
-    FileSourceProvider { roots: move rs }
+    FileSourceProvider { roots: move rs, dir_index: DirIndex.new() }
+}
+
+pub fn FileSourceProvider.clone_provider_with_index(p: FileSourceProvider) -> FileSourceProvider {
+    let rs: Vec<str> = Vec.with_capacity(p.roots.len())
+    for i in 0..p.roots.len() { rs.push(p.roots[i].clone()) }
+    FileSourceProvider { roots: move rs, dir_index: p.dir_index.clone_index() }
 }
 
 pub fn SourceBackend.clone_backend(b: SourceBackend) -> SourceBackend {
@@ -666,6 +983,28 @@ pub fn SourceBackend.clone_backend(b: SourceBackend) -> SourceBackend {
                     compile_half: move ch
                 }
                 base: base.clone_provider()
+            }
+        }
+    }
+}
+
+pub fn SourceBackend.clone_backend_with_index(b: SourceBackend) -> SourceBackend {
+    match b {
+        .Files(p) => .Files(p.clone_provider_with_index())
+        .Memory(p) => .Memory(MemorySourceProvider.new(p.files.view_of()))
+        .Overlay { entry_ns, entry_input, base } => {
+            let ch: Option<CompileHalfText> = match entry_input.compile_half {
+                .Some(c) => .Some(CompileHalfText { file: c.file.clone(), source: c.source.clone() })
+                .None => .None
+            }
+            .Overlay {
+                entry_ns: entry_ns.clone()
+                entry_input: SourceInput {
+                    file: entry_input.file.clone()
+                    source: entry_input.source.clone()
+                    compile_half: move ch
+                }
+                base: base.clone_provider_with_index()
             }
         }
     }
@@ -815,4 +1154,43 @@ pub fn exercise_file_source_provider() needs { std.sys.Env, std.sys.Fs } fails {
     dir.close()?
     setup_res?
     check_res?
+}
+
+test "directory-indexed FileSourceProvider matches unindexed and respects invalidation" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("root-a/app")?
+        std.sys.Fs.make_dir_all("root-b/app")?
+        std.sys.Fs.make_dir_all("root-a/app/bad.cljs")?
+        std.sys.write_text("root-a/app/shadow.cljs", "(ns app.shadow)")?
+        std.sys.write_text("root-b/app/shadow.lcljs", "(ns app.shadow)")?
+        std.sys.write_text("root-a/app/pair.cljc", "(ns app.pair)")?
+        std.sys.write_text("root-b/app/pair.cljs", "(ns app.pair)")?
+        std.sys.write_text("root-a/app/dup.cljs", "(ns app.dup)")?
+        std.sys.write_text("root-b/app/dup.cljs", "(ns app.dup)")?
+
+        let p = FileSourceProvider.from_roots(["root-a", "root-b"])?
+        let sh = p.load_indexed("app.shadow")? ?? SourceInput.new("", "")
+        assert sh.file.ends_with("app/shadow.lcljs")
+        assert sh.compile_half.is_none()
+
+        let pr = p.load_indexed("app.pair")? ?? SourceInput.new("", "")
+        assert pr.file.ends_with("app/pair.cljs")
+        assert pr.compile_half is .Some(ch) && ch.file.ends_with("app/pair.cljc")
+
+        assert p.load_indexed("app.missing")?.is_none()
+        assert p.load_indexed("no.such.dir.ns")?.is_none()
+
+        let dup_err = try p.load_indexed("app.dup")
+        assert dup_err is .Err(.Provider(_))
+
+        let dir_err = try p.load_indexed("app.bad")
+        assert dir_err is .Err(.Provider(_))
+
+        // New file added after indexing is visible once invalidated.
+        std.sys.write_text("root-a/app/added.cljs", "(ns app.added)")?
+        assert p.load_indexed("app.added")?.is_none()
+        p.invalidate_dir_index()
+        let added = p.load_indexed("app.added")? ?? SourceInput.new("", "")
+        assert added.file.ends_with("app/added.cljs")
+    }
 }

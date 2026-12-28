@@ -15,12 +15,16 @@
 (load-file (str (fs/path kit "check-waste.bb")))
 (load-file (str (fs/path kit "compare.bb")))
 (load-file (str (fs/path kit "growth.bb")))
+(load-file (str (fs/path kit "watch-bench.bb")))
+(load-file (str (fs/path kit "reload-bench.bb")))
 (alias 'gen 'generated-project.generate)
 (alias 'prof 'generated-project.profiles)
 (alias 'oracle 'generated-project.oracle)
 (alias 'waste 'generated-project.check-waste)
 (alias 'compare 'generated-project.compare)
 (alias 'growth 'generated-project.growth)
+(alias 'watch-bench 'generated-project.watch-bench)
+(alias 'reload-bench 'generated-project.reload-bench)
 
 (def options
   (loop [[arg & more] *command-line-args* result {}]
@@ -975,6 +979,49 @@
               :replace (let [cur (get @files path)]
                          (is (str/includes? cur find) (str "step " step " :find missing in " path))
                          (swap! files assoc path (str/replace-first cur find replace))))))))))
+
+(deftest watch-reader-error-and-reload-cache-stats
+  (testing "expected-reader-error? accepts real reader/EOF errors from a live watcher"
+    (doseq [msg ["[:bench] src/workload/a.cljs:10:1: unexpected end of input; expected a closing delimiter"
+                 "error[read/eof]: EOF while reading"
+                 "unexpected end of file"]]
+      (is (true? (watch-bench/expected-reader-error?
+                   {:event {:type :error :line msg} :lines [] :alive? true}))
+          msg))
+    (is (true? (watch-bench/expected-reader-error?
+                 {:event {:type :error :line "[:bench] src/workload/a.cljs:10:1:"}
+                  :lines ["unexpected end of input; expected a closing delimiter"]
+                  :alive? true}))
+        "multi-line diagnostic"))
+  (testing "expected-reader-error? rejects crashes, timeouts, non-errors, and unrelated failures"
+    (doseq [case-map [{:event {:type :error :line "unexpected end of input; expected a closing delimiter"}
+                       :lines [] :alive? false}
+                      {:event {:type :recompiled :line "recompiled workload.a in 5 ms"}
+                       :lines [] :alive? true}
+                      {:event {:type :eof :line "EOF while reading"}
+                       :lines [] :alive? true}
+                      {:event nil :lines [] :alive? true}
+                      {:event {:type :error :line "Checksum mismatch"}
+                       :lines [] :alive? true}
+                      {:event {:type :error :line "Timed out after 5s"}
+                       :lines [] :alive? true}
+                      {:event {:type :error :line "Unknown namespace workload.missing"}
+                       :lines [] :alive? true}
+                      {:event {:type :error :line "def requires a symbol"}
+                       :lines [] :alive? true}]]
+      (is (false? (watch-bench/expected-reader-error? case-map)) (pr-str case-map))))
+  (testing "reload-bench parse-cache-stats extracts cache.hits and cache.misses"
+    (let [stderr (str "light-cljs - config: /p/light-cljs.edn\n"
+                      "[:bench] Build completed in 42 ms: /p/out\n"
+                      "light-cljs-stats 1\n"
+                      "cache.hits 143\n"
+                      "cache.misses 1\n"
+                      "[cache-misses-and-bypasses]\n"
+                      "cache.hits 999\n"
+                      "       0.05 real       0.04 user       0.01 sys\n")]
+      (is (= {"cache.hits" 143 "cache.misses" 1}
+             (reload-bench/parse-cache-stats stderr)))
+      (is (= {} (reload-bench/parse-cache-stats "cache.hits 5\ncache.misses 2\n"))))))
 
 (let [{:keys [fail error]} (run-tests 'generated-project.test)]
   (System/exit (if (zero? (+ fail error)) 0 1)))

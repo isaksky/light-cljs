@@ -46,6 +46,18 @@ pub struct WatchOptions {
     pub cache_retention: Option<u64>
     pub macro_limits: light_cljs.cli_help.MacroLimitFlags
     pub test_build: Option<light_cljs.test_runner.TestBuild>
+    pub jobs: Option<u64> = .None
+}
+
+pub fn WatchOptions.resolve_slots(opts: WatchOptions) -> light_cljs.scheduler.Slots needs { std.os.Libc } {
+    let n: u64 = match opts.jobs {
+        .Some(j) => j
+        .None => {
+            let cores = std.os.cpu_count()
+            if cores > 0 { cores } else { 1 }
+        }
+    }
+    light_cljs.scheduler.Slots.new(n) ?? light_cljs.scheduler.SLOTS_ONE
 }
 
 pub fn WatchOptions.resolve_packages(opts: WatchOptions) -> light_cljs.packages.Packages needs { std.sys.Env, std.sys.Fs } {
@@ -136,6 +148,7 @@ pub fn parse_watch_args(args: [str]) -> Result<WatchOptions, str> {
     let cache_retention: Option<u64> = .None
     let bundler = WatchBundler.Host
     let macro_limits = light_cljs.cli_help.MacroLimitFlags.empty()
+    let jobs: Option<u64> = .None
 
     let idx: u64 = 0
     while idx < args.len() {
@@ -265,6 +278,13 @@ pub fn parse_watch_args(args: [str]) -> Result<WatchOptions, str> {
             }
             continue
         }
+        if flag == "--jobs" {
+            match light_cljs.cli_help.count_flag("--jobs", args, mut idx) {
+                .Ok(n) => jobs = .Some(n)
+                .Err(e) => return .Err(e)
+            }
+            continue
+        }
         match macro_limits.accept(flag, args, mut idx) {
             .Ok(true) => continue
             .Ok(false) => ()
@@ -345,6 +365,7 @@ pub fn parse_watch_args(args: [str]) -> Result<WatchOptions, str> {
         cache_retention
         macro_limits
         test_build: .None
+        jobs
     })
 }
 
