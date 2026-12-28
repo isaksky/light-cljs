@@ -26,7 +26,7 @@
 (def mac? (str/includes? (System/getProperty "os.name") "Mac"))
 
 (def main-programs
-  [{:id "prn"            :ns "std-bench.prn"}
+  [{:id "prn"            :ns "std-bench.prn-baseline"}
    {:id "math"           :ns "std-bench.math"}
    {:id "core-protocols" :ns "std-bench.core-protocols"}
    {:id "datafy"         :ns "std-bench.datafy"}
