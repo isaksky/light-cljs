@@ -77,11 +77,33 @@ pub fn LoopCache.new() -> LoopCache {
 }
 
 pub fn LoopCache.enable_method_jit(mut c: LoopCache, num_fns: u64) {
+    if !bbp.host.jit.is_arm64() {
+        c.method_enabled = false
+        c.method_ready = false
+        return
+    }
     c.method_enabled = true
     c.method_ready = false
-    while c.method_state.len() < num_fns {
-        c.method_state.push(0)
-        c.method_hot.push(0)
+    let cur = c.method_state.len()
+    if cur == 0 && c.method_hot.is_empty() {
+        if num_fns > 0 {
+            c.method_state = Vec.filled(num_fns, 0u8)
+            c.method_hot = Vec.filled(num_fns, 0u16)
+        }
+    } else {
+        if cur < num_fns {
+            c.method_state.reserve(num_fns - cur)
+            while c.method_state.len() < num_fns {
+                c.method_state.push(0u8)
+            }
+        }
+        let hcur = c.method_hot.len()
+        if hcur < num_fns {
+            c.method_hot.reserve(num_fns - hcur)
+            while c.method_hot.len() < num_fns {
+                c.method_hot.push(0u16)
+            }
+        }
     }
 }
 

@@ -1,10 +1,42 @@
 namespace bbp.host.jit
 
-const SHARED_CODE_BUDGET: i64 = 8 * 1024 * 1024
+pub const SHARED_CODE_BUDGET: u64 = 32 * 1024 * 1024
+const DEFAULT_ARENA_CHUNK_SIZE: u64 = 65_536
+const CODE_SLICE_ALIGN: u64 = 16
 const STACK_HEADROOM: u64 = 262_144
+
+pub fn checked_align_up(n: u64, align: u64) -> Option<u64> {
+    if align <= 1 {
+        return .Some(n)
+    }
+    let rem = n % align
+    if rem == 0 {
+        return .Some(n)
+    }
+    let add = align - rem
+    if n > std.u64.MAX - add {
+        return .None
+    }
+    .Some(n + add)
+}
 
 pub fn page_size() -> i64 needs { bbp.host.sys.BbpHostSys } {
     bbp.host.sys.BbpHostSys.sysconf(bbp.host.sys.sc_pagesize())
+}
+
+priv fn host_page_size() -> u64 needs { bbp.host.sys.BbpHostSys } {
+    let raw = page_size()
+    if raw >= 4096 { raw.to_u64() } else { 4096 }
+}
+
+priv fn chunk_committed_bytes(used: u64, size: u64, ps: u64) -> u64 {
+    if used == 0 {
+        return 0
+    }
+    let .Some(rounded) = checked_align_up(used, ps) else {
+        return size
+    }
+    if rounded > size { size } else { rounded }
 }
 
 pub fn native_jit_supported() -> bool {
@@ -13,6 +45,10 @@ pub fn native_jit_supported() -> bool {
 
 pub fn is_arm64() -> bool {
     std.os.host_cpu() is .Aarch64
+}
+
+pub fn supports_shared_chunks() -> bool {
+    std.os.macos() && is_arm64()
 }
 
 pub fn alloc_chunk(size: i64) -> u64 needs { bbp.host.sys.BbpHostSys } {
@@ -27,10 +63,21 @@ pub fn write_chunk(chunk: u64, offset: i64, bytes: [u8]) -> bool needs { bbp.hos
     chunk != 0 && offset >= 0 && !bytes.is_empty() && bbp.host.sys.BbpHostSys.jit_write(chunk, offset, bytes) != 0
 }
 
-/// Publish a W^X page: mmap RW, copy bytes, mprotect RX, icache invalidate.
+/// Publish a W^X page: on macOS ARM64 uses MAP_JIT + memcpy (Hardened Runtime safe);
+/// on other hosts mmaps RW, copies bytes, flips mprotect RX once, and invalidates icache.
 pub fn publish(bytes: [u8], cap: i64) -> u64 needs { bbp.host.sys.BbpHostSys, std.Unsafe } {
     let sz = bytes.len().to_i64()
     if sz <= 0 || cap <= 0 || sz > cap {
+        return 0
+    }
+    if std.os.macos() && is_arm64() {
+        let page = alloc_chunk(cap)
+        if page != 0 {
+            if write_chunk(page, 0, bytes) {
+                return page
+            }
+            drop_page(page, cap)
+        }
         return 0
     }
     let prot_rw = bbp.host.sys.PROT_READ | bbp.host.sys.PROT_WRITE
@@ -65,78 +112,214 @@ pub fn thread_stack_limit() -> u64 needs { bbp.host.sys.BbpHostSys } {
 @derive(Copy, Eq, Show)
 pub struct SharedCodeChunk {
     pub addr: u64
-    pub used: i64
-    pub size: i64
+    pub used: u64
+    pub size: u64
+    pub emitted: u64
     pub is_chunk: bool
+    pub retired_epoch: u64
 }
 
 pub struct SharedCodePool {
     pub chunks: Vec<SharedCodeChunk>
-    pub total_bytes: i64
-    pub budget: i64
+    pub pinned_chunks: Vec<(u64, u64)>
+    pub reserved_bytes: u64
+    pub committed_bytes: u64
+    pub emitted_bytes: u64
+    pub retired_chunks: u64
+    pub budget: u64
+}
+
+pub fn SharedCodePool.with_budget(budget: u64) -> SharedCodePool {
+    SharedCodePool {
+        chunks: []
+        pinned_chunks: []
+        reserved_bytes: 0
+        committed_bytes: 0
+        emitted_bytes: 0
+        retired_chunks: 0
+        budget
+    }
 }
 
 pub fn SharedCodePool.new() -> SharedCodePool {
-    SharedCodePool { chunks: [], total_bytes: 0, budget: SHARED_CODE_BUDGET }
+    SharedCodePool.with_budget(SHARED_CODE_BUDGET)
 }
 
 pub fn SharedCodePool.publish_code(mut pool: SharedCodePool, bytes: [u8]) -> u64 needs { bbp.host.sys.BbpHostSys, std.Unsafe } {
-    let len = bytes.len().to_i64()
-    if len <= 0 {
+    let len = bytes.len()
+    if len == 0 {
         return 0
     }
-    let ps_raw = page_size()
-    let ps = if ps_raw > 4096 { ps_raw } else { 4096 }
-    if pool.chunks.len() > 0 {
-        let last_idx = pool.chunks.len() - 1
-        let ch = pool.chunks[last_idx]
-        if ch.is_chunk {
-            let aligned = ((ch.used.to_u64() + 15) & 0xffff_ffff_ffff_fff0).to_i64()
-            if aligned + len <= ch.size {
-                if write_chunk(ch.addr, aligned, bytes) {
-                    pool.chunks[last_idx] = SharedCodeChunk {
-                        addr: ch.addr
-                        used: aligned + len
-                        size: ch.size
-                        is_chunk: true
+    let ps = host_page_size()
+    if supports_shared_chunks() {
+        if !pool.chunks.is_empty() {
+            let last_idx = pool.chunks.len() - 1
+            let ch = pool.chunks[last_idx]
+            if ch.is_chunk && ch.retired_epoch == 0 {
+                if checked_align_up(ch.used, CODE_SLICE_ALIGN) is .Some(aligned) {
+                    if aligned <= ch.size && len <= ch.size - aligned && aligned <= std.i64.MAX.to_u64() {
+                        if write_chunk(ch.addr, aligned.to_i64(), bytes) {
+                            let old_committed = chunk_committed_bytes(ch.used, ch.size, ps)
+                            let new_used = aligned + len
+                            let new_committed = chunk_committed_bytes(new_used, ch.size, ps)
+                            pool.chunks[last_idx] = SharedCodeChunk {
+                                addr: ch.addr
+                                used: new_used
+                                size: ch.size
+                                emitted: ch.emitted + len
+                                is_chunk: true
+                                retired_epoch: 0
+                            }
+                            pool.committed_bytes += new_committed - old_committed
+                            pool.emitted_bytes += len
+                            return ch.addr + aligned
+                        }
                     }
-                    pool.total_bytes += len
-                    return ch.addr + aligned.to_u64()
                 }
             }
         }
+        let .Some(rounded) = checked_align_up(len, ps) else {
+            return 0
+        }
+        let want = if rounded > DEFAULT_ARENA_CHUNK_SIZE { rounded } else { DEFAULT_ARENA_CHUNK_SIZE }
+        if want > std.i64.MAX.to_u64() || want > pool.budget || pool.reserved_bytes > pool.budget - want {
+            return 0
+        }
+        let chunk = alloc_chunk(want.to_i64())
+        if chunk == 0 {
+            return 0
+        }
+        if !write_chunk(chunk, 0, bytes) {
+            drop_page(chunk, want.to_i64())
+            return 0
+        }
+        let committed = chunk_committed_bytes(len, want, ps)
+        pool.chunks.push(SharedCodeChunk {
+            addr: chunk
+            used: len
+            size: want
+            emitted: len
+            is_chunk: true
+            retired_epoch: 0
+        })
+        pool.reserved_bytes += want
+        pool.committed_bytes += committed
+        pool.emitted_bytes += len
+        return chunk
     }
-    let rounded = ((len + ps - 1) / ps) * ps
-    let want = if rounded > 65536 { rounded } else { 65536 }
-    if pool.total_bytes + want <= pool.budget {
-        let chunk = alloc_chunk(want)
-        if chunk != 0 {
-            if write_chunk(chunk, 0, bytes) {
-                pool.chunks.push(SharedCodeChunk { addr: chunk, used: len, size: want, is_chunk: true })
-                pool.total_bytes += len
-                return chunk
+    // Non-MAP_JIT hosts: publish dedicated non-shared W^X pages so a live RX
+    // code page is never toggled back to RW.
+    let .Some(rounded) = checked_align_up(len, ps) else {
+        return 0
+    }
+    if rounded > std.i64.MAX.to_u64() || rounded > pool.budget || pool.reserved_bytes > pool.budget - rounded {
+        return 0
+    }
+    let pg = publish(bytes, rounded.to_i64())
+    if pg == 0 {
+        return 0
+    }
+    pool.chunks.push(SharedCodeChunk {
+        addr: pg
+        used: len
+        size: rounded
+        emitted: len
+        is_chunk: false
+        retired_epoch: 0
+    })
+    pool.reserved_bytes += rounded
+    pool.committed_bytes += rounded
+    pool.emitted_bytes += len
+    pg
+}
+
+/// Publish lifetime-pinned executable code (e.g. trampoline / SP probe) into a
+/// dedicated mapping that is never retired or reclaimed until `destroy()`.
+pub fn SharedCodePool.publish_pinned_code(mut pool: SharedCodePool, bytes: [u8]) -> u64 needs { bbp.host.sys.BbpHostSys, std.Unsafe } {
+    let len = bytes.len()
+    if len == 0 {
+        return 0
+    }
+    let ps = host_page_size()
+    let .Some(want) = checked_align_up(len, ps) else {
+        return 0
+    }
+    if want > std.i64.MAX.to_u64() {
+        return 0
+    }
+    let addr = publish(bytes, want.to_i64())
+    if addr == 0 {
+        return 0
+    }
+    pool.pinned_chunks.push((addr, want))
+    addr
+}
+
+/// Retire every currently active chunk at `epoch` (`epoch > 0`).
+pub fn SharedCodePool.retire_all_active(mut pool: SharedCodePool, epoch: u64) -> u64 {
+    if epoch == 0 {
+        return 0
+    }
+    let count: u64 = 0
+    for i in 0..pool.chunks.len() {
+        let ch = pool.chunks[i]
+        if ch.retired_epoch == 0 {
+            pool.chunks[i] = SharedCodeChunk {
+                addr: ch.addr
+                used: ch.used
+                size: ch.size
+                emitted: ch.emitted
+                is_chunk: ch.is_chunk
+                retired_epoch: epoch
             }
-            drop_page(chunk, want)
+            pool.retired_chunks += 1
+            count += 1
         }
     }
-    if pool.total_bytes + rounded <= pool.budget {
-        let pg = publish(bytes, rounded)
-        if pg != 0 {
-            pool.chunks.push(SharedCodeChunk { addr: pg, used: len, size: rounded, is_chunk: false })
-            pool.total_bytes += rounded
-            return pg
+    count
+}
+
+/// Unmap all chunks retired at or before `safe_epoch` (`safe_epoch > 0`).
+pub fn SharedCodePool.reclaim_before_epoch(mut pool: SharedCodePool, safe_epoch: u64) -> u64 needs { bbp.host.sys.BbpHostSys } {
+    if safe_epoch == 0 || pool.retired_chunks == 0 {
+        return 0
+    }
+    let ps = host_page_size()
+    let kept: Vec<SharedCodeChunk> = Vec.with_capacity(pool.chunks.len())
+    let reclaimed: u64 = 0
+    for i in 0..pool.chunks.len() {
+        let ch = pool.chunks[i]
+        if ch.retired_epoch != 0 && ch.retired_epoch <= safe_epoch {
+            drop_page(ch.addr, ch.size.to_i64())
+            let comm = if ch.is_chunk { chunk_committed_bytes(ch.used, ch.size, ps) } else { ch.size }
+            if pool.reserved_bytes >= ch.size { pool.reserved_bytes -= ch.size } else { pool.reserved_bytes = 0 }
+            if pool.committed_bytes >= comm { pool.committed_bytes -= comm } else { pool.committed_bytes = 0 }
+            if pool.emitted_bytes >= ch.emitted { pool.emitted_bytes -= ch.emitted } else { pool.emitted_bytes = 0 }
+            if pool.retired_chunks > 0 { pool.retired_chunks -= 1 }
+            reclaimed += 1
+        } else {
+            kept.push(ch)
         }
     }
-    0
+    pool.chunks = move kept
+    reclaimed
 }
 
 pub fn SharedCodePool.destroy(mut pool: SharedCodePool) needs { bbp.host.sys.BbpHostSys } {
     for i in 0..pool.chunks.len() {
         let ch = pool.chunks[i]
-        drop_page(ch.addr, ch.size)
+        drop_page(ch.addr, ch.size.to_i64())
+    }
+    for i in 0..pool.pinned_chunks.len() {
+        let (addr, size) = pool.pinned_chunks[i]
+        drop_page(addr, size.to_i64())
     }
     pool.chunks.clear()
-    pool.total_bytes = 0
+    pool.pinned_chunks.clear()
+    pool.reserved_bytes = 0
+    pool.committed_bytes = 0
+    pool.emitted_bytes = 0
+    pool.retired_chunks = 0
 }
 
 pub fn call_ii_i(addr: u64, a: i64, b: i64) -> i64 needs { bbp.host.sys.BbpHostSys } {

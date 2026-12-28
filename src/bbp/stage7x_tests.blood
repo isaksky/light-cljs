@@ -131,3 +131,311 @@ test "stage7x session vm and gc coherence" {
         }
     }
 }
+
+test "stage7x 70k calls on constructor, 7-arg, and cached fn without infinite yield" {
+    provide { std.Unsafe } {
+        provide { bbp.host.sys.BbpHostSys } {
+            let mc = bbp.vm.jit_method_rt.MethodCache.new()
+            let s = bbp.vm.eval_core.SessionVm.new()
+
+            // 70k constructor calls: must converge to disabled without thrashing.
+            let r_ctor = bbp.vm.jit_method_rt.eval_script_method_jit(
+                mut s,
+                "function Box(v) { this.v = v; } let acc = 0; for (let i = 0; i < 70000; i++) { let b = new Box(i & 7); acc += b.v; } acc;",
+                50000000,
+                mut mc
+            )
+            assert r_ctor.status == .Returned && bbp.vm.value.num(r_ctor.value).to_i64() == 245000
+
+            // Single transient constructor call must NOT permanently disable normal calls.
+            let r_trans_ctor = bbp.vm.jit_method_rt.eval_script_method_jit(
+                mut s,
+                "function dual(x) { return x + 1; } new dual(0); let t = 0; for (let i = 0; i < 60; i++) t += dual(i); t;",
+                10000000,
+                mut mc
+            )
+            assert r_trans_ctor.status == .Returned && bbp.vm.value.num(r_trans_ctor.value).to_i64() == 1830
+            if bbp.host.jit.is_arm64() {
+                assert mc.stats.compiled >= 1
+            }
+
+            // 70k 7-arg calls: must converge without infinite yield.
+            let r_arg7 = bbp.vm.jit_method_rt.eval_script_method_jit(
+                mut s,
+                "function sum7(a, b, c, d, e, f, g) { return a + b + c + d + e + f + g; } let s7 = 0; for (let i = 0; i < 70000; i++) s7 += sum7(1, 1, 1, 1, 1, 1, i & 3); s7;",
+                50000000,
+                mut mc
+            )
+            assert r_arg7.status == .Returned && bbp.vm.value.num(r_arg7.value).to_i64() == 525000
+
+            // Single transient 7-arg call must NOT permanently disable normal 2-arg calls.
+            let compiled_before = mc.stats.compiled
+            let r_trans_7 = bbp.vm.jit_method_rt.eval_script_method_jit(
+                mut s,
+                "function add2(a, b) { return a + b; } add2(1, 2, 3, 4, 5, 6, 7); let s2 = 0; for (let i = 0; i < 60; i++) s2 += add2(i, 1); s2;",
+                10000000,
+                mut mc
+            )
+            assert r_trans_7.status == .Returned && bbp.vm.value.num(r_trans_7.value).to_i64() == 1830
+            if bbp.host.jit.is_arm64() {
+                assert mc.stats.compiled > compiled_before
+            }
+
+            // 70k calls on an already-cached function in a fresh LoopCache hits cache once and stays native.
+            let r_warm = bbp.vm.jit_method_rt.eval_script_method_jit(
+                mut s,
+                "function inc(x) { return x + 1; } let w = 0; for (let i = 0; i < 40; i++) w = inc(w); w;",
+                10000000,
+                mut mc
+            )
+            assert r_warm.status == .Returned && bbp.vm.value.num(r_warm.value).to_i64() == 40
+            let comp_after_warm = mc.stats.compiled
+            let hits_before = mc.stats.cache_hits
+            let r_cached = bbp.vm.jit_method_rt.eval_script_method_jit(
+                mut s,
+                "let c = 0; for (let i = 0; i < 70000; i++) c = inc(c); c;",
+                50000000,
+                mut mc
+            )
+            assert r_cached.status == .Returned && bbp.vm.value.num(r_cached.value).to_i64() == 70000
+            if bbp.host.jit.is_arm64() {
+                assert mc.stats.compiled == comp_after_warm
+                assert mc.stats.cache_hits == hits_before + 1
+            }
+
+            mc.destroy()
+        }
+    }
+}
+
+test "stage7x bounded deopt backoff and disabled-callee bailout" {
+    provide { std.Unsafe } {
+        provide { bbp.host.sys.BbpHostSys } {
+            let mc = bbp.vm.jit_method_rt.MethodCache.new()
+
+            // Calling an ineligible callee must immediately disable caller on want>0 bailout.
+            let (_h1, r1) = bbp.vm.jit_method_rt.eval_js_method_jit(
+                "function makeObj(x) { return { v: x }; } function wrap(x) { return makeObj(x); } let n = 0; for (let i = 0; i < 1000; i++) n += wrap(1).v; n;",
+                20000000,
+                mut mc
+            )
+            assert r1.status == .Returned && bbp.vm.value.num(r1.value).to_i64() == 1000
+            if bbp.host.jit.is_arm64() {
+                assert mc.stats.deopts <= 2
+            }
+
+            // Repeated zero-progress bailouts on string inputs must hit bounded backoff threshold.
+            let deopts_before = mc.stats.deopts
+            let (_h2, r2) = bbp.vm.jit_method_rt.eval_js_method_jit(
+                "function add(a, b) { return a + b; } let k = 0; for (let i = 0; i < 30; i++) k = add(k, 1); let s = ''; for (let i = 0; i < 1000; i++) s = add('a', 'b'); k + s.length;",
+                20000000,
+                mut mc
+            )
+            assert r2.status == .Returned && bbp.vm.value.num(r2.value).to_i64() == 32
+            if bbp.host.jit.is_arm64() {
+                assert mc.stats.deopts - deopts_before <= 8
+            }
+
+            mc.destroy()
+        }
+    }
+}
+
+test "stage7x snapshot-cleared code_sig aliasing and per-fid fingerprint" {
+    provide { std.Unsafe } {
+        provide { bbp.host.sys.BbpHostSys } {
+            let mc = bbp.vm.jit_method_rt.MethodCache.new()
+
+            // Two different scripts with identical functions[0].count/locals and cleared source_bytes.
+            let code1 = compile_gsp("function f(x) { return x + 1; } let s = 0; for (let i = 0; i < 30; i++) s = f(i); s;")
+            let code2 = compile_gsp("function f(x) { return x + 2; } let s = 0; for (let i = 0; i < 30; i++) s = f(i); s;")
+            code1.source_bytes.clear()
+            code2.source_bytes.clear()
+            assert code1.code_id != 0 && code2.code_id != 0
+            assert code1.code_id != code2.code_id
+            assert bbp.vm.code.fn_structural_fingerprint(code1, 1) != bbp.vm.code.fn_structural_fingerprint(code2, 1)
+
+            let (_h1, r1) = bbp.vm.jit_method_rt.run_code_method_jit(mut code1, 10000000, mut mc)
+            assert r1.status == .Returned && bbp.vm.value.num(r1.value).to_i64() == 30
+            let (_h2, r2) = bbp.vm.jit_method_rt.run_code_method_jit(mut code2, 10000000, mut mc)
+            assert r2.status == .Returned && bbp.vm.value.num(r2.value).to_i64() == 31
+            // Retired code chunks from code1 should have been reclaimed cleanly once code2 finished.
+            assert mc.pool.retired_chunks == 0
+
+            // Real snapshot capture (include_debug_code=false -> empty source_bytes) + restore_into aliasing check.
+            let s1 = bbp.vm.eval_core.SessionVm.new()
+            assert s1.eval_script("function calc(x) { return x + 10; }", 100000).status == .Returned
+            let s2 = bbp.vm.eval_core.SessionVm.new()
+            assert s2.eval_script("function calc(x) { return x + 20; }", 100000).status == .Returned
+            let ctrl1 = bbp.vm.snapshot.SnapControl.default()
+            let ctrl2 = bbp.vm.snapshot.SnapControl.default()
+            let .Some(snap1) = bbp.vm.snapshot.capture(s1, mut ctrl1) else { assert false; return }
+            let .Some(snap2) = bbp.vm.snapshot.capture(s2, mut ctrl2) else { assert false; return }
+            let rctrl1 = bbp.vm.snapshot.SnapControl.default()
+            let .Some(vm) = bbp.vm.snapshot.fork(snap1, mut rctrl1) else { assert false; return }
+            assert vm.code.source_bytes.is_empty() && vm.code.code_id != 0
+            let id_after_r1 = vm.code.code_id
+            let rv1 = bbp.vm.jit_method_rt.eval_script_method_jit(
+                mut vm,
+                "let a = 0; for (let i = 0; i < 30; i++) a = calc(i); a;",
+                10000000,
+                mut mc
+            )
+            assert rv1.status == .Returned && bbp.vm.value.num(rv1.value).to_i64() == 39
+
+            let rctrl2 = bbp.vm.snapshot.SnapControl.default()
+            assert bbp.vm.snapshot.restore_into(snap2, mut vm, mut rctrl2)
+            assert vm.code.source_bytes.is_empty() && vm.code.code_id != 0 && vm.code.code_id != id_after_r1
+            let rv2 = bbp.vm.jit_method_rt.eval_script_method_jit(
+                mut vm,
+                "let a = 0; for (let i = 0; i < 30; i++) a = calc(i); a;",
+                10000000,
+                mut mc
+            )
+            assert rv2.status == .Returned && bbp.vm.value.num(rv2.value).to_i64() == 49
+
+            mc.destroy()
+        }
+    }
+}
+
+test "stage7x incremental sync across allocations, captures, globals, and gc" {
+    provide { std.Unsafe } {
+        provide { bbp.host.sys.BbpHostSys } {
+            let mc = bbp.vm.jit_method_rt.MethodCache.new()
+            let s = bbp.vm.eval_core.SessionVm.new()
+            let r0 = bbp.vm.jit_method_rt.eval_script_method_jit(
+                mut s,
+                "globalThis.G = 5; function makeAcc(init) { let c = init; return { get: (x) => c + x + G, set: (v) => { c = v; } }; } globalThis.acc = makeAcc(10); globalThis.runBatch = function(n, delta) { let sum = 0; for (let i = 0; i < n; i++) { let box = { k: i }; sum += acc.get(delta); } return sum; }; runBatch(30, 1);",
+                10000000,
+                mut mc
+            )
+            assert r0.status == .Returned && bbp.vm.value.num(r0.value).to_i64() == 480
+            let full_after_r0 = mc.sync_full
+            let inc_after_r0 = mc.sync_incremental
+            let gsync_after_r0 = mc.globals_synced
+
+            // Allocate new objects and closures and mutate captured cell without GC or global writes:
+            // incremental sync runs, full rebuild does NOT run, globals_buf is NOT resynced.
+            let r1 = bbp.vm.jit_method_rt.eval_script_method_jit(
+                mut s,
+                "acc.set(20); runBatch(30, 2);",
+                10000000,
+                mut mc
+            )
+            assert r1.status == .Returned && bbp.vm.value.num(r1.value).to_i64() == 810
+            if bbp.host.jit.is_arm64() {
+                assert mc.sync_full == full_after_r0
+                assert mc.sync_incremental > inc_after_r0
+                assert mc.globals_synced == gsync_after_r0
+            }
+
+            // Mutating global G bumps global_prop_version and triggers globals resync.
+            let gsync_before_mut = mc.globals_synced
+            let r2 = bbp.vm.jit_method_rt.eval_script_method_jit(
+                mut s,
+                "globalThis.G = 100; runBatch(30, 0);",
+                10000000,
+                mut mc
+            )
+            assert r2.status == .Returned && bbp.vm.value.num(r2.value).to_i64() == 3600
+            if bbp.host.jit.is_arm64() {
+                assert mc.globals_synced > gsync_before_mut
+            }
+
+            // GC triggers full rebuild and preserves exact semantics.
+            let full_before_gc = mc.sync_full
+            let _ = s.collect_gc()
+            let r3 = bbp.vm.jit_method_rt.eval_script_method_jit(
+                mut s,
+                "runBatch(30, 3);",
+                10000000,
+                mut mc
+            )
+            assert r3.status == .Returned && bbp.vm.value.num(r3.value).to_i64() == 3690
+            if bbp.host.jit.is_arm64() {
+                assert mc.sync_full > full_before_gc
+            }
+
+            mc.destroy()
+        }
+    }
+}
+
+priv fn contains_bytes(hay: [u8], needle: [u8]) -> bool {
+    if needle.is_empty() || needle.len() > hay.len() {
+        return false
+    }
+    let last = hay.len() - needle.len()
+    for i in 0..=last {
+        let ok = true
+        for j in 0..needle.len() {
+            if hay[i + j] != needle[j] {
+                ok = false
+                break
+            }
+        }
+        if ok { return true }
+    }
+    false
+}
+
+test "stage7x arm64 cold slow paths, nan canon, self-recursion, and x64 fixes" {
+    provide { std.Unsafe } {
+        provide { bbp.host.sys.BbpHostSys } {
+            let mc = bbp.vm.jit_method_rt.MethodCache.new()
+            // Exercise out-of-line truthy, ===, ==, typeof, NaN canon, and direct self-recursion.
+            let (h1, r1) = bbp.vm.jit_method_rt.eval_js_method_jit(
+                "function check(a, b) { let t = (a ? 1 : 0) + (b ? 2 : 0); let se = (a === b) ? 4 : 0; let ae = (a == b) ? 8 : 0; let ty = (typeof a === 'number') ? 16 : ((typeof a === 'boolean') ? 32 : ((typeof a === 'undefined') ? 64 : 128)); return t + se + ae + ty; } let acc = 0; for (let i = 0; i < 30; i++) acc += check(i, i); let r_nu = check(null, undefined); let r_bf = check(false, true); let r_nan = (0 / 0) === (0 / 0) ? 1 : 0; let r_inf = ((1 / 0) - (1 / 0)) === ((1 / 0) - (1 / 0)) ? 1 : 0; acc + ':' + r_nu + ':' + r_bf + ':' + r_nan + ':' + r_inf;",
+                20000000,
+                mut mc
+            )
+            assert r1.status == .Returned
+            // r_nu: t=0, se=0, ae=8, ty=128 -> 136
+            // r_bf: t=2, se=0, ae=0, ty=32 -> 34
+            // acc: i=0 -> 0+4+8+16=28; i=1..29 -> 29*(3+4+8+16)=29*31=899; total=927
+            assert h1.str_as_utf8(r1.value) == "927:136:34:0:0"
+
+            // Deep self-recursion with bounded depth (falls back cleanly if > max_depth).
+            let (_h2, r2) = bbp.vm.jit_method_rt.eval_js_method_jit(
+                "function sumDown(n) { return n <= 0 ? 0 : n + sumDown(n - 1); } sumDown(200);",
+                20000000,
+                mut mc
+            )
+            assert r2.status == .Returned && bbp.vm.value.num(r2.value).to_i64() == 20100
+
+            // Numeric JIT dedup: identical loops reuse code without duplicating c.keys.
+            let jc = bbp.vm.numeric_jit.JitCache.new()
+            let (_h3, r3) = bbp.vm.numeric_jit.eval_js_jit(
+                "let a = 0; for (let i = 0; i < 100; i++) a = a + i; let b = 0; for (let j = 0; j < 100; j++) b = b + j; a + b;",
+                10000000,
+                mut jc
+            )
+            assert r3.status == .Returned && bbp.vm.value.num(r3.value).to_i64() == 9900
+            if bbp.host.jit.native_jit_supported() && jc.stats.reused > 0 {
+                // Keys buffer should only hold compiled unique pages, not duplicated on reuse.
+                assert jc.stats.compiled == 1
+                assert jc.pages.len() >= 2
+                assert jc.pages[0].key_start == jc.pages[1].key_start
+                assert jc.pages[0].key_len == jc.pages[1].key_len
+                assert jc.keys.len() == jc.pages[0].key_len
+            }
+            jc.destroy()
+            mc.destroy()
+        }
+    }
+
+    // Verify x64 encoder fixes: 6-param loading (cmova rax, r11), NaN canon (cmovae rax, r10),
+    // backward JumpUnless step check (sub r15, 1), and 4-arg Call + Global bounds checks.
+    let code_x = compile_gsp(
+        "function six(a, b, c, d, e, f) { let r = (a / b) + c + d + e + f; return r + G(a, b, c, d); } six(1, 2, 3, 4, 5, 6);"
+    )
+    let gx = bbp.vm.jit_method.GlobalNameTable.new()
+    let xbuf: Vec<u8> = []
+    let mx = bbp.vm.jit_method.compile_method_x64(code_x, 1, mut gx, mut xbuf)
+    assert mx.ok && mx.call_sites == 1 && mx.global_refs == 1
+    let cmova_r11: [u8] = [0x49, 0x0f, 0x47, 0xc3]
+    let cmovae_r10: [u8] = [0x49, 0x0f, 0x43, 0xc2]
+    assert contains_bytes(xbuf, cmova_r11)
+    assert contains_bytes(xbuf, cmovae_r10)
+}

@@ -94,6 +94,20 @@ const BFIX_LBL_BAIL: i64 = -10
 const BFIX_LBL_STEPS: i64 = -11
 const BFIX_LBL_RET: i64 = -12
 const BFIX_LBL_ABORT: i64 = -13
+const BFIX_LBL_WANT_COMPILE: i64 = -14
+
+const COLD_TRUTHY: i64 = 1
+const COLD_STRICT_EQ: i64 = 2
+const COLD_ABSTRACT_EQ: i64 = 3
+const COLD_TYPEOF: i64 = 4
+
+@derive(Copy, Eq)
+priv struct ColdStub {
+    kind: i64
+    branch_at: i64
+    branch2_at: i64
+    resume_at: i64
+}
 
 @overflow(wrap)
 priv fn wadd(a: i64, b: i64) -> i64 { a + b }
@@ -461,6 +475,11 @@ priv fn b_uncond(delta: i64) -> i64 {
     335544320 | (wshr(delta, 2) & 67108863)
 }
 
+priv fn bl_uncond(delta: i64) -> i64 {
+    assert (delta & 3) == 0 && delta >= -134217728 && delta < 134217728
+    2483027968 | (wshr(delta, 2) & 67108863)
+}
+
 priv fn b_cond(delta: i64, c: i64) -> i64 {
     assert (delta & 3) == 0 && delta >= -1048576 && delta < 1048576
     1409286144 | wshl(wshr(delta, 2) & 524287, 5) | c
@@ -478,6 +497,10 @@ priv fn cbnz_x(delta: i64, rt: i64) -> i64 {
 
 priv fn patch_b(mut out: Vec<u8>, at: i64, target: i64) {
     patch_u32(mut out, at, b_uncond(wsub(target, at)))
+}
+
+priv fn patch_bl(mut out: Vec<u8>, at: i64, target: i64) {
+    patch_u32(mut out, at, bl_uncond(wsub(target, at)))
 }
 
 priv fn patch_b_cond(mut out: Vec<u8>, at: i64, c: i64, target: i64) {
@@ -569,11 +592,9 @@ priv fn msub_w(mut out: Vec<u8>, wd: i64, wn: i64, wm: i64, wa: i64) {
 }
 
 priv fn emit_canon_nan(mut out: Vec<u8>, rd: i64, tmp: i64) {
+    movz_x(mut out, tmp, 32760, 3) // 0x7ff8_0000_0000_0000
     cmp_x(mut out, rd, 27)
-    let ok = emit_b_placeholder(mut out)
-    imm64(mut out, tmp, CANON_NAN)
-    mov_x(mut out, rd, tmp)
-    patch_b_cond(mut out, ok, COND_LO, out.len().to_i64())
+    csel_x(mut out, rd, rd, tmp, COND_LO)
 }
 
 priv fn emit_boolean(mut out: Vec<u8>, rd: i64, flag_reg: i64) {
@@ -623,8 +644,8 @@ priv fn emit_backedge_arm64(mut out: Vec<u8>, mut fixups: Vec<BranchFix>) {
     add_fix(mut fixups, mut out, BFIX_LBL_STEPS, BFIX_COND, COND_LE)
 }
 
-// Emits inline JS truthiness into x0 (0 or 1); bails on String/BigInt.
-priv fn emit_truthy_arm64(mut out: Vec<u8>, mut fixups: Vec<BranchFix>) {
+// Emits inline JS truthiness into x0 (0 or 1); non-number path deferred out-of-line.
+priv fn emit_truthy_arm64(mut out: Vec<u8>, mut cold: Vec<ColdStub>) {
     cmp_x(mut out, 0, 27)
     let not_num = emit_b_placeholder(mut out)
     fmov_d_x(mut out, 0, 0)
@@ -632,51 +653,16 @@ priv fn emit_truthy_arm64(mut out: Vec<u8>, mut fixups: Vec<BranchFix>) {
     cset_x(mut out, 14, COND_MI)
     cset_x(mut out, 15, COND_GT)
     orr_x(mut out, 0, 14, 15, 0)
-    let done_num = emit_b_placeholder(mut out)
-
-    patch_b_cond(mut out, not_num, COND_HS, out.len().to_i64())
-    lsr_x_imm(mut out, 9, 0, 32)
-    imm32(mut out, 10, HI_BOOL)
-    cmp_w(mut out, 9, 10)
-    let not_bool = emit_b_placeholder(mut out)
-    and_x_1(mut out, 0, 0)
-    let done_bool = emit_b_placeholder(mut out)
-
-    patch_b_cond(mut out, not_bool, COND_NE, out.len().to_i64())
-    imm32(mut out, 10, HI_UNDEF)
-    cmp_w(mut out, 9, 10)
-    let is_undef = emit_b_placeholder(mut out)
-    imm32(mut out, 10, HI_NULL)
-    cmp_w(mut out, 9, 10)
-    let is_null = emit_b_placeholder(mut out)
-    imm32(mut out, 10, HI_OBJECT)
-    cmp_w(mut out, 9, 10)
-    let is_obj = emit_b_placeholder(mut out)
-    imm32(mut out, 10, HI_SYMBOL)
-    cmp_w(mut out, 9, 10)
-    let is_sym = emit_b_placeholder(mut out)
-    // String, BigInt, or unexpected tag -> bail cleanly to interpreter.
-    add_fix(mut fixups, mut out, BFIX_LBL_BAIL, BFIX_UNCOND, 0)
-
-    let false_lbl = out.len().to_i64()
-    patch_b_cond(mut out, is_undef, COND_EQ, false_lbl)
-    patch_b_cond(mut out, is_null, COND_EQ, false_lbl)
-    movz_x(mut out, 0, 0, 0)
-    let done_f = emit_b_placeholder(mut out)
-
-    let true_lbl = out.len().to_i64()
-    patch_b_cond(mut out, is_obj, COND_EQ, true_lbl)
-    patch_b_cond(mut out, is_sym, COND_EQ, true_lbl)
-    movz_x(mut out, 0, 1, 0)
-
-    let end_lbl = out.len().to_i64()
-    patch_b(mut out, done_num, end_lbl)
-    patch_b(mut out, done_bool, end_lbl)
-    patch_b(mut out, done_f, end_lbl)
+    cold.push(ColdStub {
+        kind: COLD_TRUTHY
+        branch_at: not_num
+        branch2_at: -1
+        resume_at: out.len().to_i64()
+    })
 }
 
-// Emits strict equality between x0 and x1 -> boolean 0/1 in x15; bails on String/BigInt mismatch.
-priv fn emit_strict_eq_flag_arm64(mut out: Vec<u8>, mut fixups: Vec<BranchFix>) {
+// Emits strict equality between x0 and x1 -> boolean 0/1 in x15; non-number path deferred out-of-line.
+priv fn emit_strict_eq_flag_arm64(mut out: Vec<u8>, mut cold: Vec<ColdStub>) {
     cmp_x(mut out, 0, 27)
     let a_not_num = emit_b_placeholder(mut out)
     cmp_x(mut out, 1, 27)
@@ -685,47 +671,12 @@ priv fn emit_strict_eq_flag_arm64(mut out: Vec<u8>, mut fixups: Vec<BranchFix>) 
     fmov_d_x(mut out, 1, 1)
     fcmp_d(mut out, 0, 1)
     cset_x(mut out, 15, COND_EQ)
-    let done_num = emit_b_placeholder(mut out)
-
-    patch_b_cond(mut out, a_not_num, COND_HS, out.len().to_i64())
-    cmp_x(mut out, 1, 27)
-    let b_is_num = emit_b_placeholder(mut out)
-    cmp_x(mut out, 0, 1)
-    let same_word = emit_b_placeholder(mut out)
-    lsr_x_imm(mut out, 9, 0, 32)
-    imm32(mut out, 10, HI_STRING)
-    cmp_w(mut out, 9, 10)
-    let a_str = emit_b_placeholder(mut out)
-    imm32(mut out, 10, HI_BIGINT)
-    cmp_w(mut out, 9, 10)
-    let a_big = emit_b_placeholder(mut out)
-    lsr_x_imm(mut out, 9, 1, 32)
-    imm32(mut out, 10, HI_STRING)
-    cmp_w(mut out, 9, 10)
-    let b_str = emit_b_placeholder(mut out)
-    imm32(mut out, 10, HI_BIGINT)
-    cmp_w(mut out, 9, 10)
-    let b_big = emit_b_placeholder(mut out)
-    // Distinct non-number, non-string, non-bigint words -> false.
-    let false_lbl = out.len().to_i64()
-    patch_b_cond(mut out, b_not_num, COND_HS, false_lbl)
-    patch_b_cond(mut out, b_is_num, COND_LO, false_lbl)
-    movz_x(mut out, 15, 0, 0)
-    let done_f = emit_b_placeholder(mut out)
-
-    let bail_lbl = out.len().to_i64()
-    patch_b_cond(mut out, a_str, COND_EQ, bail_lbl)
-    patch_b_cond(mut out, a_big, COND_EQ, bail_lbl)
-    patch_b_cond(mut out, b_str, COND_EQ, bail_lbl)
-    patch_b_cond(mut out, b_big, COND_EQ, bail_lbl)
-    add_fix(mut fixups, mut out, BFIX_LBL_BAIL, BFIX_UNCOND, 0)
-
-    patch_b_cond(mut out, same_word, COND_EQ, out.len().to_i64())
-    movz_x(mut out, 15, 1, 0)
-
-    let end_lbl = out.len().to_i64()
-    patch_b(mut out, done_num, end_lbl)
-    patch_b(mut out, done_f, end_lbl)
+    cold.push(ColdStub {
+        kind: COLD_STRICT_EQ
+        branch_at: a_not_num
+        branch2_at: b_not_num
+        resume_at: out.len().to_i64()
+    })
 }
 
 priv fn cmp_cond_for(op: u8) -> i64 {
@@ -738,7 +689,7 @@ priv fn cmp_cond_for(op: u8) -> i64 {
     }
 }
 
-priv fn emit_binary_arm64(mut out: Vec<u8>, op: u8, mut fixups: Vec<BranchFix>) {
+priv fn emit_binary_arm64(mut out: Vec<u8>, op: u8, mut fixups: Vec<BranchFix>, mut cold: Vec<ColdStub>) {
     let is_arith = op == 7 || op == 73 || op == 8 || op == 9 || op == 33
     let is_cmp = op == 10 || op == 74 || op == 39 || op == 76 || op == 38 || op == 75 || op == 40 || op == 77
     let is_bit = op == 63 || op == 64 || op == 65 || op == 66 || op == 67 || op == 68
@@ -829,58 +780,22 @@ priv fn emit_binary_arm64(mut out: Vec<u8>, op: u8, mut fixups: Vec<BranchFix>) 
         return
     }
     if op == 41 {
-        // Abstract equality ==: numbers, identical non-numbers, null/undefined pair.
+        // Abstract equality ==: inline number fast path, non-number deferred out-of-line.
         cmp_x(mut out, 0, 27)
         let a_not_num = emit_b_placeholder(mut out)
         cmp_x(mut out, 1, 27)
-        let b_not_num = emit_b_placeholder(mut out)
+        add_fix(mut fixups, mut out, BFIX_LBL_BAIL, BFIX_COND, COND_HS)
         fmov_d_x(mut out, 0, 0)
         fmov_d_x(mut out, 1, 1)
         fcmp_d(mut out, 0, 1)
         cset_x(mut out, 15, COND_EQ)
         emit_boolean(mut out, 0, 15)
-        let done_num = emit_b_placeholder(mut out)
-
-        patch_b_cond(mut out, a_not_num, COND_HS, out.len().to_i64())
-        cmp_x(mut out, 1, 27)
-        let b_is_num_mix = emit_b_placeholder(mut out)
-        cmp_x(mut out, 0, 1)
-        let same_w = emit_b_placeholder(mut out)
-        // Check if both are null or undefined.
-        lsr_x_imm(mut out, 9, 0, 32)
-        lsr_x_imm(mut out, 10, 1, 32)
-        imm32(mut out, 11, HI_UNDEF)
-        imm32(mut out, 12, HI_NULL)
-        cmp_w(mut out, 9, 11)
-        cset_x(mut out, 13, COND_EQ)
-        cmp_w(mut out, 9, 12)
-        cset_x(mut out, 14, COND_EQ)
-        orr_x(mut out, 13, 13, 14, 0)
-        cmp_w(mut out, 10, 11)
-        cset_x(mut out, 14, COND_EQ)
-        cmp_w(mut out, 10, 12)
-        cset_x(mut out, 15, COND_EQ)
-        orr_x(mut out, 14, 14, 15, 0)
-        // Both nullish -> true; neither nullish and not same word -> bail (could be object/string/symbol/bigint).
-        orr_x(mut out, 15, 13, 14, 0)
-        let neither_nullish = emit_b_placeholder(mut out)
-        // Check both nullish
-        w32(mut out, 167772160 | wshl(14, 16) | wshl(13, 5) | 15) // and w15, w13, w14
-        emit_boolean(mut out, 0, 15)
-        let done_nullish = emit_b_placeholder(mut out)
-
-        let bail_lbl = out.len().to_i64()
-        patch_b_cond(mut out, b_not_num, COND_HS, bail_lbl)
-        patch_b_cond(mut out, b_is_num_mix, COND_LO, bail_lbl)
-        patch_cbz_x(mut out, neither_nullish, 15, bail_lbl)
-        add_fix(mut fixups, mut out, BFIX_LBL_BAIL, BFIX_UNCOND, 0)
-
-        patch_b_cond(mut out, same_w, COND_EQ, out.len().to_i64())
-        imm64(mut out, 0, JS_BOOL_BASE | 1)
-
-        let end_lbl = out.len().to_i64()
-        patch_b(mut out, done_num, end_lbl)
-        patch_b(mut out, done_nullish, end_lbl)
+        cold.push(ColdStub {
+            kind: COLD_ABSTRACT_EQ
+            branch_at: a_not_num
+            branch2_at: -1
+            resume_at: out.len().to_i64()
+        })
         return
     }
     add_fix(mut fixups, mut out, BFIX_LBL_BAIL, BFIX_UNCOND, 0)
@@ -906,65 +821,198 @@ priv fn emit_capture_arm64(mut out: Vec<u8>, slot: i64, read_cell: bool, mut fix
     add_fix(mut fixups, mut out, BFIX_LBL_BAIL, BFIX_COND, COND_EQ)
 }
 
-priv fn emit_typeof_arm64(mut out: Vec<u8>, mut fixups: Vec<BranchFix>) {
+priv fn emit_typeof_arm64(mut out: Vec<u8>, mut cold: Vec<ColdStub>) {
     cmp_x(mut out, 0, 27)
     let not_num = emit_b_placeholder(mut out)
     ldr_x(mut out, 0, 19, ((CTX_STR_TYPEOF_BASE + 3) * 8).to_i64())
-    let done_num = emit_b_placeholder(mut out)
+    cold.push(ColdStub {
+        kind: COLD_TYPEOF
+        branch_at: not_num
+        branch2_at: -1
+        resume_at: out.len().to_i64()
+    })
+}
 
-    patch_b_cond(mut out, not_num, COND_HS, out.len().to_i64())
-    lsr_x_imm(mut out, 9, 0, 32)
-    imm32(mut out, 10, HI_UNDEF)
-    cmp_w(mut out, 9, 10)
-    let is_u = emit_b_placeholder(mut out)
-    imm32(mut out, 10, HI_NULL)
-    cmp_w(mut out, 9, 10)
-    let is_n = emit_b_placeholder(mut out)
-    imm32(mut out, 10, HI_BOOL)
-    cmp_w(mut out, 9, 10)
-    let is_b = emit_b_placeholder(mut out)
-    imm32(mut out, 10, HI_STRING)
-    cmp_w(mut out, 9, 10)
-    let is_s = emit_b_placeholder(mut out)
-    imm32(mut out, 10, HI_SYMBOL)
-    cmp_w(mut out, 9, 10)
-    let is_y = emit_b_placeholder(mut out)
-    imm32(mut out, 10, HI_BIGINT)
-    cmp_w(mut out, 9, 10)
-    let is_g = emit_b_placeholder(mut out)
-    // Object -> bail to distinguish "function" vs "object".
-    add_fix(mut fixups, mut out, BFIX_LBL_BAIL, BFIX_UNCOND, 0)
+priv fn emit_cold_stubs_arm64(
+    mut out: Vec<u8>,
+    cold: [ColdStub],
+    mut fixups: Vec<BranchFix>
+) -> bool {
+    for st in cold {
+        let stub_pos = out.len().to_i64()
+        let d1 = wsub(stub_pos, st.branch_at)
+        if d1 < -1048576 || d1 >= 1048576 { return false }
+        patch_b_cond(mut out, st.branch_at, COND_HS, stub_pos)
 
-    patch_b_cond(mut out, is_u, COND_EQ, out.len().to_i64())
-    ldr_x(mut out, 0, 19, ((CTX_STR_TYPEOF_BASE + 0) * 8).to_i64())
-    let d0 = emit_b_placeholder(mut out)
+        if st.kind == COLD_TRUTHY {
+            lsr_x_imm(mut out, 9, 0, 32)
+            imm32(mut out, 10, HI_BOOL)
+            cmp_w(mut out, 9, 10)
+            let not_bool = emit_b_placeholder(mut out)
+            and_x_1(mut out, 0, 0)
+            let ret_b = emit_b_placeholder(mut out)
 
-    patch_b_cond(mut out, is_n, COND_EQ, out.len().to_i64())
-    ldr_x(mut out, 0, 19, ((CTX_STR_TYPEOF_BASE + 1) * 8).to_i64())
-    let d1 = emit_b_placeholder(mut out)
+            patch_b_cond(mut out, not_bool, COND_NE, out.len().to_i64())
+            imm32(mut out, 10, HI_UNDEF)
+            cmp_w(mut out, 9, 10)
+            let is_undef = emit_b_placeholder(mut out)
+            imm32(mut out, 10, HI_NULL)
+            cmp_w(mut out, 9, 10)
+            let is_null = emit_b_placeholder(mut out)
+            imm32(mut out, 10, HI_OBJECT)
+            cmp_w(mut out, 9, 10)
+            let is_obj = emit_b_placeholder(mut out)
+            imm32(mut out, 10, HI_SYMBOL)
+            cmp_w(mut out, 9, 10)
+            let is_sym = emit_b_placeholder(mut out)
+            add_fix(mut fixups, mut out, BFIX_LBL_BAIL, BFIX_UNCOND, 0)
 
-    patch_b_cond(mut out, is_b, COND_EQ, out.len().to_i64())
-    ldr_x(mut out, 0, 19, ((CTX_STR_TYPEOF_BASE + 2) * 8).to_i64())
-    let d2 = emit_b_placeholder(mut out)
+            let false_lbl = out.len().to_i64()
+            patch_b_cond(mut out, is_undef, COND_EQ, false_lbl)
+            patch_b_cond(mut out, is_null, COND_EQ, false_lbl)
+            movz_x(mut out, 0, 0, 0)
+            let ret_f = emit_b_placeholder(mut out)
 
-    patch_b_cond(mut out, is_s, COND_EQ, out.len().to_i64())
-    ldr_x(mut out, 0, 19, ((CTX_STR_TYPEOF_BASE + 4) * 8).to_i64())
-    let d3 = emit_b_placeholder(mut out)
+            let true_lbl = out.len().to_i64()
+            patch_b_cond(mut out, is_obj, COND_EQ, true_lbl)
+            patch_b_cond(mut out, is_sym, COND_EQ, true_lbl)
+            movz_x(mut out, 0, 1, 0)
+            let ret_t = emit_b_placeholder(mut out)
 
-    patch_b_cond(mut out, is_y, COND_EQ, out.len().to_i64())
-    ldr_x(mut out, 0, 19, ((CTX_STR_TYPEOF_BASE + 5) * 8).to_i64())
-    let d4 = emit_b_placeholder(mut out)
+            if wsub(st.resume_at, ret_t) < -134217728 { return false }
+            patch_b(mut out, ret_b, st.resume_at)
+            patch_b(mut out, ret_f, st.resume_at)
+            patch_b(mut out, ret_t, st.resume_at)
+        } else if st.kind == COLD_STRICT_EQ {
+            cmp_x(mut out, 1, 27)
+            let b_is_num = emit_b_placeholder(mut out)
+            cmp_x(mut out, 0, 1)
+            let same_word = emit_b_placeholder(mut out)
+            lsr_x_imm(mut out, 9, 0, 32)
+            imm32(mut out, 10, HI_STRING)
+            cmp_w(mut out, 9, 10)
+            let a_str = emit_b_placeholder(mut out)
+            imm32(mut out, 10, HI_BIGINT)
+            cmp_w(mut out, 9, 10)
+            let a_big = emit_b_placeholder(mut out)
+            lsr_x_imm(mut out, 9, 1, 32)
+            imm32(mut out, 10, HI_STRING)
+            cmp_w(mut out, 9, 10)
+            let b_str = emit_b_placeholder(mut out)
+            imm32(mut out, 10, HI_BIGINT)
+            cmp_w(mut out, 9, 10)
+            let b_big = emit_b_placeholder(mut out)
 
-    patch_b_cond(mut out, is_g, COND_EQ, out.len().to_i64())
-    ldr_x(mut out, 0, 19, ((CTX_STR_TYPEOF_BASE + 6) * 8).to_i64())
+            let false_lbl = out.len().to_i64()
+            let d2 = wsub(false_lbl, st.branch2_at)
+            if d2 < -1048576 || d2 >= 1048576 { return false }
+            patch_b_cond(mut out, st.branch2_at, COND_HS, false_lbl)
+            patch_b_cond(mut out, b_is_num, COND_LO, false_lbl)
+            movz_x(mut out, 15, 0, 0)
+            let ret_f = emit_b_placeholder(mut out)
 
-    let end_lbl = out.len().to_i64()
-    patch_b(mut out, done_num, end_lbl)
-    patch_b(mut out, d0, end_lbl)
-    patch_b(mut out, d1, end_lbl)
-    patch_b(mut out, d2, end_lbl)
-    patch_b(mut out, d3, end_lbl)
-    patch_b(mut out, d4, end_lbl)
+            let bail_lbl = out.len().to_i64()
+            patch_b_cond(mut out, a_str, COND_EQ, bail_lbl)
+            patch_b_cond(mut out, a_big, COND_EQ, bail_lbl)
+            patch_b_cond(mut out, b_str, COND_EQ, bail_lbl)
+            patch_b_cond(mut out, b_big, COND_EQ, bail_lbl)
+            add_fix(mut fixups, mut out, BFIX_LBL_BAIL, BFIX_UNCOND, 0)
+
+            patch_b_cond(mut out, same_word, COND_EQ, out.len().to_i64())
+            movz_x(mut out, 15, 1, 0)
+            let ret_t = emit_b_placeholder(mut out)
+
+            if wsub(st.resume_at, ret_t) < -134217728 { return false }
+            patch_b(mut out, ret_f, st.resume_at)
+            patch_b(mut out, ret_t, st.resume_at)
+        } else if st.kind == COLD_ABSTRACT_EQ {
+            cmp_x(mut out, 1, 27)
+            add_fix(mut fixups, mut out, BFIX_LBL_BAIL, BFIX_COND, COND_LO)
+            cmp_x(mut out, 0, 1)
+            let same_w = emit_b_placeholder(mut out)
+            lsr_x_imm(mut out, 9, 0, 32)
+            lsr_x_imm(mut out, 10, 1, 32)
+            imm32(mut out, 11, HI_UNDEF)
+            imm32(mut out, 12, HI_NULL)
+            cmp_w(mut out, 9, 11)
+            cset_x(mut out, 13, COND_EQ)
+            cmp_w(mut out, 9, 12)
+            cset_x(mut out, 14, COND_EQ)
+            orr_x(mut out, 13, 13, 14, 0)
+            cmp_w(mut out, 10, 11)
+            cset_x(mut out, 14, COND_EQ)
+            cmp_w(mut out, 10, 12)
+            cset_x(mut out, 15, COND_EQ)
+            orr_x(mut out, 14, 14, 15, 0)
+            orr_x(mut out, 15, 13, 14, 0)
+            add_fix(mut fixups, mut out, BFIX_LBL_BAIL, BFIX_CBZ_X, 15)
+            w32(mut out, 167772160 | wshl(14, 16) | wshl(13, 5) | 15) // and w15, w13, w14
+            emit_boolean(mut out, 0, 15)
+            let ret_n = emit_b_placeholder(mut out)
+
+            patch_b_cond(mut out, same_w, COND_EQ, out.len().to_i64())
+            imm64(mut out, 0, JS_BOOL_BASE | 1)
+            let ret_s = emit_b_placeholder(mut out)
+
+            if wsub(st.resume_at, ret_s) < -134217728 { return false }
+            patch_b(mut out, ret_n, st.resume_at)
+            patch_b(mut out, ret_s, st.resume_at)
+        } else if st.kind == COLD_TYPEOF {
+            lsr_x_imm(mut out, 9, 0, 32)
+            imm32(mut out, 10, HI_UNDEF)
+            cmp_w(mut out, 9, 10)
+            let is_u = emit_b_placeholder(mut out)
+            imm32(mut out, 10, HI_NULL)
+            cmp_w(mut out, 9, 10)
+            let is_n = emit_b_placeholder(mut out)
+            imm32(mut out, 10, HI_BOOL)
+            cmp_w(mut out, 9, 10)
+            let is_b = emit_b_placeholder(mut out)
+            imm32(mut out, 10, HI_STRING)
+            cmp_w(mut out, 9, 10)
+            let is_s = emit_b_placeholder(mut out)
+            imm32(mut out, 10, HI_SYMBOL)
+            cmp_w(mut out, 9, 10)
+            let is_y = emit_b_placeholder(mut out)
+            imm32(mut out, 10, HI_BIGINT)
+            cmp_w(mut out, 9, 10)
+            let is_g = emit_b_placeholder(mut out)
+            add_fix(mut fixups, mut out, BFIX_LBL_BAIL, BFIX_UNCOND, 0)
+
+            patch_b_cond(mut out, is_u, COND_EQ, out.len().to_i64())
+            ldr_x(mut out, 0, 19, ((CTX_STR_TYPEOF_BASE + 0) * 8).to_i64())
+            let d0 = emit_b_placeholder(mut out)
+
+            patch_b_cond(mut out, is_n, COND_EQ, out.len().to_i64())
+            ldr_x(mut out, 0, 19, ((CTX_STR_TYPEOF_BASE + 1) * 8).to_i64())
+            let d1 = emit_b_placeholder(mut out)
+
+            patch_b_cond(mut out, is_b, COND_EQ, out.len().to_i64())
+            ldr_x(mut out, 0, 19, ((CTX_STR_TYPEOF_BASE + 2) * 8).to_i64())
+            let d2 = emit_b_placeholder(mut out)
+
+            patch_b_cond(mut out, is_s, COND_EQ, out.len().to_i64())
+            ldr_x(mut out, 0, 19, ((CTX_STR_TYPEOF_BASE + 4) * 8).to_i64())
+            let d3 = emit_b_placeholder(mut out)
+
+            patch_b_cond(mut out, is_y, COND_EQ, out.len().to_i64())
+            ldr_x(mut out, 0, 19, ((CTX_STR_TYPEOF_BASE + 5) * 8).to_i64())
+            let d4 = emit_b_placeholder(mut out)
+
+            patch_b_cond(mut out, is_g, COND_EQ, out.len().to_i64())
+            ldr_x(mut out, 0, 19, ((CTX_STR_TYPEOF_BASE + 6) * 8).to_i64())
+            let d5 = emit_b_placeholder(mut out)
+
+            if wsub(st.resume_at, d5) < -134217728 { return false }
+            patch_b(mut out, d0, st.resume_at)
+            patch_b(mut out, d1, st.resume_at)
+            patch_b(mut out, d2, st.resume_at)
+            patch_b(mut out, d3, st.resume_at)
+            patch_b(mut out, d4, st.resume_at)
+            patch_b(mut out, d5, st.resume_at)
+        }
+    }
+    true
 }
 
 priv fn emit_call_arm64(
@@ -972,6 +1020,7 @@ priv fn emit_call_arm64(
     base: i64,
     argc: i64,
     is_method: bool,
+    entry_pos: i64,
     mut fixups: Vec<BranchFix>
 ) {
     let arg_start = if is_method { base + 2 } else { base + 1 }
@@ -987,6 +1036,16 @@ priv fn emit_call_arm64(
     }
     movz_x(mut out, 2, argc, 0)
 
+    // Direct self-recursion fast path: callee == [x29 + 32] -> bl own entry
+    // (preserving pre-frame depth & steps_left guards).
+    ldr_x(mut out, 9, 29, 32)
+    cmp_x(mut out, 0, 9)
+    let not_self = emit_b_placeholder(mut out)
+    let bl_at = emit_b_placeholder(mut out)
+    patch_bl(mut out, bl_at, entry_pos)
+    let after_self = emit_b_placeholder(mut out)
+
+    patch_b_cond(mut out, not_self, COND_NE, out.len().to_i64())
     // Resolve callee closure oid -> fid + 1 -> native code pointer.
     lsr_x_imm(mut out, 9, 0, 32)
     imm32(mut out, 10, HI_OBJECT)
@@ -1003,13 +1062,11 @@ priv fn emit_call_arm64(
     cmp_x(mut out, 12, 10)
     add_fix(mut fixups, mut out, BFIX_LBL_BAIL, BFIX_COND, COND_HS)
     ldr_x_idx(mut out, 16, 20, 12)
-    let compiled = emit_b_placeholder(mut out)
-    // Uncompiled eligible JS closure: request host compilation & retry!
-    str_x(mut out, 11, 19, (CTX_WANT_COMPILE_FID * 8).to_i64())
-    add_fix(mut fixups, mut out, BFIX_LBL_BAIL, BFIX_UNCOND, 0)
-
-    patch_cbnz_x(mut out, compiled, 16, out.len().to_i64())
+    // Uncompiled eligible closure jumps out-of-line; compiled path falls straight into blr x16.
+    add_fix(mut fixups, mut out, BFIX_LBL_WANT_COMPILE, BFIX_CBZ_X, 16)
     blr_x(mut out, 16)
+
+    patch_b(mut out, after_self, out.len().to_i64())
     add_fix(mut fixups, mut out, BFIX_LBL_ABORT, BFIX_CBNZ_X, 1)
     store_op(mut out, 0, base)
 }
@@ -1072,8 +1129,7 @@ priv fn mark_target(mut is_target: Vec<bool>, target_rel: i64, count: i64) {
 }
 
 priv fn collect_targets(code: bbp.vm.code.Code, start: i64, count: i64) -> Vec<bool> {
-    let is_target: Vec<bool> = Vec.with_capacity(count.to_u64())
-    for _ in 0..count { is_target.push(false) }
+    let is_target: Vec<bool> = Vec.filled(count.to_u64(), false)
     for i in 0..count {
         match code.ins[(start + i).to_u64()] {
             .Jump { to } => mark_target(mut is_target, to.to_i64() - start, count)
@@ -1112,15 +1168,16 @@ pub fn compile_method_arm64(
 
     let b = FnBuild { fid, start, count, const_base: f.constants.to_i64(), locals, params, max_depth, frame_size }
     let is_target = collect_targets(code, start, count)
-    let pc_offsets: Vec<i64> = Vec.with_capacity((count + 1).to_u64())
-    for _ in 0..(count + 1) { pc_offsets.push(-1) }
+    let pc_offsets: Vec<i64> = Vec.filled((count + 1).to_u64(), -1)
     let fixups: Vec<BranchFix> = []
+    let cold: Vec<ColdStub> = []
     let global_refs: i64 = 0
     let call_sites: i64 = 0
     let branch_count: i64 = 0
 
     let start_pos = out.len().to_i64()
     align16(mut out)
+    let entry_pos = out.len().to_i64()
     w32(mut out, 3573752927) // bti c
 
     // Pre-frame depth & step guards.
@@ -1204,7 +1261,7 @@ pub fn compile_method_arm64(
                 load_loc(mut out, 0, slot.to_i64())
                 if i + 1 < count && !is_target[(i + 1).to_u64()] {
                     let target_rel = i + 1 + rel.to_i64()
-                    emit_truthy_arm64(mut out, mut fixups)
+                    emit_truthy_arm64(mut out, mut cold)
                     branch_count += 1
                     if target_rel <= i {
                         let fall = emit_b_placeholder(mut out)
@@ -1361,7 +1418,7 @@ pub fn compile_method_arm64(
             }
             .TypeOf => {
                 load_op(mut out, 0, d - 1)
-                emit_typeof_arm64(mut out, mut fixups)
+                emit_typeof_arm64(mut out, mut cold)
                 store_op(mut out, 0, d - 1)
                 i += 1
             }
@@ -1396,7 +1453,7 @@ pub fn compile_method_arm64(
                     }
                     i += 2
                 } else {
-                    emit_binary_arm64(mut out, op, mut fixups)
+                    emit_binary_arm64(mut out, op, mut fixups, mut cold)
                     store_op(mut out, 0, d - 2)
                     i += 1
                 }
@@ -1442,7 +1499,7 @@ pub fn compile_method_arm64(
             .StrictEq => {
                 load_op(mut out, 0, d - 2)
                 load_op(mut out, 1, d - 1)
-                emit_strict_eq_flag_arm64(mut out, mut fixups)
+                emit_strict_eq_flag_arm64(mut out, mut cold)
                 emit_boolean(mut out, 0, 15)
                 store_op(mut out, 0, d - 2)
                 i += 1
@@ -1450,7 +1507,7 @@ pub fn compile_method_arm64(
             .StrictEqNot => {
                 load_op(mut out, 0, d - 2)
                 load_op(mut out, 1, d - 1)
-                emit_strict_eq_flag_arm64(mut out, mut fixups)
+                emit_strict_eq_flag_arm64(mut out, mut cold)
                 if i + 1 < count && !is_target[(i + 1).to_u64()] {
                     // eor x15, x15, #1 -> use cmp + cset eq
                     cmp_imm(mut out, 15, 0)
@@ -1467,7 +1524,7 @@ pub fn compile_method_arm64(
             .StrictEqJumpUnless { to } => {
                 load_op(mut out, 0, d - 2)
                 load_op(mut out, 1, d - 1)
-                emit_strict_eq_flag_arm64(mut out, mut fixups)
+                emit_strict_eq_flag_arm64(mut out, mut cold)
                 if i + 1 < count && !is_target[(i + 1).to_u64()] {
                     let target_rel = to.to_i64() - start
                     branch_count += 1
@@ -1489,7 +1546,7 @@ pub fn compile_method_arm64(
             .StrictEqNotBranch { to } => {
                 load_op(mut out, 0, d - 2)
                 load_op(mut out, 1, d - 1)
-                emit_strict_eq_flag_arm64(mut out, mut fixups)
+                emit_strict_eq_flag_arm64(mut out, mut cold)
                 if i + 2 < count && !is_target[(i + 1).to_u64()] && !is_target[(i + 2).to_u64()] {
                     let target_rel = to.to_i64() - start
                     branch_count += 1
@@ -1510,7 +1567,7 @@ pub fn compile_method_arm64(
             }
             .Not => {
                 load_op(mut out, 0, d - 1)
-                emit_truthy_arm64(mut out, mut fixups)
+                emit_truthy_arm64(mut out, mut cold)
                 cmp_imm(mut out, 0, 0)
                 cset_x(mut out, 15, COND_EQ)
                 emit_boolean(mut out, 0, 15)
@@ -1519,7 +1576,7 @@ pub fn compile_method_arm64(
             }
             .NotBranch { to } => {
                 load_op(mut out, 0, d - 1)
-                emit_truthy_arm64(mut out, mut fixups)
+                emit_truthy_arm64(mut out, mut cold)
                 if i + 1 < count && !is_target[(i + 1).to_u64()] {
                     let target_rel = to.to_i64() - start
                     branch_count += 1
@@ -1552,7 +1609,7 @@ pub fn compile_method_arm64(
             .JumpUnless { to } => {
                 let target_rel = to.to_i64() - start
                 load_op(mut out, 0, d - 1)
-                emit_truthy_arm64(mut out, mut fixups)
+                emit_truthy_arm64(mut out, mut cold)
                 branch_count += 1
                 if target_rel <= i {
                     let fall = emit_b_placeholder(mut out)
@@ -1567,13 +1624,13 @@ pub fn compile_method_arm64(
             .Call { argc } => {
                 let n = argc.to_i64()
                 call_sites += 1
-                emit_call_arm64(mut out, d - n - 1, n, false, mut fixups)
+                emit_call_arm64(mut out, d - n - 1, n, false, entry_pos, mut fixups)
                 i += 1
             }
             .CallMethod { argc } => {
                 let n = argc.to_i64()
                 call_sites += 1
-                emit_call_arm64(mut out, d - n - 2, n, true, mut fixups)
+                emit_call_arm64(mut out, d - n - 2, n, true, entry_pos, mut fixups)
                 i += 1
             }
             .Return => {
@@ -1594,6 +1651,9 @@ pub fn compile_method_arm64(
     ldp_x(mut out, 29, 30, 31, 0)
     add_imm(mut out, 31, 31, frame_size)
     ret_ins(mut out)
+
+    let l_want_compile = out.len().to_i64()
+    str_x(mut out, 11, 19, (CTX_WANT_COMPILE_FID * 8).to_i64())
 
     let l_bail = out.len().to_i64()
     movz_x(mut out, 9, STATUS_BAIL.to_i64(), 0)
@@ -1627,9 +1687,15 @@ pub fn compile_method_arm64(
     movz_x(mut out, 1, 1, 0)
     ret_ins(mut out)
 
+    if !emit_cold_stubs_arm64(mut out, cold, mut fixups) {
+        return fail
+    }
+
     for fx in fixups {
         let tgt: i64 = if fx.target_rel == BFIX_LBL_BAIL {
             l_bail
+        } else if fx.target_rel == BFIX_LBL_WANT_COMPILE {
+            l_want_compile
         } else if fx.target_rel == BFIX_LBL_STEPS {
             l_steps
         } else if fx.target_rel == BFIX_LBL_RET {
@@ -1764,6 +1830,11 @@ priv fn x64_sse_bin(mut out: Vec<u8>, opc: u8) {
     out.push(0x66); out.push(0x48); out.push(0x0f); out.push(0x6e); out.push(0xc9)
     out.push(0xf2); out.push(0x0f); out.push(opc); out.push(0xc1)
     out.push(0x66); out.push(0x48); out.push(0x0f); out.push(0x7e); out.push(0xc0)
+    // Canonicalize negative NaN into CANON_NAN so it never collides with NaN-box tags.
+    x64_mov_imm64(mut out, 11, NAN_THRESHOLD)
+    out.push(0x4c); out.push(0x39); out.push(0xd8) // cmp rax, r11
+    x64_mov_imm64(mut out, 10, CANON_NAN)
+    out.push(0x49); out.push(0x0f); out.push(0x43); out.push(0xc2) // cmovae rax, r10
 }
 
 priv fn x64_check_num(mut out: Vec<u8>, reg_rcx: bool, mut fixups: Vec<BranchFix>) {
@@ -1844,8 +1915,7 @@ pub fn compile_method_x64(
     let frame_size = (slot_bytes + 15) & (-16)
     if frame_size >= 16384 { return fail }
 
-    let pc_offsets: Vec<i64> = Vec.with_capacity((count + 1).to_u64())
-    for _ in 0..(count + 1) { pc_offsets.push(-1) }
+    let pc_offsets: Vec<i64> = Vec.filled((count + 1).to_u64(), -1)
     let fixups: Vec<BranchFix> = []
     let global_refs: i64 = 0
     let call_sites: i64 = 0
@@ -1870,7 +1940,7 @@ pub fn compile_method_x64(
     out.push(0x49); out.push(0x83); out.push(0xc2); out.push(0x01)
     x64_store_rbx(mut out, 10, CTX_DEPTH)
 
-    // Initialize locals to undefined or passed args (rcx, r8, r9).
+    // Initialize locals to undefined or passed args (rcx, r8, r9, and ctx[CTX_ENTRY_ARG0+3..5]).
     x64_mov_imm64(mut out, 10, JS_UNDEF)
     for l in 0..locals {
         if l < params && l < 3 {
@@ -1880,6 +1950,13 @@ pub fn compile_method_x64(
             out.push(0x4c); out.push(0x89); out.push(0xd0)
             out.push(if arg_reg >= 8 { 0x49 } else { 0x48 })
             out.push(0x0f); out.push(0x47); out.push(0xc0 | (arg_reg & 7))
+            x64_store_rbp(mut out, 0, (3 + l) * 8)
+        } else if l < params && l < 6 {
+            x64_load_rbx(mut out, 11, CTX_ENTRY_ARG0 + l.to_u64())
+            // cmp rdx, l; mov rax, r10; cmova rax, r11
+            out.push(0x48); out.push(0x83); out.push(0xfa); out.push(l.to_u8())
+            out.push(0x4c); out.push(0x89); out.push(0xd0)
+            out.push(0x49); out.push(0x0f); out.push(0x47); out.push(0xc3)
             x64_store_rbp(mut out, 0, (3 + l) * 8)
         } else {
             x64_store_rbp(mut out, 10, (3 + l) * 8)
@@ -1894,7 +1971,8 @@ pub fn compile_method_x64(
         match code.ins[abs_pc.to_u64()] {
             .Const { k } | .ConstTest { k, .. } => {
                 let cidx = f.constants.to_i64() + k.to_i64()
-                if cidx >= 0 && cidx.to_u64() < code.constants.len() {
+                if cidx < 0 { return fail }
+                if cidx.to_u64() < code.constants.len() {
                     let cv = code.constants[cidx.to_u64()]
                     if bbp.vm.value.is_number(cv) || bbp.vm.value.is_undefined(cv) || bbp.vm.value.is_null(cv) || bbp.vm.value.is_bool(cv) {
                         x64_mov_imm64(mut out, 0, cv.word)
@@ -1902,8 +1980,12 @@ pub fn compile_method_x64(
                         continue
                     }
                 }
-                x64_load_rbx(mut out, 11, CTX_CONSTS_PTR)
-                out.push(0x49); out.push(0x8b); out.push(0x83); x64_u32(mut out, (cidx * 8).to_u32())
+                x64_load_rbx(mut out, 10, CTX_CONSTS_LEN)
+                x64_mov_imm64(mut out, 11, cidx.to_u64())
+                out.push(0x4d); out.push(0x39); out.push(0xd3) // cmp r11, r10
+                fixups.push(BranchFix { at: x64_jcc_placeholder(mut out, 0x83), target_rel: BFIX_LBL_BAIL, kind: BFIX_COND, cond_or_reg: 0 })
+                x64_load_rbx(mut out, 10, CTX_CONSTS_PTR)
+                out.push(0x4b); out.push(0x8b); out.push(0x04); out.push(0xda) // mov rax, [r10 + r11*8]
                 x64_store_rbp(mut out, 0, (3 + locals + d) * 8)
             }
             .Undefined => {
@@ -1952,7 +2034,11 @@ pub fn compile_method_x64(
                 let .Some(gname) = code_str_utf8(code, cv) else { return fail }
                 let gidx = globals.intern(gname)
                 global_refs += 1
-                out.push(0x49); out.push(0x8b); out.push(0x86); x64_u32(mut out, (gidx * 8).to_u32()) // mov rax, [r14 + gidx*8]
+                x64_load_rbx(mut out, 10, CTX_GLOBALS_LEN)
+                x64_mov_imm64(mut out, 11, gidx)
+                out.push(0x4d); out.push(0x39); out.push(0xd3) // cmp r11, r10
+                fixups.push(BranchFix { at: x64_jcc_placeholder(mut out, 0x83), target_rel: BFIX_LBL_BAIL, kind: BFIX_COND, cond_or_reg: 0 })
+                out.push(0x4b); out.push(0x8b); out.push(0x04); out.push(0xde) // mov rax, [r14 + r11*8]
                 x64_mov_imm64(mut out, 11, JS_HOLE)
                 out.push(0x4c); out.push(0x39); out.push(0xd8) // cmp rax, r11
                 fixups.push(BranchFix { at: x64_jcc_placeholder(mut out, 0x84), target_rel: BFIX_LBL_BAIL, kind: BFIX_COND, cond_or_reg: 0 })
@@ -1987,19 +2073,32 @@ pub fn compile_method_x64(
                 x64_load_rbp(mut out, 0, (3 + locals + d - 1) * 8)
                 x64_mov_imm64(mut out, 11, JS_BOOL_BASE)
                 out.push(0x4c); out.push(0x39); out.push(0xd8)
-                fixups.push(BranchFix { at: x64_jcc_placeholder(mut out, 0x84), target_rel, kind: BFIX_COND, cond_or_reg: 0 })
+                if target_rel <= i {
+                    let not_false = x64_jcc_placeholder(mut out, 0x85) // jne
+                    out.push(0x49); out.push(0x83); out.push(0xef); out.push(0x01) // sub r15, 1
+                    fixups.push(BranchFix { at: x64_jcc_placeholder(mut out, 0x8e), target_rel: BFIX_LBL_STEPS, kind: BFIX_COND, cond_or_reg: 0 })
+                    fixups.push(BranchFix { at: x64_jmp_placeholder(mut out), target_rel, kind: BFIX_UNCOND, cond_or_reg: 0 })
+                    x64_patch_rel32(mut out, not_false, out.len().to_i64())
+                } else {
+                    fixups.push(BranchFix { at: x64_jcc_placeholder(mut out, 0x84), target_rel, kind: BFIX_COND, cond_or_reg: 0 })
+                }
                 x64_mov_imm64(mut out, 11, JS_BOOL_BASE | 1)
                 out.push(0x4c); out.push(0x39); out.push(0xd8)
                 fixups.push(BranchFix { at: x64_jcc_placeholder(mut out, 0x85), target_rel: BFIX_LBL_BAIL, kind: BFIX_COND, cond_or_reg: 0 })
             }
             .Call { argc } => {
                 let n = argc.to_i64()
-                if n > 3 {
+                if n > 6 {
                     fixups.push(BranchFix { at: x64_jmp_placeholder(mut out), target_rel: BFIX_LBL_BAIL, kind: BFIX_UNCOND, cond_or_reg: 0 })
                 } else {
                     call_sites += 1
                     let base = d - n - 1
-                    for j in 0..n {
+                    for j in 3..n {
+                        x64_load_rbp(mut out, 0, (3 + locals + base + 1 + j) * 8)
+                        x64_store_rbx(mut out, 0, CTX_ENTRY_ARG0 + j.to_u64())
+                    }
+                    let reg_n = if n < 3 { n } else { 3 }
+                    for j in 0..reg_n {
                         let reg: u8 = if j == 0 { 1 } else if j == 1 { 8 } else { 9 }
                         x64_load_rbp(mut out, reg, (3 + locals + base + 1 + j) * 8)
                     }
@@ -2018,10 +2117,17 @@ pub fn compile_method_x64(
                     out.push(0x4d); out.push(0x8b); out.push(0x5c); out.push(0xc5); out.push(0x00) // mov r11, [r13 + rax*8]
                     out.push(0x4d); out.push(0x85); out.push(0xdb)
                     fixups.push(BranchFix { at: x64_jcc_placeholder(mut out, 0x84), target_rel: BFIX_LBL_BAIL, kind: BFIX_COND, cond_or_reg: 0 })
-                    out.push(0x49); out.push(0xff); out.push(0xcb) // dec r11
+                    out.push(0x4c); out.push(0x89); out.push(0xd8) // mov rax, r11 (fid + 1)
+                    out.push(0x49); out.push(0xff); out.push(0xcb) // dec r11 (fid)
+                    x64_load_rbx(mut out, 10, CTX_FN_TABLE_LEN)
+                    out.push(0x4d); out.push(0x39); out.push(0xd3) // cmp r11, r10
+                    fixups.push(BranchFix { at: x64_jcc_placeholder(mut out, 0x83), target_rel: BFIX_LBL_BAIL, kind: BFIX_COND, cond_or_reg: 0 })
                     out.push(0x4f); out.push(0x8b); out.push(0x1c); out.push(0xdc) // mov r11, [r12 + r11*8]
                     out.push(0x4d); out.push(0x85); out.push(0xdb)
-                    fixups.push(BranchFix { at: x64_jcc_placeholder(mut out, 0x84), target_rel: BFIX_LBL_BAIL, kind: BFIX_COND, cond_or_reg: 0 })
+                    let compiled = x64_jcc_placeholder(mut out, 0x85) // jnz compiled
+                    x64_store_rbx(mut out, 0, CTX_WANT_COMPILE_FID)
+                    fixups.push(BranchFix { at: x64_jmp_placeholder(mut out), target_rel: BFIX_LBL_BAIL, kind: BFIX_UNCOND, cond_or_reg: 0 })
+                    x64_patch_rel32(mut out, compiled, out.len().to_i64())
                     out.push(0x41); out.push(0xff); out.push(0xd3) // call r11
                     out.push(0x48); out.push(0x85); out.push(0xd2) // test rdx, rdx
                     fixups.push(BranchFix { at: x64_jcc_placeholder(mut out, 0x85), target_rel: BFIX_LBL_ABORT, kind: BFIX_COND, cond_or_reg: 0 })

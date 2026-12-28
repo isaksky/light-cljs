@@ -190,25 +190,35 @@ priv fn compile_trace(
 
     // Deduplicate machine code bytes across compilations.
     let reused_addr: u64 = 0
+    let reused_key_start: u64 = 0
+    let reused_key_len: u64 = 0
     for pg in c.pages {
         if pg.words == words && bytes_eq_slice(c.keys, pg.key_start, pg.key_len, buf) {
             reused_addr = pg.addr
+            reused_key_start = pg.key_start
+            reused_key_len = pg.key_len
             c.stats.reused += 1
             break
         }
     }
-    let addr = if reused_addr != 0 {
-        reused_addr
+    let addr: u64 = 0
+    let key_start: u64 = 0
+    let key_len: u64 = 0
+    if reused_addr != 0 {
+        addr = reused_addr
+        key_start = reused_key_start
+        key_len = reused_key_len
     } else {
         let a = c.pool.publish_code(buf)
         if a == 0 { return -1 }
         c.stats.compiled += 1
-        a
+        addr = a
+        key_start = c.keys.len()
+        key_len = buf.len()
+        c.keys.reserve(key_len)
+        for b in buf { c.keys.push(b) }
     }
     if words { c.stats.integer_plans += 1 } else { c.stats.float_plans += 1 }
-    let key_start = c.keys.len()
-    let key_len = buf.len()
-    for b in buf { c.keys.push(b) }
     let pidx = c.pages.len().to_i64()
     c.pages.push(JitPage {
         addr
@@ -329,7 +339,9 @@ pub fn advance(
             for j in 0..lc.trace.members.len() {
                 let m = lc.trace.members[j]
                 let v = std.f64.from_bits(ptr.read_at(128 + nw + j))
-                h.objs[m.owner.to_u64()].props[m.slot.to_u64()].value = bbp.vm.value.number(v)
+                let moid = m.owner.to_u64()
+                h.objs[moid].props[m.slot.to_u64()].value = bbp.vm.value.number(v)
+                h.note_prop_write(moid)
                 lc.trace.regs[m.initial.to_u64()] = v
             }
         }
