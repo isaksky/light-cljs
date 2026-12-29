@@ -484,7 +484,9 @@ Passing `--stats` to `compile`, `release`, or `watch` prints structured diagnost
 
 ## Parallel compilation
 
-`--jobs N` (experimental) with `compile`, `release`, or `debug compile` grants `N` CPU work slots including the calling thread (at most `N - 1` worker threads). The default is `1`. See the [parallel build measurements](../benchmarks/three-way-comparison.md#parallel-builds) for the generated projects. The [December Penpot release](../benchmarks/penpot-comparison.md#compiler-compatibility) built with one job and hit an analyzer bounds check with `--jobs 8`. The [October Penpot results](../benchmarks/compiler-concurrency.md#stage-a-gate-light-cljs-343-october-19-2026) used an earlier compiler.
+Use `--jobs N` with `compile`, `release`, or `debug compile` to set the number of CPU work slots. The default is one. The calling thread uses one slot, so `--jobs 8` allows up to seven worker threads. In `light-cljs.edn`, use [`:compile-threads`](build-configuration.md#top-level-keys) to set the project default.
+
+The speedup depends on how much work can run independently. See the [generated project measurements](../benchmarks/three-way-comparison.md#parallel-builds) and the [Penpot comparison](../benchmarks/penpot-comparison.md).
 
 - **Parallel work** includes reading and parsing sources, analyzing deferred definition bodies and, when eligible, analyzing later namespaces speculatively. The coordinator merges results in source order.
 - **Determinism & stateful macros:** warnings and errors (first failing unit in source order; remaining work cancelled) match `--jobs 1`. Because each worker isolate has its own compile-time state, cross-namespace macro side effects are invisible across isolates unless the provider is declared with `--cache-blocker NS` (which pins `NS` and all namespaces referencing it to the coordinator isolate in source order; `^:light-cljs/no-cache` does not provide this affinity).
