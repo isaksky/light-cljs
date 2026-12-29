@@ -46,6 +46,7 @@ pub struct PendingPublish {
     artifact: light_cljs.namespace_artifact.NamespaceArtifact
     fields: light_cljs.artifact_codec.ManifestFields
     artifact_slot: u64
+    discovery: Option<light_cljs.artifact_store.DiscoveryMeta>
 }
 
 priv struct ValidatedCand {
@@ -374,6 +375,7 @@ pub struct CompileCache {
     complete_objects: Map<light_cljs.sha256.Digest, LoadedShellCand>
     snapshot_total_bytes: u64
     published_names: Vec<str>
+    pending_catalog_indexes: Vec<light_cljs.artifact_store.Index>
 }
 
 pub fn CompileCache.open(
@@ -443,6 +445,7 @@ pub fn CompileCache.open_with_config(
         complete_objects: Map.new()
         snapshot_total_bytes: 0
         published_names: []
+        pending_catalog_indexes: []
     }
 }
 
@@ -498,11 +501,16 @@ pub fn CompileCache.open_with_config_slots(
         complete_objects: Map.new()
         snapshot_total_bytes
         published_names: []
+        pending_catalog_indexes: []
     }
 }
 
 pub fn CompileCache.candidate_names(c: CompileCache) -> Set<str> {
     c.snapshot.candidate_names()
+}
+
+pub fn CompileCache.clone_snapshot(c: CompileCache) -> light_cljs.artifact_store.Snapshot {
+    c.snapshot.clone_snapshot()
 }
 
 pub fn CompileCache.set_slots(mut c: CompileCache, slots: light_cljs.scheduler.Slots) {
@@ -692,7 +700,7 @@ priv fn CompileCache.lookup_namespace_inner(
                     }
                 }
                 c.counts.bytes_read += bs.len()
-                let m = match try light_cljs.artifact_codec_decode.read_manifest(bs.view_of(), c.limits) {
+                let m = match try light_cljs.artifact_codec_decode.read_manifest_verified(bs.view_of(), c.limits) {
                     .Ok(mm) => move mm
                     .Err(err) => {
                         c.note_miss("undecodable", err.display())
@@ -1199,7 +1207,7 @@ priv fn CompileCache.lookup_batched_inner(
     let loaded = std.tasks.for_n_bounded(specs.len(), io_w) { i =>
         let st = light_cljs.artifact_store.Store.open(store_dir)
         let res: Option<LoadedCand> = match st.read_object(specs[i], limits_copy.max_bytes) {
-            .Ok(bs) => match try light_cljs.artifact_codec_decode.read_manifest(bs.view_of(), limits_copy) {
+            .Ok(bs) => match try light_cljs.artifact_codec_decode.read_manifest_verified(bs.view_of(), limits_copy) {
                 .Ok(m) => .Some(LoadedCand { bytes: move bs, manifest: move m })
                 .Err(_) => .None
             }
@@ -1417,7 +1425,7 @@ pub fn CompileCache.lookup_batch_hits_with_backend(
             if i < specs.len() {
                 let st = light_cljs.artifact_store.Store.open(store_dir)
                 let res: (Option<LoadedCand>, light_cljs.sha256.Digest) = match st.read_object(specs[i], limits_copy.max_bytes) {
-                    .Ok(bs) => match try light_cljs.artifact_codec_decode.read_manifest(bs.view_of(), limits_copy) {
+                    .Ok(bs) => match try light_cljs.artifact_codec_decode.read_manifest_verified(bs.view_of(), limits_copy) {
                         .Ok(m) => (.Some(LoadedCand { bytes: move bs, manifest: move m }), zero_digest())
                         .Err(_) => (.None, zero_digest())
                     }
@@ -1461,7 +1469,7 @@ pub fn CompileCache.lookup_batch_hits_with_backend(
             if i < to_read.len() {
                 let st = light_cljs.artifact_store.Store.open(store_dir)
                 let res: (Option<LoadedCand>, light_cljs.sha256.Digest) = match st.read_object(to_read[i], limits_copy.max_bytes) {
-                    .Ok(bs) => match try light_cljs.artifact_codec_decode.read_manifest(bs.view_of(), limits_copy) {
+                    .Ok(bs) => match try light_cljs.artifact_codec_decode.read_manifest_verified(bs.view_of(), limits_copy) {
                         .Ok(m) => (.Some(LoadedCand { bytes: move bs, manifest: move m }), zero_digest())
                         .Err(_) => (.None, zero_digest())
                     }
@@ -1988,7 +1996,7 @@ pub fn read_batch_shells_direct(
             match st.read_object(specs[i], limits_copy.max_bytes) {
                 .Ok(bs) => {
                     local_bytes += bs.len()
-                    match try light_cljs.artifact_codec_decode.read_manifest(bs.view_of(), limits_copy) {
+                    match try light_cljs.artifact_codec_decode.read_manifest_verified(bs.view_of(), limits_copy) {
                         .Ok(m) => {
                             let sres = try light_cljs.artifact_codec_decode.decode_shell_from_manifest_owned(move bs, m, limits_copy, false)
                             local_shells.push((i, .Some(LoadedShellCand { manifest: move m, shell: move sres })))
@@ -2242,7 +2250,7 @@ pub fn CompileCache.lookup_batch_shells_with_digests(
             let res: (Option<LoadedShellCand>, u64) = match st.read_object(specs[i], limits_copy.max_bytes) {
                 .Ok(bs) => {
                     let blen = bs.len()
-                    match try light_cljs.artifact_codec_decode.read_manifest(bs.view_of(), limits_copy) {
+                    match try light_cljs.artifact_codec_decode.read_manifest_verified(bs.view_of(), limits_copy) {
                         .Ok(m) => {
                             let sres = try light_cljs.artifact_codec_decode.decode_shell_from_manifest_owned(move bs, m, limits_copy, false)
                             (.Some(LoadedShellCand { manifest: move m, shell: move sres }), blen)
@@ -2272,7 +2280,7 @@ pub fn CompileCache.lookup_batch_shells_with_digests(
             let loaded = std.tasks.for_n_bounded(to_read.len(), io_w) { i =>
                 let st = light_cljs.artifact_store.Store.open(store_dir)
                 let res: Option<LoadedCand> = match st.read_object(to_read[i], limits_copy.max_bytes) {
-                    .Ok(bs) => match try light_cljs.artifact_codec_decode.read_manifest(bs.view_of(), limits_copy) {
+                    .Ok(bs) => match try light_cljs.artifact_codec_decode.read_manifest_verified(bs.view_of(), limits_copy) {
                         .Ok(m) => .Some(LoadedCand { bytes: move bs, manifest: move m })
                         .Err(_) => .None
                     }
@@ -2674,6 +2682,23 @@ pub fn CompileCache.publish_namespace_with_view(
     move declarations: Option<light_cljs.dependency_manifest.DeclarationView>
     move artifact_res: Result<light_cljs.namespace_artifact.NamespaceArtifact, str>
 ) needs { std.sys.Fs, std.sys.Clock } {
+    c.publish_namespace_with_view_and_discovery(
+        loader, text, compile_half_text, program_namespaces, has_macros, log, move declarations, .None, move artifact_res
+    )
+}
+
+pub fn CompileCache.publish_namespace_with_view_and_discovery(
+    mut c: CompileCache
+    loader: light_cljs.dependency_manifest.LoaderRecord
+    text: str
+    compile_half_text: Option<str>
+    program_namespaces: [str]
+    has_macros: bool
+    log: light_cljs.dependency_manifest.ObservationLog
+    move declarations: Option<light_cljs.dependency_manifest.DeclarationView>
+    move discovery: Option<light_cljs.artifact_store.DiscoveryMeta>
+    move artifact_res: Result<light_cljs.namespace_artifact.NamespaceArtifact, str>
+) needs { std.sys.Fs, std.sys.Clock } {
     c.clear_prefetch()
     let t0 = std.sys.Clock.now()
     let name = loader.sources[c.prefix.len()].name.clone()
@@ -2733,14 +2758,15 @@ pub fn CompileCache.publish_namespace_with_view(
         }
     }
     let pub_ts = std.sys.Clock.now() / 1000000000
-    let entry_res = try c.store.publish_raw_object(name, key.digest, encoded.view_of(), art.names, pub_ts)
-    match entry_res {
-        .Ok(entry) => {
+    let entry_res = try c.store.publish_raw_object_deferred_catalog(name, key.digest, encoded.view_of(), art.names, pub_ts, move discovery)
+    match move entry_res {
+        .Ok((entry, idx)) => {
             c.counts.published += 1
             c.counts.bytes_written += entry.bytes
             c.in_use.push(entry.artifact)
             c.artifacts.push(.Some(entry.artifact))
             c.published_names.push(name.clone())
+            c.pending_catalog_indexes.push(move idx)
         }
         .Err(_) => {
             c.counts.unpublished.push((name, "the cache cannot be written"))
@@ -2769,12 +2795,17 @@ priv fn encode_object(
         let artifact = store.write_raw_object_unlocked(bytes.view_of()) catch {
             std.sys.IoError { .. } => fail light_cljs.artifact_codec.EncodeError { msg: "the cache cannot be written" }
         }
+        let disc_copy: Option<light_cljs.artifact_store.DiscoveryMeta> = match item.discovery {
+            .Some(d) => .Some(d.clone_meta())
+            .None => .None
+        }
         light_cljs.artifact_store.Entry {
             key: item.key_digest
             artifact
             bytes: bytes.len()
             published
             names: clone_gen_names(item.artifact.names)
+            discovery: move disc_copy
         }
     }
     WrittenObject { slot: item.artifact_slot, name: item.ns_name.clone(), entry: move entry }
@@ -2913,8 +2944,25 @@ pub fn CompileCache.publish_namespace_deferred_with_view(
     move declarations: Option<light_cljs.dependency_manifest.DeclarationView>
     move artifact_res: Result<light_cljs.namespace_artifact.NamespaceArtifact, str>
 ) needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    c.publish_namespace_deferred_with_view_and_discovery(
+        loader, text, compile_half_text, program_namespaces, has_macros, log, move declarations, .None, move artifact_res
+    )
+}
+
+pub fn CompileCache.publish_namespace_deferred_with_view_and_discovery(
+    mut c: CompileCache
+    loader: light_cljs.dependency_manifest.LoaderRecord
+    text: str
+    compile_half_text: Option<str>
+    program_namespaces: [str]
+    has_macros: bool
+    log: light_cljs.dependency_manifest.ObservationLog
+    move declarations: Option<light_cljs.dependency_manifest.DeclarationView>
+    move discovery: Option<light_cljs.artifact_store.DiscoveryMeta>
+    move artifact_res: Result<light_cljs.namespace_artifact.NamespaceArtifact, str>
+) needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
     if c.slots.count <= 1 {
-        c.publish_namespace_with_view(loader, text, compile_half_text, program_namespaces, has_macros, log, move declarations, move artifact_res)
+        c.publish_namespace_with_view_and_discovery(loader, text, compile_half_text, program_namespaces, has_macros, log, move declarations, move discovery, move artifact_res)
         return
     }
     c.clear_prefetch()
@@ -2982,6 +3030,7 @@ pub fn CompileCache.publish_namespace_deferred_with_view(
         artifact: move art
         fields: move fields
         artifact_slot: slot
+        discovery: move discovery
     })
     c.counts.write_time_ns += std.sys.Clock.now() - t0
     if c.pending_publishes.len() >= PUBLISH_BATCH_MAX {
@@ -3150,8 +3199,20 @@ pub fn CompileCache.collect_observations(c: CompileCache) -> light_cljs.dependen
     move out
 }
 
+priv fn CompileCache.flush_catalog_updates(mut c: CompileCache) needs { std.sys.Fs, std.sys.Stdio } {
+    if c.pending_catalog_indexes.is_empty() { return }
+    let t0 = std.perf.now_ns()
+    let updates = std.mem.take(mut c.pending_catalog_indexes)
+    if (try c.store.merge_catalog_updates(updates.view_of())) is .Err(std.sys.IoError { kind, .. }) {
+        std.sys.Stdio.eprintln("warning: cannot update the compiler cache catalog in ${c.store.root}: ${kind.message()}")
+    }
+    let t1 = std.perf.now_ns()
+    if t1 > t0 { c.counts.write_time_ns += t1 - t0 }
+}
+
 pub fn CompileCache.finish_parallel_with_output(mut c: CompileCache) -> (light_cljs.compile_stats.CacheCounts, OutputCache) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
     c.flush_publishes()
+    c.flush_catalog_updates()
     c.loaded_objects.clear()
     let out_cache = c.build_output_cache()
     if c.counts.published > 0 || c.saw_damage {
@@ -3169,6 +3230,7 @@ pub fn CompileCache.finish_parallel_with_output(mut c: CompileCache) -> (light_c
 }
 
 pub fn CompileCache.finish_with_output(mut c: CompileCache) -> (light_cljs.compile_stats.CacheCounts, OutputCache) needs { std.sys.Fs, std.sys.Stdio } {
+    c.flush_catalog_updates()
     c.loaded_objects.clear()
     let out_cache = c.build_output_cache()
     if c.counts.published > 0 || c.saw_damage {

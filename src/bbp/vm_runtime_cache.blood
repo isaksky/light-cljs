@@ -7,7 +7,7 @@ const FNV_OFFSET_A: u64 = 14695981039346656037
 const FNV_PRIME_A: u64 = 1099511628211
 const FNV_OFFSET_B: u64 = 14695981039346656037 ^ 0x9E3779B97F4A7C15
 const FNV_PRIME_B: u64 = 1099511628211
-const REALM_CACHE_EPOCH: u64 = 2
+const REALM_CACHE_EPOCH: u64 = 3
 
 @overflow(wrap)
 priv fn fnv_byte(h: u64, b: u8, prime: u64) -> u64 {

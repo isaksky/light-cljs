@@ -600,6 +600,18 @@ priv fn validate_obj_entry(snap: VmSnapshot, o: SnapObj) -> bool {
     true
 }
 
+pub fn validate_header_and_realm(snap: VmSnapshot, mut ctrl: SnapControl) -> bool {
+    let hd = snap.header
+    if hd.version != SNAPSHOT_VERSION { return reject(mut ctrl, .Version) }
+    if hd.checkpoint <= 0 { return reject(mut ctrl, .Identity) }
+    if !hd.code_valid { return reject(mut ctrl, .Code) }
+    if !validate_header_counts(snap) { return reject(mut ctrl, .Length) }
+    if snap.sym_for_keys.len() != snap.sym_for_vals.len() { return reject(mut ctrl, .Length) }
+    if hd.microtask_head > snap.microtasks.len() { return reject(mut ctrl, .Length) }
+    if !validate_realm_ids(snap) { return reject(mut ctrl, .Link) }
+    true
+}
+
 pub fn validate(snap: VmSnapshot, mut ctrl: SnapControl) -> bool {
     if !poll(mut ctrl, 1) { return false }
     let hd = snap.header
@@ -764,14 +776,19 @@ pub fn capture_with_options(
     for o in h.objs {
         total_elems += o.elems.len()
         total_props += o.props.len()
-        total_priv += o.priv_props.len()
+        if o.priv_props_id != bbp.vm.eval_core.NONE_OID {
+            let ppid = o.priv_props_id.to_u64()
+            if ppid < h.priv_prop_tables.len() {
+                total_priv += h.priv_prop_tables[ppid].len()
+            }
+        }
     }
     let objs: Vec<SnapObj> = Vec.with_capacity(h.objs.len())
     let elems: Vec<bbp.vm.value.Value> = Vec.with_capacity(total_elems)
     let props: Vec<bbp.vm.eval_core.Prop> = Vec.with_capacity(total_props)
     let priv_props: Vec<bbp.vm.eval_core.Prop> = Vec.with_capacity(total_priv)
     for o in h.objs {
-        let flags: u8 = 0
+        let flags: u8 = o.flags & 62u8
         let proto_id: u32 = match o.proto {
             .Some(pid) => {
                 flags |= FLAG_HAS_PROTO
@@ -779,11 +796,6 @@ pub fn capture_with_options(
             }
             .None => 0
         }
-        if o.cell_init { flags |= FLAG_CELL_INIT }
-        if o.cell_immutable { flags |= FLAG_CELL_IMMUTABLE }
-        if o.extensible { flags |= FLAG_EXTENSIBLE }
-        if o.frozen { flags |= FLAG_FROZEN }
-        if o.sealed { flags |= FLAG_SEALED }
         let es = elems.len().to_u32()
         let el = o.elems.len().to_u32()
         elems.append_copy(o.elems)
@@ -791,15 +803,20 @@ pub fn capture_with_options(
         let pl = o.props.len().to_u32()
         for p in o.props { props.push(clone_prop(p)) }
         let prs = priv_props.len().to_u32()
-        let prl = o.priv_props.len().to_u32()
-        for p in o.priv_props { priv_props.push(clone_prop(p)) }
+        let prl: u32 = if o.priv_props_id != bbp.vm.eval_core.NONE_OID {
+            let ppid = o.priv_props_id.to_u64()
+            if ppid < h.priv_prop_tables.len() {
+                for p in h.priv_prop_tables[ppid] { priv_props.push(clone_prop(p)) }
+                h.priv_prop_tables[ppid].len().to_u32()
+            } else { 0 }
+        } else { 0 }
         objs.push(SnapObj {
             kind: o.kind
             flags
             proto: proto_id
             func_id: o.func_id
-            captures_start: o.captures_start.to_u32()
-            captures_len: o.captures_len.to_u32()
+            captures_start: o.captures_start
+            captures_len: o.captures_len
             iter_idx: o.iter_idx.to_u32()
             elems_start: es
             elems_len: el
@@ -931,31 +948,13 @@ pub fn capture_with_options(
         eval_fn_oid: h.eval_fn_oid
     }
 
+    let keep_cold = !c.cold_ins_bytes.is_empty()
+        && c.cold_fn_offs.len() == c.functions.len()
+        && c.cold_fn_lens.len() == c.functions.len()
     let cap_ins = copy_vec(c.ins)
-    if !c.cold_fn_offs.is_empty() {
-        for fi in 0..c.functions.len() {
-            if fi < c.cold_fn_offs.len() && c.cold_fn_offs[fi] != bbp.vm.code.COLD_THAWED {
-                let off = c.cold_fn_offs[fi].to_u64()
-                let len = c.cold_fn_lens[fi].to_u64()
-                if off > c.cold_ins_bytes.len() || len > c.cold_ins_bytes.len() - off {
-                    let _ = reject(mut ctrl, .Code)
-                    return .None
-                }
-                let slice = c.cold_ins_bytes[off..(off + len)]
-                let f = c.functions[fi]
-                let fstart = f.start.to_u64()
-                let fcount = f.count.to_u64()
-                let at: u64 = 0
-                for k in 0..fcount {
-                    let .Some(op) = bbp.vm.code.decode_cold_ins(slice, mut at) else {
-                        let _ = reject(mut ctrl, .Code)
-                        return .None
-                    }
-                    cap_ins[fstart + k] = op
-                }
-            }
-        }
-    }
+    let cap_cold_bytes: Vec<u8> = if keep_cold { copy_vec(c.cold_ins_bytes) } else { [] }
+    let cap_cold_offs: Vec<u32> = if keep_cold { copy_vec(c.cold_fn_offs) } else { [] }
+    let cap_cold_lens: Vec<u32> = if keep_cold { copy_vec(c.cold_fn_lens) } else { [] }
     let inc = opts.include_debug_code
     let snap = VmSnapshot {
         header: move header
@@ -1011,9 +1010,9 @@ pub fn capture_with_options(
         heights: if inc { copy_vec(c.heights) } else { [] }
         patterns: if inc { copy_vec(c.patterns) } else { [] }
         pattern_ops: if inc { copy_vec(c.pattern_ops) } else { [] }
-        cold_ins_bytes: []
-        cold_fn_offs: []
-        cold_fn_lens: []
+        cold_ins_bytes: move cap_cold_bytes
+        cold_fn_offs: move cap_cold_offs
+        cold_fn_lens: move cap_cold_lens
     }
     if !validate(snap, mut ctrl) {
         return .None
@@ -1031,14 +1030,14 @@ priv fn build_code_from_snap(snap: VmSnapshot) -> bbp.vm.code.Code {
     let hd = snap.header
     let inc = hd.include_debug_code
     let lazy_ins = !snap.cold_ins_bytes.is_empty()
-    let ins_vec: Vec<bbp.vm.code.Ins> = if lazy_ins {
-        let v: Vec<bbp.vm.code.Ins> = Vec.with_capacity(hd.ins_count)
-        for _ in 0..hd.ins_count { v.push(.Undefined) }
-        move v
-    } else {
+    let ins_vec: Vec<bbp.vm.code.Ins> = if !snap.ins.is_empty() {
         copy_vec(snap.ins)
+    } else if lazy_ins {
+        std.Vec.filled(hd.ins_count, bbp.vm.code.Ins.Undefined)
+    } else {
+        []
     }
-    bbp.vm.code.Code {
+    let code = bbp.vm.code.Code {
         source_bytes: if inc { copy_vec(snap.source_bytes) } else { [] }
         functions: copy_vec(snap.functions)
         constants: if inc { copy_vec(snap.code_constants) } else { [] }
@@ -1066,11 +1065,27 @@ priv fn build_code_from_snap(snap: VmSnapshot) -> bbp.vm.code.Code {
         cold_ins_bytes: copy_vec(snap.cold_ins_bytes)
         cold_fn_offs: copy_vec(snap.cold_fn_offs)
         cold_fn_lens: copy_vec(snap.cold_fn_lens)
+        code_id: 0
+        code_gen: 1
     }
+    code.code_id = bbp.vm.code.compute_code_id(code)
+    move code
 }
 
-priv fn rebuild_objs_from_snap(snap: VmSnapshot) -> Vec<bbp.vm.eval_core.Obj> {
+priv fn build_prop_idx_map(props: [bbp.vm.eval_core.Prop]) -> Map<str, u64> {
+    let m: Map<str, u64> = Map.new()
+    for i in 0..props.len() {
+        if props[i].sym < 0 {
+            m.insert(props[i].key.clone(), i)
+        }
+    }
+    move m
+}
+
+priv fn rebuild_objs_from_snap(snap: VmSnapshot) -> (Vec<bbp.vm.eval_core.Obj>, Vec<Map<str, u64>>, Vec<Vec<bbp.vm.eval_core.Prop>>) {
     let objs: Vec<bbp.vm.eval_core.Obj> = Vec.with_capacity(snap.objs.len())
+    let prop_indices: Vec<Map<str, u64>> = []
+    let priv_prop_tables: Vec<Vec<bbp.vm.eval_core.Prop>> = []
     for so in snap.objs {
         let proto: Option<u32> = if (so.flags & FLAG_HAS_PROTO) != 0 { .Some(so.proto) } else { .None }
         let elems: Vec<bbp.vm.value.Value> = if so.elems_len == 0 {
@@ -1091,42 +1106,48 @@ priv fn rebuild_objs_from_snap(snap: VmSnapshot) -> Vec<bbp.vm.eval_core.Obj> {
             for i in st..(st + ln) { v.push(clone_prop(snap.props[i])) }
             move v
         }
-        let priv_props: Vec<bbp.vm.eval_core.Prop> = if so.priv_len == 0 {
-            []
+        let prop_idx_id: u32 = if so.props_len >= 16 {
+            let pid = prop_indices.len().to_u32()
+            prop_indices.push(build_prop_idx_map(props.view_of()))
+            pid
+        } else {
+            bbp.vm.eval_core.NONE_OID
+        }
+        let priv_props_id: u32 = if so.priv_len == 0 {
+            bbp.vm.eval_core.NONE_OID
         } else {
             let st = so.priv_start.to_u64()
             let ln = so.priv_len.to_u64()
             let v: Vec<bbp.vm.eval_core.Prop> = Vec.with_capacity(ln)
             for i in st..(st + ln) { v.push(clone_prop(snap.priv_props[i])) }
-            move v
+            let ppid = priv_prop_tables.len().to_u32()
+            priv_prop_tables.push(move v)
+            ppid
         }
         objs.push(bbp.vm.eval_core.Obj {
-            kind: so.kind
-            proto
-            func_id: so.func_id
-            captures_start: so.captures_start.to_u64()
-            captures_len: so.captures_len.to_u64()
-            cell_val: so.cell_val
-            cell_init: (so.flags & FLAG_CELL_INIT) != 0
-            cell_immutable: (so.flags & FLAG_CELL_IMMUTABLE) != 0
-            extensible: (so.flags & FLAG_EXTENSIBLE) != 0
-            frozen: (so.flags & FLAG_FROZEN) != 0
-            sealed: (so.flags & FLAG_SEALED) != 0
             iter_idx: so.iter_idx.to_u64()
+            cell_val: so.cell_val
             elems: move elems
             props: move props
-            prop_idx: Map.new()
-            priv_props: move priv_props
+            proto
+            func_id: so.func_id
+            captures_start: so.captures_start
+            captures_len: so.captures_len
+            prop_idx_id
+            priv_props_id
+            kind: so.kind
+            flags: so.flags & 62u8
         })
-        if so.props_len >= 16 {
-            let last_i = objs.len() - 1
-            objs[last_i].rebuild_prop_idx()
-        }
     }
-    move objs
+    (move objs, move prop_indices, move priv_prop_tables)
 }
 
-priv fn build_heap_from_snap(snap: VmSnapshot, move objs: Vec<bbp.vm.eval_core.Obj>) -> bbp.vm.eval_core.VmHeap {
+priv fn build_heap_from_snap(
+    snap: VmSnapshot
+    move objs: Vec<bbp.vm.eval_core.Obj>
+    move prop_indices: Vec<Map<str, u64>>
+    move priv_prop_tables: Vec<Vec<bbp.vm.eval_core.Prop>>
+) -> bbp.vm.eval_core.VmHeap {
     let hd = snap.header
     let symbols: Vec<str> = Vec.with_capacity(snap.symbols.len())
     for sym in snap.symbols { symbols.push(sym.clone()) }
@@ -1265,6 +1286,8 @@ priv fn build_heap_from_snap(snap: VmSnapshot, move objs: Vec<bbp.vm.eval_core.O
         effect_arg: bbp.vm.value.js_undefined()
         prop_ics: []
         prop_ic_epoch: 1
+        prop_indices: move prop_indices
+        priv_prop_tables: move priv_prop_tables
     }
     move heap
 }
@@ -1285,8 +1308,8 @@ pub fn fork(snap: VmSnapshot, mut ctrl: SnapControl) -> Option<bbp.vm.eval_core.
             if !bbp.vm.code.thaw_fn(mut code, ag.frame.fid) { let _ = reject(mut ctrl, .Code); return .None }
         }
     }
-    let objs = rebuild_objs_from_snap(snap)
-    let heap = build_heap_from_snap(snap, move objs)
+    let (objs, prop_indices, priv_prop_tables) = rebuild_objs_from_snap(snap)
+    let heap = build_heap_from_snap(snap, move objs, move prop_indices, move priv_prop_tables)
     ctrl.copied_bytes = footprint_bytes(snap)
     .Some(bbp.vm.eval_core.SessionVm {
         heap: move heap
@@ -1313,8 +1336,10 @@ priv fn move_objs_from_snap(
     snap_elems: [bbp.vm.value.Value]
     mut src_props: Vec<bbp.vm.eval_core.Prop>
     mut src_priv_props: Vec<bbp.vm.eval_core.Prop>
-) -> Vec<bbp.vm.eval_core.Obj> {
+) -> (Vec<bbp.vm.eval_core.Obj>, Vec<Map<str, u64>>, Vec<Vec<bbp.vm.eval_core.Prop>>) {
     let objs: Vec<bbp.vm.eval_core.Obj> = Vec.with_capacity(snap_objs.len())
+    let prop_indices: Vec<Map<str, u64>> = []
+    let priv_prop_tables: Vec<Vec<bbp.vm.eval_core.Prop>> = []
     for so in snap_objs {
         let proto: Option<u32> = if (so.flags & FLAG_HAS_PROTO) != 0 { .Some(so.proto) } else { .None }
         let elems: Vec<bbp.vm.value.Value> = if so.elems_len == 0 {
@@ -1335,39 +1360,40 @@ priv fn move_objs_from_snap(
             for i in st..(st + ln) { v.push(std.mem.replace(mut src_props[i], empty_prop())) }
             move v
         }
-        let priv_props: Vec<bbp.vm.eval_core.Prop> = if so.priv_len == 0 {
-            []
+        let prop_idx_id: u32 = if so.props_len >= 16 {
+            let pid = prop_indices.len().to_u32()
+            prop_indices.push(build_prop_idx_map(props.view_of()))
+            pid
+        } else {
+            bbp.vm.eval_core.NONE_OID
+        }
+        let priv_props_id: u32 = if so.priv_len == 0 {
+            bbp.vm.eval_core.NONE_OID
         } else {
             let st = so.priv_start.to_u64()
             let ln = so.priv_len.to_u64()
             let v: Vec<bbp.vm.eval_core.Prop> = Vec.with_capacity(ln)
             for i in st..(st + ln) { v.push(std.mem.replace(mut src_priv_props[i], empty_prop())) }
-            move v
+            let ppid = priv_prop_tables.len().to_u32()
+            priv_prop_tables.push(move v)
+            ppid
         }
         objs.push(bbp.vm.eval_core.Obj {
-            kind: so.kind
-            proto
-            func_id: so.func_id
-            captures_start: so.captures_start.to_u64()
-            captures_len: so.captures_len.to_u64()
-            cell_val: so.cell_val
-            cell_init: (so.flags & FLAG_CELL_INIT) != 0
-            cell_immutable: (so.flags & FLAG_CELL_IMMUTABLE) != 0
-            extensible: (so.flags & FLAG_EXTENSIBLE) != 0
-            frozen: (so.flags & FLAG_FROZEN) != 0
-            sealed: (so.flags & FLAG_SEALED) != 0
             iter_idx: so.iter_idx.to_u64()
+            cell_val: so.cell_val
             elems: move elems
             props: move props
-            prop_idx: Map.new()
-            priv_props: move priv_props
+            proto
+            func_id: so.func_id
+            captures_start: so.captures_start
+            captures_len: so.captures_len
+            prop_idx_id
+            priv_props_id
+            kind: so.kind
+            flags: so.flags & 62u8
         })
-        if so.props_len >= 16 {
-            let last_i = objs.len() - 1
-            objs[last_i].rebuild_prop_idx()
-        }
     }
-    move objs
+    (move objs, move prop_indices, move priv_prop_tables)
 }
 
 pub fn into_session(move snap: VmSnapshot, mut ctrl: SnapControl) -> Option<bbp.vm.eval_core.SessionVm> {
@@ -1382,12 +1408,12 @@ pub fn into_session(move snap: VmSnapshot, mut ctrl: SnapControl) -> Option<bbp.
     let unit_count = snap.units.len()
 
     let lazy_ins = !snap.cold_ins_bytes.is_empty()
-    let ins_vec: Vec<bbp.vm.code.Ins> = if lazy_ins {
-        let v: Vec<bbp.vm.code.Ins> = Vec.with_capacity(hd.ins_count)
-        for _ in 0..hd.ins_count { v.push(.Undefined) }
-        move v
-    } else {
+    let ins_vec: Vec<bbp.vm.code.Ins> = if !snap.ins.is_empty() {
         std.mem.replace(mut snap.ins, [])
+    } else if lazy_ins {
+        std.Vec.filled(hd.ins_count, bbp.vm.code.Ins.Undefined)
+    } else {
+        []
     }
     let code = bbp.vm.code.Code {
         source_bytes: if inc { std.mem.replace(mut snap.source_bytes, []) } else { [] }
@@ -1417,7 +1443,10 @@ pub fn into_session(move snap: VmSnapshot, mut ctrl: SnapControl) -> Option<bbp.
         cold_ins_bytes: if lazy_ins { std.mem.replace(mut snap.cold_ins_bytes, []) } else { [] }
         cold_fn_offs: if lazy_ins { std.mem.replace(mut snap.cold_fn_offs, []) } else { [] }
         cold_fn_lens: if lazy_ins { std.mem.replace(mut snap.cold_fn_lens, []) } else { [] }
+        code_id: 0
+        code_gen: 1
     }
+    code.code_id = bbp.vm.code.compute_code_id(code)
     if lazy_ins {
         for sa in snap.suspended_asyncs {
             if !bbp.vm.code.thaw_fn(mut code, sa.frame.fid) { let _ = reject(mut ctrl, .Code); return .None }
@@ -1432,7 +1461,7 @@ pub fn into_session(move snap: VmSnapshot, mut ctrl: SnapControl) -> Option<bbp.
 
     let src_props = std.mem.replace(mut snap.props, [])
     let src_priv_props = std.mem.replace(mut snap.priv_props, [])
-    let objs = move_objs_from_snap(snap.objs, snap.elems, mut src_props, mut src_priv_props)
+    let (objs, prop_indices, priv_prop_tables) = move_objs_from_snap(snap.objs, snap.elems, mut src_props, mut src_priv_props)
 
     let sym_keys = std.mem.replace(mut snap.sym_for_keys, [])
     let sym_for: Map<str, u32> = Map.new()
@@ -1562,6 +1591,8 @@ pub fn into_session(move snap: VmSnapshot, mut ctrl: SnapControl) -> Option<bbp.
         effect_arg: bbp.vm.value.js_undefined()
         prop_ics: []
         prop_ic_epoch: 1
+        prop_indices: move prop_indices
+        priv_prop_tables: move priv_prop_tables
     }
     ctrl.copied_bytes = 0
     .Some(bbp.vm.eval_core.SessionVm {
@@ -1578,9 +1609,9 @@ pub fn fork_timed(snap: VmSnapshot, mut ctrl: SnapControl) -> Option<(bbp.vm.eva
     let t0 = std.sys.Clock.now()
     let code = build_code_from_snap(snap)
     let t1 = std.sys.Clock.now()
-    let objs = rebuild_objs_from_snap(snap)
+    let (objs, prop_indices, priv_prop_tables) = rebuild_objs_from_snap(snap)
     let t2 = std.sys.Clock.now()
-    let heap = build_heap_from_snap(snap, move objs)
+    let heap = build_heap_from_snap(snap, move objs, move prop_indices, move priv_prop_tables)
     let t3 = std.sys.Clock.now()
     ctrl.copied_bytes = footprint_bytes(snap)
     .Some((
@@ -1631,7 +1662,13 @@ pub fn restore_into(snap: VmSnapshot, mut dst: bbp.vm.eval_core.SessionVm, mut c
         dst.code.pattern_ops.clear()
     }
     replace_vec_copy(mut dst.code.functions, snap.functions)
-    replace_vec_copy(mut dst.code.ins, snap.ins)
+    if !snap.ins.is_empty() {
+        replace_vec_copy(mut dst.code.ins, snap.ins)
+    } else if !snap.cold_ins_bytes.is_empty() {
+        dst.code.ins = std.Vec.filled(hd.ins_count, bbp.vm.code.Ins.Undefined)
+    } else {
+        dst.code.ins.clear()
+    }
     replace_vec_copy(mut dst.code.cold_ins_bytes, snap.cold_ins_bytes)
     replace_vec_copy(mut dst.code.cold_fn_offs, snap.cold_fn_offs)
     replace_vec_copy(mut dst.code.cold_fn_lens, snap.cold_fn_lens)
@@ -1645,6 +1682,14 @@ pub fn restore_into(snap: VmSnapshot, mut dst: bbp.vm.eval_core.SessionVm, mut c
     dst.code.error_pc = -1
     dst.code.decoded = hd.code_decoded
     dst.code.aot_enabled = hd.code_aot_enabled
+    let next_code_id = bbp.vm.code.compute_code_id(dst.code)
+    dst.code.code_id = if next_code_id == dst.code.code_id {
+        next_code_id ^ 0x9E37_79B9_7F4A_7C15u64
+    } else {
+        next_code_id
+    }
+    if dst.code.code_id == 0 { dst.code.code_id = 1 }
+    dst.code.code_gen += 1
 
     // Restore VmHeap in place reusing existing Vec allocations.
     restore_heap_into(snap, mut dst.heap)
@@ -1659,6 +1704,14 @@ priv fn restore_heap_into(snap: VmSnapshot, mut h: bbp.vm.eval_core.VmHeap) {
     replace_vec_copy(mut h.units, snap.units)
     replace_vec_copy(mut h.consts, snap.consts)
     h.const_keys.clear()
+    h.const_ref_indices.clear()
+    h.const_indexed_prefix = 0
+    h.typeof_strs.clear()
+    h.prop_indices.clear()
+    h.priv_prop_tables.clear()
+    h.global_prop_version += 1
+    h.code_compact_gen += 1
+    h.alloc_bytes_since_gc = 0
     h.invalidate_prop_ics()
     replace_vec_copy(mut h.captures, snap.captures)
 
@@ -1673,15 +1726,13 @@ priv fn restore_heap_into(snap: VmSnapshot, mut h: bbp.vm.eval_core.VmHeap) {
         h.objs[i].kind = so.kind
         h.objs[i].proto = proto
         h.objs[i].func_id = so.func_id
-        h.objs[i].captures_start = so.captures_start.to_u64()
-        h.objs[i].captures_len = so.captures_len.to_u64()
+        h.objs[i].captures_start = so.captures_start
+        h.objs[i].captures_len = so.captures_len
         h.objs[i].cell_val = so.cell_val
-        h.objs[i].cell_init = (so.flags & FLAG_CELL_INIT) != 0
-        h.objs[i].cell_immutable = (so.flags & FLAG_CELL_IMMUTABLE) != 0
-        h.objs[i].extensible = (so.flags & FLAG_EXTENSIBLE) != 0
-        h.objs[i].frozen = (so.flags & FLAG_FROZEN) != 0
-        h.objs[i].sealed = (so.flags & FLAG_SEALED) != 0
+        h.objs[i].flags = so.flags & 62u8
         h.objs[i].iter_idx = so.iter_idx.to_u64()
+        h.objs[i].prop_idx_id = bbp.vm.eval_core.NONE_OID
+        h.objs[i].priv_props_id = bbp.vm.eval_core.NONE_OID
         h.objs[i].elems.clear()
         if so.elems_len > 0 {
             let st = so.elems_start.to_u64()
@@ -1690,20 +1741,21 @@ priv fn restore_heap_into(snap: VmSnapshot, mut h: bbp.vm.eval_core.VmHeap) {
             for j in st..(st + ln) { h.objs[i].elems.push(snap.elems[j]) }
         }
         h.objs[i].props.clear()
-        h.objs[i].prop_idx.clear()
         if so.props_len > 0 {
             let st = so.props_start.to_u64()
             let ln = so.props_len.to_u64()
             h.objs[i].props.reserve(ln)
             for j in st..(st + ln) { h.objs[i].props.push(clone_prop(snap.props[j])) }
-            if ln >= 16 { h.objs[i].rebuild_prop_idx() }
+            if ln >= 16 { h.rebuild_prop_idx(i) }
         }
-        h.objs[i].priv_props.clear()
         if so.priv_len > 0 {
             let st = so.priv_start.to_u64()
             let ln = so.priv_len.to_u64()
-            h.objs[i].priv_props.reserve(ln)
-            for j in st..(st + ln) { h.objs[i].priv_props.push(clone_prop(snap.priv_props[j])) }
+            let pv: Vec<bbp.vm.eval_core.Prop> = Vec.with_capacity(ln)
+            for j in st..(st + ln) { pv.push(clone_prop(snap.priv_props[j])) }
+            let ppid = h.priv_prop_tables.len().to_u32()
+            h.priv_prop_tables.push(move pv)
+            h.objs[i].priv_props_id = ppid
         }
     }
     if n_objs > reuse_n {
@@ -1729,37 +1781,38 @@ priv fn restore_heap_into(snap: VmSnapshot, mut h: bbp.vm.eval_core.VmHeap) {
                 for j in st..(st + ln) { v.push(clone_prop(snap.props[j])) }
                 move v
             }
-            let priv_props: Vec<bbp.vm.eval_core.Prop> = if so.priv_len == 0 {
-                []
+            let prop_idx_id: u32 = if so.props_len >= 16 {
+                let pid = h.prop_indices.len().to_u32()
+                h.prop_indices.push(build_prop_idx_map(props.view_of()))
+                pid
+            } else {
+                bbp.vm.eval_core.NONE_OID
+            }
+            let priv_props_id: u32 = if so.priv_len == 0 {
+                bbp.vm.eval_core.NONE_OID
             } else {
                 let st = so.priv_start.to_u64()
                 let ln = so.priv_len.to_u64()
                 let v: Vec<bbp.vm.eval_core.Prop> = Vec.with_capacity(ln)
                 for j in st..(st + ln) { v.push(clone_prop(snap.priv_props[j])) }
-                move v
+                let ppid = h.priv_prop_tables.len().to_u32()
+                h.priv_prop_tables.push(move v)
+                ppid
             }
             h.objs.push(bbp.vm.eval_core.Obj {
-                kind: so.kind
-                proto
-                func_id: so.func_id
-                captures_start: so.captures_start.to_u64()
-                captures_len: so.captures_len.to_u64()
-                cell_val: so.cell_val
-                cell_init: (so.flags & FLAG_CELL_INIT) != 0
-                cell_immutable: (so.flags & FLAG_CELL_IMMUTABLE) != 0
-                extensible: (so.flags & FLAG_EXTENSIBLE) != 0
-                frozen: (so.flags & FLAG_FROZEN) != 0
-                sealed: (so.flags & FLAG_SEALED) != 0
                 iter_idx: so.iter_idx.to_u64()
+                cell_val: so.cell_val
                 elems: move elems
                 props: move props
-                prop_idx: Map.new()
-                priv_props: move priv_props
+                proto
+                func_id: so.func_id
+                captures_start: so.captures_start
+                captures_len: so.captures_len
+                prop_idx_id
+                priv_props_id
+                kind: so.kind
+                flags: so.flags & 62u8
             })
-            if so.props_len >= 16 {
-                let last_i = h.objs.len() - 1
-                h.objs[last_i].rebuild_prop_idx()
-            }
         }
     }
 

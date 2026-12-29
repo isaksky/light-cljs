@@ -189,7 +189,7 @@ test "stage7y form ops collections records structs and sealing" {
     let rv = bbp.vm.value.object(o_root.to_i64())
     let _ = bbp.vm.form_ops.seal_value(mut h, rv)
     let sealed_cnt = bbp.vm.form_ops.seal_reachable(mut h, rv, false)
-    assert sealed_cnt == 1 && h.objs[o_root.to_u64()].frozen && h.objs[o_child.to_u64()].frozen
+    assert sealed_cnt == 1 && h.objs[o_root.to_u64()].is_frozen() && h.objs[o_child.to_u64()].is_frozen()
 }
 
 test "stage7y aot runtime ICs object ops and deopt resume" {

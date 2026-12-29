@@ -415,6 +415,8 @@ pub struct Code {
     pub cold_ins_bytes: Vec<u8>
     pub cold_fn_offs: Vec<u32>
     pub cold_fn_lens: Vec<u32>
+    pub code_id: u64
+    pub code_gen: u64
 }
 
 pub fn Code.default() -> Code {
@@ -446,7 +448,352 @@ pub fn Code.default() -> Code {
         cold_ins_bytes: []
         cold_fn_offs: []
         cold_fn_lens: []
+        code_id: 0
+        code_gen: 0
     }
+}
+
+@overflow(wrap)
+priv fn hash_mix64(h: u64, x: u64) -> u64 {
+    let z = (h ^ x) * 0x9E37_79B9_7F4A_7C15u64
+    z ^ (z >> 30)
+}
+
+@overflow(wrap)
+priv fn pack_ins(tag: u64, a: u64, b: u64, c: u64) -> u64 {
+    tag | (a << 8) | (b << 24) | (c << 40)
+}
+
+pub fn ins_fingerprint_word(ins: Ins) -> u64 {
+    match ins {
+        .Const { k } => pack_ins(1, k.to_u64(), 0, 0)
+        .ConstTest { k, nullish } => pack_ins(2, k.to_u64(), if nullish { 1 } else { 0 }, 0)
+        .Undefined => 3
+        .Load { slot } => pack_ins(4, slot.to_u64(), 0, 0)
+        .LoadGetNamed { slot, k } => pack_ins(5, slot.to_u64(), k.to_u64(), 0)
+        .LoadGetNamedStore { slot, dst, k } => pack_ins(6, slot.to_u64(), dst.to_u64(), k.to_u64())
+        .LoadJumpUnless { slot, rel } => pack_ins(7, slot.to_u64(), rel.to_u16().to_u64(), 0)
+        .LoadLoad { a, b } => pack_ins(8, a.to_u64(), b.to_u64(), 0)
+        .LoadConst { slot, k } => pack_ins(9, slot.to_u64(), k.to_u64(), 0)
+        .Store { slot } => pack_ins(10, slot.to_u64(), 0, 0)
+        .Pop => 11
+        .Dup => 12
+        .DupGetNamed { k } => pack_ins(13, k.to_u64(), 0, 0)
+        .DupGetNamedLoad { k, slot } => pack_ins(14, k.to_u64(), slot.to_u64(), 0)
+        .DupStorePop { slot } => pack_ins(15, slot.to_u64(), 0, 0)
+        .DupAnd { to } => pack_ins(16, to.to_u64(), 0, 0)
+        .DupOr { to } => pack_ins(17, to.to_u64(), 0, 0)
+        .DupPresent { to } => pack_ins(18, to.to_u64(), 0, 0)
+        .DupNullish { to } => pack_ins(19, to.to_u64(), 0, 0)
+        .Dup2 => 20
+        .Dup3 => 21
+        .Binary { op } => pack_ins(22, op.to_u64(), 0, 0)
+        .StrictEq => 23
+        .StrictEqJumpUnless { to } => pack_ins(24, to.to_u64(), 0, 0)
+        .StrictEqNot => 25
+        .StrictEqNotBranch { to } => pack_ins(26, to.to_u64(), 0, 0)
+        .Not => 27
+        .NotBranch { to } => pack_ins(28, to.to_u64(), 0, 0)
+        .Jump { to } => pack_ins(29, to.to_u64(), 0, 0)
+        .JumpUnless { to } => pack_ins(30, to.to_u64(), 0, 0)
+        .Return => 31
+        .NewObject { bare } => pack_ins(32, if bare { 1 } else { 0 }, 0, 0)
+        .NewArray => 33
+        .Try { to } => pack_ins(34, to.to_u64(), 0, 0)
+        .Throw => 35
+        .EndTry => 36
+        .Unary { op } => pack_ins(37, op.to_u64(), 0, 0)
+        .Numeric2 => 38
+        .Closure { child, home } => pack_ins(39, child.to_u64(), if home { 1 } else { 0 }, 0)
+        .Call { argc } => pack_ins(40, argc.to_u64(), 0, 0)
+        .CallMethod { argc } => pack_ins(41, argc.to_u64(), 0, 0)
+        .CallIterNext { done_to } => pack_ins(42, done_to.to_u64(), 0, 0)
+        .Arguments => 43
+        .ArgumentsStore { slot } => pack_ins(44, slot.to_u64(), 0, 0)
+        .MappedArguments => 45
+        .Rest { skip, forward } => pack_ins(46, skip.to_u64(), if forward { 1 } else { 0 }, 0)
+        .Callee => 47
+        .Capture { slot } => pack_ins(48, slot.to_u64(), 0, 0)
+        .CaptureRead { slot } => pack_ins(49, slot.to_u64(), 0, 0)
+        .CaptureReadLoad { slot, local } => pack_ins(50, slot.to_u64(), local.to_u64(), 0)
+        .CaptureReadConst { slot, k } => pack_ins(51, slot.to_u64(), k.to_u64(), 0)
+        .CapturePair { a, b } => pack_ins(52, a.to_u64(), b.to_u64(), 0)
+        .NewCell { immutable, sealable } => pack_ins(53, if immutable { 1 } else { 0 }, if sealable { 1 } else { 0 }, 0)
+        .InitCell => 54
+        .ReadCell => 55
+        .WriteCell => 56
+        .GetNamed { k } => pack_ins(57, k.to_u64(), 0, 0)
+        .GetIndexed => 58
+        .SetNamed { k, strict } => pack_ins(59, k.to_u64(), if strict { 1 } else { 0 }, 0)
+        .DefineNamed { k, half } => pack_ins(60, k.to_u64(), half.to_u64(), 0)
+        .SetIndexed { strict } => pack_ins(61, if strict { 1 } else { 0 }, 0, 0)
+        .DefineIndexed { half } => pack_ins(62, half.to_u64(), 0, 0)
+        .SetProto => 63
+        .Delete { strict } => pack_ins(64, if strict { 1 } else { 0 }, 0, 0)
+        .In => 65
+        .Append => 66
+        .ResolveThis => 67
+        .This { sloppy } => pack_ins(68, if sloppy { 1 } else { 0 }, 0, 0)
+        .Global => 69
+        .GetGlobal { k, throws } => pack_ins(70, k.to_u64(), if throws { 1 } else { 0 }, 0)
+        .Literal { kind, count } => pack_ins(71, kind.to_u64(), count.to_u64(), 0)
+        .Form { op } => pack_ins(72, op.to_u64(), 0, 0)
+        .ToString => 73
+        .Unsupported { opcode, arg } => pack_ins(74, opcode.to_u64(), arg.to_u64(), 0)
+        .Construct { argc } => pack_ins(75, argc.to_u64(), 0, 0)
+        .NewTarget => 76
+        .PushFinally { to } => pack_ins(77, to.to_u64(), 0, 0)
+        .PopFinally => 78
+        .EndFinally => 79
+        .CallFinally => 80
+        .DropCompletion => 81
+        .Pending { what } => pack_ins(82, what.to_u64(), 0, 0)
+        .ForInStart => 83
+        .ForInNext => 84
+        .OwnKeys => 85
+        .IsEnumerable => 86
+        .CopyData => 87
+        .ToPropertyKey => 88
+        .RequireCoercible => 89
+        .TypeOf => 90
+        .ToObject => 91
+        .Instanceof => 92
+        .GetIterator { asynchronous } => pack_ins(93, if asynchronous { 1 } else { 0 }, 0, 0)
+        .RequireObject => 94
+        .AppendHole => 95
+        .IsCell => 96
+        .IsObject => 97
+        .ComputedName { k } => pack_ins(98, k.to_u64(), 0, 0)
+        .GeneratorStart { asynchronous } => pack_ins(99, if asynchronous { 1 } else { 0 }, 0, 0)
+        .GeneratorInitialYield => 100
+        .GeneratorYield { star } => pack_ins(101, if star { 1 } else { 0 }, 0, 0)
+        .AsyncStart => 102
+        .Await => 103
+        .DirectEval { argc, method, spread } => pack_ins(104, argc.to_u64(), if method { 1 } else { 0 }, if spread { 1 } else { 0 })
+        .SloppyThis => 105
+        .CheckSpread => 106
+        .CallSpread { method } => pack_ins(107, if method { 1 } else { 0 }, 0, 0)
+        .ConstructSpread => 108
+        .GlobalOp { op, k } => pack_ins(109, op.to_u64(), k.to_u64(), 0)
+        .ThrowError { kind } => pack_ins(110, kind.to_u64(), 0, 0)
+        .TemplateObject { count } => pack_ins(111, count.to_u64(), 0, 0)
+        .DefineClass { half } => pack_ins(112, half.to_u64(), 0, 0)
+        .CheckHeritage => 113
+        .InitHeritage => 114
+        .SuperConstructor => 115
+        .ConstructSuper { argc, spread } => pack_ins(116, argc.to_u64(), if spread { 1 } else { 0 }, 0)
+        .BindThis => 117
+        .SuperBase => 118
+        .GetSuper => 119
+        .SetSuper { strict } => pack_ins(120, if strict { 1 } else { 0 }, 0, 0)
+        .SuperKey => 121
+        .NewPrivate { k } => pack_ins(122, k.to_u64(), 0, 0)
+        .GetPrivate => 123
+        .PutPrivate => 124
+        .PrivateIn => 125
+        .DefinePrivate { op } => pack_ins(126, op.to_u64(), 0, 0)
+        .RegExpLiteral { k } => pack_ins(127, k.to_u64(), 0, 0)
+    }
+}
+
+@overflow(wrap)
+priv fn hash_fn_meta(h: u64, f: Function) -> u64 {
+    let flags: u64 = (if f.strict { 1 } else { 0 })
+        | (if f.generator { 2 } else { 0 })
+        | (if f.asynchronous { 4 } else { 0 })
+        | (if f.simple { 8 } else { 0 })
+        | (if f.eval { 16 } else { 0 })
+        | ((f.kind.to_u64() & 255) << 8)
+    let x = hash_mix64(h, f.start.to_u64() | (f.count.to_u64() << 32))
+    x = hash_mix64(x, f.constants.to_u64() | (f.children.to_u64() << 32))
+    x = hash_mix64(x, f.params.to_u64() | (f.locals.to_u64() << 32))
+    hash_mix64(x, f.captures.to_u64() | (flags << 32))
+}
+
+@overflow(wrap)
+priv fn hash_bytes_4lane(h: u64, data: [u8], start: u64, len: u64) -> u64 {
+    let end = start + len
+    let c0 = hash_mix64(h, len)
+    let c1: u64 = 0x9E37_79B9_7F4A_7C15u64
+    let c2: u64 = 0xBF58_476D_1CE4_E5B9u64
+    let c3: u64 = 0x94D0_49BB_1331_11EBu64
+    let i = start
+    while i + 16 <= end {
+        let w0 = data[i].to_u64() | (data[i + 1].to_u64() << 8) | (data[i + 2].to_u64() << 16) | (data[i + 3].to_u64() << 24)
+        let w1 = data[i + 4].to_u64() | (data[i + 5].to_u64() << 8) | (data[i + 6].to_u64() << 16) | (data[i + 7].to_u64() << 24)
+        let w2 = data[i + 8].to_u64() | (data[i + 9].to_u64() << 8) | (data[i + 10].to_u64() << 16) | (data[i + 11].to_u64() << 24)
+        let w3 = data[i + 12].to_u64() | (data[i + 13].to_u64() << 8) | (data[i + 14].to_u64() << 16) | (data[i + 15].to_u64() << 24)
+        c0 = hash_mix64(c0, w0)
+        c1 = hash_mix64(c1, w1)
+        c2 = hash_mix64(c2, w2)
+        c3 = hash_mix64(c3, w3)
+        i += 16
+    }
+    let out = hash_mix64(hash_mix64(hash_mix64(c0, c1), c2), c3)
+    while i < end {
+        out = hash_mix64(out, data[i].to_u64())
+        i += 1
+    }
+    out
+}
+
+/// 4-lane structural fingerprint for a single function `fid` in `code`.
+/// Covers function metadata, height, instructions (or cold bytes), and constants.
+@overflow(wrap)
+pub fn fn_structural_fingerprint(code: Code, fid: u64) -> u64 {
+    if fid >= code.functions.len() {
+        return 0
+    }
+    let f = code.functions[fid]
+    let h: u64 = 0xCBF2_9CE4_8422_2325u64
+    h = hash_mix64(h, fid)
+    h = hash_fn_meta(h, f)
+    if fid < code.heights.len() {
+        h = hash_mix64(h, code.heights[fid].to_u64())
+    }
+    let is_cold = fid < code.cold_fn_offs.len() && code.cold_fn_offs[fid] != COLD_THAWED
+    if is_cold {
+        let off = code.cold_fn_offs[fid].to_u64()
+        let clen = if fid < code.cold_fn_lens.len() { code.cold_fn_lens[fid].to_u64() } else { 0 }
+        if off <= code.cold_ins_bytes.len() && clen <= code.cold_ins_bytes.len() - off {
+            h = hash_bytes_4lane(h, code.cold_ins_bytes, off, clen)
+        }
+    } else {
+        let start = f.start.to_u64()
+        let count = f.count.to_u64()
+        if start <= code.ins.len() && count <= code.ins.len() - start {
+            let end = start + count
+            let c0 = hash_mix64(h, count)
+            let c1: u64 = 0x9E37_79B9_7F4A_7C15u64
+            let c2: u64 = 0xBF58_476D_1CE4_E5B9u64
+            let c3: u64 = 0x94D0_49BB_1331_11EBu64
+            let pc = start
+            while pc + 4 <= end {
+                c0 = hash_mix64(c0, ins_fingerprint_word(code.ins[pc]))
+                c1 = hash_mix64(c1, ins_fingerprint_word(code.ins[pc + 1]))
+                c2 = hash_mix64(c2, ins_fingerprint_word(code.ins[pc + 2]))
+                c3 = hash_mix64(c3, ins_fingerprint_word(code.ins[pc + 3]))
+                pc += 4
+            }
+            h = hash_mix64(hash_mix64(hash_mix64(c0, c1), c2), c3)
+            while pc < end {
+                h = hash_mix64(h, ins_fingerprint_word(code.ins[pc]))
+                pc += 1
+            }
+        }
+    }
+    let cbase = f.constants.to_u64()
+    let cend = if fid + 1 < code.functions.len() {
+        let nc = code.functions[fid + 1].constants.to_u64()
+        if nc >= cbase && nc <= code.constants.len() { nc } else { code.constants.len() }
+    } else {
+        code.constants.len()
+    }
+    if cbase < cend && cend <= code.constants.len() {
+        let k0 = hash_mix64(h, cend - cbase)
+        let k1: u64 = 0x517C_C1B7_2722_0A95u64
+        let k2: u64 = 0x2545_F491_4F6C_DD1Du64
+        let k3: u64 = 0xD6E8_FEB8_6659_FD93u64
+        let ki = cbase
+        while ki + 4 <= cend {
+            k0 = hash_mix64(k0, code.constants[ki].word)
+            k1 = hash_mix64(k1, code.constants[ki + 1].word)
+            k2 = hash_mix64(k2, code.constants[ki + 2].word)
+            k3 = hash_mix64(k3, code.constants[ki + 3].word)
+            ki += 4
+        }
+        h = hash_mix64(hash_mix64(hash_mix64(k0, k1), k2), k3)
+        while ki < cend {
+            h = hash_mix64(h, code.constants[ki].word)
+            ki += 1
+        }
+        for si in cbase..cend {
+            let cv = code.constants[si]
+            if bbp.vm.value.is_string(cv) {
+                let sid = bbp.vm.value.sid(cv).to_u64()
+                if sid < code.strings.len() {
+                    let s = code.strings[sid]
+                    let st = s.start.to_u64()
+                    let ln = s.len.to_u64()
+                    if st <= code.units.len() && ln <= code.units.len() - st {
+                        h = hash_mix64(h, ln)
+                        for ui in 0..ln {
+                            h = hash_mix64(h, code.units[st + ui].to_u64())
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if h == 0 { 1 } else { h }
+}
+
+/// Structural identity hash for a `Code` image independent of `source_bytes`.
+@overflow(wrap)
+pub fn compute_code_id(code: Code) -> u64 {
+    let h: u64 = 0xCBF2_9CE4_8422_2325u64
+    h = hash_mix64(h, code.functions.len())
+    h = hash_mix64(h, code.ins.len())
+    h = hash_mix64(h, code.constants.len())
+    h = hash_mix64(h, code.units.len())
+    h = hash_mix64(h, code.cold_ins_bytes.len())
+    for i in 0..code.functions.len() {
+        h = hash_fn_meta(h, code.functions[i])
+    }
+    if !code.cold_ins_bytes.is_empty() {
+        h = hash_bytes_4lane(h, code.cold_ins_bytes, 0, code.cold_ins_bytes.len())
+    }
+    let ni = code.ins.len()
+    let c0 = h
+    let c1: u64 = 0x9E37_79B9_7F4A_7C15u64
+    let c2: u64 = 0xBF58_476D_1CE4_E5B9u64
+    let c3: u64 = 0x94D0_49BB_1331_11EBu64
+    let i: u64 = 0
+    while i + 4 <= ni {
+        c0 = hash_mix64(c0, ins_fingerprint_word(code.ins[i]))
+        c1 = hash_mix64(c1, ins_fingerprint_word(code.ins[i + 1]))
+        c2 = hash_mix64(c2, ins_fingerprint_word(code.ins[i + 2]))
+        c3 = hash_mix64(c3, ins_fingerprint_word(code.ins[i + 3]))
+        i += 4
+    }
+    h = hash_mix64(hash_mix64(hash_mix64(c0, c1), c2), c3)
+    while i < ni {
+        h = hash_mix64(h, ins_fingerprint_word(code.ins[i]))
+        i += 1
+    }
+    let nc = code.constants.len()
+    let k0 = h
+    let k1: u64 = 0x517C_C1B7_2722_0A95u64
+    let k2: u64 = 0x2545_F491_4F6C_DD1Du64
+    let k3: u64 = 0xD6E8_FEB8_6659_FD93u64
+    let ki: u64 = 0
+    while ki + 4 <= nc {
+        k0 = hash_mix64(k0, code.constants[ki].word)
+        k1 = hash_mix64(k1, code.constants[ki + 1].word)
+        k2 = hash_mix64(k2, code.constants[ki + 2].word)
+        k3 = hash_mix64(k3, code.constants[ki + 3].word)
+        ki += 4
+    }
+    h = hash_mix64(hash_mix64(hash_mix64(k0, k1), k2), k3)
+    while ki < nc {
+        h = hash_mix64(h, code.constants[ki].word)
+        ki += 1
+    }
+    let nu = code.units.len()
+    let ui: u64 = 0
+    while ui + 4 <= nu {
+        let packed = code.units[ui].to_u64()
+            | (code.units[ui + 1].to_u64() << 16)
+            | (code.units[ui + 2].to_u64() << 32)
+            | (code.units[ui + 3].to_u64() << 48)
+        h = hash_mix64(h, packed)
+        ui += 4
+    }
+    while ui < nu {
+        h = hash_mix64(h, code.units[ui].to_u64())
+        ui += 1
+    }
+    if h == 0 { 1 } else { h }
 }
 
 pub const COLD_THAWED: u32 = 0xffffffff
@@ -1028,6 +1375,8 @@ pub fn load_bytes(mut code: Code, bytes: [u8]) -> bool {
         sort_deep_depths(mut code)
     }
     code.decoded = code.functions.len().to_i64()
+    code.code_id = compute_code_id(code)
+    code.code_gen += 1
     code.valid = true
     true
 }

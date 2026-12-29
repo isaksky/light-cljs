@@ -1384,7 +1384,8 @@
   // from the next item, or the empty list after the last one.
   const rangeRest = {configurable: true, get() {
     const following = this.first$LKEY + this.step$LKEY, end = this.end$LKEY, step = this.step$LKEY;
-    return (step > 0 ? following < end : following > end) ? rangeNode(following, end, step, this.integer$LKEY) : emptyList;
+    if (!(step > 0 ? following < end : following > end)) return emptyList;
+    return this.integer$LKEY ? rangeNode(following, end, step, true, this.count$LKEY - 1) : rangeNode(following, end, step, false);
   }};
   //@unit RangeValue.type effect: RangeValue requires: builtinType, RangeCell, rangeRest,
   //@ RangeValue, sequencePrototype, viewType
@@ -3487,10 +3488,12 @@
   }
   //@unit subvec requires: count, isVector, methodKeys, nth, protocolHooks, subvecOfTrie,
   //@ vectorFromArray, vectorStore, vectorView
-  function subvec(value, start, end = count(value)) {
+  function subvec(value, start, end) {
+    const len = count(value);
+    if (arguments.length === 2 || end === undefined) end = len;
     if (start == null || end == null) throw new Error("Assert failed: subvec indices cannot be nil");
+    if (!(start >= 0 && end >= start && end <= len)) throw new Error("Index out of bounds");
     start = start | 0; end = end | 0;
-    if (start < 0 || end < start || end > count(value)) throw new Error("Index out of bounds");
     if (!isVector(value)) throw new Error("subvec requires a vector");
     // A view of a vector's store, as upstream's Subvec, unless a protocol
     // implementation answers its `nth`: then a copy of what that answers.
@@ -3593,8 +3596,7 @@
     const n = arguments.length;
     if (n === 2) return conj2(coll, item);
     // Seven items amortize the dispatch checks even on an empty tail.
-    // More than 32 never fit. The collection is the first argument.
-    if (n >= 8 && n <= 33 && slotFirst.on && kindHooks.vecConjBatch)
+    if (n >= 8 && slotFirst.on && kindHooks.vecConjBatch)
       return conjMany(coll, item, arguments);
     return conjOf.apply(null, arguments);
   }
@@ -6702,8 +6704,8 @@
       !("cljs$core$IMeta$_meta$arity$1$LKEY" in Object.prototype);
   }
   //@unit PersistentVectorValue.conjBatch effect: PersistentVectorValue when: conjBatches requires: batchMeta,
-  //@ batchSlot, conjRest, fnCall, kindHooks, preservedMeta, slotFirst, VectorCell, vectorPrototype,
-  //@ vectorPushFull, vectorTailOffset, viewTrie
+  //@ batchSlot, conjRest, fnCall, kindHooks, preservedMeta, slotFirst, VectorCell, vectorPath,
+  //@ vectorPrototype, vectorPushFull, vectorPushTail, vectorTailOffset, viewTrie
   // Read the first method, metadata and storage exactly as conj2 does.
   // A getter may change subsequent dispatch, even on the last tail read.
   kindHooks.vecConjBatch = (p => (c, x, args, fn, key) => {
@@ -6712,24 +6714,52 @@
       return conjRest(Reflect.apply(call, fn, [c, c, x]), args);
     const meta = preservedMeta(c), s = c.sub$LKEY ? viewTrie(c) : c;
     const cnt = s.cnt$LKEY, shift = s.shift$LKEY, root = s.root$LKEY, tail = s.tail$LKEY;
-    const off = cnt - vectorTailOffset(cnt);
-    if (!(off < 32)) return conjRest(vectorPushFull(meta, cnt, shift, root, tail, x), args);
-    const l = tail.length, d = args.length - 1;
-    const fit = typeof cnt === "number" && (cnt >>> 0) === cnt && cnt < 0x7fffffe0 && l === off && l + d <= 32;
-    const a = new Array(fit ? l + d : l + 1);
-    for (let i = 0; i < l; i++) a[i] = tail[i];
+    const off = cnt - vectorTailOffset(cnt), l = tail.length, d = args.length - 1;
+    const singleTail = typeof cnt === "number" && (cnt >>> 0) === cnt && cnt < 0x7fffffe0 && l === off && l + d <= 32;
+    const multiTail = !singleTail && typeof cnt === "number" && (cnt >>> 0) === cnt && d <= 0x7fffffe0 - cnt && l === off && !s.callerTail$LKEY;
+    const valid = singleTail || multiTail;
+    const firstLen = !valid ? (off < 32 ? l + 1 : 0) : singleTail ? l + d : 32;
+    const a = firstLen ? new Array(firstLen) : null;
+    if (a) for (let i = 0; i < l; i++) a[i] = tail[i];
     // Only inspect the original prototype. Setters could expose a partial
     // result or change its method, and even a getter returning fn must run.
-    if (fit && slotFirst.on
+    if (valid && slotFirst.on
       && VectorCell.prototype === p && Object.getPrototypeOf(p) === vectorPrototype
       && !("sub$LKEY" in p || "meta$LKEY" in p || "cnt$LKEY" in p || "shift$LKEY" in p
         || "root$LKEY" in p || "tail$LKEY" in p || "hash$LKEY" in p)
       && Object.getOwnPropertyDescriptor(p, "cljs$lang$kind$$LKEY")?.value === 1
       && batchSlot(p, key, fn) && batchMeta(p)) {
-      for (let j = 0; j < d; j++) a[l + j] = args[j + 1];
-      return new VectorCell(meta, cnt + d, shift, root, a, null);
+      if (singleTail) {
+        for (let j = 0; j < d; j++) a[l + j] = args[j + 1];
+        return new VectorCell(meta, cnt + d, shift, root, a, null);
+      }
+      let curCnt = cnt, curShift = shift, curRoot = root, pos = 1;
+      const end = args.length, edit = {};
+      const pushLeaf = leaf => {
+        if ((curCnt >>> 5) > (1 << curShift)) {
+          const nextRoot = [curRoot, vectorPath(curShift, leaf, edit)];
+          nextRoot.edit$LKEY = edit;
+          curRoot = nextRoot;
+          curShift += 5;
+        } else curRoot = vectorPushTail(curCnt, curShift, curRoot, leaf, edit);
+      };
+      if (l < 32) {
+        for (let i = l; i < 32; i++) a[i] = args[pos++];
+        curCnt += 32 - l;
+      }
+      pushLeaf(a);
+      while (end - pos > 32) {
+        const nextLeaf = new Array(32);
+        for (let i = 0; i < 32; i++) nextLeaf[i] = args[pos++];
+        curCnt += 32;
+        pushLeaf(nextLeaf);
+      }
+      const rem = end - pos, newTail = new Array(rem);
+      for (let i = 0; i < rem; i++) newTail[i] = args[pos++];
+      return new VectorCell(meta, curCnt + rem, curShift, curRoot, newTail, null);
     }
-    if (fit) a.length = l + 1;
+    if (!(off < 32)) return conjRest(vectorPushFull(meta, cnt, shift, root, a ?? tail, x), args);
+    a.length = l + 1;
     a[l] = x;
     return conjRest(new VectorCell(meta, cnt + 1, shift, root, a, null), args);
   })(VectorCell.prototype);
@@ -8687,6 +8717,41 @@
   ChunkedSeqValue.prototype.cljs$core$IChunkedNext$_chunked_next$arity$1$LKEY = builtinSlot(function (self) {
     return self.arr$LKEY === undefined ? noBranch : seq(ownedChunkRest(self));
   });
+  //@unit IntegerRangeValue.chunkedFirst effect: IntegerRangeValue when: chunkFirst requires: arrayChunk,
+  //@ builtinSlot, IntegerRangeValue, noBranch
+  IntegerRangeValue.prototype.cljs$core$IChunkedSeq$_chunked_first$arity$1$LKEY = builtinSlot(function (self) {
+    if (self.step$LKEY === undefined) return noBranch;
+    const chunk = arrayChunk([], 0, Math.min(32, self.count$LKEY));
+    chunk.first$LKEY = self.first$LKEY; chunk.step$LKEY = self.step$LKEY;
+    return chunk;
+  });
+  //@unit IntegerRangeValue.chunkedRest effect: IntegerRangeValue when: chunkRest requires: builtinSlot,
+  //@ emptyList, IntegerRangeValue, noBranch, rangeNode
+  IntegerRangeValue.prototype.cljs$core$IChunkedSeq$_chunked_rest$arity$1$LKEY = builtinSlot(function (self) {
+    return self.step$LKEY === undefined ? noBranch
+      : self.count$LKEY <= 32 ? emptyList : rangeNode(self.first$LKEY + 32 * self.step$LKEY, self.end$LKEY, self.step$LKEY, true, self.count$LKEY - 32);
+  });
+  //@unit IntegerRangeValue.chunkedNext effect: IntegerRangeValue when: chunkNext requires: builtinSlot,
+  //@ emptyList, IntegerRangeValue, noBranch, rangeNode, seq
+  IntegerRangeValue.prototype.cljs$core$IChunkedNext$_chunked_next$arity$1$LKEY = builtinSlot(function (self) {
+    return self.step$LKEY === undefined ? noBranch
+      : seq(self.count$LKEY <= 32 ? emptyList : rangeNode(self.first$LKEY + 32 * self.step$LKEY, self.end$LKEY, self.step$LKEY, true, self.count$LKEY - 32));
+  });
+  //@unit RangeValue.chunkedFirst effect: RangeValue when: chunkFirst requires: builtinSlot,
+  //@ forceRangeChunk, noBranch, RangeValue
+  RangeValue.prototype.cljs$core$IChunkedSeq$_chunked_first$arity$1$LKEY = builtinSlot(function (self) {
+    return self.step$LKEY === undefined ? noBranch : forceRangeChunk(self).chunk;
+  });
+  //@unit RangeValue.chunkedRest effect: RangeValue when: chunkRest requires: builtinSlot,
+  //@ emptyList, forceRangeChunk, noBranch, RangeValue
+  RangeValue.prototype.cljs$core$IChunkedSeq$_chunked_rest$arity$1$LKEY = builtinSlot(function (self) {
+    return self.step$LKEY === undefined ? noBranch : forceRangeChunk(self).tail ?? emptyList;
+  });
+  //@unit RangeValue.chunkedNext effect: RangeValue when: chunkNext requires: builtinSlot,
+  //@ emptyList, forceRangeChunk, noBranch, RangeValue, seq
+  RangeValue.prototype.cljs$core$IChunkedNext$_chunked_next$arity$1$LKEY = builtinSlot(function (self) {
+    return self.step$LKEY === undefined ? noBranch : seq(forceRangeChunk(self).tail ?? emptyList);
+  });
   //@unit arrayChunkCountSlot requires: builtinSlot
   const arrayChunkCountSlot = builtinSlot(function (self) {
     return self.end$LKEY - self.off$LKEY;
@@ -9121,24 +9186,34 @@
   //@unit assocSite requires: assoc
   const assocSite = (value, key, item) => value != null && value.cljs$core$IAssociative$_assoc$arity$3$LKEY
     ? value.cljs$core$IAssociative$_assoc$arity$3$LKEY(value, key, item) : assoc(value, key, item);
-  //@unit assocKeywords requires: arrayIndex, ArrayMapCell, arrayMapPromote, hashMapAssocRoot,
-  //@ HashMapCell
-  // Variadic assoc for proven, untagged maps and ordinary keyword searches.
-  // The compiler proves later reads stable and intermediate values private.
-  // The input's backing array and trie nodes may still be shared.
+  //@unit assocKeywords requires: arrayIndex, ArrayMapCell, arrayMapPromote, assocSite, hashMapAssocRoot,
+  //@ HashMapCell, hostExt, preserveMeta, slotFirst
+  // Variadic assoc for maps and ordinary keyword searches.
+  // Preserves metadata and falls back to assocSite for non-plain map inputs.
   function assocKeywords(m) {
-    if (m != null && m.cljs$lang$kind$$LKEY === 29) return assocKeywordTrie(m, arguments, 1);
+    if (m != null) {
+      const kind = m.cljs$lang$kind$$LKEY;
+      if (kind === 29 && (m.cnt$LKEY !== undefined || "cnt$LKEY" in m)) return assocKeywordTrie(m, arguments, 1);
+      if (kind !== 28 || m.arr$LKEY === undefined) {
+        let out = m;
+        for (let i = 1; i < arguments.length; i += 2) out = assocSite(out, arguments[i], arguments[i + 1]);
+        return out;
+      }
+    }
     const arr = m == null ? [] : m.arr$LKEY.slice();
+    const keepMeta = m != null && !(slotFirst.on && !hostExt.imeta.on && m.meta$LKEY == null);
     for (let i = 1; i < arguments.length; i += 2) {
       const key = arguments[i], item = arguments[i + 1], index = arrayIndex(arr, key);
       if (index >= 0) arr[index + 1] = item;
       else if (arr.length < 16) arr.push(key, item);
       else {
-        const promoted = arrayMapPromote(new ArrayMapCell(arr.length >> 1, arr), arr, key, item);
+        const base = new ArrayMapCell(arr.length >> 1, arr);
+        const promoted = arrayMapPromote(keepMeta ? preserveMeta(m, base) : base, arr, key, item);
         return i + 2 === arguments.length ? promoted : assocKeywordTrie(promoted, arguments, i + 2);
       }
     }
-    return new ArrayMapCell(arr.length >> 1, arr);
+    const built = new ArrayMapCell(arr.length >> 1, arr);
+    return keepMeta ? preserveMeta(m, built) : built;
   }
   function assocKeywordTrie(m, args, i) {
     const edit = {persistent: true};
@@ -9148,8 +9223,46 @@
       root = hashMapAssocRoot(root, args[i], args[i + 1], edit, result);
       n += !result.old;
     }
-    return new HashMapCell(n, root, m.nil$LKEY, null);
+    const built = new HashMapCell(n, root, m.nil$LKEY, null);
+    return slotFirst.on && !hostExt.imeta.on && m.meta$LKEY == null ? built : preserveMeta(m, built);
   }
+  //@unit assocIn2 requires: assocSite, getSite
+  const assocIn2 = (m, a, b, v) => assocSite(m, a, assocSite(getSite(m, a), b, v));
+  //@unit assocIn3 requires: assocSite, getSite
+  const assocIn3 = (m, a, b, c, v) => {
+    const m1 = getSite(m, a);
+    return assocSite(m, a, assocSite(m1, b, assocSite(getSite(m1, b), c, v)));
+  };
+  //@unit getIn2 requires: getSite
+  const getIn2 = (m, a, b) => getSite(getSite(m, a), b);
+  //@unit getIn3 requires: getSite
+  const getIn3 = (m, a, b, c) => getSite(getSite(getSite(m, a), b), c);
+  //@unit getIn2Def requires: getSite3, missing
+  const getIn2Def = (m, a, b, nf) => {
+    const x = getSite3(m, a, missing);
+    if (x === missing) return nf;
+    const y = getSite3(x, b, missing);
+    return y === missing ? nf : y;
+  };
+  //@unit getIn3Def requires: getSite3, missing
+  const getIn3Def = (m, a, b, c, nf) => {
+    const x = getSite3(m, a, missing);
+    if (x === missing) return nf;
+    const y = getSite3(x, b, missing);
+    if (y === missing) return nf;
+    const z = getSite3(y, c, missing);
+    return z === missing ? nf : z;
+  };
+  //@unit updateIn2 requires: assocSite, getSite
+  const updateIn2 = (m, a, b, f) => {
+    const m1 = getSite(m, a);
+    return assocSite(m, a, assocSite(m1, b, f.call(null, getSite(m1, b))));
+  };
+  //@unit updateIn3 requires: assocSite, getSite
+  const updateIn3 = (m, a, b, c, f) => {
+    const m1 = getSite(m, a), m2 = getSite(m1, b);
+    return assocSite(m, a, assocSite(m1, b, assocSite(m2, c, f.call(null, getSite(m2, c)))));
+  };
   //@unit updateSite3 requires: assocSite, getSite
   const updateSite3 = (v, k, f) => { const o = getSite(v, k); return assocSite(v, k, f.call(null, o)); };
   //@unit updateSite4 requires: assocSite, getSite
@@ -9317,35 +9430,59 @@
     return mapEntry(key, get(value, key));
   }
 
-  //@unit getIn requires: first, get, invalidArity, missing, next, seq
+  //@unit shortPath requires: hostExt, ownSeqs, slotFirst
+  function shortPath(path) {
+    return path != null && slotFirst.on && !ownSeqs.on && !hostExt.seq
+      && path.cljs$lang$kind$$LKEY === 1 && path.cnt$LKEY <= 32
+      && path.tail$LKEY !== undefined && path.tail$LKEY.length === path.cnt$LKEY
+      && !path.callerTail$LKEY ? path.tail$LKEY : null;
+  }
+  //@unit getIn requires: first, get, invalidArity, missing, next, seq, shortPath
   function getIn(value, keys, notFound) {
     if (arguments.length !== 2 && arguments.length !== 3) return invalidArity(arguments.length);
-    const fallback = arguments.length === 3;
+    const fallback = arguments.length === 3, ks = shortPath(keys);
+    if (ks !== null) {
+      for (let i = 0; i < ks.length; i++) {
+        value = fallback ? get(value, ks[i], missing) : get(value, ks[i]);
+        if (value === missing) return notFound;
+      }
+      return value;
+    }
     for (let path = seq(keys); path !== null; path = next(path)) {
       value = fallback ? get(value, first(path), missing) : get(value, first(path));
       if (value === missing) return notFound;
     }
     return value;
   }
-  //@unit assocIn requires: assoc, first, get, next, seq
+  //@unit assocIn requires: assoc, first, get, next, seq, shortPath
   function assocIn(value, path, item) {
+    const ks = shortPath(path);
+    if (ks !== null && ks.length > 0) return assocInArr(value, ks, 0, item);
     return assocInSeq(value, seq(path), item);
+  }
+  function assocInArr(value, ks, i, item) {
+    const key = ks[i];
+    return assoc(value, key, i + 1 === ks.length ? item : assocInArr(get(value, key), ks, i + 1, item));
   }
   function assocInSeq(value, current, item) {
     const key = first(current), more = next(current);
-    return assoc(value, key, more == null ? item : assocInSeq(get(value, key), seq(more), item));
+    return assoc(value, key, more == null ? item : assocInSeq(get(value, key), more, item));
   }
-  //@unit updateIn requires: apply, assoc, first, fnRest, get, next, seq, updatePath
+  //@unit updateIn requires: apply, assoc, first, fnRest, get, next, seq, shortPath, updatePath
   function updateIn(value, path, fn, a, b, c) {
     const argc = arguments.length;
-    if (argc >= 3 && argc <= 6) return updateInSeq(value, seq(path), fn, a, b, c, argc);
+    if (argc >= 3 && argc <= 6) {
+      const ks = shortPath(path);
+      if (ks !== null && ks.length > 0) return updateInArr(value, ks, 0, fn, a, b, c, argc);
+      return updateInSeq(value, seq(path), fn, a, b, c, argc);
+    }
     const args = [];
     for (let i = 3; i < argc; i++) args.push(arguments[i]);
     return updatePath(value, path, old => apply(fn, old, a, b, c, fnRest(args, 3)));
   }
-  function updateInSeq(value, current, fn, a, b, c, argc) {
-    const key = first(current), more = next(current), old = get(value, key);
-    if (more != null) return assoc(value, key, updateInSeq(old, seq(more), fn, a, b, c, argc));
+  function updateInArr(value, ks, i, fn, a, b, c, argc) {
+    const key = ks[i], old = get(value, key);
+    if (i + 1 < ks.length) return assoc(value, key, updateInArr(old, ks, i + 1, fn, a, b, c, argc));
     let nextVal;
     if (argc === 3) nextVal = fn.call(null, old);
     else if (argc === 4) nextVal = fn.call(null, old, a);
@@ -9353,13 +9490,29 @@
     else nextVal = fn.call(null, old, a, b, c);
     return assoc(value, key, nextVal);
   }
-  //@unit updatePath requires: assoc, first, get, next, seq
+  function updateInSeq(value, current, fn, a, b, c, argc) {
+    const key = first(current), more = next(current), old = get(value, key);
+    if (more != null) return assoc(value, key, updateInSeq(old, more, fn, a, b, c, argc));
+    let nextVal;
+    if (argc === 3) nextVal = fn.call(null, old);
+    else if (argc === 4) nextVal = fn.call(null, old, a);
+    else if (argc === 5) nextVal = fn.call(null, old, a, b);
+    else nextVal = fn.call(null, old, a, b, c);
+    return assoc(value, key, nextVal);
+  }
+  //@unit updatePath requires: assoc, first, get, next, seq, shortPath
   function updatePath(value, path, updateLeaf) {
+    const ks = shortPath(path);
+    if (ks !== null && ks.length > 0) return updatePathArr(value, ks, 0, updateLeaf);
     return updatePathSeq(value, seq(path), updateLeaf);
+  }
+  function updatePathArr(value, ks, i, updateLeaf) {
+    const key = ks[i], old = get(value, key);
+    return assoc(value, key, i + 1 === ks.length ? updateLeaf(old) : updatePathArr(old, ks, i + 1, updateLeaf));
   }
   function updatePathSeq(value, current, updateLeaf) {
     const key = first(current), more = next(current), old = get(value, key);
-    return assoc(value, key, more == null ? updateLeaf(old) : updatePathSeq(old, seq(more), updateLeaf));
+    return assoc(value, key, more == null ? updateLeaf(old) : updatePathSeq(old, more, updateLeaf));
   }
   //@unit selectKeys requires: assoc, collectionWithMeta, first, get, makeMap, meta, missing, next,
   //@ PersistentArrayMapValue, seq
@@ -9441,36 +9594,68 @@
     }
     return mapSeq(replaceOne, coll);
   }
-  //@unit distinct requires: conj, contains, distinctUsing, makeSet, PersistentHashSetValue
+  //@unit distinct requires: conj, conjBangOwn, contains, distinctUsing, get, makeSet, missing,
+  //@ PersistentHashSetValue, transient
   function distinct(coll) {
-    return distinctUsing(coll, arguments.length, () => makeSet(PersistentHashSetValue, [], "array-map"), contains, conj);
+    return distinctUsing(coll, arguments.length,
+      () => makeSet(PersistentHashSetValue, [], "array-map"), contains, conj,
+      () => transient(makeSet(PersistentHashSetValue, [], "array-map")),
+      (seen, key) => get(seen, key, missing) !== missing, conjBangOwn);
   }
   //@unit distinctKeys requires: copyEntries, distinctUsing, entryIndex, putMember, trieEntry
   // The seen set cannot escape. With unmodified core slots, keep just
   // its persistent payload. Use the same key equivalence, promotion
   // threshold, hashing and traversal order as a persistent hash set.
   function distinctKeys(coll) {
-    return distinctUsing(coll, arguments.length, () => [],
-      (entries, key) => Array.isArray(entries) ? entryIndex(entries, key) >= 0 : trieEntry(entries, key) != null,
-      (entries, key) => putMember(copyEntries(entries), key));
+    const has = (entries, key) => Array.isArray(entries) ? entryIndex(entries, key) >= 0 : trieEntry(entries, key) != null;
+    return distinctUsing(coll, arguments.length,
+      () => [], has, (entries, key) => putMember(copyEntries(entries), key),
+      () => [], has, putMember);
   }
-  //@unit distinctUsing requires: cons, first, fixedFn2, invalidArity, lazySequence, reducingFunction,
-  //@ rest, seq, transform
-  function distinctUsing(coll, arity, emptySeen, has, add) {
-    if (arity === 0) return transform(rf => {
-      let seen = emptySeen();
+  //@unit distinctXfUsing requires: fixedFn2, reducingFunction, transform
+  function distinctXfUsing(emptyMut, hasMut, addMut) {
+    return transform(rf => {
+      let seen = emptyMut();
+      const edit = {};
       const r2 = fixedFn2(rf);
       return reducingFunction(rf, (result, input) => {
-        if (has(seen, input)) return result;
-        seen = add(seen, input);
+        if (hasMut(seen, input)) return result;
+        seen = addMut(seen, input, edit);
         return r2 ? r2(result, input) : rf.call(null, result, input);
       });
     });
+  }
+  //@unit distinctKeysXf requires: distinctXfUsing, entryIndex, putMember, trieEntry
+  function distinctKeysXf() {
+    const has = (entries, key) => Array.isArray(entries) ? entryIndex(entries, key) >= 0 : trieEntry(entries, key) != null;
+    return distinctXfUsing(() => [], has, putMember);
+  }
+  //@unit distinctUsing requires: arrayChunk, chunkCons, chunkFirst, chunkItem, chunkRest, chunkStore,
+  //@ cons, count, distinctXfUsing, first, invalidArity, isChunkedSeq, lazySequence, rest, seq
+  function distinctUsing(coll, arity, emptySeen, has, add, emptyMut, hasMut, addMut) {
+    if (arity === 0) return distinctXfUsing(emptyMut, hasMut, addMut);
     if (arity !== 1) return invalidArity(arity);
     const step = (values, seen) => lazySequence(() => {
-      for (let s = seq(values); s !== null; s = seq(rest(s))) {
-        const value = first(s);
-        if (!has(seen, value)) return cons(value, step(rest(s), add(seen, value)));
+      for (let s = seq(values); s !== null; ) {
+        if (isChunkedSeq(s)) {
+          const chunk = chunkFirst(s), store = chunkStore(chunk), size = count(chunk);
+          let out = null, nextSeen = seen;
+          for (let i = 0; i < size; i++) {
+            const value = chunkItem(chunk, store, i);
+            if (!has(nextSeen, value)) {
+              nextSeen = add(nextSeen, value);
+              if (out === null) out = [value];
+              else out.push(value);
+            }
+          }
+          if (out !== null) return chunkCons(arrayChunk(out), step(chunkRest(s), nextSeen));
+          seen = nextSeen;
+          s = seq(chunkRest(s));
+        } else {
+          const value = first(s);
+          if (!has(seen, value)) return cons(value, step(rest(s), add(seen, value)));
+          s = seq(rest(s));
+        }
       }
       return null;
     });
@@ -9578,19 +9763,27 @@
     step.cljs$core$IFn$_invoke$arity$2 = step;
     return persistentBang(reduce(step, transient(mapFromArray([])), coll));
   }
-  //@unit frequencies requires: assoc, get, mapFromArray, reduce
+  //@unit frequencies requires: assocBangOwn, get, mapFromArray, persistentBang, reduce, transient
   function frequencies(coll) {
-    return reduce((result, value) => assoc(result, value, get(result, value, 0) + 1), mapFromArray([]), coll);
+    const step = (result, value) => assocBangOwn(result, value, get(result, value, 0) + 1);
+    step.cljs$core$IFn$_invoke$arity$2 = step;
+    return persistentBang(reduce(step, transient(mapFromArray([])), coll));
   }
-  //@unit updateVals requires: assoc, collectionWithMeta, mapFromArray, mapKinds, meta, reduceKv
+  //@unit updateVals requires: assocBangOwn, collectionWithMeta, mapFromArray, mapKinds, meta,
+  //@ persistentBang, reduceKv, transient
   function updateVals(coll, fn) {
     const kind = mapKinds.get(coll);
     const initial = kind === "array-map" || kind === "hash-map" ? coll : mapFromArray([]);
-    return collectionWithMeta(reduceKv((result, key, value) => assoc(result, key, fn.call(null, value)), initial, coll), meta(coll));
+    const step = (result, key, value) => assocBangOwn(result, key, fn.call(null, value));
+    step.cljs$core$IFn$_invoke$arity$3 = step;
+    return collectionWithMeta(persistentBang(reduceKv(step, transient(initial), coll)), meta(coll));
   }
-  //@unit updateKeys requires: assoc, collectionWithMeta, mapFromArray, meta, reduceKv
+  //@unit updateKeys requires: assocBangOwn, collectionWithMeta, mapFromArray, meta, persistentBang,
+  //@ reduceKv, transient
   function updateKeys(coll, fn) {
-    return collectionWithMeta(reduceKv((result, key, value) => assoc(result, fn.call(null, key), value), mapFromArray([]), coll), meta(coll));
+    const step = (result, key, value) => assocBangOwn(result, fn.call(null, key), value);
+    step.cljs$core$IFn$_invoke$arity$3 = step;
+    return collectionWithMeta(persistentBang(reduceKv(step, transient(mapFromArray([])), coll)), meta(coll));
   }
   //@unit merge requires: conj, fieldComparisons, fnRest, hostExt, isReduced, makeMap, mergeMaps,
   //@ missing, PersistentArrayMapValue, reducedValue, slotFirst, truth
@@ -14155,6 +14348,18 @@
     });
     return new ReSeqCell(value, tail);
   }
+  //@unit reSeqCount requires: count, reSeq
+  function reSeqCount(re, text) {
+    if (typeof text !== "string" || !(re instanceof RegExp) || re.global || re.sticky || /\^|\(\?<|\\[bB]/.test(re.source))
+      return count(reSeq(re, text));
+    const g = new RegExp(re.source, re.flags.replace(/[gyd]/g, "") + "g");
+    let n = 0, m;
+    while ((m = g.exec(text)) !== null) {
+      n++;
+      if (m[0].length === 0 && ++g.lastIndex > text.length) break;
+    }
+    return n;
+  }
   //@unit toArray requires: fieldComparisons, first, hostExt, kindHooks, next, ownSeqs, seq,
   //@ slotFirst
   function toArray(value) {
@@ -14240,9 +14445,10 @@
   //@ lazySequence, next, rest, seq
   function concatMany(current, remaining) {
     return lazySequence(() => {
+      if (remaining == null) return current;
       const s = seq(current);
       if (s !== null) return isChunkedSeq(s) ? chunkCons(chunkFirst(s), concatMany(chunkRest(s), remaining)) : cons(first(s), concatMany(rest(s), remaining));
-      return remaining == null ? null : concatMany(first(remaining), next(remaining));
+      return concatMany(first(remaining), next(remaining));
     });
   }
   //@unit treeSeq requires: cons, lazySequence, mapcat, truth
@@ -15950,7 +16156,7 @@
     const chunked = chunkedConsOf(value);
     if (chunked !== undefined) return chunked.more$LKEY ?? emptyList;
     const cell = cellOf(value);
-    if (cell?.cell$LKEY === "range") return cell.integer$LKEY ? (cell.count$LKEY <= 32 ? emptyList : rangeNode(cell.first$LKEY + 32 * cell.step$LKEY, cell.end$LKEY, cell.step$LKEY, true)) : forceRangeChunk(cell).tail ?? emptyList;
+    if (cell?.cell$LKEY === "range") return cell.integer$LKEY ? (cell.count$LKEY <= 32 ? emptyList : rangeNode(cell.first$LKEY + 32 * cell.step$LKEY, cell.end$LKEY, cell.step$LKEY, true, cell.count$LKEY - 32)) : forceRangeChunk(cell).tail ?? emptyList;
     const slice = viewOf(value);
     if (slice.vec$LKEY) return kindHooks.chunkedVectorRest(slice);
     const end = Math.min(slice.arr$LKEY.length, slice.i$LKEY + 32 - slice.i$LKEY % 32);
@@ -16136,8 +16342,8 @@
       const s = seq(coll);
       if (s === null) return null;
       if (isChunkedSeq(s)) {
-        const chunk = chunkFirst(s), store = chunkStore(chunk), size = count(chunk), items = [];
-        for (let i = 0; i < size; i++) items.push(fn.call(null, chunkItem(chunk, store, i)));
+        const chunk = chunkFirst(s), store = chunkStore(chunk), size = count(chunk), items = new Array(size);
+        for (let i = 0; i < size; i++) items[i] = fn.call(null, chunkItem(chunk, store, i));
         return chunkCons(arrayChunk(items), mapSeq1(fn, chunkRest(s)));
       }
       return cons(fn.call(null, first(s)), mapSeq1(fn, rest(s)));
@@ -16339,7 +16545,7 @@
   //@ vec
   function partitionVAll(n, step, coll) {
     if (arguments.length === 2) { coll = step; step = n; } else if (arguments.length === 1) return partitionAll(n); else if (arguments.length !== 3) return invalidArity(arguments.length);
-    return lazySequence(() => { const s = seq(coll); return s === null ? null : cons(vec(take(n, coll)), partitionVAll(n, step, drop(step, s))); });
+    return lazySequence(() => { const s = seq(coll); return s === null ? null : cons(vec(take(n, s)), partitionVAll(n, step, drop(step, s))); });
   }
   //@unit jsIterable
   const jsIterable = value => value != null && value[Symbol.iterator] != null;
@@ -16716,13 +16922,22 @@
       (x, y, z, tail) => run([x, y, z], tail));
   });
   //@unit fnil requires: apply, callable, invalidArity
-  function fnil(fn, ...defaults) {
-    if (defaults.length < 1 || defaults.length > 3) return invalidArity(arguments.length);
-    const patch = args => args.map((x, i) => i < defaults.length && x == null ? defaults[i] : x);
-    const run = (...args) => fn.call(null, ...patch(args));
-    const methods = {2: (x, y) => run(x, y), 3: (x, y, z) => run(x, y, z)};
-    if (defaults.length === 1) methods[1] = x => run(x);
-    return callable(3, methods, (x, y, z, tail) => apply(fn, ...patch([x, y, z]), tail));
+  function fnil(fn, a, b, c) {
+    const n = arguments.length;
+    if (n === 2) return callable(3, {
+      1: x => fn.call(null, x == null ? a : x),
+      2: (x, y) => fn.call(null, x == null ? a : x, y),
+      3: (x, y, z) => fn.call(null, x == null ? a : x, y, z)
+    }, (x, y, z, tail) => apply(fn, x == null ? a : x, y, z, tail));
+    if (n === 3) return callable(3, {
+      2: (x, y) => fn.call(null, x == null ? a : x, y == null ? b : y),
+      3: (x, y, z) => fn.call(null, x == null ? a : x, y == null ? b : y, z)
+    }, (x, y, z, tail) => apply(fn, x == null ? a : x, y == null ? b : y, z, tail));
+    if (n === 4) return callable(3, {
+      2: (x, y) => fn.call(null, x == null ? a : x, y == null ? b : y),
+      3: (x, y, z) => fn.call(null, x == null ? a : x, y == null ? b : y, z == null ? c : z)
+    }, (x, y, z, tail) => apply(fn, x == null ? a : x, y == null ? b : y, z == null ? c : z, tail));
+    return invalidArity(n);
   }
   //@unit conjOwn requires: builtinSlots, collectionValue, conj, conjProtocol, methodKeys, noMethod,
   //@ protocolHooks, slotFirst

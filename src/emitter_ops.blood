@@ -758,6 +758,15 @@ pub fn Emitter.lowered_call(
             if e.replaced(app, core.runtime_name()) { return false }
             e.lowered_core_call(prog, manifest, app, shared, fns, core, args)
         }
+        .Map(items_sp) | .LiteralMap(items_sp) => {
+            if args.len() == 1 {
+                e.map_literal_dispatch(prog, manifest, app, shared, fns, items_sp, args[0], false, args[0])
+            } else if args.len() == 2 {
+                e.map_literal_dispatch(prog, manifest, app, shared, fns, items_sp, args[0], true, args[1])
+            } else {
+                false
+            }
+        }
         _ => false
     }
 }
@@ -936,6 +945,19 @@ priv fn Emitter.lowered_core_call(
             return e.site_call(prog, manifest, app, shared, fns, core, args)
         }
         .Get => {
+            if n == 2 || n == 3 {
+                let map_items_opt: Option<light_cljs.ir.ExprSpan> = match prog.exprs[args[0].index].kind {
+                    .Map(sp) | .LiteralMap(sp) => .Some(sp)
+                    _ => .None
+                }
+                if map_items_opt is .Some(items_sp) {
+                    let has_nf = n == 3
+                    let nf = if has_nf { args[2] } else { args[1] }
+                    if e.map_literal_dispatch(prog, manifest, app, shared, fns, items_sp, args[1], has_nf, nf) {
+                        return true
+                    }
+                }
+            }
             if n == 2 {
                 if prog.exprs[args[1].index].kind is .Keyword(lit) {
                     if e.field_read(prog, manifest, app, shared, fns, args[0], lit) { return true }
@@ -1042,6 +1064,9 @@ priv fn Emitter.lowered_core_call_rare(
                 return e.site_call(prog, manifest, app, shared, fns, core, args)
             }
         }
+        .AssocIn | .GetIn | .UpdateIn => {
+            return e.short_path_call(prog, manifest, app, shared, fns, core, args)
+        }
         .Satisfies | .Implements => {
             if n == 2 {
                 if prog.exprs[args[0].index].kind is .CoreFn(proto) {
@@ -1075,6 +1100,238 @@ priv fn Emitter.lowered_core_call_rare(
     true
 }
 
+priv fn Emitter.short_path_call(
+    mut e: Emitter
+    prog: light_cljs.ir.Program
+    manifest: light_cljs.runtime_manifest.RuntimeManifest
+    app: Application
+    shared: SharedTables
+    fns: FunctionNames
+    core: light_cljs.core_fn_id.CoreFnId
+    args: [light_cljs.ir.ExprId]
+) -> bool {
+    let facts = app.inference.facts()
+    if !facts.core_protocols_intact() || !facts.core_slots_runtime_only() || args.len() < 2 {
+        return false
+    }
+    let .Vector(keys_sp) = prog.exprs[args[1].index].kind else { return false }
+    let keys = prog.expr_slice(keys_sp)
+    let klen = keys.len()
+    if klen == 0 || klen > 3 {
+        return false
+    }
+    let n = args.len()
+    let entry: str = match core {
+        .AssocIn => {
+            if n != 3 || e.replaced(app, "assoc") || (klen >= 2 && e.replaced(app, "get")) {
+                return false
+            }
+            match klen {
+                1 => "assocSite"
+                2 => "assocIn2"
+                _ => "assocIn3"
+            }
+        }
+        .GetIn => {
+            if e.replaced(app, "get") { return false }
+            if n == 2 {
+                match klen {
+                    1 => "getSite"
+                    2 => "getIn2"
+                    _ => "getIn3"
+                }
+            } else if n == 3 {
+                match klen {
+                    1 => "getSite3"
+                    2 => "getIn2Def"
+                    _ => "getIn3Def"
+                }
+            } else {
+                return false
+            }
+        }
+        .UpdateIn => {
+            if e.replaced(app, "assoc") || e.replaced(app, "get") { return false }
+            if n == 3 {
+                match klen {
+                    1 => "updateSite3"
+                    2 => "updateIn2"
+                    _ => "updateIn3"
+                }
+            } else if n == 4 && klen == 1 {
+                "updateSite4"
+            } else {
+                return false
+            }
+        }
+        _ => return false
+    }
+    e.write_runtime_read(manifest, app, light_cljs.runtime_slice.RuntimeName.direct(entry, .None), .Call)
+    e.output.push_byte('(')
+    e.value(prog, manifest, app, shared, fns, args[0])
+    for ki in 0..klen {
+        e.output.push_str(", ")
+        e.value(prog, manifest, app, shared, fns, keys[ki])
+    }
+    for ai in 2..n {
+        e.output.push_str(", ")
+        e.value(prog, manifest, app, shared, fns, args[ai])
+    }
+    e.output.push_byte(')')
+    true
+}
+
+priv fn Emitter.effect_free_dispatch_value(
+    mut e: Emitter
+    prog: light_cljs.ir.Program
+    app: Application
+    shared: SharedTables
+    id: light_cljs.ir.ExprId
+) -> bool {
+    match prog.exprs[id.index].kind {
+        .Nil | .Bool(_) | .Number(_) | .String(_) | .Keyword(_) | .Symbol(_) => true
+        .Local(loc) => !prog.field_bindings.contains(loc) && !e.js_exposed_local(prog, shared, loc)
+        .Global(g) => app.has_shapes && e.has_direct && app.shapes.defined_once(g)
+        .CoreFn(c) => !e.replaced(app, c.runtime_name())
+        _ => false
+    }
+}
+
+priv fn Emitter.map_literal_dispatch(
+    mut e: Emitter
+    prog: light_cljs.ir.Program
+    manifest: light_cljs.runtime_manifest.RuntimeManifest
+    app: Application
+    shared: SharedTables
+    fns: FunctionNames
+    items_sp: light_cljs.ir.ExprSpan
+    key_expr: light_cljs.ir.ExprId
+    has_nf: bool
+    not_found: light_cljs.ir.ExprId
+) -> bool {
+    let facts = app.inference.facts()
+    if !facts.core_protocols_intact() || facts.implements_equiv() {
+        return false
+    }
+    let items = prog.expr_slice(items_sp)
+    if (items.len() % 2) != 0 || items.len() > 12 {
+        return false
+    }
+    let pair_count = items.len() / 2
+    if has_nf && !e.effect_free_dispatch_value(prog, app, shared, not_found) {
+        return false
+    }
+    let all_kw = true
+    let all_prim = true
+    let seen: Set<light_cljs.mixed_edit_fusion.PathKey> = Set.new()
+    for i in 0..pair_count {
+        let k_id = items[i * 2]
+        let v_id = items[i * 2 + 1]
+        let .Some(pk) = light_cljs.mixed_edit_fusion.extract_path_key(prog, k_id) else {
+            return false
+        }
+        if !seen.insert(move pk) {
+            return false
+        }
+        match prog.exprs[k_id.index].kind {
+            .Keyword(_) => { all_prim = false }
+            .Number(_) | .String(_) | .Bool(_) => { all_kw = false }
+            _ => return false
+        }
+        if !e.effect_free_dispatch_value(prog, app, shared, v_id) {
+            return false
+        }
+    }
+    if pair_count > 0 && !all_kw && !all_prim {
+        return false
+    }
+    if pair_count == 0 {
+        e.output.push_byte('(')
+        e.value(prog, manifest, app, shared, fns, key_expr)
+        e.output.push_str(", ")
+        if has_nf { e.value(prog, manifest, app, shared, fns, not_found) } else { e.output.push_str("null") }
+        e.output.push_byte(')')
+        return true
+    }
+    let keywords = all_kw
+    let is_inline = pair_count == 1 || (!keywords && e.repeatable(prog, key_expr))
+    if is_inline {
+        e.output.push_byte('(')
+        for i in 0..pair_count {
+            if keywords {
+                e.rt(manifest, app, light_cljs.runtime_slice.RuntimeName.export_name("keywordFqn"))
+                e.output.push_byte('(')
+                e.value(prog, manifest, app, shared, fns, key_expr)
+                e.output.push_byte(')')
+            } else {
+                e.value(prog, manifest, app, shared, fns, key_expr)
+            }
+            e.output.push_str(" === ")
+            e.member_label(prog, manifest, app, shared, fns, items[i * 2], keywords)
+            e.output.push_str(" ? ")
+            e.value(prog, manifest, app, shared, fns, items[i * 2 + 1])
+            e.output.push_str(" : ")
+        }
+        if has_nf { e.value(prog, manifest, app, shared, fns, not_found) } else { e.output.push_str("null") }
+        e.output.push_byte(')')
+        return true
+    }
+    if e.has_operands {
+        let op = e.operands.live
+        e.operands.live = op + 1
+        if op + 1 > e.operands.declared { e.operands.declared = op + 1 }
+        e.output.push_str("((operand")
+        e.output.push_u64(op)
+        e.output.push_str(" = ")
+        if keywords {
+            e.rt(manifest, app, light_cljs.runtime_slice.RuntimeName.export_name("keywordFqn"))
+            e.output.push_byte('(')
+            e.value(prog, manifest, app, shared, fns, key_expr)
+            e.output.push_byte(')')
+        } else {
+            e.value(prog, manifest, app, shared, fns, key_expr)
+        }
+        e.output.push_str(") === ")
+        e.member_label(prog, manifest, app, shared, fns, items[0], keywords)
+        e.output.push_str(" ? ")
+        e.value(prog, manifest, app, shared, fns, items[1])
+        e.output.push_str(" : ")
+        for i in 1..pair_count {
+            e.output.push_str("operand")
+            e.output.push_u64(op)
+            e.output.push_str(" === ")
+            e.member_label(prog, manifest, app, shared, fns, items[i * 2], keywords)
+            e.output.push_str(" ? ")
+            e.value(prog, manifest, app, shared, fns, items[i * 2 + 1])
+            e.output.push_str(" : ")
+        }
+        if has_nf { e.value(prog, manifest, app, shared, fns, not_found) } else { e.output.push_str("null") }
+        e.output.push_byte(')')
+        e.operands.live = op
+        return true
+    }
+    e.output.push_str("((caseValue) => ")
+    for i in 0..pair_count {
+        e.output.push_str("caseValue === ")
+        e.member_label(prog, manifest, app, shared, fns, items[i * 2], keywords)
+        e.output.push_str(" ? ")
+        e.value(prog, manifest, app, shared, fns, items[i * 2 + 1])
+        e.output.push_str(" : ")
+    }
+    if has_nf { e.value(prog, manifest, app, shared, fns, not_found) } else { e.output.push_str("null") }
+    e.output.push_str(")(")
+    if keywords {
+        e.rt(manifest, app, light_cljs.runtime_slice.RuntimeName.export_name("keywordFqn"))
+        e.output.push_byte('(')
+        e.value(prog, manifest, app, shared, fns, key_expr)
+        e.output.push_byte(')')
+    } else {
+        e.value(prog, manifest, app, shared, fns, key_expr)
+    }
+    e.output.push_str("))")
+    true
+}
+
 priv fn Emitter.site_call(
     mut e: Emitter
     prog: light_cljs.ir.Program
@@ -1089,7 +1346,7 @@ priv fn Emitter.site_call(
     if !facts.core_slots_runtime_only() { return false }
     let n = args.len()
     let entry = match core {
-        .Distinct => if n <= 1 { "distinctKeys" } else { "" }
+        .Distinct => if n == 0 { "distinctKeysXf" } else if n == 1 { "distinctKeys" } else { "" }
         .RemoveWatch => if n == 2 && prog.exprs[args[0].index].kind is .Local(loc) && shared.local_watches.contains(loc) { "removeLocalWatch" } else { "" }
         .Count => if n == 1 { "countSite" } else { "" }
         .Nth => if n == 2 { "nthSite" } else if n == 3 { "nthSite3" } else { "" }
@@ -1249,7 +1506,34 @@ priv fn Emitter.count(
     fns: FunctionNames
     val: light_cljs.ir.ExprId
 ) -> bool {
-    if !app.inference.facts().core_protocols_intact() { return false }
+    let facts = app.inference.facts()
+    if !facts.core_protocols_intact() { return false }
+    if prog.exprs[val.index].kind is .Call { callee, args: cargs_sp } {
+        let cargs = prog.expr_slice(cargs_sp)
+        match prog.exprs[callee.index].kind {
+            .CoreFn(.ReSeq) => {
+                if cargs.len() == 2 && !e.replaced(app, light_cljs.core_fn_id.CoreFnId.ReSeq.runtime_name()) {
+                    e.write_runtime_read(manifest, app, light_cljs.runtime_slice.RuntimeName.direct("reSeqCount", .None), .Call)
+                    e.output.push_byte('(')
+                    e.arguments(prog, manifest, app, shared, fns, cargs)
+                    e.output.push_byte(')')
+                    return true
+                }
+            }
+            .CoreFn(.Name) => {
+                if cargs.len() == 1
+                    && !e.replaced(app, light_cljs.core_fn_id.CoreFnId.Name.runtime_name())
+                    && facts.implementors("INamed/-name").is_none()
+                {
+                    e.output.push_byte('(')
+                    e.value(prog, manifest, app, shared, fns, val)
+                    e.output.push_str(").length")
+                    return true
+                }
+            }
+            _ => ()
+        }
+    }
     let inf = app.inference.value(val)
     if light_cljs.core_operations.STRING.contains(inf.ty)
         || (inf.known == .Array && light_cljs.core_operations.HOST.contains(inf.ty)) {

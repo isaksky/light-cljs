@@ -1,0 +1,512 @@
+namespace light_cljs.value_hash
+
+// =============================================================================
+// Property 1: ConstantPart graphs (same_parts, part hash, distinct, merge_items)
+// =============================================================================
+
+priv fn is_entry_unknown(ch: ConstantHashes, p: ConstantPart) -> bool {
+    match unwrapped(ch, p) {
+        .Entry(num) => match ch.entries.get_view(num) {
+            .Some(.Unknown) | .None => true
+            _ => false
+        }
+        _ => false
+    }
+}
+
+priv fn ref_merge_items(
+    ch: ConstantHashes,
+    keys: [ConstantPart],
+    values: [ConstantPart],
+    with_values: bool
+) -> Option<Vec<KeptPair>> {
+    let kept: Vec<KeptPair> = []
+    for i in 0..keys.len() {
+        if is_entry_unknown(ch, keys[i]) {
+            return .None
+        }
+        let key = keys[i].clone()
+        let val: Option<ConstantPart> = if with_values { .Some(values[i].clone()) } else { .None }
+        let matched: Option<u64> = for j in 0..kept.len() {
+            let s = same_parts(ch, kept[j].key, key)
+            if s == .Equal {
+                break .Some(j)
+            }
+            if s == .Unknown {
+                return .None
+            }
+        } else {
+            .None
+        }
+        if matched is .Some(idx) {
+            kept[idx].value = move val
+        } else {
+            kept.push(KeptPair { key, value: val })
+        }
+    }
+    .Some(kept)
+}
+
+priv fn kept_pairs_eq(a: [KeptPair], b: [KeptPair]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0..a.len() {
+        if a[i].key != b[i].key || a[i].value != b[i].value {
+            return false
+        }
+    }
+    true
+}
+
+priv fn gen_const_leaf(mut t: std.Tape, pool: [ConstantPart]) -> ConstantPart {
+    let nan_choices: [u64; 4] = [
+        std.f64.NAN.to_bits(),
+        0x7FF8_0000_0000_0001,
+        0xFFF8_0000_0000_0001,
+        0x7FF0_0000_0000_0001
+    ]
+    let str_choices: [str; 6] = [
+        "",
+        "a",
+        "b",
+        "a/b",
+        "00000000-0000-0000-0000-00000000000a",
+        "00000000-0000-0000-0000-00000000000A"
+    ]
+    let num_choices: [f64; 9] = [
+        0.0,
+        -0.0,
+        1.0,
+        -1.0,
+        1.5,
+        42.0,
+        9_007_199_254_740_992.0,
+        std.f64.INFINITY,
+        std.f64.NEG_INFINITY
+    ]
+    let choice = t.pick(12)
+    match choice {
+        0 => .Nil
+        1 => .Bool(t.bool())
+        2 => .Number(num_choices[t.pick(9)].to_bits())
+        3 => .Number(nan_choices[t.pick(4)])
+        4 => .String(u16_of_str(str_choices[t.pick(6)]))
+        5 => .EmptyVector
+        6 => .EmptyList
+        7 => .EmptyMap
+        8 => .EmptySet
+        _ => {
+            if pool.len() > 0 {
+                pool[t.pick(pool.len())].clone()
+            } else {
+                .Nil
+            }
+        }
+    }
+}
+
+priv fn build_const_pool(mut t: std.Tape) -> (ConstantHashes, Vec<ConstantPart>) {
+    let ch = ConstantHashes.new()
+    let pool: Vec<ConstantPart> = []
+    let empty_u: [u16; 0] = []
+    let u_a = u16_of_str("a")
+    let u_b = u16_of_str("b")
+    let u_ab = u16_of_str("a/b")
+    let next_id: u64 = 0
+
+    // Seed named entries including slash-spelling ambiguity pairs.
+    ch.named(next_id, .Keyword, false, empty_u, u_a)
+    pool.push(.Entry(next_id))
+    next_id += 1
+    ch.named(next_id, .Symbol, false, empty_u, u_a)
+    pool.push(.Entry(next_id))
+    next_id += 1
+    ch.named(next_id, .Keyword, true, u_a, u_b)
+    pool.push(.Entry(next_id))
+    next_id += 1
+    ch.named(next_id, .Keyword, false, empty_u, u_ab)
+    pool.push(.Entry(next_id))
+    next_id += 1
+    ch.named(next_id, .Symbol, true, u_a, u_b)
+    pool.push(.Entry(next_id))
+    next_id += 1
+    ch.named(next_id, .Symbol, false, empty_u, u_ab)
+    pool.push(.Entry(next_id))
+    next_id += 1
+
+    // Add random composites (Vector, List, Set, ArrayMap, Uuid, WithMeta).
+    let n_comp = 4 + t.pick(8)
+    for _ in 0..n_comp {
+        let kind = t.pick(6)
+        match kind {
+            0 | 1 => {
+                let ctor: Composite = if kind == 0 { .Vector } else { .List }
+                let len = t.pick(3)
+                let ps: Vec<ConstantPart> = []
+                for _ in 0..len { ps.push(gen_const_leaf(mut t, pool.view_of())) }
+                let h = ch.composite_hash(ctor, ps.view_of())
+                ch.composite(next_id, ctor, move ps, h)
+                pool.push(.Entry(next_id))
+                next_id += 1
+            }
+            2 => {
+                let len = t.pick(3)
+                let ps: Vec<ConstantPart> = []
+                for _ in 0..len { ps.push(gen_const_leaf(mut t, pool.view_of())) }
+                let h = ch.composite_hash(.Set, ps.view_of())
+                ch.composite(next_id, .Set, move ps, h)
+                pool.push(.Entry(next_id))
+                next_id += 1
+            }
+            3 => {
+                let pairs = t.pick(3)
+                let ps: Vec<ConstantPart> = []
+                for _ in 0..(pairs * 2) { ps.push(gen_const_leaf(mut t, pool.view_of())) }
+                let h = ch.composite_hash(.ArrayMap, ps.view_of())
+                ch.composite(next_id, .ArrayMap, move ps, h)
+                pool.push(.Entry(next_id))
+                next_id += 1
+            }
+            4 => {
+                let s = if t.bool() {
+                    "00000000-0000-0000-0000-00000000000a"
+                } else {
+                    "00000000-0000-0000-0000-00000000000A"
+                }
+                let ps: Vec<ConstantPart> = [.String(u16_of_str(s))]
+                let h = ch.composite_hash(.Uuid, ps.view_of())
+                ch.composite(next_id, .Uuid, move ps, h)
+                pool.push(.Entry(next_id))
+                next_id += 1
+            }
+            _ => {
+                let inner = gen_const_leaf(mut t, pool.view_of())
+                let meta = gen_const_leaf(mut t, pool.view_of())
+                let ps: Vec<ConstantPart> = [inner, meta]
+                let h = ch.composite_hash(.WithMeta, ps.view_of())
+                ch.composite(next_id, .WithMeta, move ps, h)
+                pool.push(.Entry(next_id))
+                next_id += 1
+            }
+        }
+    }
+    (ch, pool)
+}
+
+priv fn check_constant_part_graph(mut t: std.Tape) -> bool {
+    let (ch, pool) = build_const_pool(mut t)
+
+    // 1. Pairwise checks: symmetry, reflexivity (when not Unknown), Equal => equal hash.
+    for _ in 0..8 {
+        let a = gen_const_leaf(mut t, pool.view_of())
+        let b = gen_const_leaf(mut t, pool.view_of())
+        let sab = same_parts(ch, a, b)
+        let sba = same_parts(ch, b, a)
+        if sab != sba {
+            t.show("failure", "same_parts symmetry")
+            return false
+        }
+        let saa = same_parts(ch, a, a)
+        if saa == .Distinct {
+            t.show("failure", "same_parts reflexivity returned Distinct")
+            return false
+        }
+        if sab == .Equal {
+            let ha = ch.part(a)
+            let hb = ch.part(b)
+            if ha != hb {
+                t.show("failure", "same_parts Equal but hashes differ")
+                return false
+            }
+        }
+    }
+
+    // 2. distinct / merge_items agreement against O(n^2) same_parts reference oracle.
+    let klen = 2 + t.pick(4)
+    let ks: Vec<ConstantPart> = []
+    let vs: Vec<ConstantPart> = []
+    for i in 0..klen {
+        ks.push(gen_const_leaf(mut t, pool.view_of()))
+        vs.push(.Number(i.to_f64().to_bits()))
+    }
+    let got_m = merge_items(ch, ks.view_of(), vs.view_of(), true)
+    let ref_m = ref_merge_items(ch, ks.view_of(), vs.view_of(), true)
+    match (got_m, ref_m) {
+        (.Some(gm), .Some(rm)) => {
+            if !kept_pairs_eq(gm.view_of(), rm.view_of()) {
+                t.show("failure", "merge_items(with_values=true) disagreed with reference")
+                return false
+            }
+        }
+        (.None, .None) => ()
+        _ => {
+            t.show("failure", "merge_items(with_values=true) Some/None mismatch")
+            return false
+        }
+    }
+    let empty_vs: [ConstantPart; 0] = []
+    let ref_set = ref_merge_items(ch, ks.view_of(), empty_vs, false)
+    let expected_distinct = match ref_set {
+        .Some(kept) => kept.len() == ks.len()
+        .None => false
+    }
+    if ch.distinct(ks.view_of()) != expected_distinct {
+        t.show("failure", "distinct disagreed with reference")
+        return false
+    }
+    true
+}
+
+// =============================================================================
+// Property 2: DatumArena value_eq and value_hash congruence
+// =============================================================================
+
+@derive(Copy)
+priv struct DatumSample {
+    id: light_cljs.compiler_data.DatumId
+    has_nan: bool
+}
+
+priv fn pick_i64_edge(mut t: std.Tape) -> i64 {
+    let edges: [i64; 11] = [
+        0,
+        1,
+        -1,
+        2,
+        -2,
+        3,
+        9_007_199_254_740_991,
+        9_007_199_254_740_992,
+        9_007_199_254_740_993,
+        std.i64.MIN,
+        std.i64.MAX
+    ]
+    if t.pick(2) == 0 {
+        edges[t.pick(11)]
+    } else {
+        let hi = t.pick(0x1_0000_0000u64)
+        let lo = t.pick(0x1_0000_0000u64)
+        ((hi << 32u64) | lo).cast_signed()
+    }
+}
+
+priv fn gen_ratio_datum(mut t: std.Tape, mut arena: light_cljs.compiler_data.DatumArena) -> DatumSample {
+    match t.pick(8) {
+        0 => DatumSample { id: arena.ratio(0, 1), has_nan: false }
+        1 => DatumSample { id: arena.ratio(0, -1), has_nan: false }
+        2 => DatumSample { id: arena.ratio(0, std.i64.MIN), has_nan: false }
+        3 => DatumSample { id: arena.ratio(std.i64.MIN, std.i64.MIN), has_nan: false }
+        4 => DatumSample { id: arena.ratio(std.i64.MIN, if t.bool() { 2 } else { -2 }), has_nan: false }
+        5 => {
+            if t.bool() {
+                DatumSample { id: arena.ratio(1, 3), has_nan: false }
+            } else {
+                DatumSample { id: arena.ratio(3_000_000_000_000_000_001, 9_000_000_000_000_000_003), has_nan: false }
+            }
+        }
+        6 => {
+            // Reduced and scaled equivalents of small fractions with positive/negative signs.
+            let nums: [i64; 7] = [-3, -2, -1, 0, 1, 2, 3]
+            let dens: [i64; 6] = [-3, -2, -1, 1, 2, 3]
+            let scales: [i64; 6] = [-5, -2, -1, 1, 2, 7]
+            let n = nums[t.pick(7)]
+            let d = dens[t.pick(6)]
+            let k = scales[t.pick(6)]
+            DatumSample { id: arena.ratio(n * k, d * k), has_nan: false }
+        }
+        _ => {
+            let n = pick_i64_edge(mut t)
+            let d_raw = pick_i64_edge(mut t)
+            let d = if d_raw == 0 { 1 } else { d_raw }
+            DatumSample { id: arena.ratio(n, d), has_nan: false }
+        }
+    }
+}
+
+priv fn gen_datum_leaf(mut t: std.Tape, mut arena: light_cljs.compiler_data.DatumArena) -> DatumSample {
+    match t.pick(9) {
+        0 => DatumSample { id: arena.nil(), has_nan: false }
+        1 => DatumSample { id: arena.boolean(t.bool()), has_nan: false }
+        2 => DatumSample { id: arena.integer(pick_i64_edge(mut t)), has_nan: false }
+        3 => {
+            let ds: [f64; 10] = [
+                0.0,
+                -0.0,
+                1.0,
+                -1.0,
+                0.5,
+                2.0,
+                9_007_199_254_740_992.0,
+                9_007_199_254_740_994.0,
+                std.f64.INFINITY,
+                std.f64.NEG_INFINITY
+            ]
+            if t.pick(5) == 0 {
+                let nan_bits: u64 = if t.bool() { std.f64.NAN.to_bits() } else { 0xFFF8_0000_0000_0001 }
+                DatumSample { id: arena.double(std.f64.from_bits(nan_bits)), has_nan: true }
+            } else {
+                DatumSample { id: arena.double(ds[t.pick(10)]), has_nan: false }
+            }
+        }
+        4 => gen_ratio_datum(mut t, mut arena)
+        5 => DatumSample { id: arena.character(if t.bool() { 'a' } else { 'b' }), has_nan: false }
+        6 => DatumSample { id: arena.string(u16_of_str(if t.bool() { "a" } else { "b" })), has_nan: false }
+        7 => {
+            let nm = if t.bool() {
+                light_cljs.compiler_data.Name.new(.Some("ns"), "x")
+            } else {
+                light_cljs.compiler_data.Name.new(.None, "x")
+            }
+            DatumSample { id: arena.symbol(move nm), has_nan: false }
+        }
+        _ => {
+            let nm = if t.bool() {
+                light_cljs.compiler_data.Name.new(.Some("ns"), "k")
+            } else {
+                light_cljs.compiler_data.Name.new(.None, "k")
+            }
+            DatumSample { id: arena.keyword(move nm), has_nan: false }
+        }
+    }
+}
+
+priv fn gen_datum(mut t: std.Tape, mut arena: light_cljs.compiler_data.DatumArena, depth: u64) -> DatumSample {
+    if depth == 0 {
+        return gen_datum_leaf(mut t, mut arena)
+    }
+    let sample = match t.pick(5) {
+        0 => gen_datum_leaf(mut t, mut arena)
+        1 | 2 => {
+            let is_vec = t.bool()
+            let len = t.pick(3)
+            let items: Vec<light_cljs.compiler_data.DatumId> = []
+            let has_nan = false
+            for _ in 0..len {
+                let s = gen_datum(mut t, mut arena, depth - 1)
+                if s.has_nan { has_nan = true }
+                items.push(s.id)
+            }
+            let id = if is_vec { arena.vector(move items) } else { arena.list(move items) }
+            DatumSample { id, has_nan }
+        }
+        3 => {
+            // Well-formed set: elements are distinct under value_eq.
+            let len = t.pick(3)
+            let items: Vec<light_cljs.compiler_data.DatumId> = []
+            let has_nan = false
+            for _ in 0..len {
+                let s = gen_datum(mut t, mut arena, depth - 1)
+                let dup = for j in 0..items.len() {
+                    if arena.value_eq(items[j], s.id) { break true }
+                } else { false }
+                if !dup {
+                    if s.has_nan { has_nan = true }
+                    items.push(s.id)
+                }
+            }
+            DatumSample { id: arena.set(move items), has_nan }
+        }
+        _ => {
+            // Well-formed map: built with arena.assoc so keys are distinct under value_eq.
+            let len = t.pick(3)
+            let m = arena.map([])
+            let has_nan = false
+            for _ in 0..len {
+                let ks = gen_datum(mut t, mut arena, depth - 1)
+                let vs = gen_datum(mut t, mut arena, depth - 1)
+                if ks.has_nan || vs.has_nan { has_nan = true }
+                m = arena.assoc(m, ks.id, vs.id) ?? m
+            }
+            DatumSample { id: m, has_nan }
+        }
+    }
+    if t.pick(5) == 0 {
+        let meta_k = arena.keyword(light_cljs.compiler_data.Name.new(.None, "m"))
+        let meta_v = arena.boolean(t.bool())
+        let meta_map = arena.map([meta_k, meta_v])
+        if arena.with_meta(sample.id, meta_map) is .Some(wrapped) {
+            return DatumSample { id: wrapped, has_nan: sample.has_nan }
+        }
+    }
+    sample
+}
+
+priv fn check_datum_arena_eq_hash(mut t: std.Tape) -> bool {
+    let arena = light_cljs.compiler_data.DatumArena.new()
+    let depth = t.pick(3)
+    let samples: Vec<DatumSample> = []
+    for _ in 0..6 {
+        samples.push(gen_datum(mut t, mut arena, depth))
+    }
+    for i in 0..samples.len() {
+        let a = samples[i]
+        if !a.has_nan && !arena.value_eq(a.id, a.id) {
+            t.show("failure", "DatumArena.value_eq reflexivity failed on non-NaN value")
+            return false
+        }
+        for j in 0..samples.len() {
+            let b = samples[j]
+            let eq_ab = arena.value_eq(a.id, b.id)
+            let eq_ba = arena.value_eq(b.id, a.id)
+            if eq_ab != eq_ba {
+                t.show("failure", "DatumArena.value_eq symmetry failed")
+                return false
+            }
+            if eq_ab && arena.value_hash(a.id) != arena.value_hash(b.id) {
+                t.show("failure", "DatumArena.value_eq => value_hash mismatch")
+                return false
+            }
+        }
+    }
+    true
+}
+
+test "ConstantHashes same_parts, hashing, distinct, and merge_items agree on random graphs" {
+    verify.property(name: "constant_part_hash_eq", seed: 202, trials: 512) { mut t =>
+        check_constant_part_graph(mut t)
+    }
+
+    // Explicit regression check for distinct NaN bit patterns in scalar_key_of.
+    let ch = ConstantHashes.new()
+    let nan1 = ConstantPart.Number(0x7FF8_0000_0000_0000)
+    let nan2 = ConstantPart.Number(0xFFF8_0000_0000_0001)
+    let nan3 = ConstantPart.Number(0x7FF0_0000_0000_0001)
+    assert !ch.distinct([nan1.clone(), nan2.clone()])
+    assert !ch.distinct([nan1.clone(), nan3])
+    assert ch.composite_hash(.ArrayMap, [nan1.clone(), .Nil, nan2.clone(), .Nil]).is_none()
+    assert ch.composite_hash(.Set, [nan1, nan2]).is_none()
+}
+
+test "DatumArena value_eq and value_hash satisfy symmetry, reflexivity, and hash congruence" {
+    verify.property(name: "datum_arena_eq_hash", seed: 203, trials: 512) { mut t =>
+        check_datum_arena_eq_hash(mut t)
+    }
+
+    // Explicit edge checks for Ratios, Integers, and Doubles.
+    let arena = light_cljs.compiler_data.DatumArena.new()
+    let r0a = arena.ratio(0, 1)
+    let r0b = arena.ratio(0, -1)
+    let r0c = arena.ratio(0, std.i64.MIN)
+    let i0 = arena.integer(0)
+    let d0 = arena.double(-0.0)
+    assert arena.value_eq(r0a, r0b)
+    assert arena.value_eq(r0a, r0c)
+    assert arena.value_hash(r0a) == arena.value_hash(r0b)
+    assert arena.value_hash(r0a) == arena.value_hash(r0c)
+    assert arena.value_hash(r0a) == arena.value_hash(i0)
+    assert arena.value_hash(i0) == arena.value_hash(d0)
+
+    let r_big1 = arena.ratio(1, 3)
+    let r_big2 = arena.ratio(3_000_000_000_000_000_001, 9_000_000_000_000_000_003)
+    assert arena.value_eq(r_big1, r_big2)
+    assert arena.value_hash(r_big1) == arena.value_hash(r_big2)
+
+    let i_lo = arena.integer(9_007_199_254_740_992)
+    let i_hi = arena.integer(9_007_199_254_740_993)
+    let d_53 = arena.double(9_007_199_254_740_992.0)
+    assert arena.value_eq(i_lo, d_53)
+    assert arena.value_eq(i_hi, d_53)
+    assert arena.value_hash(i_lo) == arena.value_hash(d_53)
+    assert arena.value_hash(i_hi) == arena.value_hash(d_53)
+}

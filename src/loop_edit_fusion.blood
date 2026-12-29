@@ -1,0 +1,1281 @@
+namespace light_cljs.loop_edit_fusion
+
+// Exclusive loop-carried collection edit fusion -> JS transients.
+//
+// Phase A: fresh empty literal init (`[]`, `{}`, `#{}` without metadata) with
+// strict linear ownership across the loop body lowers init -> `transient`,
+// loop edits -> `conj!`/`assoc!`/`dissoc!`/`disj!`, and non-recur exits ->
+// `persistent!`.
+//
+// Phase B: guarded input collections (`assoc`, `conj`, `dissoc`, `disj`) add a
+// lightweight entry guard checking plain runtime VectorCell/ArrayMapCell/
+// HashMapCell/HashSetCell with `meta$LKEY == null` (excluding records, sorted
+// collections, and preexisting transients) and lazily convert on the first
+// effective edit so 0-iteration loops and no-op `dissoc`/`disj`/`conj` on sets
+// preserve exact input identity.
+
+@derive(Copy, Eq)
+priv enum Phase {
+    FreshVec
+    FreshMap
+    FreshSet
+    Guarded
+}
+
+@derive(Copy, Eq)
+priv struct EditStep {
+    call_id: light_cljs.ir.ExprId
+    op: light_cljs.core_fn_id.CoreFnId
+}
+
+@derive(Copy, Eq)
+priv struct EditFlags {
+    has_conj: bool
+    has_assoc: bool
+    has_dissoc: bool
+    has_disj: bool
+}
+
+priv fn empty_flags() -> EditFlags {
+    EditFlags { has_conj: false, has_assoc: false, has_dissoc: false, has_disj: false }
+}
+
+priv fn flags_any(f: EditFlags) -> bool {
+    f.has_conj || f.has_assoc || f.has_dissoc || f.has_disj
+}
+
+priv fn flags_record(mut f: EditFlags, op: light_cljs.core_fn_id.CoreFnId) {
+    match op {
+        .Conj => f.has_conj = true
+        .Assoc => f.has_assoc = true
+        .Dissoc => f.has_dissoc = true
+        .Disj => f.has_disj = true
+        _ => ()
+    }
+}
+
+priv fn bang_op_of(op: light_cljs.core_fn_id.CoreFnId) -> light_cljs.core_fn_id.CoreFnId {
+    match op {
+        .Conj => .ConjBang
+        .Assoc => .AssocBang
+        .Dissoc => .DissocBang
+        _ => .DisjBang
+    }
+}
+
+priv fn op_allowed_for_phase(
+    phase: Phase,
+    op: light_cljs.core_fn_id.CoreFnId,
+    arity: u64,
+    facts: light_cljs.program_facts.ProgramFacts
+) -> bool {
+    let valid_kind: bool = match phase {
+        .FreshVec => match op {
+            .Conj => arity >= 2
+            _ => false
+        }
+        .FreshMap => match op {
+            .Assoc => arity >= 3 && (arity % 2) == 1
+            .Dissoc => arity >= 2
+            _ => false
+        }
+        .FreshSet => match op {
+            .Conj => arity >= 2
+            .Disj => arity >= 2
+            _ => false
+        }
+        .Guarded => match op {
+            .Conj | .Dissoc | .Disj => arity == 2
+            .Assoc => arity == 3
+            _ => false
+        }
+    }
+    if !valid_kind {
+        return false
+    }
+    if facts.replaced(op) || facts.replaced(bang_op_of(op)) {
+        return false
+    }
+    if phase == .Guarded && (op == .Dissoc || op == .Disj || op == .Conj) && facts.replaced(.Contains) {
+        return false
+    }
+    true
+}
+
+priv fn guarded_allowed_kinds(flags: EditFlags) -> (bool, bool, bool) {
+    let allow_vec = !flags.has_dissoc && !flags.has_disj
+    let allow_map = !flags.has_conj && !flags.has_disj
+    let allow_set = !flags.has_assoc && !flags.has_dissoc
+    (allow_vec, allow_map, allow_set)
+}
+
+priv fn classify_init(prog: light_cljs.ir.Program, init: light_cljs.ir.ExprId) -> Option<Phase> {
+    match prog.exprs[init.index].kind {
+        .Vector(sp) => if sp.len == 0 { .Some(.FreshVec) } else { .Some(.Guarded) }
+        .Map(sp) | .LiteralMap(sp) => if sp.len == 0 { .Some(.FreshMap) } else { .Some(.Guarded) }
+        .Set(sp) | .LiteralSet(sp) => if sp.len == 0 { .Some(.FreshSet) } else { .Some(.Guarded) }
+        .Nil | .Bool(_) | .Number(_) | .String(_) | .Keyword(_) | .Symbol(_)
+        | .Fn(_) | .List(_) | .CoreFn(_) | .WithMeta { .. } | .Reify(_) | .DefType(_) => .None
+        _ => .Some(.Guarded)
+    }
+}
+
+priv struct ProgramMeta {
+    parent_count: Vec<u32>
+    mutated_locals: Set<u64>
+    loops: Vec<light_cljs.ir.ExprId>
+}
+
+priv fn scan_program_meta(prog: light_cljs.ir.Program) -> ProgramMeta {
+    let n = prog.exprs.len()
+    let parent_count: Vec<u32> = std.Vec.filled(n, 0u32)
+    let mutated: Set<u64> = Set.new()
+    let fb_keys = prog.field_bindings.keys_view()
+    for i in 0..fb_keys.len() {
+        let _ = mutated.insert(fb_keys[i].index)
+    }
+    let loops: Vec<light_cljs.ir.ExprId> = []
+    let visited = light_cljs.bitset.BitSet.new(n)
+    let stack: Vec<light_cljs.ir.ExprId> = [prog.root]
+    let kids: Vec<light_cljs.ir.ExprId> = Vec.with_capacity(16)
+    if prog.root.index < n {
+        parent_count[prog.root.index] = 1
+    }
+    while stack.len() > 0 {
+        let id = stack.pop() catch { std.NotFound { .. } => break }
+        if visited.set(id.index) {
+            continue
+        }
+        let kind = prog.exprs[id.index].kind
+        match kind {
+            .Loop { .. } => loops.push(id)
+            .SetGlobal { target, .. } => {
+                if prog.exprs[target.index].kind is .Local(loc) {
+                    let _ = mutated.insert(loc.index)
+                }
+            }
+            _ => ()
+        }
+        kids.clear()
+        light_cljs.program_fragment.push_children_fast(prog, kind, mut kids)
+        for i in 0..kids.len() {
+            let ch = kids[i]
+            if parent_count[ch.index] < 0xFFFFFFFFu32 {
+                parent_count[ch.index] += 1
+            }
+            stack.push(ch)
+        }
+    }
+    ProgramMeta { parent_count, mutated_locals: move mutated, loops }
+}
+
+priv fn has_recur_to(
+    prog: light_cljs.ir.Program,
+    root: light_cljs.ir.ExprId,
+    target: light_cljs.ir.RecurTargetId
+) -> bool {
+    let stack: Vec<light_cljs.ir.ExprId> = [root]
+    let kids: Vec<light_cljs.ir.ExprId> = Vec.with_capacity(16)
+    while stack.len() > 0 {
+        let id = stack.pop() catch { std.NotFound { .. } => break }
+        let kind = prog.exprs[id.index].kind
+        match kind {
+            .Recur { target: rt, .. } => {
+                if rt == target { return true }
+            }
+            .Fn(_) | .Reify(_) | .DefType(_) | .ExtendType(_) => continue
+            _ => ()
+        }
+        kids.clear()
+        light_cljs.program_fragment.push_children_fast(prog, kind, mut kids)
+        for i in 0..kids.len() { stack.push(kids[i]) }
+    }
+    false
+}
+
+priv fn mentions_any_local(
+    prog: light_cljs.ir.Program,
+    root: light_cljs.ir.ExprId,
+    locals: Set<u64>
+) -> bool {
+    let stack: Vec<light_cljs.ir.ExprId> = [root]
+    let kids: Vec<light_cljs.ir.ExprId> = Vec.with_capacity(16)
+    while stack.len() > 0 {
+        let id = stack.pop() catch { std.NotFound { .. } => break }
+        let kind = prog.exprs[id.index].kind
+        match kind {
+            .Local(loc) => {
+                if locals.contains(loc.index) { return true }
+            }
+            .Fn(fid) => {
+                let ms = prog.fn_data(fid).methods
+                for mi in 0..ms.len() {
+                    for ci in 0..ms[mi].captures.len() {
+                        if locals.contains(ms[mi].captures[ci].index) { return true }
+                    }
+                }
+            }
+            .Reify(rid) => {
+                let d = prog.reify_data(rid)
+                for ci in 0..d.captures.len() {
+                    if locals.contains(d.captures[ci].index) { return true }
+                }
+                for mi in 0..d.methods.len() {
+                    for ci in 0..d.methods[mi].method.captures.len() {
+                        if locals.contains(d.methods[mi].method.captures[ci].index) { return true }
+                    }
+                }
+            }
+            .DefType(dtid) => {
+                let d = prog.def_type_data(dtid)
+                for mi in 0..d.methods.len() {
+                    for ci in 0..d.methods[mi].method.captures.len() {
+                        if locals.contains(d.methods[mi].method.captures[ci].index) { return true }
+                    }
+                }
+            }
+            .ExtendType(etid) => {
+                let d = prog.extend_type_data(etid)
+                for mi in 0..d.methods.len() {
+                    for ci in 0..d.methods[mi].method.captures.len() {
+                        if locals.contains(d.methods[mi].method.captures[ci].index) { return true }
+                    }
+                }
+            }
+            _ => ()
+        }
+        kids.clear()
+        light_cljs.program_fragment.push_children_fast(prog, kind, mut kids)
+        for i in 0..kids.len() { stack.push(kids[i]) }
+    }
+    false
+}
+
+priv fn mentions_local(
+    prog: light_cljs.ir.Program,
+    root: light_cljs.ir.ExprId,
+    loc: light_cljs.ir.LocalId
+) -> bool {
+    let s: Set<u64> = Set.new()
+    let _ = s.insert(loc.index)
+    mentions_any_local(prog, root, s)
+}
+
+priv fn is_unique_node(meta: ProgramMeta, id: light_cljs.ir.ExprId) -> bool {
+    id.index < meta.parent_count.len() && meta.parent_count[id.index] == 1
+}
+
+// Parse an edit chain ending at `.Local(cur_loc)` from innermost to outermost.
+// Returns `.Some(steps)` (possibly empty when `expr_id` is `.Local(cur_loc)`),
+// or `.None` if `expr_id` is not a valid exclusive linear edit chain.
+priv fn parse_edit_chain(
+    prog: light_cljs.ir.Program,
+    facts: light_cljs.program_facts.ProgramFacts,
+    meta: ProgramMeta,
+    phase: Phase,
+    expr_id: light_cljs.ir.ExprId,
+    cur_loc: light_cljs.ir.LocalId,
+    all_lin: Set<u64>
+) -> Option<Vec<EditStep>> {
+    let rev: Vec<EditStep> = []
+    let cur = expr_id
+    loop {
+        match prog.exprs[cur.index].kind {
+            .Local(loc) => {
+                if loc == cur_loc {
+                    let steps: Vec<EditStep> = Vec.with_capacity(rev.len())
+                    let i = rev.len()
+                    while i > 0 {
+                        i -= 1
+                        steps.push(rev[i])
+                    }
+                    return .Some(move steps)
+                }
+                return .None
+            }
+            .Call { callee, args: args_sp } => {
+                if !is_unique_node(meta, cur) {
+                    return .None
+                }
+                let .CoreFn(op) = prog.exprs[callee.index].kind else { return .None }
+                let args = prog.expr_slice(args_sp)
+                if !op_allowed_for_phase(phase, op, args.len(), facts) {
+                    return .None
+                }
+                for ai in 1..args.len() {
+                    if mentions_any_local(prog, args[ai], all_lin) {
+                        return .None
+                    }
+                }
+                rev.push(EditStep { call_id: cur, op })
+                cur = args[0]
+            }
+            .If { test_expr, yes, no } => {
+                if phase == .Guarded || !is_unique_node(meta, cur) || mentions_any_local(prog, test_expr, all_lin) {
+                    return .None
+                }
+                let .Some(ys) = parse_edit_chain(prog, facts, meta, phase, yes, cur_loc, all_lin) else {
+                    return .None
+                }
+                let .Some(ns) = parse_edit_chain(prog, facts, meta, phase, no, cur_loc, all_lin) else {
+                    return .None
+                }
+                let steps: Vec<EditStep> = Vec.with_capacity(ys.len() + ns.len() + rev.len())
+                for yi in 0..ys.len() { steps.push(ys[yi]) }
+                for ni in 0..ns.len() { steps.push(ns[ni]) }
+                let i = rev.len()
+                while i > 0 {
+                    i -= 1
+                    steps.push(rev[i])
+                }
+                return .Some(move steps)
+            }
+            _ => return .None
+        }
+    }
+}
+
+@derive(Copy)
+priv struct ExitSite {
+    expr_id: light_cljs.ir.ExprId
+    live_loc: light_cljs.ir.LocalId
+}
+
+priv struct RecurSite {
+    expr_id: light_cljs.ir.ExprId
+    live_loc: light_cljs.ir.LocalId
+    steps: Vec<EditStep>
+}
+
+priv struct LetEditSite {
+    let_id: light_cljs.ir.ExprId
+    binding_idx: u64
+    prev_loc: light_cljs.ir.LocalId
+    next_loc: light_cljs.ir.LocalId
+    steps: Vec<EditStep>
+}
+
+priv struct LoopPlan {
+    loop_id: light_cljs.ir.ExprId
+    target: light_cljs.ir.RecurTargetId
+    slot_idx: u64
+    acc_local: light_cljs.ir.LocalId
+    phase: Phase
+    flags: EditFlags
+    exits: Vec<ExitSite>
+    recurs: Vec<RecurSite>
+    let_edits: Vec<LetEditSite>
+}
+
+priv fn analyze_tail(
+    prog: light_cljs.ir.Program,
+    facts: light_cljs.program_facts.ProgramFacts,
+    meta: ProgramMeta,
+    phase: Phase,
+    target: light_cljs.ir.RecurTargetId,
+    slot_idx: u64,
+    expr_id: light_cljs.ir.ExprId,
+    cur_loc: light_cljs.ir.LocalId,
+    mut all_lin: Set<u64>,
+    mut dead_lin: Set<u64>,
+    mut flags: EditFlags,
+    mut exits: Vec<ExitSite>,
+    mut recurs: Vec<RecurSite>,
+    mut let_edits: Vec<LetEditSite>
+) -> bool {
+    if !has_recur_to(prog, expr_id, target) {
+        // Non-recur exit subtree: dead locals must never be read.
+        if mentions_any_local(prog, expr_id, dead_lin) {
+            return false
+        }
+        if mentions_local(prog, expr_id, cur_loc) {
+            if !is_unique_node(meta, expr_id) {
+                return false
+            }
+            // Reject if cur_loc is mutated or captured inside exit unless we
+            // only need a clean persistent! replacement.
+            if meta.mutated_locals.contains(cur_loc.index) {
+                return false
+            }
+            exits.push(ExitSite { expr_id, live_loc: cur_loc })
+        }
+        return true
+    }
+
+    if !is_unique_node(meta, expr_id) {
+        return false
+    }
+
+    match prog.exprs[expr_id.index].kind {
+        .Recur { target: rt, args: args_sp } => {
+            if rt != target {
+                return false
+            }
+            let args = prog.expr_slice(args_sp)
+            if slot_idx >= args.len() {
+                return false
+            }
+            for i in 0..args.len() {
+                if i != slot_idx && mentions_any_local(prog, args[i], all_lin) {
+                    return false
+                }
+            }
+            let .Some(steps) = parse_edit_chain(prog, facts, meta, phase, args[slot_idx], cur_loc, all_lin) else {
+                return false
+            }
+            for si in 0..steps.len() {
+                flags_record(mut flags, steps[si].op)
+            }
+            recurs.push(RecurSite { expr_id, live_loc: cur_loc, steps: move steps })
+            true
+        }
+        .If { test_expr, yes, no } => {
+            if mentions_any_local(prog, test_expr, all_lin) {
+                return false
+            }
+            if !analyze_tail(prog, facts, meta, phase, target, slot_idx, yes, cur_loc, mut all_lin, mut dead_lin, mut flags, mut exits, mut recurs, mut let_edits) {
+                return false
+            }
+            analyze_tail(prog, facts, meta, phase, target, slot_idx, no, cur_loc, mut all_lin, mut dead_lin, mut flags, mut exits, mut recurs, mut let_edits)
+        }
+        .Do(items_sp) => {
+            let items = prog.expr_slice(items_sp)
+            if items.is_empty() {
+                return false
+            }
+            for i in 0..(items.len() - 1) {
+                if mentions_any_local(prog, items[i], all_lin) {
+                    return false
+                }
+            }
+            analyze_tail(prog, facts, meta, phase, target, slot_idx, items[items.len() - 1], cur_loc, mut all_lin, mut dead_lin, mut flags, mut exits, mut recurs, mut let_edits)
+        }
+        .Case { test_expr, branches: br_sp, default_branch, .. } => {
+            if mentions_any_local(prog, test_expr, all_lin) {
+                return false
+            }
+            let brs = prog.expr_pair_slice(br_sp)
+            for bi in 0..brs.len() {
+                if mentions_any_local(prog, brs[bi].first, all_lin) {
+                    return false
+                }
+                if !analyze_tail(prog, facts, meta, phase, target, slot_idx, brs[bi].second, cur_loc, mut all_lin, mut dead_lin, mut flags, mut exits, mut recurs, mut let_edits) {
+                    return false
+                }
+            }
+            if default_branch.to_opt() is .Some(def_id) {
+                if !analyze_tail(prog, facts, meta, phase, target, slot_idx, def_id, cur_loc, mut all_lin, mut dead_lin, mut flags, mut exits, mut recurs, mut let_edits) {
+                    return false
+                }
+            }
+            true
+        }
+        .Let { bindings: b_sp, body } => {
+            let bs = prog.local_init_slice(b_sp)
+            let live = cur_loc
+            let added_dead: Vec<u64> = []
+            for bi in 0..bs.len() {
+                let init_id = bs[bi].init
+                let loc = bs[bi].local
+                if mentions_any_local(prog, init_id, all_lin) {
+                    if meta.mutated_locals.contains(loc.index) {
+                        return false
+                    }
+                    let .Some(steps) = parse_edit_chain(prog, facts, meta, phase, init_id, live, all_lin) else {
+                        return false
+                    }
+                    if steps.is_empty() {
+                        // Simple alias `[a2 acc]` — also linear transfer.
+                        if !is_unique_node(meta, init_id) {
+                            return false
+                        }
+                    }
+                    for si in 0..steps.len() {
+                        flags_record(mut flags, steps[si].op)
+                    }
+                    let_edits.push(LetEditSite {
+                        let_id: expr_id,
+                        binding_idx: bi,
+                        prev_loc: live,
+                        next_loc: loc,
+                        steps: move steps
+                    })
+                    let _ = dead_lin.insert(live.index)
+                    added_dead.push(live.index)
+                    let _ = all_lin.insert(loc.index)
+                    live = loc
+                }
+            }
+            let ok = analyze_tail(prog, facts, meta, phase, target, slot_idx, body, live, mut all_lin, mut dead_lin, mut flags, mut exits, mut recurs, mut let_edits)
+            for di in 0..added_dead.len() {
+                let _ = dead_lin.remove(added_dead[di])
+            }
+            ok
+        }
+        // Any Try / Loop / Binding / Fn / Call / etc. containing a recur to `target`
+        // is rejected conservatively (ensures no catch/finally or nested loop reads acc).
+        _ => false
+    }
+}
+
+priv fn analyze_slot(
+    prog: light_cljs.ir.Program,
+    facts: light_cljs.program_facts.ProgramFacts,
+    meta: ProgramMeta,
+    loop_id: light_cljs.ir.ExprId,
+    target: light_cljs.ir.RecurTargetId,
+    bindings: [light_cljs.ir.LocalInit],
+    body: light_cljs.ir.ExprId,
+    slot_idx: u64
+) -> Option<LoopPlan> {
+    let acc_local = bindings[slot_idx].local
+    let init_id = bindings[slot_idx].init
+    if meta.mutated_locals.contains(acc_local.index) {
+        return .None
+    }
+    let .Some(phase) = classify_init(prog, init_id) else { return .None }
+    // No subsequent loop binding init may reference `acc_local`.
+    for j in (slot_idx + 1)..bindings.len() {
+        if mentions_local(prog, bindings[j].init, acc_local) {
+            return .None
+        }
+    }
+    let all_lin: Set<u64> = Set.new()
+    let _ = all_lin.insert(acc_local.index)
+    let dead_lin: Set<u64> = Set.new()
+    let flags = empty_flags()
+    let exits: Vec<ExitSite> = []
+    let recurs: Vec<RecurSite> = []
+    let let_edits: Vec<LetEditSite> = []
+    if !analyze_tail(
+        prog, facts, meta, phase, target, slot_idx, body, acc_local,
+        mut all_lin, mut dead_lin, mut flags, mut exits, mut recurs, mut let_edits
+    ) {
+        return .None
+    }
+    if recurs.is_empty() || !flags_any(flags) {
+        return .None
+    }
+    if phase == .Guarded {
+        let (av, am, as_) = guarded_allowed_kinds(flags)
+        if !av && !am && !as_ {
+            return .None
+        }
+    }
+    .Some(LoopPlan {
+        loop_id,
+        target,
+        slot_idx,
+        acc_local,
+        phase,
+        flags,
+        exits: move exits,
+        recurs: move recurs,
+        let_edits: move let_edits
+    })
+}
+
+priv fn push_expr_like(
+    mut prog: light_cljs.ir.Program,
+    template: light_cljs.ir.Expr,
+    kind: light_cljs.ir.ExprKind,
+    ctx: light_cljs.ir.ExprContext
+) -> light_cljs.ir.ExprId {
+    let idx = prog.exprs.len()
+    prog.exprs.push(light_cljs.ir.Expr {
+        kind,
+        span: template.span,
+        source_index: template.source_index,
+        context: ctx,
+        compile_half: template.compile_half
+    })
+    light_cljs.ir.ExprId { index: idx }
+}
+
+priv fn push_fresh_local(
+    mut prog: light_cljs.ir.Program,
+    template: light_cljs.ir.Expr,
+    name: str
+) -> light_cljs.ir.LocalId {
+    let idx = prog.locals.len()
+    prog.locals.push(light_cljs.ir.LocalBinding {
+        name: name.clone(),
+        span: template.span,
+        source_index: template.source_index
+    })
+    light_cljs.ir.LocalId { index: idx }
+}
+
+priv fn make_core_call1(
+    mut prog: light_cljs.ir.Program,
+    tmpl: light_cljs.ir.Expr,
+    core: light_cljs.core_fn_id.CoreFnId,
+    a0: light_cljs.ir.ExprId,
+    ctx: light_cljs.ir.ExprContext
+) -> light_cljs.ir.ExprId {
+    let callee = push_expr_like(mut prog, tmpl, .CoreFn(core), .Value)
+    let args = prog.push_expr1(a0)
+    push_expr_like(mut prog, tmpl, .Call { callee, args }, ctx)
+}
+
+priv fn make_core_call2(
+    mut prog: light_cljs.ir.Program,
+    tmpl: light_cljs.ir.Expr,
+    core: light_cljs.core_fn_id.CoreFnId,
+    a0: light_cljs.ir.ExprId,
+    a1: light_cljs.ir.ExprId,
+    ctx: light_cljs.ir.ExprContext
+) -> light_cljs.ir.ExprId {
+    let callee = push_expr_like(mut prog, tmpl, .CoreFn(core), .Value)
+    let args = prog.push_expr2(a0, a1)
+    push_expr_like(mut prog, tmpl, .Call { callee, args }, ctx)
+}
+
+priv fn make_core_call3(
+    mut prog: light_cljs.ir.Program,
+    tmpl: light_cljs.ir.Expr,
+    core: light_cljs.core_fn_id.CoreFnId,
+    a0: light_cljs.ir.ExprId,
+    a1: light_cljs.ir.ExprId,
+    a2: light_cljs.ir.ExprId,
+    ctx: light_cljs.ir.ExprContext
+) -> light_cljs.ir.ExprId {
+    let callee = push_expr_like(mut prog, tmpl, .CoreFn(core), .Value)
+    let args = prog.push_expr3(a0, a1, a2)
+    push_expr_like(mut prog, tmpl, .Call { callee, args }, ctx)
+}
+
+priv fn substitute_local_in_subtree(
+    mut prog: light_cljs.ir.Program,
+    root: light_cljs.ir.ExprId,
+    old_loc: light_cljs.ir.LocalId,
+    new_loc: light_cljs.ir.LocalId
+) {
+    let stack: Vec<light_cljs.ir.ExprId> = [root]
+    let kids: Vec<light_cljs.ir.ExprId> = Vec.with_capacity(16)
+    while stack.len() > 0 {
+        let id = stack.pop() catch { std.NotFound { .. } => break }
+        let kind = prog.exprs[id.index].kind
+        match kind {
+            .Local(loc) => {
+                if loc == old_loc {
+                    prog.exprs[id.index].kind = .Local(new_loc)
+                }
+                continue
+            }
+            .Fn(fid) => {
+                let fi = fid.index.to_u64()
+                for mi in 0..prog.extra_fns[fi].methods.len() {
+                    for ci in 0..prog.extra_fns[fi].methods[mi].captures.len() {
+                        if prog.extra_fns[fi].methods[mi].captures[ci] == old_loc {
+                            prog.extra_fns[fi].methods[mi].captures[ci] = new_loc
+                        }
+                    }
+                }
+            }
+            .Reify(rid) => {
+                let ri = rid.index.to_u64()
+                for ci in 0..prog.extra_reifies[ri].captures.len() {
+                    if prog.extra_reifies[ri].captures[ci] == old_loc {
+                        prog.extra_reifies[ri].captures[ci] = new_loc
+                    }
+                }
+                for mi in 0..prog.extra_reifies[ri].methods.len() {
+                    for ci in 0..prog.extra_reifies[ri].methods[mi].method.captures.len() {
+                        if prog.extra_reifies[ri].methods[mi].method.captures[ci] == old_loc {
+                            prog.extra_reifies[ri].methods[mi].method.captures[ci] = new_loc
+                        }
+                    }
+                }
+            }
+            .DefType(dtid) => {
+                let di = dtid.index.to_u64()
+                for mi in 0..prog.extra_def_types[di].methods.len() {
+                    for ci in 0..prog.extra_def_types[di].methods[mi].method.captures.len() {
+                        if prog.extra_def_types[di].methods[mi].method.captures[ci] == old_loc {
+                            prog.extra_def_types[di].methods[mi].method.captures[ci] = new_loc
+                        }
+                    }
+                }
+            }
+            .ExtendType(etid) => {
+                let ei = etid.index.to_u64()
+                for mi in 0..prog.extra_extend_types[ei].methods.len() {
+                    for ci in 0..prog.extra_extend_types[ei].methods[mi].method.captures.len() {
+                        if prog.extra_extend_types[ei].methods[mi].method.captures[ci] == old_loc {
+                            prog.extra_extend_types[ei].methods[mi].method.captures[ci] = new_loc
+                        }
+                    }
+                }
+            }
+            _ => ()
+        }
+        kids.clear()
+        light_cljs.program_fragment.push_children_fast(prog, kind, mut kids)
+        for i in 0..kids.len() { stack.push(kids[i]) }
+    }
+}
+
+priv fn rewrite_exit_fresh(
+    mut prog: light_cljs.ir.Program,
+    exit_id: light_cljs.ir.ExprId,
+    live_loc: light_cljs.ir.LocalId
+) {
+    let orig = prog.exprs[exit_id.index]
+    if orig.kind is .Local(l) && l == live_loc {
+        let loc_ref = push_expr_like(mut prog, orig, .Local(live_loc), .Value)
+        let p_callee = push_expr_like(mut prog, orig, .CoreFn(.PersistentBang), .Value)
+        let p_args = prog.push_expr1(loc_ref)
+        prog.exprs[exit_id.index].kind = .Call { callee: p_callee, args: p_args }
+        return
+    }
+    // Clone original exit expression into a new node, substitute `live_loc -> frozen`,
+    // and replace `exit_id` with `(let [frozen (persistent! live_loc)] <cloned>)`.
+    let cloned = push_expr_like(mut prog, orig, orig.kind, orig.context)
+    let frozen_loc = push_fresh_local(mut prog, orig, "__loop_frozen")
+    substitute_local_in_subtree(mut prog, cloned, live_loc, frozen_loc)
+    let loc_ref = push_expr_like(mut prog, orig, .Local(live_loc), .Value)
+    let p_call = make_core_call1(mut prog, orig, .PersistentBang, loc_ref, .Value)
+    let b_sp = prog.push_local_init1(light_cljs.ir.LocalInit { local: frozen_loc, init: p_call })
+    prog.exprs[exit_id.index].kind = .Let { bindings: b_sp, body: cloned }
+}
+
+priv fn apply_phase_a(mut prog: light_cljs.ir.Program, plan: LoopPlan) {
+    let loop_expr = prog.exprs[plan.loop_id.index]
+    let .Loop { bindings: b_sp, .. } = loop_expr.kind else { return }
+    let init_id = prog.local_init_at(b_sp, plan.slot_idx).init
+    let init_expr = prog.exprs[init_id.index]
+    // Wrap init -> (transient init).
+    let moved_init = push_expr_like(mut prog, init_expr, init_expr.kind, .Value)
+    let t_callee = push_expr_like(mut prog, init_expr, .CoreFn(.Transient), .Value)
+    let t_args = prog.push_expr1(moved_init)
+    prog.exprs[init_id.index].kind = .Call { callee: t_callee, args: t_args }
+
+    // Rewrite every edit call in `let_edits` and `recurs` to its bang op.
+    for li in 0..plan.let_edits.len() {
+        let steps = plan.let_edits[li].steps
+        for si in 0..steps.len() {
+            let st = steps[si]
+            if prog.exprs[st.call_id.index].kind is .Call { callee, .. } {
+                prog.exprs[callee.index].kind = .CoreFn(bang_op_of(st.op))
+            }
+        }
+    }
+    for ri in 0..plan.recurs.len() {
+        let steps = plan.recurs[ri].steps
+        for si in 0..steps.len() {
+            let st = steps[si]
+            if prog.exprs[st.call_id.index].kind is .Call { callee, .. } {
+                prog.exprs[callee.index].kind = .CoreFn(bang_op_of(st.op))
+            }
+        }
+    }
+
+    // Rewrite every exit referencing the live transient local to freeze via persistent!.
+    for ei in 0..plan.exits.len() {
+        let ex = plan.exits[ei]
+        rewrite_exit_fresh(mut prog, ex.expr_id, ex.live_loc)
+    }
+}
+
+priv fn make_entry_guard_expr(
+    mut prog: light_cljs.ir.Program,
+    tmpl: light_cljs.ir.Expr,
+    acc_loc: light_cljs.ir.LocalId,
+    allow_vec: bool,
+    allow_map: bool,
+    allow_set: bool
+) -> light_cljs.ir.ExprId {
+    let segs: Vec<str> = []
+    let args: Vec<light_cljs.ir.ExprId> = []
+    segs.push("")
+    args.push(push_expr_like(mut prog, tmpl, .Local(acc_loc), .Value))
+    segs.push(" != null && ")
+    args.push(push_expr_like(mut prog, tmpl, .Local(acc_loc), .Value))
+    segs.push(".meta$$LKEY == null && (")
+    let first = true
+    if allow_vec {
+        args.push(push_expr_like(mut prog, tmpl, .Local(acc_loc), .Value))
+        segs.push(".cljs$$lang$$kind$$$$LKEY === 1 && ")
+        args.push(push_expr_like(mut prog, tmpl, .Local(acc_loc), .Value))
+        segs.push(".cnt$$LKEY !== void 0 && ")
+        args.push(push_expr_like(mut prog, tmpl, .Local(acc_loc), .Value))
+        first = false
+    }
+    if allow_map {
+        if !first {
+            segs.push(".tail$$LKEY !== void 0 || ")
+        }
+        args.push(push_expr_like(mut prog, tmpl, .Local(acc_loc), .Value))
+        segs.push(".cljs$$lang$$kind$$$$LKEY === 28 && ")
+        args.push(push_expr_like(mut prog, tmpl, .Local(acc_loc), .Value))
+        segs.push(".arr$$LKEY !== void 0 || ")
+        args.push(push_expr_like(mut prog, tmpl, .Local(acc_loc), .Value))
+        segs.push(".cljs$$lang$$kind$$$$LKEY === 29 && ")
+        args.push(push_expr_like(mut prog, tmpl, .Local(acc_loc), .Value))
+        first = false
+    }
+    if allow_set {
+        if !first {
+            if allow_map {
+                segs.push(".cnt$$LKEY !== void 0 || ")
+            } else {
+                segs.push(".tail$$LKEY !== void 0 || ")
+            }
+        }
+        args.push(push_expr_like(mut prog, tmpl, .Local(acc_loc), .Value))
+        segs.push(".cljs$$lang$$kind$$$$LKEY === 33 && ")
+        args.push(push_expr_like(mut prog, tmpl, .Local(acc_loc), .Value))
+        segs.push(".entries$$LKEY !== void 0)")
+    } else if allow_map {
+        segs.push(".cnt$$LKEY !== void 0)")
+    } else {
+        segs.push(".tail$$LKEY !== void 0)")
+    }
+    let args_sp = prog.push_expr_slice(args.view_of())
+    let tid = prog.push_js_template_data(light_cljs.ir.JsTemplateData { segments: move segs, args: args_sp })
+    let jt = push_expr_like(mut prog, tmpl, .JsTemplate(tid), .Value)
+    push_expr_like(mut prog, tmpl, .BooleanHint(jt), .Value)
+}
+
+priv fn make_kind_eq_expr(
+    mut prog: light_cljs.ir.Program,
+    tmpl: light_cljs.ir.Expr,
+    acc_loc: light_cljs.ir.LocalId,
+    kind_num: str
+) -> light_cljs.ir.ExprId {
+    let segs: Vec<str> = ["", ".cljs$$lang$$kind$$$$LKEY === $kind_num"]
+    let a0 = push_expr_like(mut prog, tmpl, .Local(acc_loc), .Value)
+    let args_sp = prog.push_expr1(a0)
+    let tid = prog.push_js_template_data(light_cljs.ir.JsTemplateData { segments: move segs, args: args_sp })
+    let jt = push_expr_like(mut prog, tmpl, .JsTemplate(tid), .Value)
+    push_expr_like(mut prog, tmpl, .BooleanHint(jt), .Value)
+}
+
+priv fn make_vec_key_ok_expr(
+    mut prog: light_cljs.ir.Program,
+    tmpl: light_cljs.ir.Expr,
+    acc_loc: light_cljs.ir.LocalId,
+    key_loc: light_cljs.ir.LocalId
+) -> light_cljs.ir.ExprId {
+    let segs: Vec<str> = [
+        "(",
+        ".cljs$$lang$$kind$$$$LKEY !== 1 && ",
+        ".cljs$$lang$$kind$$$$LKEY !== 4) || typeof ",
+        " === 'number'"
+    ]
+    let a0 = push_expr_like(mut prog, tmpl, .Local(acc_loc), .Value)
+    let a1 = push_expr_like(mut prog, tmpl, .Local(acc_loc), .Value)
+    let a2 = push_expr_like(mut prog, tmpl, .Local(key_loc), .Value)
+    let args_sp = prog.push_expr3(a0, a1, a2)
+    let tid = prog.push_js_template_data(light_cljs.ir.JsTemplateData { segments: move segs, args: args_sp })
+    let jt = push_expr_like(mut prog, tmpl, .JsTemplate(tid), .Value)
+    push_expr_like(mut prog, tmpl, .BooleanHint(jt), .Value)
+}
+
+priv fn make_conditional_persist(
+    mut prog: light_cljs.ir.Program,
+    tmpl: light_cljs.ir.Expr,
+    acc_loc: light_cljs.ir.LocalId,
+    trans_loc: light_cljs.ir.LocalId,
+    ctx: light_cljs.ir.ExprContext
+) -> light_cljs.ir.ExprId {
+    let test_ref = push_expr_like(mut prog, tmpl, .Local(trans_loc), .Value)
+    let acc_y = push_expr_like(mut prog, tmpl, .Local(acc_loc), .Value)
+    let yes = make_core_call1(mut prog, tmpl, .PersistentBang, acc_y, ctx)
+    let no = push_expr_like(mut prog, tmpl, .Local(acc_loc), ctx)
+    push_expr_like(mut prog, tmpl, .If { test_expr: test_ref, yes, no }, ctx)
+}
+
+// Emit bindings for one guarded Phase B edit step onto `(cur_acc, cur_trans)`.
+// Appends the new LocalInits into `out_bindings` and returns `(next_acc, next_trans)`.
+priv fn emit_guarded_step(
+    mut prog: light_cljs.ir.Program,
+    tmpl: light_cljs.ir.Expr,
+    step: EditStep,
+    cur_acc: light_cljs.ir.LocalId,
+    cur_trans: light_cljs.ir.LocalId,
+    can_trans: light_cljs.ir.LocalId,
+    allow_vec: bool,
+    allow_set: bool,
+    mut out_bindings: Vec<light_cljs.ir.LocalInit>
+) -> (light_cljs.ir.LocalId, light_cljs.ir.LocalId) {
+    let .Call { args: args_sp, .. } = prog.exprs[step.call_id.index].kind else {
+        return (cur_acc, cur_trans)
+    }
+    let op = step.op
+    let bang_op = bang_op_of(op)
+    if op == .Assoc {
+        let k_expr = prog.expr_at(args_sp, 1)
+        let v_expr = prog.expr_at(args_sp, 2)
+        let k_loc = push_fresh_local(mut prog, tmpl, "__loop_k")
+        let v_loc = push_fresh_local(mut prog, tmpl, "__loop_v")
+        out_bindings.push(light_cljs.ir.LocalInit { local: k_loc, init: k_expr })
+        out_bindings.push(light_cljs.ir.LocalInit { local: v_loc, init: v_expr })
+
+        // If `allow_vec`, check `typeof k === 'number'` when acc is VectorCell/TransientVector.
+        let key_ok_opt: Option<light_cljs.ir.LocalId> = if allow_vec {
+            let ok_loc = push_fresh_local(mut prog, tmpl, "__loop_kok")
+            let ok_expr = make_vec_key_ok_expr(mut prog, tmpl, cur_acc, k_loc)
+            out_bindings.push(light_cljs.ir.LocalInit { local: ok_loc, init: ok_expr })
+            .Some(ok_loc)
+        } else {
+            .None
+        }
+
+        // next_trans = (if cur_trans true can_trans)
+        let next_trans = push_fresh_local(mut prog, tmpl, "__loop_tr")
+        let t_test = push_expr_like(mut prog, tmpl, .Local(cur_trans), .Value)
+        let t_true = push_expr_like(mut prog, tmpl, .Bool(true), .Value)
+        let t_can = push_expr_like(mut prog, tmpl, .Local(can_trans), .Value)
+        let t_init = push_expr_like(mut prog, tmpl, .If { test_expr: t_test, yes: t_true, no: t_can }, .Value)
+        out_bindings.push(light_cljs.ir.LocalInit { local: next_trans, init: t_init })
+
+        // fast_edit = (if cur_trans (assoc! acc k v) (if can_trans (assoc! (transient acc) k v) (assoc acc k v)))
+        let a1 = push_expr_like(mut prog, tmpl, .Local(cur_acc), .Value)
+        let k1 = push_expr_like(mut prog, tmpl, .Local(k_loc), .Value)
+        let v1 = push_expr_like(mut prog, tmpl, .Local(v_loc), .Value)
+        let call_t = make_core_call3(mut prog, tmpl, bang_op, a1, k1, v1, .Value)
+
+        let a2 = push_expr_like(mut prog, tmpl, .Local(cur_acc), .Value)
+        let tr_a2 = make_core_call1(mut prog, tmpl, .Transient, a2, .Value)
+        let k2 = push_expr_like(mut prog, tmpl, .Local(k_loc), .Value)
+        let v2 = push_expr_like(mut prog, tmpl, .Local(v_loc), .Value)
+        let call_conv = make_core_call3(mut prog, tmpl, bang_op, tr_a2, k2, v2, .Value)
+
+        let a3 = push_expr_like(mut prog, tmpl, .Local(cur_acc), .Value)
+        let k3 = push_expr_like(mut prog, tmpl, .Local(k_loc), .Value)
+        let v3 = push_expr_like(mut prog, tmpl, .Local(v_loc), .Value)
+        let call_slow = make_core_call3(mut prog, tmpl, op, a3, k3, v3, .Value)
+
+        let can_ref = push_expr_like(mut prog, tmpl, .Local(can_trans), .Value)
+        let else_b = push_expr_like(mut prog, tmpl, .If { test_expr: can_ref, yes: call_conv, no: call_slow }, .Value)
+        let tr_ref = push_expr_like(mut prog, tmpl, .Local(cur_trans), .Value)
+        let mut_branch = push_expr_like(mut prog, tmpl, .If { test_expr: tr_ref, yes: call_t, no: else_b }, .Value)
+
+        let next_acc_init = match key_ok_opt {
+            .Some(ok_loc) => {
+                let ok_ref = push_expr_like(mut prog, tmpl, .Local(ok_loc), .Value)
+                let fallback_acc = make_conditional_persist(mut prog, tmpl, cur_acc, cur_trans, .Value)
+                let kf = push_expr_like(mut prog, tmpl, .Local(k_loc), .Value)
+                let vf = push_expr_like(mut prog, tmpl, .Local(v_loc), .Value)
+                let fallback_call = make_core_call3(mut prog, tmpl, op, fallback_acc, kf, vf, .Value)
+                push_expr_like(mut prog, tmpl, .If { test_expr: ok_ref, yes: mut_branch, no: fallback_call }, .Value)
+            }
+            .None => mut_branch
+        }
+        let next_acc = push_fresh_local(mut prog, tmpl, "__loop_acc")
+        out_bindings.push(light_cljs.ir.LocalInit { local: next_acc, init: next_acc_init })
+        return (next_acc, next_trans)
+    }
+
+    // Arity-2 ops: `.Dissoc`, `.Disj`, `.Conj`.
+    let arg_expr = prog.expr_at(args_sp, 1)
+    let k_loc = push_fresh_local(mut prog, tmpl, "__loop_k")
+    out_bindings.push(light_cljs.ir.LocalInit { local: k_loc, init: arg_expr })
+
+    // Determine whether a first edit on a persistent input should convert to transient.
+    // - dissoc / disj: only convert if (contains? acc k) so missing keys preserve exact identity.
+    // - conj on HashSetCell (kind 33): only convert if !(contains? acc k) so duplicate conj preserves identity.
+    // - conj on VectorCell (kind 1): always converts on first edit.
+    let need_noop_guard = op == .Dissoc || op == .Disj || (op == .Conj && allow_set)
+    if need_noop_guard {
+        let conv_loc = push_fresh_local(mut prog, tmpl, "__loop_conv")
+        let should_conv: light_cljs.ir.ExprId = if op == .Dissoc || op == .Disj {
+            let ac = push_expr_like(mut prog, tmpl, .Local(cur_acc), .Value)
+            let kc = push_expr_like(mut prog, tmpl, .Local(k_loc), .Value)
+            make_core_call2(mut prog, tmpl, .Contains, ac, kc, .Value)
+        } else {
+            // op == .Conj && allow_set:
+            // (if (kind === 33) (not (contains? acc k)) true)
+            let is_set = make_kind_eq_expr(mut prog, tmpl, cur_acc, "33")
+            let ac = push_expr_like(mut prog, tmpl, .Local(cur_acc), .Value)
+            let kc = push_expr_like(mut prog, tmpl, .Local(k_loc), .Value)
+            let has_k = make_core_call2(mut prog, tmpl, .Contains, ac, kc, .Value)
+            let f_val = push_expr_like(mut prog, tmpl, .Bool(false), .Value)
+            let t_val1 = push_expr_like(mut prog, tmpl, .Bool(true), .Value)
+            let not_has = push_expr_like(mut prog, tmpl, .If { test_expr: has_k, yes: f_val, no: t_val1 }, .Value)
+            let t_val2 = push_expr_like(mut prog, tmpl, .Bool(true), .Value)
+            push_expr_like(mut prog, tmpl, .If { test_expr: is_set, yes: not_has, no: t_val2 }, .Value)
+        }
+        let f_false1 = push_expr_like(mut prog, tmpl, .Bool(false), .Value)
+        let f_false2 = push_expr_like(mut prog, tmpl, .Bool(false), .Value)
+        let can_ref1 = push_expr_like(mut prog, tmpl, .Local(can_trans), .Value)
+        let can_check = push_expr_like(mut prog, tmpl, .If { test_expr: can_ref1, yes: should_conv, no: f_false2 }, .Value)
+        let tr_ref1 = push_expr_like(mut prog, tmpl, .Local(cur_trans), .Value)
+        let conv_init = push_expr_like(mut prog, tmpl, .If { test_expr: tr_ref1, yes: f_false1, no: can_check }, .Value)
+        out_bindings.push(light_cljs.ir.LocalInit { local: conv_loc, init: conv_init })
+
+        let next_trans = push_fresh_local(mut prog, tmpl, "__loop_tr")
+        let tr_ref2 = push_expr_like(mut prog, tmpl, .Local(cur_trans), .Value)
+        let t_true = push_expr_like(mut prog, tmpl, .Bool(true), .Value)
+        let conv_ref1 = push_expr_like(mut prog, tmpl, .Local(conv_loc), .Value)
+        let nt_init = push_expr_like(mut prog, tmpl, .If { test_expr: tr_ref2, yes: t_true, no: conv_ref1 }, .Value)
+        out_bindings.push(light_cljs.ir.LocalInit { local: next_trans, init: nt_init })
+
+        let a1 = push_expr_like(mut prog, tmpl, .Local(cur_acc), .Value)
+        let k1 = push_expr_like(mut prog, tmpl, .Local(k_loc), .Value)
+        let call_t = make_core_call2(mut prog, tmpl, bang_op, a1, k1, .Value)
+
+        let a2 = push_expr_like(mut prog, tmpl, .Local(cur_acc), .Value)
+        let tr_a2 = make_core_call1(mut prog, tmpl, .Transient, a2, .Value)
+        let k2 = push_expr_like(mut prog, tmpl, .Local(k_loc), .Value)
+        let call_conv = make_core_call2(mut prog, tmpl, bang_op, tr_a2, k2, .Value)
+
+        let a_noop = push_expr_like(mut prog, tmpl, .Local(cur_acc), .Value)
+        let a3 = push_expr_like(mut prog, tmpl, .Local(cur_acc), .Value)
+        let k3 = push_expr_like(mut prog, tmpl, .Local(k_loc), .Value)
+        let call_slow = make_core_call2(mut prog, tmpl, op, a3, k3, .Value)
+
+        let can_ref2 = push_expr_like(mut prog, tmpl, .Local(can_trans), .Value)
+        let noop_or_slow = push_expr_like(mut prog, tmpl, .If { test_expr: can_ref2, yes: a_noop, no: call_slow }, .Value)
+        let conv_ref2 = push_expr_like(mut prog, tmpl, .Local(conv_loc), .Value)
+        let else_b = push_expr_like(mut prog, tmpl, .If { test_expr: conv_ref2, yes: call_conv, no: noop_or_slow }, .Value)
+        let tr_ref3 = push_expr_like(mut prog, tmpl, .Local(cur_trans), .Value)
+        let next_acc_init = push_expr_like(mut prog, tmpl, .If { test_expr: tr_ref3, yes: call_t, no: else_b }, .Value)
+
+        let next_acc = push_fresh_local(mut prog, tmpl, "__loop_acc")
+        out_bindings.push(light_cljs.ir.LocalInit { local: next_acc, init: next_acc_init })
+        return (next_acc, next_trans)
+    }
+
+    // Unconditional first-edit conversion (e.g. `conj` on VectorCell only).
+    let next_trans = push_fresh_local(mut prog, tmpl, "__loop_tr")
+    let t_test = push_expr_like(mut prog, tmpl, .Local(cur_trans), .Value)
+    let t_true = push_expr_like(mut prog, tmpl, .Bool(true), .Value)
+    let t_can = push_expr_like(mut prog, tmpl, .Local(can_trans), .Value)
+    let t_init = push_expr_like(mut prog, tmpl, .If { test_expr: t_test, yes: t_true, no: t_can }, .Value)
+    out_bindings.push(light_cljs.ir.LocalInit { local: next_trans, init: t_init })
+
+    let a1 = push_expr_like(mut prog, tmpl, .Local(cur_acc), .Value)
+    let k1 = push_expr_like(mut prog, tmpl, .Local(k_loc), .Value)
+    let call_t = make_core_call2(mut prog, tmpl, bang_op, a1, k1, .Value)
+
+    let a2 = push_expr_like(mut prog, tmpl, .Local(cur_acc), .Value)
+    let tr_a2 = make_core_call1(mut prog, tmpl, .Transient, a2, .Value)
+    let k2 = push_expr_like(mut prog, tmpl, .Local(k_loc), .Value)
+    let call_conv = make_core_call2(mut prog, tmpl, bang_op, tr_a2, k2, .Value)
+
+    let a3 = push_expr_like(mut prog, tmpl, .Local(cur_acc), .Value)
+    let k3 = push_expr_like(mut prog, tmpl, .Local(k_loc), .Value)
+    let call_slow = make_core_call2(mut prog, tmpl, op, a3, k3, .Value)
+
+    let can_ref = push_expr_like(mut prog, tmpl, .Local(can_trans), .Value)
+    let else_b = push_expr_like(mut prog, tmpl, .If { test_expr: can_ref, yes: call_conv, no: call_slow }, .Value)
+    let tr_ref = push_expr_like(mut prog, tmpl, .Local(cur_trans), .Value)
+    let next_acc_init = push_expr_like(mut prog, tmpl, .If { test_expr: tr_ref, yes: call_t, no: else_b }, .Value)
+
+    let next_acc = push_fresh_local(mut prog, tmpl, "__loop_acc")
+    out_bindings.push(light_cljs.ir.LocalInit { local: next_acc, init: next_acc_init })
+    (next_acc, next_trans)
+}
+
+priv fn rewrite_exit_guarded(
+    mut prog: light_cljs.ir.Program,
+    exit_id: light_cljs.ir.ExprId,
+    live_loc: light_cljs.ir.LocalId,
+    trans_loc: light_cljs.ir.LocalId
+) {
+    let orig = prog.exprs[exit_id.index]
+    if orig.kind is .Local(l) && l == live_loc {
+        let cond = make_conditional_persist(mut prog, orig, live_loc, trans_loc, orig.context)
+        prog.exprs[exit_id.index].kind = prog.exprs[cond.index].kind
+        return
+    }
+    let cloned = push_expr_like(mut prog, orig, orig.kind, orig.context)
+    let frozen_loc = push_fresh_local(mut prog, orig, "__loop_frozen")
+    substitute_local_in_subtree(mut prog, cloned, live_loc, frozen_loc)
+    let cond = make_conditional_persist(mut prog, orig, live_loc, trans_loc, .Value)
+    let b_sp = prog.push_local_init1(light_cljs.ir.LocalInit { local: frozen_loc, init: cond })
+    prog.exprs[exit_id.index].kind = .Let { bindings: b_sp, body: cloned }
+}
+
+priv fn apply_phase_b(mut prog: light_cljs.ir.Program, plan: LoopPlan) {
+    let loop_expr = prog.exprs[plan.loop_id.index]
+    let .Loop { target, bindings: b_sp, body } = loop_expr.kind else { return }
+    let (allow_vec, allow_map, allow_set) = guarded_allowed_kinds(plan.flags)
+
+    // Add `can_trans` and `is_trans` loop bindings.
+    let can_trans = push_fresh_local(mut prog, loop_expr, "__loop_can_tr")
+    let is_trans = push_fresh_local(mut prog, loop_expr, "__loop_is_tr")
+    let guard_expr = make_entry_guard_expr(mut prog, loop_expr, plan.acc_local, allow_vec, allow_map, allow_set)
+    let init_false = push_expr_like(mut prog, loop_expr, .Bool(false), .Value)
+
+    let new_bs: Vec<light_cljs.ir.LocalInit> = Vec.with_capacity(b_sp.count() + 2)
+    for bi in 0..b_sp.count() {
+        new_bs.push(prog.local_init_at(b_sp, bi))
+    }
+    new_bs.push(light_cljs.ir.LocalInit { local: can_trans, init: guard_expr })
+    new_bs.push(light_cljs.ir.LocalInit { local: is_trans, init: init_false })
+    let new_b_sp = prog.push_local_inits(new_bs.view_of())
+    prog.exprs[plan.loop_id.index].kind = .Loop { target, bindings: new_b_sp, body }
+
+    // Update RecurTarget params and argument_slots.
+    prog.recur_targets[target.index].params.push(can_trans)
+    prog.recur_targets[target.index].params.push(is_trans)
+    if !prog.recur_targets[target.index].argument_slots.is_empty() {
+        prog.recur_targets[target.index].argument_slots.push(.None)
+        prog.recur_targets[target.index].argument_slots.push(.None)
+    }
+
+    // Track `acc_local -> trans_local` across linear `let` bindings.
+    let trans_of: Map<u64, light_cljs.ir.LocalId> = Map.new()
+    trans_of.insert(plan.acc_local.index, is_trans)
+
+    // Group `let_edits` by `let_id` (preserving binding order).
+    let processed_lets: Set<u64> = Set.new()
+    for li in 0..plan.let_edits.len() {
+        let let_id = plan.let_edits[li].let_id
+        if !processed_lets.insert(let_id.index) {
+            continue
+        }
+        let let_expr = prog.exprs[let_id.index]
+        let .Let { bindings: lb_sp, body: let_body } = let_expr.kind else { continue }
+        let out_bs: Vec<light_cljs.ir.LocalInit> = Vec.with_capacity(lb_sp.count() + 8)
+        for bi in 0..lb_sp.count() {
+            let orig_b = prog.local_init_at(lb_sp, bi)
+            let match_idx: Option<u64> = for k in 0..plan.let_edits.len() {
+                if plan.let_edits[k].let_id == let_id && plan.let_edits[k].binding_idx == bi {
+                    break .Some(k)
+                }
+            } else { .None }
+            let .Some(mi) = match_idx else {
+                out_bs.push(orig_b)
+                continue
+            }
+            let site = plan.let_edits[mi]
+            let cur_acc = site.prev_loc
+            let cur_tr = trans_of.lookup(cur_acc.index) ?? is_trans
+            if site.steps.is_empty() {
+                out_bs.push(orig_b)
+                trans_of.insert(site.next_loc.index, cur_tr)
+            } else {
+                for si in 0..site.steps.len() {
+                    let (na, nt) = emit_guarded_step(
+                        mut prog, let_expr, site.steps[si], cur_acc, cur_tr, can_trans,
+                        allow_vec, allow_set, mut out_bs
+                    )
+                    cur_acc = na
+                    cur_tr = nt
+                }
+                let final_ref = push_expr_like(mut prog, let_expr, .Local(cur_acc), .Value)
+                out_bs.push(light_cljs.ir.LocalInit { local: site.next_loc, init: final_ref })
+                trans_of.insert(site.next_loc.index, cur_tr)
+            }
+        }
+        let new_lb_sp = prog.push_local_inits(out_bs.view_of())
+        prog.exprs[let_id.index].kind = .Let { bindings: new_lb_sp, body: let_body }
+    }
+
+    // Rewrite every recur site, preserving exact left-to-right arg evaluation order.
+    for ri in 0..plan.recurs.len() {
+        let rec = plan.recurs[ri]
+        let rec_expr = prog.exprs[rec.expr_id.index]
+        let .Recur { target: rt, args: ra_sp } = rec_expr.kind else { continue }
+        let cur_tr = trans_of.lookup(rec.live_loc.index) ?? is_trans
+        if rec.steps.is_empty() {
+            // Pass-through unchanged: simply append `can_trans` and `cur_tr`.
+            let new_args: Vec<light_cljs.ir.ExprId> = Vec.with_capacity(ra_sp.count() + 2)
+            for ai in 0..ra_sp.count() { new_args.push(prog.expr_at(ra_sp, ai)) }
+            new_args.push(push_expr_like(mut prog, rec_expr, .Local(can_trans), .Value))
+            new_args.push(push_expr_like(mut prog, rec_expr, .Local(cur_tr), .Value))
+            let new_ra = prog.push_expr_slice(new_args.view_of())
+            prog.exprs[rec.expr_id.index].kind = .Recur { target: rt, args: new_ra }
+            continue
+        }
+        let let_bs: Vec<light_cljs.ir.LocalInit> = Vec.with_capacity(ra_sp.count() + rec.steps.len() * 6)
+        let new_args: Vec<light_cljs.ir.ExprId> = Vec.with_capacity(ra_sp.count() + 2)
+        let cur_acc = rec.live_loc
+        for ai in 0..ra_sp.count() {
+            if ai == plan.slot_idx {
+                for si in 0..rec.steps.len() {
+                    let (na, nt) = emit_guarded_step(
+                        mut prog, rec_expr, rec.steps[si], cur_acc, cur_tr, can_trans,
+                        allow_vec, allow_set, mut let_bs
+                    )
+                    cur_acc = na
+                    cur_tr = nt
+                }
+                new_args.push(push_expr_like(mut prog, rec_expr, .Local(cur_acc), .Value))
+            } else {
+                let arg_id = prog.expr_at(ra_sp, ai)
+                match prog.exprs[arg_id.index].kind {
+                    .Nil | .Bool(_) | .Number(_) | .String(_) | .Keyword(_) | .Local(_) => {
+                        new_args.push(arg_id)
+                    }
+                    _ => {
+                        let tmp = push_fresh_local(mut prog, rec_expr, "__loop_arg")
+                        let_bs.push(light_cljs.ir.LocalInit { local: tmp, init: arg_id })
+                        new_args.push(push_expr_like(mut prog, rec_expr, .Local(tmp), .Value))
+                    }
+                }
+            }
+        }
+        new_args.push(push_expr_like(mut prog, rec_expr, .Local(can_trans), .Value))
+        new_args.push(push_expr_like(mut prog, rec_expr, .Local(cur_tr), .Value))
+        let new_ra = prog.push_expr_slice(new_args.view_of())
+        let inner_rec = push_expr_like(mut prog, rec_expr, .Recur { target: rt, args: new_ra }, rec_expr.context)
+        let lb_sp = prog.push_local_inits(let_bs.view_of())
+        prog.exprs[rec.expr_id.index].kind = .Let { bindings: lb_sp, body: inner_rec }
+    }
+
+    // Rewrite every exit referencing a live linear local.
+    for ei in 0..plan.exits.len() {
+        let ex = plan.exits[ei]
+        let tr_loc = trans_of.lookup(ex.live_loc.index) ?? is_trans
+        rewrite_exit_guarded(mut prog, ex.expr_id, ex.live_loc, tr_loc)
+    }
+}
+
+pub fn fuse_loop_edits(
+    mut prog: light_cljs.ir.Program,
+    facts: light_cljs.program_facts.ProgramFacts
+) -> u64 {
+    if !facts.core_protocols_intact()
+        || !facts.core_slots_runtime_only()
+        || facts.implements_transient()
+        || facts.has_dynamic_eval()
+        || facts.replaced(.Transient)
+        || facts.replaced(.PersistentBang)
+    {
+        return 0
+    }
+    let meta = scan_program_meta(prog)
+    if meta.loops.is_empty() {
+        return 0
+    }
+    let loops = std.mem.take(mut meta.loops)
+    let rewritten: u64 = 0
+    for li in 0..loops.len() {
+        let loop_id = loops[li]
+        let orig_b_count: u64 = match prog.exprs[loop_id.index].kind {
+            .Loop { target, bindings, .. } => {
+                if !prog.recur_targets[target.index].used { continue }
+                bindings.count()
+            }
+            _ => continue
+        }
+        for slot_idx in 0..orig_b_count {
+            let .Loop { target, bindings: b_sp, body } = prog.exprs[loop_id.index].kind else { break }
+            let bs: Vec<light_cljs.ir.LocalInit> = Vec.with_capacity(b_sp.count())
+            for bi in 0..b_sp.count() { bs.push(prog.local_init_at(b_sp, bi)) }
+            let .Some(plan) = analyze_slot(prog, facts, meta, loop_id, target, bs.view_of(), body, slot_idx) else {
+                continue
+            }
+            if plan.phase == .Guarded {
+                apply_phase_b(mut prog, plan)
+            } else {
+                apply_phase_a(mut prog, plan)
+            }
+            rewritten += 1
+            let new_exprs_len = prog.exprs.len()
+            if meta.parent_count.len() < new_exprs_len {
+                meta.parent_count.reserve(new_exprs_len - meta.parent_count.len())
+                while meta.parent_count.len() < new_exprs_len {
+                    meta.parent_count.push(1u32)
+                }
+            }
+        }
+    }
+    rewritten
+}

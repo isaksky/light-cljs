@@ -2,15 +2,50 @@ namespace bbp.vm.reclaim
 
 // Pure-Blood sliding-compacting mark-sweep GC with true ephemeron fixed-point
 // tracing for `bbp.vm.eval_core.VmHeap`.
-// Mirrors `crates/bbp-vm/src/reclaim.rs` and `crates/bbp-vm/src/ephemerons.rs`
-// using flat scalar remap tables (zero nested enum payloads, zero recursion).
+// Uses reused u64 mark bitsets, 64-slot block-rank forwarding with O(1)
+// dense-prefix identity fast path, heap-ordered root seeding, word-level
+// dead-block skipping, and slab compaction avoidance for `units`/`captures`.
 
 pub const DEFAULT_MIN_OBJS: u64 = 32768
 pub const DEFAULT_MIN_UNITS: u64 = 262144
 pub const DEFAULT_MIN_BUF_BYTES: u64 = 16777216
+pub const DEFAULT_BYTE_THRESHOLD: u64 = 67108864
 
-const UNMARKED: u32 = 0xFFFFFFFF
+pub const UNMARKED: u32 = 0xFFFFFFFF
 const MARKED: u32 = 0xFFFFFFFE
+
+@derive(Eq, Show)
+pub struct GcProfileStats {
+    pub root_mark_ns: u64
+    pub trace_ns: u64
+    pub ephemeron_ns: u64
+    pub rank_ns: u64
+    pub strings_ns: u64
+    pub captures_ns: u64
+    pub objs_ns: u64
+    pub aux_ns: u64
+    pub remap_roots_ns: u64
+    pub total_gc_ns: u64
+    pub max_gc_ns: u64
+    pub last_gc_ns: u64
+}
+
+pub fn GcProfileStats.empty() -> GcProfileStats {
+    GcProfileStats {
+        root_mark_ns: 0
+        trace_ns: 0
+        ephemeron_ns: 0
+        rank_ns: 0
+        strings_ns: 0
+        captures_ns: 0
+        objs_ns: 0
+        aux_ns: 0
+        remap_roots_ns: 0
+        total_gc_ns: 0
+        max_gc_ns: 0
+        last_gc_ns: 0
+    }
+}
 
 @derive(Eq)
 pub struct GcStats {
@@ -103,7 +138,8 @@ pub fn needs_collect(h: bbp.vm.eval_core.VmHeap) -> bool {
         && (h.objs.len() >= h.gc_threshold
             || h.strings.len() >= h.gc_threshold
             || h.units.len() >= h.gc_units_threshold
-            || h.gc_buf_bytes >= h.gc_buf_bytes_threshold)
+            || h.gc_buf_bytes >= h.gc_buf_bytes_threshold
+            || (h.gc_byte_threshold > 0 && h.alloc_bytes_since_gc >= h.gc_byte_threshold))
 }
 
 pub fn maybe_collect(mut h: bbp.vm.eval_core.VmHeap) -> bool {
@@ -113,8 +149,14 @@ pub fn maybe_collect(mut h: bbp.vm.eval_core.VmHeap) -> bool {
 }
 
 priv struct GcState {
-    obj_map: Vec<u32>
-    str_map: Vec<u32>
+    obj_len: u64
+    str_len: u64
+    obj_marked_bits: Vec<u64>
+    str_marked_bits: Vec<u64>
+    obj_rank: Vec<u32>
+    str_rank: Vec<u32>
+    first_obj_hole: u64
+    first_str_hole: u64
     map_map: Vec<u32>
     date_map: Vec<u32>
     regexp_map: Vec<u32>
@@ -138,13 +180,44 @@ priv struct GcState {
 }
 
 priv fn make_unmarked(n: u64) -> Vec<u32> {
-    std.Vec.filled(n, UNMARKED)
+    if n == 0 { [] } else { std.Vec.filled(n, UNMARKED) }
 }
 
-priv fn init_gc_state(h: bbp.vm.eval_core.VmHeap) -> GcState {
+priv fn prepare_bitset(mut bits: Vec<u64>, n: u64) {
+    let words = (n + 63) >> 6
+    let cur = bits.len()
+    if cur > words {
+        bits.truncate(words)
+        for i in 0..words { bits[i] = 0u64 }
+    } else {
+        for i in 0..cur { bits[i] = 0u64 }
+        if words > cur {
+            bits.reserve(words - cur)
+            for _ in cur..words { bits.push(0u64) }
+        }
+    }
+}
+
+priv fn init_gc_state(mut h: bbp.vm.eval_core.VmHeap) -> GcState {
+    let obj_len = h.objs.len()
+    let str_len = h.strings.len()
+    let obj_marked_bits = std.mem.take(mut h.obj_marked_bits)
+    let str_marked_bits = std.mem.take(mut h.str_marked_bits)
+    let obj_rank = std.mem.take(mut h.obj_rank)
+    let str_rank = std.mem.take(mut h.str_rank)
+    let obj_work = std.mem.take(mut h.obj_work)
+    prepare_bitset(mut obj_marked_bits, obj_len)
+    prepare_bitset(mut str_marked_bits, str_len)
+    obj_work.clear()
     GcState {
-        obj_map: make_unmarked(h.objs.len())
-        str_map: make_unmarked(h.strings.len())
+        obj_len
+        str_len
+        obj_marked_bits: move obj_marked_bits
+        str_marked_bits: move str_marked_bits
+        obj_rank: move obj_rank
+        str_rank: move str_rank
+        first_obj_hole: 0
+        first_str_hole: 0
         map_map: make_unmarked(h.map_entries.len())
         date_map: make_unmarked(h.dates.len())
         regexp_map: make_unmarked(h.regexps.len())
@@ -159,7 +232,7 @@ priv fn init_gc_state(h: bbp.vm.eval_core.VmHeap) -> GcState {
         gen_map: make_unmarked(h.generators.len())
         agen_map: make_unmarked(h.async_gens.len())
         sasync_map: make_unmarked(h.suspended_asyncs.len())
-        obj_work: Vec.with_capacity(h.objs.len() / 8 + 16)
+        obj_work: move obj_work
         prom_work: []
         agen_work: []
         sasync_work: []
@@ -168,18 +241,73 @@ priv fn init_gc_state(h: bbp.vm.eval_core.VmHeap) -> GcState {
     }
 }
 
-priv fn mark_obj(mut g: GcState, oid: u32) {
+priv fn return_gc_buffers(mut g: GcState, mut h: bbp.vm.eval_core.VmHeap) {
+    h.obj_marked_bits = std.mem.take(mut g.obj_marked_bits)
+    h.str_marked_bits = std.mem.take(mut g.str_marked_bits)
+    h.obj_rank = std.mem.take(mut g.obj_rank)
+    h.str_rank = std.mem.take(mut g.str_rank)
+    g.obj_work.clear()
+    h.obj_work = std.mem.take(mut g.obj_work)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn is_obj_marked(g: GcState, idx: u64) -> bool {
+    idx < g.obj_len && (g.obj_marked_bits[idx >> 6u64] & (1u64 << (idx & 63u64))) != 0u64
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn is_str_marked(g: GcState, idx: u64) -> bool {
+    idx < g.str_len && (g.str_marked_bits[idx >> 6u64] & (1u64 << (idx & 63u64))) != 0u64
+}
+
+// Root seeding sets bits only; `enqueue_roots` pushes live root IDs in
+// ascending heap order so nearby definitions stay cache-hot during tracing.
+@inline(always)
+@overflow(wrap)
+priv fn mark_root_obj(mut g: GcState, oid: u32) {
     let idx = oid.to_u64()
-    if idx < g.obj_map.len() && g.obj_map[idx] == UNMARKED {
-        g.obj_map[idx] = MARKED
-        g.obj_work.push(oid)
+    if idx < g.obj_len {
+        let w = idx >> 6u64
+        g.obj_marked_bits[w] |= 1u64 << (idx & 63u64)
     }
 }
 
+@inline(always)
+@overflow(wrap)
 priv fn mark_str(mut g: GcState, sid: u32) {
     let idx = sid.to_u64()
-    if idx < g.str_map.len() {
-        g.str_map[idx] = MARKED
+    if idx < g.str_len {
+        let w = idx >> 6u64
+        g.str_marked_bits[w] |= 1u64 << (idx & 63u64)
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn mark_root_val(mut g: GcState, v: bbp.vm.value.Value) {
+    if v.word < GC_REF_WORD_MIN { return }
+    let hi = v.word >> 32
+    if hi == bbp.vm.value.HIGH_WORD_OBJECT {
+        mark_root_obj(mut g, (v.word & 0xFFFFFFFF).to_u32())
+    } else if hi == bbp.vm.value.HIGH_WORD_STRING || hi == bbp.vm.value.HIGH_WORD_BIGINT {
+        mark_str(mut g, (v.word & 0xFFFFFFFF).to_u32())
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn mark_obj(mut g: GcState, oid: u32) {
+    let idx = oid.to_u64()
+    if idx < g.obj_len {
+        let w = idx >> 6u64
+        let mask = 1u64 << (idx & 63u64)
+        let cur = g.obj_marked_bits[w]
+        if (cur & mask) == 0u64 {
+            g.obj_marked_bits[w] = cur | mask
+            g.obj_work.push(oid)
+        }
     }
 }
 
@@ -209,13 +337,34 @@ priv fn mark_sasync(mut g: GcState, aid: u32) {
 
 const GC_REF_WORD_MIN: u64 = 18442240504146952192 // HIGH_WORD_STRING << 32
 
+@inline(always)
 priv fn mark_val(mut g: GcState, v: bbp.vm.value.Value) {
-    if v.word < GC_REF_WORD_MIN { return }
-    let hi = v.word >> 32
+    if v.word >= GC_REF_WORD_MIN {
+        mark_ref(mut g, v.word)
+    }
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn mark_ref(mut g: GcState, word: u64) {
+    let hi = word >> 32
     if hi == bbp.vm.value.HIGH_WORD_OBJECT {
-        mark_obj(mut g, (v.word & 0xFFFFFFFF).to_u32())
+        let idx = word & 0xFFFFFFFF
+        if idx < g.obj_len {
+            let w = idx >> 6u64
+            let mask = 1u64 << (idx & 63u64)
+            let cur = g.obj_marked_bits[w]
+            if (cur & mask) == 0u64 {
+                g.obj_marked_bits[w] = cur | mask
+                g.obj_work.push(idx.to_u32())
+            }
+        }
     } else if hi == bbp.vm.value.HIGH_WORD_STRING || hi == bbp.vm.value.HIGH_WORD_BIGINT {
-        mark_str(mut g, (v.word & 0xFFFFFFFF).to_u32())
+        let idx = word & 0xFFFFFFFF
+        if idx < g.str_len {
+            let w = idx >> 6u64
+            g.str_marked_bits[w] |= 1u64 << (idx & 63u64)
+        }
     }
 }
 
@@ -223,14 +372,21 @@ priv fn is_val_marked(g: GcState, v: bbp.vm.value.Value) -> bool {
     if v.word < GC_REF_WORD_MIN { return true }
     let hi = v.word >> 32
     if hi == bbp.vm.value.HIGH_WORD_OBJECT {
-        let idx = (v.word & 0xFFFFFFFF)
-        return idx >= g.obj_map.len() || g.obj_map[idx] != UNMARKED
+        let idx = v.word & 0xFFFFFFFF
+        return idx >= g.obj_len || is_obj_marked(g, idx)
     }
     if hi == bbp.vm.value.HIGH_WORD_STRING || hi == bbp.vm.value.HIGH_WORD_BIGINT {
-        let idx = (v.word & 0xFFFFFFFF)
-        return idx >= g.str_map.len() || g.str_map[idx] != UNMARKED
+        let idx = v.word & 0xFFFFFFFF
+        return idx >= g.str_len || is_str_marked(g, idx)
     }
     true
+}
+
+priv fn mark_root_frame(mut g: GcState, fr: bbp.vm.eval_core.CallFrame) {
+    mark_root_val(mut g, fr.callee)
+    mark_root_val(mut g, fr.receiver)
+    mark_root_val(mut g, fr.new_obj)
+    mark_root_val(mut g, fr.new_target)
 }
 
 priv fn mark_frame(mut g: GcState, fr: bbp.vm.eval_core.CallFrame) {
@@ -238,6 +394,19 @@ priv fn mark_frame(mut g: GcState, fr: bbp.vm.eval_core.CallFrame) {
     mark_val(mut g, fr.receiver)
     mark_val(mut g, fr.new_obj)
     mark_val(mut g, fr.new_target)
+}
+
+priv fn mark_root_reaction(mut g: GcState, rx: bbp.vm.eval_core.PromiseReaction) {
+    mark_root_val(mut g, rx.on_fulfilled)
+    mark_root_val(mut g, rx.on_rejected)
+    if rx.mode == 0 && rx.has_child {
+        mark_prom(mut g, rx.child_pid)
+    } else if rx.mode == 1 {
+        mark_sasync(mut g, rx.async_id)
+    } else if rx.mode == 2 || rx.mode == 3 {
+        mark_agen(mut g, rx.async_id)
+        mark_root_obj(mut g, rx.child_pid)
+    }
 }
 
 priv fn mark_reaction(mut g: GcState, rx: bbp.vm.eval_core.PromiseReaction) {
@@ -253,85 +422,108 @@ priv fn mark_reaction(mut g: GcState, rx: bbp.vm.eval_core.PromiseReaction) {
     }
 }
 
+priv fn sync_const_ref_indices(mut h: bbp.vm.eval_core.VmHeap) {
+    let n = h.consts.len()
+    if h.const_indexed_prefix > n {
+        h.const_ref_indices.clear()
+        h.const_indexed_prefix = 0
+    }
+    if h.const_indexed_prefix < n {
+        for i in h.const_indexed_prefix..n {
+            let w = h.consts[i].word
+            if w >= GC_REF_WORD_MIN {
+                let hi = w >> 32
+                if hi == bbp.vm.value.HIGH_WORD_STRING
+                    || hi == bbp.vm.value.HIGH_WORD_BIGINT
+                    || hi == bbp.vm.value.HIGH_WORD_OBJECT {
+                    h.const_ref_indices.push(i.to_u32())
+                }
+            }
+        }
+        h.const_indexed_prefix = n
+    }
+}
+
 priv fn mark_roots(mut g: GcState, h: bbp.vm.eval_core.VmHeap, extra_roots: [bbp.vm.value.Value]) {
-    mark_obj(mut g, h.global_id)
-    mark_obj(mut g, h.obj_proto)
-    mark_obj(mut g, h.arr_proto)
-    mark_obj(mut g, h.fn_proto)
-    mark_obj(mut g, h.str_proto)
-    mark_obj(mut g, h.num_proto)
-    mark_obj(mut g, h.bool_proto)
-    mark_obj(mut g, h.sym_proto)
-    mark_obj(mut g, h.map_proto)
-    mark_obj(mut g, h.set_proto)
-    mark_obj(mut g, h.date_proto)
-    mark_obj(mut g, h.regexp_proto)
-    mark_obj(mut g, h.bigint_proto)
-    mark_obj(mut g, h.ab_proto)
-    mark_obj(mut g, h.dv_proto)
-    mark_obj(mut g, h.promise_proto)
-    mark_obj(mut g, h.gen_proto)
-    mark_obj(mut g, h.async_iter_proto)
-    mark_obj(mut g, h.async_gen_proto)
-    mark_obj(mut g, h.ta_proto)
-    for tp in h.ta_protos { mark_obj(mut g, tp) }
-    mark_obj(mut g, h.err_proto)
-    mark_obj(mut g, h.type_err_proto)
-    mark_obj(mut g, h.range_err_proto)
-    mark_obj(mut g, h.syntax_err_proto)
-    mark_obj(mut g, h.ref_err_proto)
-    mark_obj(mut g, h.uri_err_proto)
-    mark_obj(mut g, h.eval_err_proto)
-    mark_obj(mut g, h.eval_fn_oid)
-    if !bbp.vm.value.is_hole(h.empty_str) { mark_val(mut g, h.empty_str) }
+    mark_root_obj(mut g, h.global_id)
+    mark_root_obj(mut g, h.obj_proto)
+    mark_root_obj(mut g, h.arr_proto)
+    mark_root_obj(mut g, h.fn_proto)
+    mark_root_obj(mut g, h.str_proto)
+    mark_root_obj(mut g, h.num_proto)
+    mark_root_obj(mut g, h.bool_proto)
+    mark_root_obj(mut g, h.sym_proto)
+    mark_root_obj(mut g, h.map_proto)
+    mark_root_obj(mut g, h.set_proto)
+    mark_root_obj(mut g, h.date_proto)
+    mark_root_obj(mut g, h.regexp_proto)
+    mark_root_obj(mut g, h.bigint_proto)
+    mark_root_obj(mut g, h.ab_proto)
+    mark_root_obj(mut g, h.dv_proto)
+    mark_root_obj(mut g, h.promise_proto)
+    mark_root_obj(mut g, h.gen_proto)
+    mark_root_obj(mut g, h.async_iter_proto)
+    mark_root_obj(mut g, h.async_gen_proto)
+    mark_root_obj(mut g, h.ta_proto)
+    for tp in h.ta_protos { mark_root_obj(mut g, tp) }
+    mark_root_obj(mut g, h.err_proto)
+    mark_root_obj(mut g, h.type_err_proto)
+    mark_root_obj(mut g, h.range_err_proto)
+    mark_root_obj(mut g, h.syntax_err_proto)
+    mark_root_obj(mut g, h.ref_err_proto)
+    mark_root_obj(mut g, h.uri_err_proto)
+    mark_root_obj(mut g, h.eval_err_proto)
+    mark_root_obj(mut g, h.eval_fn_oid)
+    if !bbp.vm.value.is_hole(h.empty_str) { mark_root_val(mut g, h.empty_str) }
+    for tv in h.typeof_strs { mark_root_val(mut g, tv) }
     if h.cljs_intrin.enabled {
         let ci = h.cljs_intrin
-        if ci.proto_kw != 0 { mark_obj(mut g, ci.proto_kw) }
-        if ci.proto_sym != 0 { mark_obj(mut g, ci.proto_sym) }
-        if ci.proto_list != 0 { mark_obj(mut g, ci.proto_list) }
-        if ci.proto_empty_list != 0 { mark_obj(mut g, ci.proto_empty_list) }
-        if ci.proto_cons != 0 { mark_obj(mut g, ci.proto_cons) }
-        if ci.proto_vec != 0 { mark_obj(mut g, ci.proto_vec) }
-        if ci.proto_arr_map != 0 { mark_obj(mut g, ci.proto_arr_map) }
-        if ci.proto_hash_map != 0 { mark_obj(mut g, ci.proto_hash_map) }
-        if ci.proto_hash_set != 0 { mark_obj(mut g, ci.proto_hash_set) }
-        if ci.proto_idx_seq != 0 { mark_obj(mut g, ci.proto_idx_seq) }
-        if ci.proto_lazy_seq != 0 { mark_obj(mut g, ci.proto_lazy_seq) }
-        if ci.proto_kw_base != 0 { mark_obj(mut g, ci.proto_kw_base) }
-        if ci.proto_map_base != 0 { mark_obj(mut g, ci.proto_map_base) }
-        if ci.proto_set_base != 0 { mark_obj(mut g, ci.proto_set_base) }
-        if ci.proto_vec_base != 0 { mark_obj(mut g, ci.proto_vec_base) }
-        if ci.proto_atom != 0 { mark_obj(mut g, ci.proto_atom) }
-        if ci.interned_kw_oid != 0 { mark_obj(mut g, ci.interned_kw_oid) }
-        if ci.identity_hashes_oid != 0 { mark_obj(mut g, ci.identity_hashes_oid) }
-        if ci.identity_counter_oid != 0 { mark_obj(mut g, ci.identity_counter_oid) }
-        if ci.oid_min != 0 { mark_obj(mut g, ci.oid_min) }
-        if ci.oid_max != 0 { mark_obj(mut g, ci.oid_max) }
-        mark_val(mut g, ci.empty_list_val)
-        mark_val(mut g, ci.str_list_val)
-        mark_val(mut g, ci.str_cons_val)
-        mark_val(mut g, ci.str_indexed_val)
-        mark_val(mut g, ci.str_bitmap_val)
-        mark_val(mut g, ci.str_array_val)
-        mark_val(mut g, ci.str_array_map_val)
-        mark_val(mut g, ci.str_hash_map_val)
+        if ci.proto_kw != 0 { mark_root_obj(mut g, ci.proto_kw) }
+        if ci.proto_sym != 0 { mark_root_obj(mut g, ci.proto_sym) }
+        if ci.proto_list != 0 { mark_root_obj(mut g, ci.proto_list) }
+        if ci.proto_empty_list != 0 { mark_root_obj(mut g, ci.proto_empty_list) }
+        if ci.proto_cons != 0 { mark_root_obj(mut g, ci.proto_cons) }
+        if ci.proto_vec != 0 { mark_root_obj(mut g, ci.proto_vec) }
+        if ci.proto_arr_map != 0 { mark_root_obj(mut g, ci.proto_arr_map) }
+        if ci.proto_hash_map != 0 { mark_root_obj(mut g, ci.proto_hash_map) }
+        if ci.proto_hash_set != 0 { mark_root_obj(mut g, ci.proto_hash_set) }
+        if ci.proto_idx_seq != 0 { mark_root_obj(mut g, ci.proto_idx_seq) }
+        if ci.proto_lazy_seq != 0 { mark_root_obj(mut g, ci.proto_lazy_seq) }
+        if ci.proto_kw_base != 0 { mark_root_obj(mut g, ci.proto_kw_base) }
+        if ci.proto_map_base != 0 { mark_root_obj(mut g, ci.proto_map_base) }
+        if ci.proto_set_base != 0 { mark_root_obj(mut g, ci.proto_set_base) }
+        if ci.proto_vec_base != 0 { mark_root_obj(mut g, ci.proto_vec_base) }
+        if ci.proto_atom != 0 { mark_root_obj(mut g, ci.proto_atom) }
+        if ci.interned_kw_oid != 0 { mark_root_obj(mut g, ci.interned_kw_oid) }
+        if ci.identity_hashes_oid != 0 { mark_root_obj(mut g, ci.identity_hashes_oid) }
+        if ci.identity_counter_oid != 0 { mark_root_obj(mut g, ci.identity_counter_oid) }
+        if ci.oid_min != 0 { mark_root_obj(mut g, ci.oid_min) }
+        if ci.oid_max != 0 { mark_root_obj(mut g, ci.oid_max) }
+        mark_root_val(mut g, ci.empty_list_val)
+        mark_root_val(mut g, ci.str_list_val)
+        mark_root_val(mut g, ci.str_cons_val)
+        mark_root_val(mut g, ci.str_indexed_val)
+        mark_root_val(mut g, ci.str_bitmap_val)
+        mark_root_val(mut g, ci.str_array_val)
+        mark_root_val(mut g, ci.str_array_map_val)
+        mark_root_val(mut g, ci.str_hash_map_val)
     }
 
-    for cv in h.consts { mark_val(mut g, cv) }
-    for fr in h.frames { mark_frame(mut g, fr) }
-    for lv in h.locals { mark_val(mut g, lv) }
-    for ov in h.operands { mark_val(mut g, ov) }
-    for hd in h.handlers { mark_val(mut g, hd.value) }
-    if h.threw { mark_val(mut g, h.thrown_val) }
-    for (_, toid) in h.templates { mark_obj(mut g, toid) }
+    for ci in h.const_ref_indices { mark_root_val(mut g, h.consts[ci.to_u64()]) }
+    for fr in h.frames { mark_root_frame(mut g, fr) }
+    for lv in h.locals { mark_root_val(mut g, lv) }
+    for ov in h.operands { mark_root_val(mut g, ov) }
+    for hd in h.handlers { mark_root_val(mut g, hd.value) }
+    if h.threw { mark_root_val(mut g, h.thrown_val) }
+    for (_, toid) in h.templates { mark_root_obj(mut g, toid) }
 
     if h.microtask_head < h.microtasks.len() {
         for i in h.microtask_head..h.microtasks.len() {
             let mt = h.microtasks[i]
-            mark_val(mut g, mt.value)
-            mark_val(mut g, mt.fn_val)
+            mark_root_val(mut g, mt.value)
+            mark_root_val(mut g, mt.fn_val)
             if mt.kind == 0 {
-                mark_reaction(mut g, mt.reaction)
+                mark_root_reaction(mut g, mt.reaction)
             } else if mt.kind == 1 {
                 mark_prom(mut g, mt.target_pid)
             }
@@ -350,7 +542,25 @@ priv fn mark_roots(mut g: GcState, h: bbp.vm.eval_core.VmHeap, extra_roots: [bbp
         }
     }
 
-    for rv in extra_roots { mark_val(mut g, rv) }
+    for rv in extra_roots { mark_root_val(mut g, rv) }
+}
+
+@overflow(wrap)
+priv fn enqueue_roots(mut g: GcState) {
+    let count: u64 = 0
+    for word in g.obj_marked_bits { count += std.u64.popcount(word) }
+    let want = count + 256
+    if g.obj_work.cap() < want {
+        g.obj_work.reserve(want - g.obj_work.cap())
+    }
+    for wi in 0..g.obj_marked_bits.len() {
+        let bits = g.obj_marked_bits[wi]
+        let base = wi * 64
+        while bits != 0u64 {
+            g.obj_work.push((base + std.u64.trailing_zeros(bits)).to_u32())
+            bits &= bits - 1u64
+        }
+    }
 }
 
 priv fn is_gc_ref(v: bbp.vm.value.Value) -> bool {
@@ -360,52 +570,10 @@ priv fn is_gc_ref(v: bbp.vm.value.Value) -> bool {
 }
 
 priv fn mark_props(mut g: GcState, props: [bbp.vm.eval_core.Prop]) {
-    let obj_hi = bbp.vm.value.HIGH_WORD_OBJECT
-    let str_hi = bbp.vm.value.HIGH_WORD_STRING
-    let big_hi = bbp.vm.value.HIGH_WORD_BIGINT
     for i in 0..props.len() {
-        let vw = props[i].value.word
-        if vw >= GC_REF_WORD_MIN {
-            let hi = vw >> 32
-            if hi == obj_hi {
-                let idx = vw & 0xFFFFFFFF
-                if idx < g.obj_map.len() && g.obj_map[idx] == UNMARKED {
-                    g.obj_map[idx] = MARKED
-                    g.obj_work.push(idx.to_u32())
-                }
-            } else if hi == str_hi || hi == big_hi {
-                let idx = vw & 0xFFFFFFFF
-                if idx < g.str_map.len() { g.str_map[idx] = MARKED }
-            }
-        }
-        let gw = props[i].getter.word
-        if gw >= GC_REF_WORD_MIN {
-            let hi = gw >> 32
-            if hi == obj_hi {
-                let idx = gw & 0xFFFFFFFF
-                if idx < g.obj_map.len() && g.obj_map[idx] == UNMARKED {
-                    g.obj_map[idx] = MARKED
-                    g.obj_work.push(idx.to_u32())
-                }
-            } else if hi == str_hi || hi == big_hi {
-                let idx = gw & 0xFFFFFFFF
-                if idx < g.str_map.len() { g.str_map[idx] = MARKED }
-            }
-        }
-        let sw = props[i].setter.word
-        if sw >= GC_REF_WORD_MIN {
-            let hi = sw >> 32
-            if hi == obj_hi {
-                let idx = sw & 0xFFFFFFFF
-                if idx < g.obj_map.len() && g.obj_map[idx] == UNMARKED {
-                    g.obj_map[idx] = MARKED
-                    g.obj_work.push(idx.to_u32())
-                }
-            } else if hi == str_hi || hi == big_hi {
-                let idx = sw & 0xFFFFFFFF
-                if idx < g.str_map.len() { g.str_map[idx] = MARKED }
-            }
-        }
+        mark_val(mut g, props[i].value)
+        mark_val(mut g, props[i].getter)
+        mark_val(mut g, props[i].setter)
     }
 }
 
@@ -414,40 +582,29 @@ priv fn trace_obj(mut g: GcState, h: bbp.vm.eval_core.VmHeap, oid: u32) {
     if idx >= h.objs.len() { return }
     let obj = h.objs[idx]
     if obj.proto is .Some(p) { mark_obj(mut g, p) }
-    if obj.cell_val.word >= GC_REF_WORD_MIN { mark_val(mut g, obj.cell_val) }
+    mark_val(mut g, obj.cell_val)
     if !obj.elems.is_empty() {
-        let obj_hi = bbp.vm.value.HIGH_WORD_OBJECT
-        let str_hi = bbp.vm.value.HIGH_WORD_STRING
-        let big_hi = bbp.vm.value.HIGH_WORD_BIGINT
         for ev in obj.elems {
-            let ew = ev.word
-            if ew >= GC_REF_WORD_MIN {
-                let hi = ew >> 32
-                if hi == obj_hi {
-                    let eidx = ew & 0xFFFFFFFF
-                    if eidx < g.obj_map.len() && g.obj_map[eidx] == UNMARKED {
-                        g.obj_map[eidx] = MARKED
-                        g.obj_work.push(eidx.to_u32())
-                    }
-                } else if hi == str_hi || hi == big_hi {
-                    let eidx = ew & 0xFFFFFFFF
-                    if eidx < g.str_map.len() { g.str_map[eidx] = MARKED }
-                }
-            }
+            mark_val(mut g, ev)
         }
     }
     if !obj.props.is_empty() { mark_props(mut g, obj.props) }
-    if !obj.priv_props.is_empty() { mark_props(mut g, obj.priv_props) }
+    if obj.priv_props_id != bbp.vm.eval_core.NONE_OID {
+        let ppid = obj.priv_props_id.to_u64()
+        if ppid < h.priv_prop_tables.len() && !h.priv_prop_tables[ppid].is_empty() {
+            mark_props(mut g, h.priv_prop_tables[ppid])
+        }
+    }
     match obj.kind {
         .Closure => {
-            let st = obj.captures_start
-            let end = st + obj.captures_len
+            let st = obj.captures_start.to_u64()
+            let end = st + obj.captures_len.to_u64()
             let lim = if end < h.captures.len() { end } else { h.captures.len() }
             for i in st..lim { mark_val(mut g, h.captures[i]) }
         }
         .MappedCell => mark_obj(mut g, obj.func_id)
         .ArrayIter => {
-            if obj.cell_init { mark_obj(mut g, obj.func_id) }
+            if obj.is_cell_init() { mark_obj(mut g, obj.func_id) }
         }
         .BoundFn => {
             let bidx = obj.func_id.to_u64()
@@ -462,7 +619,7 @@ priv fn trace_obj(mut g: GcState, h: bbp.vm.eval_core.VmHeap, oid: u32) {
             let mid = obj.func_id.to_u64()
             if mid < g.map_map.len() && g.map_map[mid] == UNMARKED {
                 g.map_map[mid] = MARKED
-                if obj.cell_immutable {
+                if obj.is_cell_immutable() {
                     g.weak_maps.push(oid)
                     for (mk, _) in h.map_entries[mid] {
                         if !bbp.vm.value.is_object(mk) { mark_val(mut g, mk) }
@@ -479,7 +636,7 @@ priv fn trace_obj(mut g: GcState, h: bbp.vm.eval_core.VmHeap, oid: u32) {
             let mid = obj.func_id.to_u64()
             if mid < g.map_map.len() && g.map_map[mid] == UNMARKED {
                 g.map_map[mid] = MARKED
-                if obj.cell_immutable {
+                if obj.is_cell_immutable() {
                     g.weak_sets.push(oid)
                     for (mk, mv) in h.map_entries[mid] {
                         if !bbp.vm.value.is_object(mk) {
@@ -565,7 +722,9 @@ priv fn trace_obj(mut g: GcState, h: bbp.vm.eval_core.VmHeap, oid: u32) {
 priv fn drain_worklists(mut g: GcState, h: bbp.vm.eval_core.VmHeap) {
     while !g.obj_work.is_empty() || !g.prom_work.is_empty() || !g.agen_work.is_empty() || !g.sasync_work.is_empty() {
         while !g.obj_work.is_empty() {
-            let oid = g.obj_work.pop() catch { std.NotFound { .. } => break }
+            let last = g.obj_work.len() - 1
+            let oid = g.obj_work[last]
+            g.obj_work.truncate(last)
             trace_obj(mut g, h, oid)
         }
         while !g.prom_work.is_empty() {
@@ -621,8 +780,7 @@ priv fn resolve_ephemerons(mut g: GcState, h: bbp.vm.eval_core.VmHeap) -> u64 {
             let mid = h.objs[wm_oid.to_u64()].func_id.to_u64()
             for (mk, mv) in h.map_entries[mid] {
                 let key_live = if bbp.vm.value.is_object(mk) {
-                    let ki = bbp.vm.value.id(mk).to_u64()
-                    ki < g.obj_map.len() && g.obj_map[ki] != UNMARKED
+                    is_obj_marked(g, bbp.vm.value.id(mk).to_u64())
                 } else {
                     true
                 }
@@ -643,8 +801,7 @@ priv fn sweep_weak_table(g: GcState, mut entries: Vec<(bbp.vm.value.Value, bbp.v
     for read in 0..n {
         let (mk, mv) = entries[read]
         let keep = if bbp.vm.value.is_object(mk) {
-            let ki = bbp.vm.value.id(mk).to_u64()
-            ki < g.obj_map.len() && g.obj_map[ki] != UNMARKED
+            is_obj_marked(g, bbp.vm.value.id(mk).to_u64())
         } else {
             true
         }
@@ -654,9 +811,7 @@ priv fn sweep_weak_table(g: GcState, mut entries: Vec<(bbp.vm.value.Value, bbp.v
         }
     }
     let dropped = n - write
-    while entries.len() > write {
-        let _ = entries.pop() catch { std.NotFound { .. } => break }
-    }
+    entries.truncate(write)
     dropped
 }
 
@@ -673,7 +828,63 @@ priv fn sweep_weak_collections(g: GcState, mut h: bbp.vm.eval_core.VmHeap) -> u6
     swept
 }
 
-priv fn assign_dense(mut map: Vec<u32>) -> u64 {
+// 64-slot block-rank prefix sum + first-hole index for O(1) dense-prefix identity.
+@overflow(wrap)
+pub fn build_block_rank(bits: [u64], n: u64, mut rank: Vec<u32>) -> (u64, u64) {
+    let nw = bits.len()
+    rank.clear()
+    if rank.cap() < nw { rank.reserve(nw - rank.cap()) }
+    let total: u32 = 0
+    let first_hole: u64 = n
+    let found_hole = false
+    for w in 0..nw {
+        rank.push(total)
+        let word = bits[w]
+        if !found_hole {
+            let rem = n - w * 64
+            let valid_mask: u64 = if rem >= 64 { std.u64.MAX } else { (1u64 << rem) - 1u64 }
+            let holes = (word ^ std.u64.MAX) & valid_mask
+            if holes != 0u64 {
+                first_hole = w * 64 + std.u64.trailing_zeros(holes)
+                found_hole = true
+            }
+        }
+        total += std.u64.popcount(word).to_u32()
+    }
+    (total.to_u64(), first_hole)
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn forward_ranked(bits: [u64], rank: [u32], len: u64, first_hole: u64, idx: u64) -> u32 {
+    if idx < first_hole { return idx.to_u32() }
+    if idx >= len { return UNMARKED }
+    let w = idx >> 6u64
+    let bit = idx & 63u64
+    let word = bits[w]
+    let mask = 1u64 << bit
+    if (word & mask) == 0u64 { return UNMARKED }
+    let low_mask = mask - 1u64
+    rank[w] + std.u64.popcount(word & low_mask).to_u32()
+}
+
+@inline(always)
+priv fn forward_obj_idx(g: GcState, idx: u64) -> u32 {
+    forward_ranked(g.obj_marked_bits, g.obj_rank, g.obj_len, g.first_obj_hole, idx)
+}
+
+@inline(always)
+priv fn forward_str_idx(g: GcState, idx: u64) -> u32 {
+    forward_ranked(g.str_marked_bits, g.str_rank, g.str_len, g.first_str_hole, idx)
+}
+
+@inline(always)
+priv fn remap_obj_id(g: GcState, id: u32) -> u32 {
+    let f = forward_obj_idx(g, id.to_u64())
+    if f != UNMARKED { f } else { 0 }
+}
+
+pub fn assign_dense(mut map: Vec<u32>) -> u64 {
     let next: u32 = 0
     for i in 0..map.len() {
         if map[i] != UNMARKED {
@@ -684,27 +895,33 @@ priv fn assign_dense(mut map: Vec<u32>) -> u64 {
     next.to_u64()
 }
 
+@inline(always)
 priv fn remap_val(g: GcState, v: bbp.vm.value.Value) -> bbp.vm.value.Value {
     if v.word < GC_REF_WORD_MIN { return v }
+    remap_ref_val(g, v)
+}
+
+@inline(never)
+priv fn remap_ref_val(g: GcState, v: bbp.vm.value.Value) -> bbp.vm.value.Value {
     let hi = v.word >> 32
     if hi == bbp.vm.value.HIGH_WORD_OBJECT {
-        let idx = v.word & 0xFFFFFFFF
-        if idx < g.obj_map.len() && g.obj_map[idx] != UNMARKED {
-            return bbp.vm.value.object(g.obj_map[idx].to_i64())
+        let mapped = forward_obj_idx(g, v.word & 0xFFFFFFFF)
+        if mapped != UNMARKED {
+            return bbp.vm.value.object(mapped.to_i64())
         }
         return bbp.vm.value.js_undefined()
     }
     if hi == bbp.vm.value.HIGH_WORD_STRING {
-        let idx = v.word & 0xFFFFFFFF
-        if idx < g.str_map.len() && g.str_map[idx] != UNMARKED {
-            return bbp.vm.value.string_value(g.str_map[idx].to_i64())
+        let mapped = forward_str_idx(g, v.word & 0xFFFFFFFF)
+        if mapped != UNMARKED {
+            return bbp.vm.value.string_value(mapped.to_i64())
         }
         return bbp.vm.value.js_undefined()
     }
     if hi == bbp.vm.value.HIGH_WORD_BIGINT {
-        let idx = v.word & 0xFFFFFFFF
-        if idx < g.str_map.len() && g.str_map[idx] != UNMARKED {
-            return bbp.vm.value.bigint_value(g.str_map[idx].to_i64())
+        let mapped = forward_str_idx(g, v.word & 0xFFFFFFFF)
+        if mapped != UNMARKED {
+            return bbp.vm.value.bigint_value(mapped.to_i64())
         }
         return bbp.vm.value.js_undefined()
     }
@@ -733,22 +950,18 @@ priv fn empty_frame() -> bbp.vm.eval_core.CallFrame {
 
 priv fn empty_obj() -> bbp.vm.eval_core.Obj {
     bbp.vm.eval_core.Obj {
-        kind: .Plain
+        iter_idx: 0
+        cell_val: bbp.vm.value.js_undefined()
+        elems: []
+        props: []
         proto: .None
         func_id: 0
         captures_start: 0
         captures_len: 0
-        cell_val: bbp.vm.value.js_undefined()
-        cell_init: false
-        cell_immutable: false
-        extensible: false
-        frozen: false
-        sealed: false
-        iter_idx: 0
-        elems: []
-        props: []
-        prop_idx: Map.new()
-        priv_props: []
+        prop_idx_id: bbp.vm.eval_core.NONE_OID
+        priv_props_id: bbp.vm.eval_core.NONE_OID
+        kind: .Plain
+        flags: 0
     }
 }
 
@@ -826,29 +1039,9 @@ priv fn remap_frame(g: GcState, mut fr: bbp.vm.eval_core.CallFrame) {
 }
 
 priv fn remap_vals(g: GcState, mut vs: Vec<bbp.vm.value.Value>) {
-    let obj_hi = bbp.vm.value.HIGH_WORD_OBJECT
-    let str_hi = bbp.vm.value.HIGH_WORD_STRING
-    let big_hi = bbp.vm.value.HIGH_WORD_BIGINT
     for v in mut vs {
-        let vw = v.word
-        if vw >= GC_REF_WORD_MIN {
-            let hi = vw >> 32
-            if hi == obj_hi {
-                let idx = vw & 0xFFFFFFFF
-                v = if idx < g.obj_map.len() && g.obj_map[idx] != UNMARKED {
-                    bbp.vm.value.object(g.obj_map[idx].to_i64())
-                } else { bbp.vm.value.js_undefined() }
-            } else if hi == str_hi {
-                let idx = vw & 0xFFFFFFFF
-                v = if idx < g.str_map.len() && g.str_map[idx] != UNMARKED {
-                    bbp.vm.value.string_value(g.str_map[idx].to_i64())
-                } else { bbp.vm.value.js_undefined() }
-            } else if hi == big_hi {
-                let idx = vw & 0xFFFFFFFF
-                v = if idx < g.str_map.len() && g.str_map[idx] != UNMARKED {
-                    bbp.vm.value.bigint_value(g.str_map[idx].to_i64())
-                } else { bbp.vm.value.js_undefined() }
-            }
+        if v.word >= GC_REF_WORD_MIN {
+            v = remap_ref_val(g, v)
         }
     }
 }
@@ -856,38 +1049,16 @@ priv fn remap_vals(g: GcState, mut vs: Vec<bbp.vm.value.Value>) {
 priv fn remap_handlers(g: GcState, mut hds: Vec<bbp.vm.eval_core.ExHandler>) {
     for hd in mut hds {
         if hd.value.word >= GC_REF_WORD_MIN {
-            hd.value = remap_val(g, hd.value)
+            hd.value = remap_ref_val(g, hd.value)
         }
     }
 }
 
 priv fn remap_props(g: GcState, mut props: Vec<bbp.vm.eval_core.Prop>) {
-    let obj_hi = bbp.vm.value.HIGH_WORD_OBJECT
-    let str_hi = bbp.vm.value.HIGH_WORD_STRING
-    let big_hi = bbp.vm.value.HIGH_WORD_BIGINT
     for pr in mut props {
-        let vw = pr.value.word
-        if vw >= GC_REF_WORD_MIN {
-            let hi = vw >> 32
-            if hi == obj_hi {
-                let idx = vw & 0xFFFFFFFF
-                pr.value = if idx < g.obj_map.len() && g.obj_map[idx] != UNMARKED {
-                    bbp.vm.value.object(g.obj_map[idx].to_i64())
-                } else { bbp.vm.value.js_undefined() }
-            } else if hi == str_hi {
-                let idx = vw & 0xFFFFFFFF
-                pr.value = if idx < g.str_map.len() && g.str_map[idx] != UNMARKED {
-                    bbp.vm.value.string_value(g.str_map[idx].to_i64())
-                } else { bbp.vm.value.js_undefined() }
-            } else if hi == big_hi {
-                let idx = vw & 0xFFFFFFFF
-                pr.value = if idx < g.str_map.len() && g.str_map[idx] != UNMARKED {
-                    bbp.vm.value.bigint_value(g.str_map[idx].to_i64())
-                } else { bbp.vm.value.js_undefined() }
-            }
-        }
-        if pr.getter.word >= GC_REF_WORD_MIN { pr.getter = remap_val(g, pr.getter) }
-        if pr.setter.word >= GC_REF_WORD_MIN { pr.setter = remap_val(g, pr.setter) }
+        if pr.value.word >= GC_REF_WORD_MIN { pr.value = remap_ref_val(g, pr.value) }
+        if pr.getter.word >= GC_REF_WORD_MIN { pr.getter = remap_ref_val(g, pr.getter) }
+        if pr.setter.word >= GC_REF_WORD_MIN { pr.setter = remap_ref_val(g, pr.setter) }
     }
 }
 
@@ -902,7 +1073,7 @@ priv fn remap_reaction(g: GcState, rx: bbp.vm.eval_core.PromiseReaction) -> bbp.
     let next_child = if rx.mode == 0 && rx.has_child {
         remap_oid(g.prom_map, rx.child_pid)
     } else if rx.mode == 2 || rx.mode == 3 {
-        remap_oid(g.obj_map, rx.child_pid)
+        remap_obj_id(g, rx.child_pid)
     } else {
         0
     }
@@ -916,61 +1087,215 @@ priv fn remap_reaction(g: GcState, rx: bbp.vm.eval_core.PromiseReaction) -> bbp.
     }
 }
 
-priv fn compact_strings(g: GcState, live_strs: u64, mut h: bbp.vm.eval_core.VmHeap) {
-    let total_units: u64 = 0
-    for i in 0..h.strings.len() {
-        if g.str_map[i] != UNMARKED {
-            total_units += h.strings[i].len
+priv fn retain_units_slab(capacity: u64, used: u64, byte_limit: u64, worker_mode: bool) -> bool {
+    if worker_mode || byte_limit == 0 { return false }
+    capacity <= std.num.min(byte_limit / 8u64, 2_097_152u64) && used >= capacity / 4u64
+}
+
+priv fn retain_caps_slab(capacity: u64, used: u64, byte_limit: u64, worker_mode: bool) -> bool {
+    if worker_mode || byte_limit == 0 { return false }
+    capacity <= std.num.min(byte_limit / 32u64, 524_288u64) && used >= capacity / 4u64
+}
+
+@overflow(wrap)
+priv fn compact_strings_table_inplace(g: GcState, mut strings: Vec<bbp.vm.eval_core.StrEntry>) {
+    if g.first_str_hole == g.str_len { return }
+    let write: u64 = g.first_str_hole
+    let nw = g.str_marked_bits.len()
+    let start_w = g.first_str_hole >> 6u64
+    for w in start_w..nw {
+        let bits = g.str_marked_bits[w]
+        let base = w * 64
+        while bits != 0u64 {
+            let idx = base + std.u64.trailing_zeros(bits)
+            bits &= bits - 1u64
+            if idx < g.first_str_hole { continue }
+            if write != idx { strings[write] = strings[idx] }
+            write += 1
         }
     }
+    strings.truncate(write)
+}
+
+@overflow(wrap)
+priv fn compact_strings(g: GcState, live_strs: u64, mut h: bbp.vm.eval_core.VmHeap) {
+    let old_len = h.units.len()
+    if live_strs == 0 {
+        h.strings.clear()
+        if old_len > 65536 && !retain_units_slab(h.units.cap(), old_len, h.gc_byte_threshold, h.gc_worker_mode) {
+            h.units = []
+        } else {
+            h.units.truncate(0)
+        }
+        return
+    }
+    let total_units: u64 = 0
+    let max_live_unit_end: u64 = 0
+    let nw = g.str_marked_bits.len()
+    for w in 0..nw {
+        let bits = g.str_marked_bits[w]
+        let base = w * 64
+        while bits != 0u64 {
+            let idx = base + std.u64.trailing_zeros(bits)
+            bits &= bits - 1u64
+            let e = h.strings[idx]
+            if e.len > 0 {
+                total_units += e.len
+                let end = e.start + e.len
+                if end > max_live_unit_end { max_live_unit_end = end }
+            } else if e.start != 0 {
+                h.strings[idx].start = 0
+            }
+        }
+    }
+    if max_live_unit_end > old_len { max_live_unit_end = old_len }
+    if total_units == 0 {
+        compact_strings_table_inplace(g, mut h.strings)
+        for se in mut h.strings { se = bbp.vm.eval_core.StrEntry { start: 0, len: 0 } }
+        if old_len > 65536 && !retain_units_slab(h.units.cap(), old_len, h.gc_byte_threshold, h.gc_worker_mode) {
+            h.units = []
+        } else {
+            h.units.truncate(0)
+        }
+        return
+    }
+    // Skip repacking when small, >= 75% live, or already packed in a prefix
+    // (safely handling overlapping slices from `intern_u16_range`).
+    let max_keep_units: u64 = if h.gc_worker_mode {
+        262_144u64
+    } else {
+        std.num.max(8192u64, std.num.min(h.gc_byte_threshold / 4u64, 4_194_304u64))
+    }
+    let packed_prefix = max_live_unit_end <= total_units && h.units.cap() <= max_keep_units
+    if old_len <= 8192 || total_units * 4 >= old_len * 3 || packed_prefix {
+        compact_strings_table_inplace(g, mut h.strings)
+        if max_live_unit_end < old_len {
+            h.units.truncate(max_live_unit_end)
+        }
+        return
+    }
+    let quarter = total_units / 4u64
+    let headroom = if quarter < 32768u64 { quarter } else { 32768u64 }
     let new_strings: Vec<bbp.vm.eval_core.StrEntry> = Vec.with_capacity(live_strs)
-    let new_units: Vec<u16> = Vec.with_capacity(total_units)
-    for i in 0..h.strings.len() {
-        if g.str_map[i] != UNMARKED {
-            let e = h.strings[i]
+    let new_units: Vec<u16> = Vec.with_capacity(total_units + headroom)
+    let old_units = std.mem.take(mut h.units)
+    let old_view = old_units.view_of()
+    for w in 0..nw {
+        let bits = g.str_marked_bits[w]
+        let base = w * 64
+        while bits != 0u64 {
+            let idx = base + std.u64.trailing_zeros(bits)
+            bits &= bits - 1u64
+            let e = h.strings[idx]
             let new_start = new_units.len()
             if e.len > 0 {
-                new_units.reserve(e.len)
-                for j in 0..e.len { new_units.push(h.units[e.start + j]) }
+                new_units.items.copy_from_slice(new_start, old_view, e.start, e.len)
             }
             new_strings.push(bbp.vm.eval_core.StrEntry { start: new_start, len: e.len })
         }
     }
     h.strings = move new_strings
-    h.units = move new_units
+    if new_units.len() <= old_len / 8 && retain_units_slab(old_units.cap(), old_len, h.gc_byte_threshold, h.gc_worker_mode) {
+        let packed_len = new_units.len()
+        old_units.truncate(0)
+        if packed_len > 0 {
+            old_units.items.copy_from_slice(0, new_units.view_of(), 0, packed_len)
+        }
+        h.units = move old_units
+    } else {
+        h.units = move new_units
+    }
 }
 
+@overflow(wrap)
 priv fn compact_captures(g: GcState, mut h: bbp.vm.eval_core.VmHeap) {
+    let old_len = h.captures.len()
+    if old_len == 0 { return }
     let total_caps: u64 = 0
-    for i in 0..h.objs.len() {
-        if g.obj_map[i] != UNMARKED && (h.objs[i].kind is .Closure) {
-            total_caps += h.objs[i].captures_len
-        }
-    }
-    let new_caps: Vec<bbp.vm.value.Value> = Vec.with_capacity(total_caps)
-    for i in 0..h.objs.len() {
-        if g.obj_map[i] != UNMARKED && (h.objs[i].kind is .Closure) {
-            let st = h.objs[i].captures_start
-            let ln = h.objs[i].captures_len
-            let new_start = new_caps.len()
-            let lim = if st + ln < h.captures.len() { st + ln } else { h.captures.len() }
-            for j in st..lim {
-                new_caps.push(remap_val(g, h.captures[j]))
+    let max_live_cap_end: u64 = 0
+    let nw = g.obj_marked_bits.len()
+    for w in 0..nw {
+        let bits = g.obj_marked_bits[w]
+        let base = w * 64
+        while bits != 0u64 {
+            let idx = base + std.u64.trailing_zeros(bits)
+            bits &= bits - 1u64
+            if h.objs[idx].kind is .Closure {
+                let ln = h.objs[idx].captures_len.to_u64()
+                if ln > 0 {
+                    let st = h.objs[idx].captures_start.to_u64()
+                    let end = if st + ln < old_len { st + ln } else { old_len }
+                    if end > st {
+                        total_caps += end - st
+                        if end > max_live_cap_end { max_live_cap_end = end }
+                    }
+                } else if h.objs[idx].captures_start != 0 {
+                    h.objs[idx].captures_start = 0
+                }
             }
-            h.objs[i].captures_start = new_start
-            h.objs[i].captures_len = new_caps.len() - new_start
         }
     }
-    h.captures = move new_caps
-}
-
-priv fn pop_tail_f64(mut xs: Vec<f64>, target: u64) {
-    while xs.len() > target {
-        let _ = xs.pop() catch { std.NotFound { .. } => break }
+    if total_caps == 0 {
+        if old_len > 4096 && !retain_caps_slab(h.captures.cap(), old_len, h.gc_byte_threshold, h.gc_worker_mode) {
+            h.captures = []
+        } else {
+            h.captures.truncate(0)
+        }
+        return
+    }
+    let max_keep_caps: u64 = if h.gc_worker_mode {
+        65_536u64
+    } else {
+        std.num.max(4096u64, std.num.min(h.gc_byte_threshold / 16u64, 1_048_576u64))
+    }
+    let packed_prefix = max_live_cap_end <= total_caps && h.captures.cap() <= max_keep_caps
+    if old_len <= 4096 || total_caps * 4 >= old_len * 3 || packed_prefix {
+        if max_live_cap_end < old_len {
+            h.captures.truncate(max_live_cap_end)
+        }
+        remap_vals(g, mut h.captures)
+        return
+    }
+    let quarter = total_caps / 4u64
+    let headroom = if quarter < 16384u64 { quarter } else { 16384u64 }
+    let new_caps: Vec<bbp.vm.value.Value> = Vec.with_capacity(total_caps + headroom)
+    let old_caps = std.mem.take(mut h.captures)
+    let old_view = old_caps.view_of()
+    for w in 0..nw {
+        let bits = g.obj_marked_bits[w]
+        let base = w * 64
+        while bits != 0u64 {
+            let idx = base + std.u64.trailing_zeros(bits)
+            bits &= bits - 1u64
+            if h.objs[idx].kind is .Closure {
+                let st = h.objs[idx].captures_start.to_u64()
+                let ln = h.objs[idx].captures_len.to_u64()
+                let new_start = new_caps.len()
+                let lim = if st + ln < old_len { st + ln } else { old_len }
+                let copy_n = if lim > st { lim - st } else { 0 }
+                if copy_n > 0 {
+                    new_caps.items.copy_from_slice(new_start, old_view, st, copy_n)
+                }
+                h.objs[idx].captures_start = new_start.to_u32()
+                h.objs[idx].captures_len = copy_n.to_u32()
+            }
+        }
+    }
+    remap_vals(g, mut new_caps)
+    if new_caps.len() <= old_len / 8 && retain_caps_slab(old_caps.cap(), old_len, h.gc_byte_threshold, h.gc_worker_mode) {
+        let packed_len = new_caps.len()
+        old_caps.truncate(0)
+        if packed_len > 0 {
+            old_caps.items.copy_from_slice(0, new_caps.view_of(), 0, packed_len)
+        }
+        h.captures = move old_caps
+    } else {
+        h.captures = move new_caps
     }
 }
 
 priv fn compact_dates(map: [u32], mut xs: Vec<f64>) {
+    if xs.is_empty() { return }
     let write: u64 = 0
     for read in 0..xs.len() {
         if map[read] != UNMARKED {
@@ -978,10 +1303,11 @@ priv fn compact_dates(map: [u32], mut xs: Vec<f64>) {
             write += 1
         }
     }
-    pop_tail_f64(mut xs, write)
+    xs.truncate(write)
 }
 
 priv fn compact_proxies(map: [u32], mut xs: Vec<bbp.vm.eval_core.ProxyState>) {
+    if xs.is_empty() { return }
     let write: u64 = 0
     for read in 0..xs.len() {
         if map[read] != UNMARKED {
@@ -989,12 +1315,11 @@ priv fn compact_proxies(map: [u32], mut xs: Vec<bbp.vm.eval_core.ProxyState>) {
             write += 1
         }
     }
-    while xs.len() > write {
-        let _ = xs.pop() catch { std.NotFound { .. } => break }
-    }
+    xs.truncate(write)
 }
 
 priv fn compact_tas(map: [u32], mut xs: Vec<bbp.vm.eval_core.TypedArrayState>) {
+    if xs.is_empty() { return }
     let write: u64 = 0
     for read in 0..xs.len() {
         if map[read] != UNMARKED {
@@ -1002,12 +1327,11 @@ priv fn compact_tas(map: [u32], mut xs: Vec<bbp.vm.eval_core.TypedArrayState>) {
             write += 1
         }
     }
-    while xs.len() > write {
-        let _ = xs.pop() catch { std.NotFound { .. } => break }
-    }
+    xs.truncate(write)
 }
 
 priv fn compact_pclos(map: [u32], mut xs: Vec<bbp.vm.eval_core.PromiseClosure>) {
+    if xs.is_empty() { return }
     let write: u64 = 0
     for read in 0..xs.len() {
         if map[read] != UNMARKED {
@@ -1015,12 +1339,11 @@ priv fn compact_pclos(map: [u32], mut xs: Vec<bbp.vm.eval_core.PromiseClosure>) 
             write += 1
         }
     }
-    while xs.len() > write {
-        let _ = xs.pop() catch { std.NotFound { .. } => break }
-    }
+    xs.truncate(write)
 }
 
 priv fn compact_bools(map: [u32], mut xs: Vec<bool>) {
+    if xs.is_empty() { return }
     let write: u64 = 0
     for read in 0..xs.len() {
         if map[read] != UNMARKED {
@@ -1028,12 +1351,11 @@ priv fn compact_bools(map: [u32], mut xs: Vec<bool>) {
             write += 1
         }
     }
-    while xs.len() > write {
-        let _ = xs.pop() catch { std.NotFound { .. } => break }
-    }
+    xs.truncate(write)
 }
 
 priv fn compact_u64s(map: [u32], mut xs: Vec<u64>) {
+    if xs.is_empty() { return }
     let write: u64 = 0
     for read in 0..xs.len() {
         if map[read] != UNMARKED {
@@ -1041,74 +1363,164 @@ priv fn compact_u64s(map: [u32], mut xs: Vec<u64>) {
             write += 1
         }
     }
-    while xs.len() > write {
-        let _ = xs.pop() catch { std.NotFound { .. } => break }
+    xs.truncate(write)
+}
+
+@inline(never)
+priv fn recycle_dead_obj(mut h: bbp.vm.eval_core.VmHeap, read: u64, pool_cap: u64) {
+    let pcap = h.objs[read].props.cap()
+    if pcap > 0 && pcap <= 16 && h.prop_vec_pool.len() < pool_cap {
+        let pv = std.mem.replace(mut h.objs[read].props, [])
+        pv.clear()
+        h.prop_vec_pool.push(move pv)
+    }
+    let ecap = h.objs[read].elems.cap()
+    if ecap > 0 && ecap <= 32 && h.elem_vec_pool.len() < pool_cap {
+        let ev = std.mem.replace(mut h.objs[read].elems, [])
+        ev.clear()
+        h.elem_vec_pool.push(move ev)
     }
 }
 
+@inline(never)
+priv fn recycle_dead_range(mut h: bbp.vm.eval_core.VmHeap, start: u64, end: u64, pool_cap: u64) {
+    for read in start..end {
+        if h.prop_vec_pool.len() >= pool_cap && h.elem_vec_pool.len() >= pool_cap {
+            return
+        }
+        recycle_dead_obj(mut h, read, pool_cap)
+    }
+}
+
+@inline(always)
+priv fn compact_and_remap_one_obj(
+    g: GcState,
+    mut h: bbp.vm.eval_core.VmHeap,
+    read: u64,
+    write: u64,
+    has_old_pi: bool,
+    mut old_pi: Vec<Map<str, u64>>,
+    mut new_pi: Vec<Map<str, u64>>,
+    has_old_pp: bool,
+    mut old_pp: Vec<Vec<bbp.vm.eval_core.Prop>>,
+    mut new_pp: Vec<Vec<bbp.vm.eval_core.Prop>>
+) {
+    if write != read {
+        let moved = std.mem.replace(mut h.objs[read], empty_obj())
+        h.objs[write] = move moved
+    }
+    if h.objs[write].proto is .Some(p) {
+        h.objs[write].proto = .Some(remap_obj_id(g, p))
+    }
+    if is_gc_ref(h.objs[write].cell_val) {
+        h.objs[write].cell_val = remap_ref_val(g, h.objs[write].cell_val)
+    }
+    if !h.objs[write].elems.is_empty() {
+        remap_vals(g, mut h.objs[write].elems)
+    }
+    if !h.objs[write].props.is_empty() {
+        remap_props(g, mut h.objs[write].props)
+    }
+    if has_old_pi && h.objs[write].prop_idx_id != bbp.vm.eval_core.NONE_OID {
+        let old_id = h.objs[write].prop_idx_id.to_u64()
+        if old_id < old_pi.len() && !old_pi[old_id].is_empty() {
+            let nid = new_pi.len().to_u32()
+            new_pi.push(std.mem.replace(mut old_pi[old_id], Map.new()))
+            h.objs[write].prop_idx_id = nid
+        } else {
+            h.objs[write].prop_idx_id = bbp.vm.eval_core.NONE_OID
+        }
+    }
+    if has_old_pp && h.objs[write].priv_props_id != bbp.vm.eval_core.NONE_OID {
+        let old_id = h.objs[write].priv_props_id.to_u64()
+        if old_id < old_pp.len() && !old_pp[old_id].is_empty() {
+            let pp = std.mem.replace(mut old_pp[old_id], [])
+            remap_props(g, mut pp)
+            let nid = new_pp.len().to_u32()
+            new_pp.push(move pp)
+            h.objs[write].priv_props_id = nid
+        } else {
+            h.objs[write].priv_props_id = bbp.vm.eval_core.NONE_OID
+        }
+    }
+    let fid = h.objs[write].func_id
+    match h.objs[write].kind {
+        .MappedCell => h.objs[write].func_id = remap_obj_id(g, fid)
+        .ArrayIter => {
+            if h.objs[write].is_cell_init() {
+                h.objs[write].func_id = remap_obj_id(g, fid)
+            }
+        }
+        .BoundFn => h.objs[write].func_id = remap_oid(g.bound_map, fid)
+        .JsMap | .JsSet => h.objs[write].func_id = remap_oid(g.map_map, fid)
+        .JsDate => h.objs[write].func_id = remap_oid(g.date_map, fid)
+        .JsRegExp => h.objs[write].func_id = remap_oid(g.regexp_map, fid)
+        .JsProxy | .ProxyRevoke => h.objs[write].func_id = remap_oid(g.proxy_map, fid)
+        .JsArrayBuffer | .JsDataView => h.objs[write].func_id = remap_oid(g.buf_map, fid)
+        .JsTypedArray => h.objs[write].func_id = remap_oid(g.ta_map, fid)
+        .JsPromise => h.objs[write].func_id = remap_oid(g.prom_map, fid)
+        .PromiseClosure => h.objs[write].func_id = remap_oid(g.pclo_map, fid)
+        .JsGenerator => h.objs[write].func_id = remap_oid(g.gen_map, fid)
+        .JsAsyncGenerator => h.objs[write].func_id = remap_oid(g.agen_map, fid)
+        .Plain | .Array | .Closure | .Builtin | .Cell | .Arguments | .ForInIter | .NativeIterNext | .Error | .BoxedPrim => ()
+    }
+}
+
+@overflow(wrap)
 priv fn compact_and_remap_objs(g: GcState, mut h: bbp.vm.eval_core.VmHeap) {
     let n = h.objs.len()
-    let pool_cap: u64 = if h.gc_min_objs <= 131072 { 4096 } else { 16384 }
+    let low_mem = h.gc_worker_mode || h.gc_min_objs <= 131072
+    let pool_cap: u64 = if low_mem { 4096 } else { 16384 }
+    let old_pi = std.mem.take(mut h.prop_indices)
+    let has_old_pi = !old_pi.is_empty()
+    let new_pi: Vec<Map<str, u64>> = []
+    let old_pp = std.mem.take(mut h.priv_prop_tables)
+    let has_old_pp = !old_pp.is_empty()
+    let new_pp: Vec<Vec<bbp.vm.eval_core.Prop>> = []
     let write: u64 = 0
-    for read in 0..n {
-        if g.obj_map[read] != UNMARKED {
-            if write != read {
-                let moved = std.mem.replace(mut h.objs[read], empty_obj())
-                h.objs[write] = move moved
+    let nw = g.obj_marked_bits.len()
+    for w in 0..nw {
+        let marked_w = g.obj_marked_bits[w]
+        let base = w * 64
+        let end = if base + 64 < n { base + 64 } else { n }
+        let pools_full = h.prop_vec_pool.len() >= pool_cap && h.elem_vec_pool.len() >= pool_cap
+        if marked_w == 0u64 {
+            if !pools_full {
+                recycle_dead_range(mut h, base, end, pool_cap)
             }
-            if h.objs[write].proto is .Some(p) {
-                h.objs[write].proto = .Some(remap_oid(g.obj_map, p))
+            continue
+        }
+        if pools_full {
+            let cur = marked_w
+            while cur != 0u64 {
+                let read = base + std.u64.trailing_zeros(cur)
+                cur &= cur - 1u64
+                compact_and_remap_one_obj(
+                    g, mut h, read, write,
+                    has_old_pi, mut old_pi, mut new_pi,
+                    has_old_pp, mut old_pp, mut new_pp
+                )
+                write += 1
             }
-            if is_gc_ref(h.objs[write].cell_val) {
-                h.objs[write].cell_val = remap_val(g, h.objs[write].cell_val)
-            }
-            if !h.objs[write].elems.is_empty() {
-                remap_vals(g, mut h.objs[write].elems)
-            }
-            if !h.objs[write].props.is_empty() {
-                remap_props(g, mut h.objs[write].props)
-            }
-            if !h.objs[write].priv_props.is_empty() {
-                remap_props(g, mut h.objs[write].priv_props)
-            }
-            let fid = h.objs[write].func_id
-            match h.objs[write].kind {
-                .MappedCell => h.objs[write].func_id = remap_oid(g.obj_map, fid)
-                .ArrayIter => {
-                    if h.objs[write].cell_init {
-                        h.objs[write].func_id = remap_oid(g.obj_map, fid)
-                    }
-                }
-                .BoundFn => h.objs[write].func_id = remap_oid(g.bound_map, fid)
-                .JsMap | .JsSet => h.objs[write].func_id = remap_oid(g.map_map, fid)
-                .JsDate => h.objs[write].func_id = remap_oid(g.date_map, fid)
-                .JsRegExp => h.objs[write].func_id = remap_oid(g.regexp_map, fid)
-                .JsProxy | .ProxyRevoke => h.objs[write].func_id = remap_oid(g.proxy_map, fid)
-                .JsArrayBuffer | .JsDataView => h.objs[write].func_id = remap_oid(g.buf_map, fid)
-                .JsTypedArray => h.objs[write].func_id = remap_oid(g.ta_map, fid)
-                .JsPromise => h.objs[write].func_id = remap_oid(g.prom_map, fid)
-                .PromiseClosure => h.objs[write].func_id = remap_oid(g.pclo_map, fid)
-                .JsGenerator => h.objs[write].func_id = remap_oid(g.gen_map, fid)
-                .JsAsyncGenerator => h.objs[write].func_id = remap_oid(g.agen_map, fid)
-                .Plain | .Array | .Closure | .Builtin | .Cell | .Arguments | .ForInIter | .NativeIterNext | .Error | .BoxedPrim => ()
-            }
-            write += 1
         } else {
-            let plen = h.objs[read].props.len()
-            if plen > 0 && plen <= 16 && h.prop_vec_pool.len() < pool_cap {
-                let pv = std.mem.replace(mut h.objs[read].props, [])
-                pv.clear()
-                h.prop_vec_pool.push(move pv)
-            }
-            let elen = h.objs[read].elems.len()
-            if elen > 0 && elen <= 32 && h.elem_vec_pool.len() < pool_cap {
-                let ev = std.mem.replace(mut h.objs[read].elems, [])
-                ev.clear()
-                h.elem_vec_pool.push(move ev)
+            for read in base..end {
+                if (marked_w & (1u64 << (read - base))) != 0u64 {
+                    compact_and_remap_one_obj(
+                        g, mut h, read, write,
+                        has_old_pi, mut old_pi, mut new_pi,
+                        has_old_pp, mut old_pp, mut new_pp
+                    )
+                    write += 1
+                } else {
+                    recycle_dead_obj(mut h, read, pool_cap)
+                }
             }
         }
     }
-    if (n > 16384 && h.gc_min_objs <= 131072 && write * 3 < n) || (n > 2097152 && write * 8 < n) {
+    h.prop_indices = move new_pi
+    h.priv_prop_tables = move new_pp
+    let low_mem = h.gc_worker_mode || h.gc_min_objs <= 131072
+    if (n > 16384 && low_mem && write * 3 < n) || (n > 2097152 && write * 8 < n) {
         let shrunk: Vec<bbp.vm.eval_core.Obj> = Vec.with_capacity(write)
         for i in 0..write {
             shrunk.push(std.mem.replace(mut h.objs[i], empty_obj()))
@@ -1120,130 +1532,154 @@ priv fn compact_and_remap_objs(g: GcState, mut h: bbp.vm.eval_core.VmHeap) {
 }
 
 priv fn compact_aux_tables(g: GcState, mut h: bbp.vm.eval_core.VmHeap) -> u64 {
-    // map_entries
-    let mw: u64 = 0
-    for read in 0..h.map_entries.len() {
-        if g.map_map[read] != UNMARKED {
-            if mw != read {
-                let moved = std.mem.replace(mut h.map_entries[read], [])
-                h.map_entries[mw] = move moved
+    // map_entries (with dead buffer recycling by `.cap()`)
+    let map_pool_cap: u64 = if h.gc_worker_mode || h.gc_min_objs <= 131072 { 2048 } else { 8192 }
+    if !h.map_entries.is_empty() {
+        let mw: u64 = 0
+        for read in 0..h.map_entries.len() {
+            if g.map_map[read] != UNMARKED {
+                if mw != read {
+                    let moved = std.mem.replace(mut h.map_entries[read], [])
+                    h.map_entries[mw] = move moved
+                }
+                for j in 0..h.map_entries[mw].len() {
+                    let (mk, mv) = h.map_entries[mw][j]
+                    h.map_entries[mw][j] = (remap_val(g, mk), remap_val(g, mv))
+                }
+                mw += 1
+            } else {
+                let mcap = h.map_entries[read].cap()
+                if mcap > 0 && mcap <= 32 && h.map_vec_pool.len() < map_pool_cap {
+                    let mv = std.mem.replace(mut h.map_entries[read], [])
+                    mv.clear()
+                    h.map_vec_pool.push(move mv)
+                }
             }
-            for j in 0..h.map_entries[mw].len() {
-                let (mk, mv) = h.map_entries[mw][j]
-                h.map_entries[mw][j] = (remap_val(g, mk), remap_val(g, mv))
+        }
+        let old_mlen = h.map_entries.len()
+        if old_mlen > 4096 && mw * 4 < old_mlen {
+            let shrunk_m: Vec<Vec<(bbp.vm.value.Value, bbp.vm.value.Value)>> = Vec.with_capacity(mw)
+            for i in 0..mw {
+                shrunk_m.push(std.mem.replace(mut h.map_entries[i], []))
             }
-            mw += 1
+            h.map_entries = move shrunk_m
+        } else {
+            h.map_entries.truncate(mw)
         }
-    }
-    let old_mlen = h.map_entries.len()
-    if old_mlen > 4096 && mw * 4 < old_mlen {
-        let shrunk_m: Vec<Vec<(bbp.vm.value.Value, bbp.vm.value.Value)>> = Vec.with_capacity(mw)
-        for i in 0..mw {
-            shrunk_m.push(std.mem.replace(mut h.map_entries[i], []))
-        }
-        h.map_entries = move shrunk_m
-    } else {
-        h.map_entries.truncate(mw)
     }
     h.map_indices.clear()
 
     compact_dates(g.date_map, mut h.dates)
 
     // regexps
-    let rw: u64 = 0
-    for read in 0..h.regexps.len() {
-        if g.regexp_map[read] != UNMARKED {
-            if rw != read {
-                let moved = std.mem.replace(mut h.regexps[read], empty_regexp())
-                h.regexps[rw] = move moved
+    if !h.regexps.is_empty() {
+        let rw: u64 = 0
+        for read in 0..h.regexps.len() {
+            if g.regexp_map[read] != UNMARKED {
+                if rw != read {
+                    let moved = std.mem.replace(mut h.regexps[read], empty_regexp())
+                    h.regexps[rw] = move moved
+                }
+                rw += 1
             }
-            rw += 1
         }
+        h.regexps.truncate(rw)
     }
-    h.regexps.truncate(rw)
 
     // bound_fns
-    let bw: u64 = 0
-    for read in 0..h.bound_fns.len() {
-        if g.bound_map[read] != UNMARKED {
-            if bw != read {
-                let moved = std.mem.replace(mut h.bound_fns[read], empty_bound_fn())
-                h.bound_fns[bw] = move moved
+    if !h.bound_fns.is_empty() {
+        let bw: u64 = 0
+        for read in 0..h.bound_fns.len() {
+            if g.bound_map[read] != UNMARKED {
+                if bw != read {
+                    let moved = std.mem.replace(mut h.bound_fns[read], empty_bound_fn())
+                    h.bound_fns[bw] = move moved
+                }
+                h.bound_fns[bw].target = remap_val(g, h.bound_fns[bw].target)
+                h.bound_fns[bw].bound_this = remap_val(g, h.bound_fns[bw].bound_this)
+                remap_vals(g, mut h.bound_fns[bw].bound_args)
+                bw += 1
             }
-            h.bound_fns[bw].target = remap_val(g, h.bound_fns[bw].target)
-            h.bound_fns[bw].bound_this = remap_val(g, h.bound_fns[bw].bound_this)
-            remap_vals(g, mut h.bound_fns[bw].bound_args)
-            bw += 1
         }
+        h.bound_fns.truncate(bw)
     }
-    h.bound_fns.truncate(bw)
 
     // proxies
-    compact_proxies(g.proxy_map, mut h.proxies)
-    for pr in mut h.proxies {
-        pr.target = remap_val(g, pr.target)
-        pr.handler = remap_val(g, pr.handler)
+    if !h.proxies.is_empty() {
+        compact_proxies(g.proxy_map, mut h.proxies)
+        for pr in mut h.proxies {
+            pr.target = remap_val(g, pr.target)
+            pr.handler = remap_val(g, pr.handler)
+        }
     }
 
     // buffers
-    let bfw: u64 = 0
     let buf_bytes: u64 = 0
-    for read in 0..h.buffers.len() {
-        if g.buf_map[read] != UNMARKED {
-            if bfw != read {
-                let moved = std.mem.replace(mut h.buffers[read], [])
-                h.buffers[bfw] = move moved
+    if !h.buffers.is_empty() {
+        let bfw: u64 = 0
+        for read in 0..h.buffers.len() {
+            if g.buf_map[read] != UNMARKED {
+                if bfw != read {
+                    let moved = std.mem.replace(mut h.buffers[read], [])
+                    h.buffers[bfw] = move moved
+                }
+                buf_bytes += h.buffers[bfw].len()
+                bfw += 1
             }
-            buf_bytes += h.buffers[bfw].len()
-            bfw += 1
         }
-    }
-    let old_bflen = h.buffers.len()
-    if old_bflen > 4096 && bfw * 4 < old_bflen {
-        let shrunk_b: Vec<Vec<u8>> = Vec.with_capacity(bfw)
-        for i in 0..bfw {
-            shrunk_b.push(std.mem.replace(mut h.buffers[i], []))
+        let old_bflen = h.buffers.len()
+        if old_bflen > 4096 && bfw * 4 < old_bflen {
+            let shrunk_b: Vec<Vec<u8>> = Vec.with_capacity(bfw)
+            for i in 0..bfw {
+                shrunk_b.push(std.mem.replace(mut h.buffers[i], []))
+            }
+            h.buffers = move shrunk_b
+        } else {
+            h.buffers.truncate(bfw)
         }
-        h.buffers = move shrunk_b
-    } else {
-        h.buffers.truncate(bfw)
     }
 
     // typed_arrays
-    compact_tas(g.ta_map, mut h.typed_arrays)
-    for ta in mut h.typed_arrays {
-        ta.buf_oid = remap_oid(g.obj_map, ta.buf_oid)
-        ta.buf_idx = remap_oid(g.buf_map, ta.buf_idx)
+    if !h.typed_arrays.is_empty() {
+        compact_tas(g.ta_map, mut h.typed_arrays)
+        for ta in mut h.typed_arrays {
+            ta.buf_oid = remap_obj_id(g, ta.buf_oid)
+            ta.buf_idx = remap_oid(g.buf_map, ta.buf_idx)
+        }
     }
 
     // promises
-    let pw: u64 = 0
-    for read in 0..h.promises.len() {
-        if g.prom_map[read] != UNMARKED {
-            if pw != read {
-                let moved = std.mem.replace(mut h.promises[read], empty_promise())
-                h.promises[pw] = move moved
+    if !h.promises.is_empty() {
+        let pw: u64 = 0
+        for read in 0..h.promises.len() {
+            if g.prom_map[read] != UNMARKED {
+                if pw != read {
+                    let moved = std.mem.replace(mut h.promises[read], empty_promise())
+                    h.promises[pw] = move moved
+                }
+                h.promises[pw].result = remap_val(g, h.promises[pw].result)
+                for j in 0..h.promises[pw].reactions.len() {
+                    h.promises[pw].reactions[j] = remap_reaction(g, h.promises[pw].reactions[j])
+                }
+                pw += 1
             }
-            h.promises[pw].result = remap_val(g, h.promises[pw].result)
-            for j in 0..h.promises[pw].reactions.len() {
-                h.promises[pw].reactions[j] = remap_reaction(g, h.promises[pw].reactions[j])
-            }
-            pw += 1
         }
+        h.promises.truncate(pw)
     }
-    h.promises.truncate(pw)
 
     // promise_closures
-    compact_pclos(g.pclo_map, mut h.promise_closures)
-    for c in mut h.promise_closures {
-        c.val = remap_val(g, c.val)
-        if c.tag == 0 || c.tag == 1 {
-            c.pid = remap_oid(g.prom_map, c.pid)
-            c.aux_oid = remap_oid(g.pflag_map, c.aux_oid)
-        } else if c.tag >= 6 && c.tag <= 9 {
-            c.pid = remap_oid(g.prom_map, c.pid)
-            c.aux_oid = remap_oid(g.obj_map, c.aux_oid)
-            c.counter_idx = remap_oid(g.pcnt_map, c.counter_idx)
+    if !h.promise_closures.is_empty() {
+        compact_pclos(g.pclo_map, mut h.promise_closures)
+        for c in mut h.promise_closures {
+            c.val = remap_val(g, c.val)
+            if c.tag == 0 || c.tag == 1 {
+                c.pid = remap_oid(g.prom_map, c.pid)
+                c.aux_oid = remap_oid(g.pflag_map, c.aux_oid)
+            } else if c.tag >= 6 && c.tag <= 9 {
+                c.pid = remap_oid(g.prom_map, c.pid)
+                c.aux_oid = remap_obj_id(g, c.aux_oid)
+                c.counter_idx = remap_oid(g.pcnt_map, c.counter_idx)
+            }
         }
     }
 
@@ -1251,107 +1687,115 @@ priv fn compact_aux_tables(g: GcState, mut h: bbp.vm.eval_core.VmHeap) -> u64 {
     compact_u64s(g.pcnt_map, mut h.promise_counters)
 
     // generators
-    let gw: u64 = 0
-    for read in 0..h.generators.len() {
-        if g.gen_map[read] != UNMARKED {
-            if gw != read {
-                let moved = std.mem.replace(mut h.generators[read], empty_generator())
-                h.generators[gw] = move moved
+    if !h.generators.is_empty() {
+        let gw: u64 = 0
+        for read in 0..h.generators.len() {
+            if g.gen_map[read] != UNMARKED {
+                if gw != read {
+                    let moved = std.mem.replace(mut h.generators[read], empty_generator())
+                    h.generators[gw] = move moved
+                }
+                if h.generators[gw].state != 3 {
+                    remap_frame(g, mut h.generators[gw].frame)
+                    remap_vals(g, mut h.generators[gw].locals)
+                    remap_vals(g, mut h.generators[gw].operands)
+                    remap_handlers(g, mut h.generators[gw].handlers)
+                } else {
+                    h.generators[gw].frame = empty_frame()
+                    h.generators[gw].locals.clear()
+                    h.generators[gw].operands.clear()
+                    h.generators[gw].handlers.clear()
+                }
+                gw += 1
             }
-            if h.generators[gw].state != 3 {
-                remap_frame(g, mut h.generators[gw].frame)
-                remap_vals(g, mut h.generators[gw].locals)
-                remap_vals(g, mut h.generators[gw].operands)
-                remap_handlers(g, mut h.generators[gw].handlers)
-            } else {
-                h.generators[gw].frame = empty_frame()
-                h.generators[gw].locals.clear()
-                h.generators[gw].operands.clear()
-                h.generators[gw].handlers.clear()
-            }
-            gw += 1
         }
+        h.generators.truncate(gw)
     }
-    h.generators.truncate(gw)
 
     // async_gens
-    let agw: u64 = 0
-    for read in 0..h.async_gens.len() {
-        if g.agen_map[read] != UNMARKED {
-            if agw != read {
-                let moved = std.mem.replace(mut h.async_gens[read], empty_async_gen())
-                h.async_gens[agw] = move moved
-            }
-            if h.async_gens[agw].state != 3 {
-                remap_frame(g, mut h.async_gens[agw].frame)
-                remap_vals(g, mut h.async_gens[agw].locals)
-                remap_vals(g, mut h.async_gens[agw].operands)
-                remap_handlers(g, mut h.async_gens[agw].handlers)
-            } else {
-                h.async_gens[agw].frame = empty_frame()
-                h.async_gens[agw].locals.clear()
-                h.async_gens[agw].operands.clear()
-                h.async_gens[agw].handlers.clear()
-            }
-            let qh = h.async_gens[agw].queue_head
-            let qlen = h.async_gens[agw].queue.len()
-            let qw: u64 = 0
-            if qh < qlen {
-                for qr in qh..qlen {
-                    let req = h.async_gens[agw].queue[qr]
-                    h.async_gens[agw].queue[qw] = bbp.vm.eval_core.AsyncGenRequest {
-                        promise_oid: remap_oid(g.prom_map, req.promise_oid)
-                        kind: req.kind
-                        arg: remap_val(g, req.arg)
-                    }
-                    qw += 1
+    if !h.async_gens.is_empty() {
+        let agw: u64 = 0
+        for read in 0..h.async_gens.len() {
+            if g.agen_map[read] != UNMARKED {
+                if agw != read {
+                    let moved = std.mem.replace(mut h.async_gens[read], empty_async_gen())
+                    h.async_gens[agw] = move moved
                 }
+                if h.async_gens[agw].state != 3 {
+                    remap_frame(g, mut h.async_gens[agw].frame)
+                    remap_vals(g, mut h.async_gens[agw].locals)
+                    remap_vals(g, mut h.async_gens[agw].operands)
+                    remap_handlers(g, mut h.async_gens[agw].handlers)
+                } else {
+                    h.async_gens[agw].frame = empty_frame()
+                    h.async_gens[agw].locals.clear()
+                    h.async_gens[agw].operands.clear()
+                    h.async_gens[agw].handlers.clear()
+                }
+                let qh = h.async_gens[agw].queue_head
+                let qlen = h.async_gens[agw].queue.len()
+                let qw: u64 = 0
+                if qh < qlen {
+                    for qr in qh..qlen {
+                        let req = h.async_gens[agw].queue[qr]
+                        h.async_gens[agw].queue[qw] = bbp.vm.eval_core.AsyncGenRequest {
+                            promise_oid: remap_oid(g.prom_map, req.promise_oid)
+                            kind: req.kind
+                            arg: remap_val(g, req.arg)
+                        }
+                        qw += 1
+                    }
+                }
+                h.async_gens[agw].queue.truncate(qw)
+                h.async_gens[agw].queue_head = 0
+                agw += 1
             }
-            h.async_gens[agw].queue.truncate(qw)
-            h.async_gens[agw].queue_head = 0
-            agw += 1
         }
+        h.async_gens.truncate(agw)
     }
-    h.async_gens.truncate(agw)
 
     // suspended_asyncs
-    let saw: u64 = 0
-    for read in 0..h.suspended_asyncs.len() {
-        if g.sasync_map[read] != UNMARKED {
-            if saw != read {
-                let moved = std.mem.replace(mut h.suspended_asyncs[read], empty_suspended_async())
-                h.suspended_asyncs[saw] = move moved
+    if !h.suspended_asyncs.is_empty() {
+        let saw: u64 = 0
+        for read in 0..h.suspended_asyncs.len() {
+            if g.sasync_map[read] != UNMARKED {
+                if saw != read {
+                    let moved = std.mem.replace(mut h.suspended_asyncs[read], empty_suspended_async())
+                    h.suspended_asyncs[saw] = move moved
+                }
+                h.suspended_asyncs[saw].promise_oid = remap_obj_id(g, h.suspended_asyncs[saw].promise_oid)
+                remap_frame(g, mut h.suspended_asyncs[saw].frame)
+                remap_vals(g, mut h.suspended_asyncs[saw].locals)
+                remap_vals(g, mut h.suspended_asyncs[saw].operands)
+                remap_handlers(g, mut h.suspended_asyncs[saw].handlers)
+                saw += 1
             }
-            h.suspended_asyncs[saw].promise_oid = remap_oid(g.obj_map, h.suspended_asyncs[saw].promise_oid)
-            remap_frame(g, mut h.suspended_asyncs[saw].frame)
-            remap_vals(g, mut h.suspended_asyncs[saw].locals)
-            remap_vals(g, mut h.suspended_asyncs[saw].operands)
-            remap_handlers(g, mut h.suspended_asyncs[saw].handlers)
-            saw += 1
         }
+        h.suspended_asyncs.truncate(saw)
     }
-    h.suspended_asyncs.truncate(saw)
 
     // microtasks (compact microtask_head..len -> 0..)
-    let mh = h.microtask_head
-    let mlen = h.microtasks.len()
-    let mtw: u64 = 0
-    if mh < mlen {
-        for mr in mh..mlen {
-            let mt = h.microtasks[mr]
-            mt.value = remap_val(g, mt.value)
-            mt.fn_val = remap_val(g, mt.fn_val)
-            if mt.kind == 0 {
-                mt.reaction = remap_reaction(g, mt.reaction)
-            } else if mt.kind == 1 {
-                mt.target_pid = remap_oid(g.prom_map, mt.target_pid)
+    if !h.microtasks.is_empty() {
+        let mh = h.microtask_head
+        let mlen = h.microtasks.len()
+        let mtw: u64 = 0
+        if mh < mlen {
+            for mr in mh..mlen {
+                let mt = h.microtasks[mr]
+                mt.value = remap_val(g, mt.value)
+                mt.fn_val = remap_val(g, mt.fn_val)
+                if mt.kind == 0 {
+                    mt.reaction = remap_reaction(g, mt.reaction)
+                } else if mt.kind == 1 {
+                    mt.target_pid = remap_oid(g.prom_map, mt.target_pid)
+                }
+                h.microtasks[mtw] = mt
+                mtw += 1
             }
-            h.microtasks[mtw] = mt
-            mtw += 1
         }
+        h.microtasks.truncate(mtw)
+        h.microtask_head = 0
     }
-    h.microtasks.truncate(mtw)
-    h.microtask_head = 0
 
     buf_bytes
 }
@@ -1360,10 +1804,7 @@ priv fn remap_shape_trans(g: GcState, mut h: bbp.vm.eval_core.VmHeap) {
     let n = h.shape_trans.len()
     if n == 0 { return }
     let mask = n - 1
-    let new_tbl: Vec<bbp.vm.eval_core.ShapeTrans> = Vec.with_capacity(n)
-    for _ in 0..n {
-        new_tbl.push(bbp.vm.eval_core.empty_shape_trans())
-    }
+    let new_tbl: Vec<bbp.vm.eval_core.ShapeTrans> = std.Vec.filled(n, bbp.vm.eval_core.empty_shape_trans())
     let new_cnt: u64 = 0
     for i in 0..n {
         let t = std.mem.replace(mut h.shape_trans[i], bbp.vm.eval_core.empty_shape_trans())
@@ -1371,11 +1812,9 @@ priv fn remap_shape_trans(g: GcState, mut h: bbp.vm.eval_core.VmHeap) {
         let new_pkey: u32 = if t.from_shape != 0 || t.proto_oid == bbp.vm.eval_core.NONE_OID {
             t.proto_oid
         } else {
-            let pidx = t.proto_oid.to_u64()
-            if pidx >= g.obj_map.len() || g.obj_map[pidx] == UNMARKED {
-                continue
-            }
-            g.obj_map[pidx]
+            let mapped = forward_obj_idx(g, t.proto_oid.to_u64())
+            if mapped == UNMARKED { continue }
+            mapped
         }
         let slot = bbp.vm.eval_core.shape_trans_slot(t.from_shape, new_pkey, t.key_hash, n)
         let steps: u64 = 0
@@ -1400,60 +1839,61 @@ priv fn remap_shape_trans(g: GcState, mut h: bbp.vm.eval_core.VmHeap) {
 }
 
 priv fn remap_roots(g: GcState, mut h: bbp.vm.eval_core.VmHeap, mut extra_roots: Vec<bbp.vm.value.Value>) {
-    h.global_id = remap_oid(g.obj_map, h.global_id)
-    h.obj_proto = remap_oid(g.obj_map, h.obj_proto)
-    h.arr_proto = remap_oid(g.obj_map, h.arr_proto)
-    h.fn_proto = remap_oid(g.obj_map, h.fn_proto)
-    h.str_proto = remap_oid(g.obj_map, h.str_proto)
-    h.num_proto = remap_oid(g.obj_map, h.num_proto)
-    h.bool_proto = remap_oid(g.obj_map, h.bool_proto)
-    h.sym_proto = remap_oid(g.obj_map, h.sym_proto)
-    h.map_proto = remap_oid(g.obj_map, h.map_proto)
-    h.set_proto = remap_oid(g.obj_map, h.set_proto)
-    h.date_proto = remap_oid(g.obj_map, h.date_proto)
-    h.regexp_proto = remap_oid(g.obj_map, h.regexp_proto)
-    h.bigint_proto = remap_oid(g.obj_map, h.bigint_proto)
-    h.ab_proto = remap_oid(g.obj_map, h.ab_proto)
-    h.dv_proto = remap_oid(g.obj_map, h.dv_proto)
-    h.promise_proto = remap_oid(g.obj_map, h.promise_proto)
-    h.gen_proto = remap_oid(g.obj_map, h.gen_proto)
-    h.async_iter_proto = remap_oid(g.obj_map, h.async_iter_proto)
-    h.async_gen_proto = remap_oid(g.obj_map, h.async_gen_proto)
-    h.ta_proto = remap_oid(g.obj_map, h.ta_proto)
+    h.global_id = remap_obj_id(g, h.global_id)
+    h.obj_proto = remap_obj_id(g, h.obj_proto)
+    h.arr_proto = remap_obj_id(g, h.arr_proto)
+    h.fn_proto = remap_obj_id(g, h.fn_proto)
+    h.str_proto = remap_obj_id(g, h.str_proto)
+    h.num_proto = remap_obj_id(g, h.num_proto)
+    h.bool_proto = remap_obj_id(g, h.bool_proto)
+    h.sym_proto = remap_obj_id(g, h.sym_proto)
+    h.map_proto = remap_obj_id(g, h.map_proto)
+    h.set_proto = remap_obj_id(g, h.set_proto)
+    h.date_proto = remap_obj_id(g, h.date_proto)
+    h.regexp_proto = remap_obj_id(g, h.regexp_proto)
+    h.bigint_proto = remap_obj_id(g, h.bigint_proto)
+    h.ab_proto = remap_obj_id(g, h.ab_proto)
+    h.dv_proto = remap_obj_id(g, h.dv_proto)
+    h.promise_proto = remap_obj_id(g, h.promise_proto)
+    h.gen_proto = remap_obj_id(g, h.gen_proto)
+    h.async_iter_proto = remap_obj_id(g, h.async_iter_proto)
+    h.async_gen_proto = remap_obj_id(g, h.async_gen_proto)
+    h.ta_proto = remap_obj_id(g, h.ta_proto)
     for tp in mut h.ta_protos {
-        tp = remap_oid(g.obj_map, tp)
+        tp = remap_obj_id(g, tp)
     }
-    h.err_proto = remap_oid(g.obj_map, h.err_proto)
-    h.type_err_proto = remap_oid(g.obj_map, h.type_err_proto)
-    h.range_err_proto = remap_oid(g.obj_map, h.range_err_proto)
-    h.syntax_err_proto = remap_oid(g.obj_map, h.syntax_err_proto)
-    h.ref_err_proto = remap_oid(g.obj_map, h.ref_err_proto)
-    h.uri_err_proto = remap_oid(g.obj_map, h.uri_err_proto)
-    h.eval_err_proto = remap_oid(g.obj_map, h.eval_err_proto)
-    h.eval_fn_oid = remap_oid(g.obj_map, h.eval_fn_oid)
+    h.err_proto = remap_obj_id(g, h.err_proto)
+    h.type_err_proto = remap_obj_id(g, h.type_err_proto)
+    h.range_err_proto = remap_obj_id(g, h.range_err_proto)
+    h.syntax_err_proto = remap_obj_id(g, h.syntax_err_proto)
+    h.ref_err_proto = remap_obj_id(g, h.ref_err_proto)
+    h.uri_err_proto = remap_obj_id(g, h.uri_err_proto)
+    h.eval_err_proto = remap_obj_id(g, h.eval_err_proto)
+    h.eval_fn_oid = remap_obj_id(g, h.eval_fn_oid)
     if !bbp.vm.value.is_hole(h.empty_str) { h.empty_str = remap_val(g, h.empty_str) }
+    if !h.typeof_strs.is_empty() { remap_vals(g, mut h.typeof_strs) }
     if h.cljs_intrin.enabled {
-        if h.cljs_intrin.proto_kw != 0 { h.cljs_intrin.proto_kw = remap_oid(g.obj_map, h.cljs_intrin.proto_kw) }
-        if h.cljs_intrin.proto_sym != 0 { h.cljs_intrin.proto_sym = remap_oid(g.obj_map, h.cljs_intrin.proto_sym) }
-        if h.cljs_intrin.proto_list != 0 { h.cljs_intrin.proto_list = remap_oid(g.obj_map, h.cljs_intrin.proto_list) }
-        if h.cljs_intrin.proto_empty_list != 0 { h.cljs_intrin.proto_empty_list = remap_oid(g.obj_map, h.cljs_intrin.proto_empty_list) }
-        if h.cljs_intrin.proto_cons != 0 { h.cljs_intrin.proto_cons = remap_oid(g.obj_map, h.cljs_intrin.proto_cons) }
-        if h.cljs_intrin.proto_vec != 0 { h.cljs_intrin.proto_vec = remap_oid(g.obj_map, h.cljs_intrin.proto_vec) }
-        if h.cljs_intrin.proto_arr_map != 0 { h.cljs_intrin.proto_arr_map = remap_oid(g.obj_map, h.cljs_intrin.proto_arr_map) }
-        if h.cljs_intrin.proto_hash_map != 0 { h.cljs_intrin.proto_hash_map = remap_oid(g.obj_map, h.cljs_intrin.proto_hash_map) }
-        if h.cljs_intrin.proto_hash_set != 0 { h.cljs_intrin.proto_hash_set = remap_oid(g.obj_map, h.cljs_intrin.proto_hash_set) }
-        if h.cljs_intrin.proto_idx_seq != 0 { h.cljs_intrin.proto_idx_seq = remap_oid(g.obj_map, h.cljs_intrin.proto_idx_seq) }
-        if h.cljs_intrin.proto_lazy_seq != 0 { h.cljs_intrin.proto_lazy_seq = remap_oid(g.obj_map, h.cljs_intrin.proto_lazy_seq) }
-        if h.cljs_intrin.proto_kw_base != 0 { h.cljs_intrin.proto_kw_base = remap_oid(g.obj_map, h.cljs_intrin.proto_kw_base) }
-        if h.cljs_intrin.proto_map_base != 0 { h.cljs_intrin.proto_map_base = remap_oid(g.obj_map, h.cljs_intrin.proto_map_base) }
-        if h.cljs_intrin.proto_set_base != 0 { h.cljs_intrin.proto_set_base = remap_oid(g.obj_map, h.cljs_intrin.proto_set_base) }
-        if h.cljs_intrin.proto_vec_base != 0 { h.cljs_intrin.proto_vec_base = remap_oid(g.obj_map, h.cljs_intrin.proto_vec_base) }
-        if h.cljs_intrin.proto_atom != 0 { h.cljs_intrin.proto_atom = remap_oid(g.obj_map, h.cljs_intrin.proto_atom) }
-        if h.cljs_intrin.interned_kw_oid != 0 { h.cljs_intrin.interned_kw_oid = remap_oid(g.obj_map, h.cljs_intrin.interned_kw_oid) }
-        if h.cljs_intrin.identity_hashes_oid != 0 { h.cljs_intrin.identity_hashes_oid = remap_oid(g.obj_map, h.cljs_intrin.identity_hashes_oid) }
-        if h.cljs_intrin.identity_counter_oid != 0 { h.cljs_intrin.identity_counter_oid = remap_oid(g.obj_map, h.cljs_intrin.identity_counter_oid) }
-        if h.cljs_intrin.oid_min != 0 { h.cljs_intrin.oid_min = remap_oid(g.obj_map, h.cljs_intrin.oid_min) }
-        if h.cljs_intrin.oid_max != 0 { h.cljs_intrin.oid_max = remap_oid(g.obj_map, h.cljs_intrin.oid_max) }
+        if h.cljs_intrin.proto_kw != 0 { h.cljs_intrin.proto_kw = remap_obj_id(g, h.cljs_intrin.proto_kw) }
+        if h.cljs_intrin.proto_sym != 0 { h.cljs_intrin.proto_sym = remap_obj_id(g, h.cljs_intrin.proto_sym) }
+        if h.cljs_intrin.proto_list != 0 { h.cljs_intrin.proto_list = remap_obj_id(g, h.cljs_intrin.proto_list) }
+        if h.cljs_intrin.proto_empty_list != 0 { h.cljs_intrin.proto_empty_list = remap_obj_id(g, h.cljs_intrin.proto_empty_list) }
+        if h.cljs_intrin.proto_cons != 0 { h.cljs_intrin.proto_cons = remap_obj_id(g, h.cljs_intrin.proto_cons) }
+        if h.cljs_intrin.proto_vec != 0 { h.cljs_intrin.proto_vec = remap_obj_id(g, h.cljs_intrin.proto_vec) }
+        if h.cljs_intrin.proto_arr_map != 0 { h.cljs_intrin.proto_arr_map = remap_obj_id(g, h.cljs_intrin.proto_arr_map) }
+        if h.cljs_intrin.proto_hash_map != 0 { h.cljs_intrin.proto_hash_map = remap_obj_id(g, h.cljs_intrin.proto_hash_map) }
+        if h.cljs_intrin.proto_hash_set != 0 { h.cljs_intrin.proto_hash_set = remap_obj_id(g, h.cljs_intrin.proto_hash_set) }
+        if h.cljs_intrin.proto_idx_seq != 0 { h.cljs_intrin.proto_idx_seq = remap_obj_id(g, h.cljs_intrin.proto_idx_seq) }
+        if h.cljs_intrin.proto_lazy_seq != 0 { h.cljs_intrin.proto_lazy_seq = remap_obj_id(g, h.cljs_intrin.proto_lazy_seq) }
+        if h.cljs_intrin.proto_kw_base != 0 { h.cljs_intrin.proto_kw_base = remap_obj_id(g, h.cljs_intrin.proto_kw_base) }
+        if h.cljs_intrin.proto_map_base != 0 { h.cljs_intrin.proto_map_base = remap_obj_id(g, h.cljs_intrin.proto_map_base) }
+        if h.cljs_intrin.proto_set_base != 0 { h.cljs_intrin.proto_set_base = remap_obj_id(g, h.cljs_intrin.proto_set_base) }
+        if h.cljs_intrin.proto_vec_base != 0 { h.cljs_intrin.proto_vec_base = remap_obj_id(g, h.cljs_intrin.proto_vec_base) }
+        if h.cljs_intrin.proto_atom != 0 { h.cljs_intrin.proto_atom = remap_obj_id(g, h.cljs_intrin.proto_atom) }
+        if h.cljs_intrin.interned_kw_oid != 0 { h.cljs_intrin.interned_kw_oid = remap_obj_id(g, h.cljs_intrin.interned_kw_oid) }
+        if h.cljs_intrin.identity_hashes_oid != 0 { h.cljs_intrin.identity_hashes_oid = remap_obj_id(g, h.cljs_intrin.identity_hashes_oid) }
+        if h.cljs_intrin.identity_counter_oid != 0 { h.cljs_intrin.identity_counter_oid = remap_obj_id(g, h.cljs_intrin.identity_counter_oid) }
+        if h.cljs_intrin.oid_min != 0 { h.cljs_intrin.oid_min = remap_obj_id(g, h.cljs_intrin.oid_min) }
+        if h.cljs_intrin.oid_max != 0 { h.cljs_intrin.oid_max = remap_obj_id(g, h.cljs_intrin.oid_max) }
         h.cljs_intrin.empty_list_val = remap_val(g, h.cljs_intrin.empty_list_val)
         h.cljs_intrin.str_list_val = remap_val(g, h.cljs_intrin.str_list_val)
         h.cljs_intrin.str_cons_val = remap_val(g, h.cljs_intrin.str_cons_val)
@@ -1464,7 +1904,10 @@ priv fn remap_roots(g: GcState, mut h: bbp.vm.eval_core.VmHeap, mut extra_roots:
         h.cljs_intrin.str_hash_map_val = remap_val(g, h.cljs_intrin.str_hash_map_val)
     }
 
-    remap_vals(g, mut h.consts)
+    for ci in h.const_ref_indices {
+        let idx = ci.to_u64()
+        h.consts[idx] = remap_val(g, h.consts[idx])
+    }
     for fr in mut h.frames {
         remap_frame(g, mut fr)
     }
@@ -1478,7 +1921,7 @@ priv fn remap_roots(g: GcState, mut h: bbp.vm.eval_core.VmHeap, mut extra_roots:
     }
     for entry in mut h.templates {
         let (k, oid) = entry
-        entry = (k, remap_oid(g.obj_map, oid))
+        entry = (k, remap_obj_id(g, oid))
     }
     remap_vals(g, mut extra_roots)
 }
@@ -1492,6 +1935,9 @@ pub fn collect_with_roots(mut h: bbp.vm.eval_core.VmHeap, mut extra_roots: Vec<b
     if h.objs.is_empty() {
         return GcStats.empty()
     }
+    let prof = h.gc_profile_enabled
+    let t_total: u64 = if prof { std.perf.now_ns() } else { 0u64 }
+
     let objs_before = h.objs.len()
     let strings_before = h.strings.len()
     let units_before = h.units.len()
@@ -1499,37 +1945,66 @@ pub fn collect_with_roots(mut h: bbp.vm.eval_core.VmHeap, mut extra_roots: Vec<b
     let buffers_before = h.buffers.len()
     let promises_before = h.promises.len()
 
-    let g = init_gc_state(h)
+    let t_root: u64 = if prof { std.perf.now_ns() } else { 0u64 }
+    sync_const_ref_indices(mut h)
+    let g = init_gc_state(mut h)
     mark_roots(mut g, h, extra_roots)
+    enqueue_roots(mut g)
+    if prof { h.gc_profile.root_mark_ns += std.perf.now_ns() - t_root }
+
+    let t_trace: u64 = if prof { std.perf.now_ns() } else { 0u64 }
     let ephemeron_rounds = resolve_ephemerons(mut g, h)
+    if prof { h.gc_profile.trace_ns += std.perf.now_ns() - t_trace }
+
+    let t_eph: u64 = if prof { std.perf.now_ns() } else { 0u64 }
     let weak_swept = sweep_weak_collections(g, mut h)
     h.map_indices.clear()
+    if prof { h.gc_profile.ephemeron_ns += std.perf.now_ns() - t_eph }
 
-    let _ = assign_dense(mut g.obj_map)
-    let live_strs = assign_dense(mut g.str_map)
-    let _ = assign_dense(mut g.map_map)
-    let _ = assign_dense(mut g.date_map)
-    let _ = assign_dense(mut g.regexp_map)
-    let _ = assign_dense(mut g.bound_map)
-    let _ = assign_dense(mut g.proxy_map)
-    let _ = assign_dense(mut g.buf_map)
-    let _ = assign_dense(mut g.ta_map)
-    let _ = assign_dense(mut g.prom_map)
-    let _ = assign_dense(mut g.pclo_map)
-    let _ = assign_dense(mut g.pflag_map)
-    let _ = assign_dense(mut g.pcnt_map)
-    let _ = assign_dense(mut g.gen_map)
-    let _ = assign_dense(mut g.agen_map)
-    let _ = assign_dense(mut g.sasync_map)
+    let t_rank: u64 = if prof { std.perf.now_ns() } else { 0u64 }
+    let (_, first_obj_hole) = build_block_rank(g.obj_marked_bits, g.obj_len, mut g.obj_rank)
+    let (live_strs, first_str_hole) = build_block_rank(g.str_marked_bits, g.str_len, mut g.str_rank)
+    g.first_obj_hole = first_obj_hole
+    g.first_str_hole = first_str_hole
+    if !g.map_map.is_empty() { let _ = assign_dense(mut g.map_map) }
+    if !g.date_map.is_empty() { let _ = assign_dense(mut g.date_map) }
+    if !g.regexp_map.is_empty() { let _ = assign_dense(mut g.regexp_map) }
+    if !g.bound_map.is_empty() { let _ = assign_dense(mut g.bound_map) }
+    if !g.proxy_map.is_empty() { let _ = assign_dense(mut g.proxy_map) }
+    if !g.buf_map.is_empty() { let _ = assign_dense(mut g.buf_map) }
+    if !g.ta_map.is_empty() { let _ = assign_dense(mut g.ta_map) }
+    if !g.prom_map.is_empty() { let _ = assign_dense(mut g.prom_map) }
+    if !g.pclo_map.is_empty() { let _ = assign_dense(mut g.pclo_map) }
+    if !g.pflag_map.is_empty() { let _ = assign_dense(mut g.pflag_map) }
+    if !g.pcnt_map.is_empty() { let _ = assign_dense(mut g.pcnt_map) }
+    if !g.gen_map.is_empty() { let _ = assign_dense(mut g.gen_map) }
+    if !g.agen_map.is_empty() { let _ = assign_dense(mut g.agen_map) }
+    if !g.sasync_map.is_empty() { let _ = assign_dense(mut g.sasync_map) }
+    if prof { h.gc_profile.rank_ns += std.perf.now_ns() - t_rank }
 
+    let t_str: u64 = if prof { std.perf.now_ns() } else { 0u64 }
     compact_strings(g, live_strs, mut h)
+    if prof { h.gc_profile.strings_ns += std.perf.now_ns() - t_str }
+
+    let t_cap: u64 = if prof { std.perf.now_ns() } else { 0u64 }
     compact_captures(g, mut h)
+    if prof { h.gc_profile.captures_ns += std.perf.now_ns() - t_cap }
+
+    let t_obj: u64 = if prof { std.perf.now_ns() } else { 0u64 }
     compact_and_remap_objs(g, mut h)
     if !h.shape_trans.is_empty() {
         remap_shape_trans(g, mut h)
     }
+    if prof { h.gc_profile.objs_ns += std.perf.now_ns() - t_obj }
+
+    let t_aux: u64 = if prof { std.perf.now_ns() } else { 0u64 }
     let buf_bytes_after = compact_aux_tables(g, mut h)
+    if prof { h.gc_profile.aux_ns += std.perf.now_ns() - t_aux }
+
+    let t_rmp: u64 = if prof { std.perf.now_ns() } else { 0u64 }
     remap_roots(g, mut h, mut extra_roots)
+    return_gc_buffers(mut g, mut h)
+    if prof { h.gc_profile.remap_roots_ns += std.perf.now_ns() - t_rmp }
 
     let objs_after = h.objs.len()
     let strings_after = h.strings.len()
@@ -1541,18 +2016,41 @@ pub fn collect_with_roots(mut h: bbp.vm.eval_core.VmHeap, mut extra_roots: Vec<b
     let units_reclaimed = if units_before > units_after { units_before - units_after } else { 0 }
 
     let live_ent = if objs_after > strings_after { objs_after } else { strings_after }
-    let grow: u64 = if h.gc_min_objs >= 1048576 { 4 } else if h.gc_min_objs >= 262144 { 3 } else { 2 }
-    let next_objs = live_ent * grow
-    let next_units = units_after * grow
+    let slot_bytes = std.mem.size_of<bbp.vm.eval_core.Obj>()
+    let max_add_mult: u64 = if h.gc_worker_mode {
+        1
+    } else if h.gc_min_objs >= 1048576 {
+        3
+    } else if h.gc_min_objs >= 262144 {
+        2
+    } else {
+        1
+    }
+    let next_objs: u64 = if h.gc_byte_threshold > 0 {
+        let byte_cap = h.gc_byte_threshold / (2 * slot_bytes)
+        let allowance = std.num.min(max_add_mult * live_ent, byte_cap)
+        live_ent + std.num.max(live_ent / 2, allowance)
+    } else {
+        live_ent * (max_add_mult + 1)
+    }
+    let next_units: u64 = if h.gc_byte_threshold > 0 {
+        let u_byte_cap = h.gc_byte_threshold / 4
+        let u_allowance = std.num.min(max_add_mult * units_after, u_byte_cap)
+        units_after + std.num.max(units_after / 2, u_allowance)
+    } else {
+        units_after * (max_add_mult + 1)
+    }
     let next_bufs = buf_bytes_after * 2
     h.gc_buf_bytes = buf_bytes_after
+    h.alloc_bytes_since_gc = 0
     h.gc_threshold = if next_objs > h.gc_min_objs { next_objs } else { h.gc_min_objs }
     h.gc_units_threshold = if next_units > h.gc_min_units { next_units } else { h.gc_min_units }
     h.gc_buf_bytes_threshold = if next_bufs > h.gc_min_buf_bytes { next_bufs } else { h.gc_min_buf_bytes }
     h.gc_collections += 1
     h.gc_reclaimed_objs += objs_reclaimed
     h.gc_reclaimed_units += units_reclaimed
-    if h.gc_min_objs <= 131072 {
+    h.global_prop_version += 1
+    if h.gc_worker_mode || h.gc_min_objs <= 131072 {
         if h.prop_ics.len() > 8192 { h.prop_ics = [] }
         if h.set_prop_ics.len() > 2048 { h.set_prop_ics = [] }
         if h.shape_ics.len() > 4096 { h.shape_ics = [] }
@@ -1561,6 +2059,15 @@ pub fn collect_with_roots(mut h: bbp.vm.eval_core.VmHeap, mut extra_roots: Vec<b
         if h.re_cache.len() > 64 { h.re_cache.clear() }
     }
     h.invalidate_prop_ics()
+
+    if prof {
+        let elapsed = std.perf.now_ns() - t_total
+        h.gc_profile.total_gc_ns += elapsed
+        h.gc_profile.last_gc_ns = elapsed
+        if elapsed > h.gc_profile.max_gc_ns {
+            h.gc_profile.max_gc_ns = elapsed
+        }
+    }
 
     GcStats {
         objs_before

@@ -762,6 +762,7 @@ priv fn WatchBuildState.step_with_session_inner(
     deleted: [str],
     include_server_state: bool
 ) -> StepResult needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, bbp.host.sys.BbpHostSys } {
+    w.provider.invalidate_dir_index()
     let recompile_deleted: Vec<str> = []
     for i in 0..deleted.len() {
         let dp = deleted[i]
@@ -1176,7 +1177,6 @@ pub fn run_watch(move opts: light_cljs.dev_watch_cli.WatchOptions) -> u8 needs {
 
 pub fn run_watch_many(opts_list: Vec<light_cljs.dev_watch_cli.WatchOptions>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Net, std.sys.Poll, std.tasks.Tasks, std.os.Libc, std.sys.Process, std.sys.Stdio, bbp.host.sys.BbpHostSys, std.Unsafe } {
     if opts_list.is_empty() { return 1 }
-    let slots = light_cljs.scheduler.SLOTS_ONE
     let eff_roots_all: Vec<Vec<str>> = Vec.with_capacity(opts_list.len())
     let all_roots: Vec<str> = []
     let stamps_all: Vec<Map<str, FileStamp>> = Vec.with_capacity(opts_list.len())
@@ -1185,6 +1185,7 @@ pub fn run_watch_many(opts_list: Vec<light_cljs.dev_watch_cli.WatchOptions>) -> 
 
     for bi in 0..opts_list.len() {
         let opts = opts_list[bi]
+        let slots = opts.resolve_slots()
         let eff_roots = match resolve_watch_roots(opts) {
             .Ok(r) => move r
             .Err(err) => {
@@ -1207,6 +1208,7 @@ pub fn run_watch_many(opts_list: Vec<light_cljs.dev_watch_cli.WatchOptions>) -> 
                 return 1
             }
         }
+        let _ = std.mem.trim_heap()
         let elapsed_ms = (std.sys.Clock.now() - t0) / 1000000
         let lead = watch_lead(opts.mount)
         std.sys.Stdio.eprintln(

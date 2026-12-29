@@ -2406,6 +2406,196 @@ priv fn folder_invoke(
     folder_write(prog, tables, built, mut f, id, move folded, args, default_idx)
 }
 
+priv fn is_bare_meta_nil_literal(
+    prog: light_cljs.ir.Program,
+    ov: light_cljs.folding_eval.FoldOverlay,
+    kind: light_cljs.ir.ExprKind
+) -> bool {
+    match kind {
+        .Nil | .Bool(_) | .Number(_) | .String(_) | .Keyword(_) | .Symbol(_) | .Fn(_) => true
+        .Vector(_) | .List(_) | .Map(_) | .LiteralMap(_) | .Set(_) | .LiteralSet(_) => {
+            light_cljs.folding_eval.effect_free_ov(prog, ov, kind)
+        }
+        _ => false
+    }
+}
+
+priv fn extract_with_meta_pair(
+    prog: light_cljs.ir.Program,
+    facts: light_cljs.program_facts.ProgramFacts,
+    ov: light_cljs.folding_eval.FoldOverlay,
+    id: light_cljs.ir.ExprId
+) -> Option<(light_cljs.ir.ExprId, light_cljs.ir.ExprId)> {
+    match light_cljs.folding_eval.overlay_kind(prog, ov, id) {
+        .WithMeta { value, metadata } => .Some((value, metadata))
+        .Call { callee, args: a_sp } => {
+            if !facts.replaced(.WithMeta)
+                && (light_cljs.folding_eval.overlay_kind(prog, ov, callee) is .CoreFn(.WithMeta))
+            {
+                let args = light_cljs.folding_eval.overlay_expr_slice(prog, ov, a_sp)
+                if args.len() == 2 {
+                    return .Some((args[0], args[1]))
+                }
+            }
+            .None
+        }
+        _ => .None
+    }
+}
+
+priv fn is_proven_standard_with_meta(
+    prog: light_cljs.ir.Program,
+    facts: light_cljs.program_facts.ProgramFacts,
+    tables: FoldTables,
+    f: Folder,
+    id: light_cljs.ir.ExprId,
+    depth: u64
+) -> bool {
+    if depth == 0 { return false }
+    match light_cljs.folding_eval.overlay_kind(prog, f.ov, id) {
+        .Map(_) | .LiteralMap(_) | .Vector(_) | .Set(_) | .LiteralSet(_) | .List(_)
+        | .Symbol(_) | .Fn(_) => true
+        .WithMeta { value, .. } => {
+            is_proven_standard_with_meta(prog, facts, tables, f, value, depth - 1)
+        }
+        .Call { callee, args: a_sp } => {
+            let .CoreFn(c) = light_cljs.folding_eval.overlay_kind(prog, f.ov, callee) else { return false }
+            if facts.replaced(c) { return false }
+            let args = light_cljs.folding_eval.overlay_expr_slice(prog, f.ov, a_sp)
+            match c {
+                .WithMeta => args.len() == 2 && is_proven_standard_with_meta(prog, facts, tables, f, args[0], depth - 1)
+                .Vector | .List | .HashSet => true
+                .ArrayMap | .HashMap => (args.len() % 2) == 0
+                .Symbol => args.len() == 1 || args.len() == 2
+                _ => false
+            }
+        }
+        .Local(loc) => {
+            if tables.assignable.contains(loc.index) { return false }
+            match f.bound.get_cloned(loc.index.to_u32()) {
+                .Some(init) => is_proven_standard_with_meta(prog, facts, tables, f, init, depth - 1)
+                .None => false
+            }
+        }
+        _ => false
+    }
+}
+
+priv fn subtree_mentions_local_ov(
+    prog: light_cljs.ir.Program,
+    ov: light_cljs.folding_eval.FoldOverlay,
+    root: light_cljs.ir.ExprId,
+    target: light_cljs.ir.LocalId
+) -> bool {
+    let pending: Vec<light_cljs.ir.ExprId> = [root]
+    while pending.len() > 0 {
+        let cur = pending.pop() catch { std.NotFound { .. } => break }
+        let k = light_cljs.folding_eval.overlay_kind(prog, ov, cur)
+        if k is .Local(l) {
+            if l == target { return true }
+            continue
+        }
+        light_cljs.folding_eval.push_children_ov(prog, ov, k, mut pending)
+    }
+    false
+}
+
+// Returns `.Some(meta_call_id)` iff `target` has no uses in `bindings[from_bi..]`
+// and its sole use in `body` is as the direct argument of an unfenced `(meta target)`
+// call outside any nested fn/reify/deftype/extend-type/loop.
+priv fn single_meta_use_of_local(
+    prog: light_cljs.ir.Program,
+    ov: light_cljs.folding_eval.FoldOverlay,
+    tables: FoldTables,
+    bindings_sp: light_cljs.ir.LocalInitSpan,
+    from_bi: u64,
+    body: light_cljs.ir.ExprId,
+    target: light_cljs.ir.LocalId
+) -> Option<light_cljs.ir.ExprId> {
+    let b_len = bindings_sp.len.to_u64()
+    for bi in from_bi..b_len {
+        let init_id = ov_li_at(prog, ov, bindings_sp, bi).init
+        if subtree_mentions_local_ov(prog, ov, init_id, target) {
+            return .None
+        }
+    }
+    let found: Option<light_cljs.ir.ExprId> = .None
+    let pending: Vec<light_cljs.ir.ExprId> = [body]
+    while pending.len() > 0 {
+        let cur = pending.pop() catch { std.NotFound { .. } => break }
+        let k = light_cljs.folding_eval.overlay_kind(prog, ov, cur)
+        match k {
+            .Local(l) => {
+                if l == target {
+                    return .None
+                }
+            }
+            .Fn(_) | .Reify(_) | .DefType(_) | .ExtendType(_) | .Loop { .. } => {
+                if subtree_mentions_local_ov(prog, ov, cur, target) {
+                    return .None
+                }
+            }
+            .Call { callee, args: a_sp } => {
+                if light_cljs.folding_eval.overlay_kind(prog, ov, callee) is .CoreFn(.Meta)
+                    && a_sp.len == 1
+                {
+                    let arg0 = ov_expr_at(prog, ov, a_sp, 0)
+                    if light_cljs.folding_eval.overlay_kind(prog, ov, arg0) is .Local(l) && l == target {
+                        if found.is_some()
+                            || (cur.index < ov.base_exprs && (tables.fenced.contains(cur.index) || tables.multi_parent.contains(cur.index)))
+                        {
+                            return .None
+                        }
+                        found = .Some(cur)
+                        continue
+                    }
+                }
+                light_cljs.folding_eval.push_children_ov(prog, ov, k, mut pending)
+            }
+            _ => light_cljs.folding_eval.push_children_ov(prog, ov, k, mut pending)
+        }
+    }
+    found
+}
+
+priv fn folder_fold_meta_call(
+    prog: light_cljs.ir.Program,
+    facts: light_cljs.program_facts.ProgramFacts,
+    tables: FoldTables,
+    built: [bool],
+    mut f: Folder,
+    id: light_cljs.ir.ExprId,
+    arg: light_cljs.ir.ExprId
+) -> Option<light_cljs.ir.ExprKind> {
+    if !facts.core_protocols_intact() || facts.replaced(.Meta) {
+        return .None
+    }
+    let arg_kind = light_cljs.folding_eval.overlay_kind(prog, f.ov, arg)
+    if is_bare_meta_nil_literal(prog, f.ov, arg_kind) {
+        return .Some(.Nil)
+    }
+    if arg_kind is .Local(loc) && !tables.assignable.contains(loc.index) {
+        if f.bound.get_cloned(loc.index.to_u32()) is .Some(init_id) {
+            if is_bare_meta_nil_literal(prog, f.ov, light_cljs.folding_eval.overlay_kind(prog, f.ov, init_id)) {
+                return .Some(.Nil)
+            }
+        }
+    }
+    let .Some((value, metadata)) = extract_with_meta_pair(prog, facts, f.ov, arg) else {
+        return .None
+    }
+    if !is_proven_standard_with_meta(prog, facts, tables, f, value, 8) {
+        return .None
+    }
+    if light_cljs.folding_eval.effect_free_ov(prog, f.ov, light_cljs.folding_eval.overlay_kind(prog, f.ov, value)) {
+        folder_adopt(prog, tables, built, mut f, id, metadata)
+    } else {
+        let pair: [light_cljs.ir.ExprId; 2] = [value, metadata]
+        let do_sp = light_cljs.folding_eval.overlay_push_exprs(mut f.ov, pair)
+        .Some(.Do(do_sp))
+    }
+}
+
 @inline(never)
 @overflow(wrap)
 priv fn folder_visit_let(
@@ -2432,6 +2622,39 @@ priv fn folder_visit_let(
         let local = b.local
         let init = b.init
         folder_visit(prog, facts, ops, tables, built, mut f, init, false)
+        let rewritten_meta_call: Option<light_cljs.ir.ExprId> = .None
+        if !shared
+            && !tables.pinned.contains(local.index)
+            && !tables.assignable.contains(local.index)
+            && !(init.index < f.ov.base_exprs && (tables.multi_parent.contains(init.index) || tables.kept.contains(init.index)))
+            && facts.core_protocols_intact()
+            && !facts.replaced(.Meta)
+        {
+            if extract_with_meta_pair(prog, facts, f.ov, init) is .Some((wm_val, wm_meta)) {
+                if is_proven_standard_with_meta(prog, facts, tables, f, wm_val, 8) {
+                    if single_meta_use_of_local(prog, f.ov, tables, bindings_sp, bi + 1, body, local) is .Some(meta_call_id) {
+                        if meta_call_id.index < f.ov.base_exprs && !folder_has_visited(f, meta_call_id.index) {
+                            let replaced_init = false
+                            if light_cljs.folding_eval.effect_free_ov(prog, f.ov, light_cljs.folding_eval.overlay_kind(prog, f.ov, wm_val)) {
+                                if folder_adopt(prog, tables, built, mut f, init, wm_meta) is .Some(mk) {
+                                    folder_set_kind(mut f, init, move mk)
+                                    replaced_init = true
+                                }
+                            } else {
+                                let pair: [light_cljs.ir.ExprId; 2] = [wm_val, wm_meta]
+                                let do_sp = light_cljs.folding_eval.overlay_push_exprs(mut f.ov, pair)
+                                folder_set_kind(mut f, init, .Do(do_sp))
+                                f.folded += 1
+                                replaced_init = true
+                            }
+                            if replaced_init {
+                                rewritten_meta_call = .Some(meta_call_id)
+                            }
+                        }
+                    }
+                }
+            }
+        }
         if !shared && !tables.assignable.contains(local.index) && folder_is_bound_candidate(prog, tables, f, init) {
             folder_push_bound(mut f, local, init)
         }
@@ -2467,6 +2690,15 @@ priv fn folder_visit_let(
                 folder_push_truth(mut f, local)
             }
             keep_binding = true
+        }
+        if rewritten_meta_call is .Some(mc_id) {
+            let _ = folder_set_visited(mut f, mc_id.index)
+            if keep_binding {
+                folder_set_kind(mut f, mc_id, .Local(local))
+            } else {
+                let repl = light_cljs.folding_eval.overlay_clone_kind(prog, mut f.ov, init)
+                folder_set_kind(mut f, mc_id, move repl)
+            }
         }
         if keep_binding {
             if has_kept {
@@ -2633,6 +2865,13 @@ priv fn folder_visit_call(
                     f.folded += 1
                     folder_set_kind(mut f, id, move nk)
                     return
+                }
+                if core == .Meta && args.len() == 1 {
+                    if folder_fold_meta_call(prog, facts, tables, built, mut f, id, args[0]) is .Some(nk) {
+                        f.folded += 1
+                        folder_set_kind(mut f, id, move nk)
+                        return
+                    }
                 }
             }
             if folder_prefix(prog, facts, ops, tables, mut f, core, args) is .Some(new_args) {

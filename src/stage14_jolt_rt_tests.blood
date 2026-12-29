@@ -1,0 +1,544 @@
+namespace light_cljs.stage14_jolt_rt_tests
+
+priv fn eval_cljs(src: str) -> str needs { std.sys.Host, std.os.Libc, std.Unsafe, bbp.host.sys.BbpHostSys } {
+    let opts = light_cljs.eval_cli.EvalCliOptions.new(false)
+    let mode = light_cljs.eval_cli.EvalSourceMode { stdin_eof_only: false, stream_io: false }
+    match light_cljs.eval_cli.eval_cljs_source_mode("<jolt-rt>.cljs", src, opts, mode) {
+        .Ok((_, _, rendered)) => rendered
+        .Err((_, _, e)) => {
+            dbg(e)
+            assert false
+            ""
+        }
+    }
+}
+
+priv fn assert_cljs(src: str, expected: str) needs { std.sys.Host, std.os.Libc, std.Unsafe, bbp.host.sys.BbpHostSys } {
+    let got = eval_cljs(src)
+    if got != expected {
+        dbg(got)
+        assert false
+    }
+}
+
+priv fn eval_js_in_bbp(script: str) -> str {
+    let vm = bbp.vm.eval_core.SessionVm.new()
+    let res = vm.eval_script(script, 200000000)
+    if res.status != .Returned {
+        dbg(bbp.vm.eval_core.to_str_utf8(vm.heap, res.value))
+        assert false
+    }
+    bbp.vm.eval_core.to_str_utf8(vm.heap, res.value)
+}
+
+priv fn slice_for_bindings(bindings: [str]) -> str {
+    let m = light_cljs.runtime_manifest.RuntimeManifest.embedded()
+    let roots: Vec<light_cljs.runtime_manifest.UnitId> = []
+    for i in 0..bindings.len() {
+        let .Some(uid) = m.unit_of(bindings[i]) else {
+            let missing_name = bindings[i].clone()
+            dbg(missing_name)
+            assert false
+            return ""
+        }
+        roots.push(uid)
+    }
+    let kept = m.reachable(roots.view_of())
+    m.sliced_text(kept.view_of(), bindings)
+}
+
+test "stage14 jolt rt manifest validates and new units tree-shake when unused" {
+    let m = light_cljs.runtime_manifest.RuntimeManifest.embedded()
+    match try m.validate() {
+        .Ok(_) => ()
+        .Err(errs) => {
+            dbg(errs)
+            assert false
+        }
+    }
+
+    let new_units = [
+        "shortPath",
+        "assocIn2",
+        "assocIn3",
+        "getIn2",
+        "getIn3",
+        "getIn2Def",
+        "getIn3Def",
+        "updateIn2",
+        "updateIn3",
+        "reSeqCount",
+        "IntegerRangeValue.chunkedFirst",
+        "IntegerRangeValue.chunkedRest",
+        "IntegerRangeValue.chunkedNext",
+        "RangeValue.chunkedFirst",
+        "RangeValue.chunkedRest",
+        "RangeValue.chunkedNext"
+    ]
+    for i in 0..new_units.len() {
+        assert m.unit_named(new_units[i]).is_some()
+    }
+
+    // Minimal root (`add`) must tree-shake all additive helpers.
+    let .Some(add_u) = m.unit_of("add") else { assert false; return }
+    let kept = m.reachable([add_u])
+    let direct_helpers = [
+        "shortPath",
+        "assocIn2",
+        "assocIn3",
+        "getIn2",
+        "getIn3",
+        "getIn2Def",
+        "getIn3Def",
+        "updateIn2",
+        "updateIn3",
+        "reSeqCount"
+    ]
+    for i in 0..direct_helpers.len() {
+        let .Some(uid) = m.unit_of(direct_helpers[i]) else { assert false; return }
+        assert !kept[uid.index]
+    }
+
+    // 0-arg transducer distinctKeysXf must not pull in chunk/seq runtime machinery.
+    let .Some(dxf_u) = m.unit_of("distinctKeysXf") else { assert false; return }
+    let dxf_kept = m.reachable([dxf_u])
+    let no_chunk_seq = ["arrayChunk", "chunkCons", "isChunkedSeq", "lazySequence"]
+    for i in 0..no_chunk_seq.len() {
+        let .Some(uid) = m.unit_of(no_chunk_seq[i]) else { assert false; return }
+        assert !dxf_kept[uid.index]
+    }
+}
+
+test "stage14 jolt rt subvec bounds before int32 truncation" {
+    let src = """
+(let [v [10 20 30]
+      throws? (fn [f]
+                (try (f) false
+                  (catch :default e
+                    (.-message e))))]
+  (pr-str
+    [(subvec v 1)
+     (subvec v 1 js/undefined)
+     (subvec v 0 2)
+     (subvec v 0.5 2.5)
+     (throws? #(subvec v 4294967296 4294967298))
+     (throws? #(subvec v -4294967295 2))
+     (throws? #(subvec v ##NaN 2))
+     (throws? #(subvec v 0 ##NaN))
+     (throws? #(subvec v 0 ##Inf))
+     (throws? #(subvec v ##-Inf 2))
+     (throws? #(subvec v -1 2))
+     (throws? #(subvec v 2 1))
+     (throws? #(subvec v 0 4))
+     (throws? #(subvec v nil 2))
+     (throws? #(subvec v 1 nil))]))
+"""
+    let expected = "\"[[20 30] [20 30] [10 20] [10 20] \\\"Index out of bounds\\\" \\\"Index out of bounds\\\" \\\"Index out of bounds\\\" \\\"Index out of bounds\\\" \\\"Index out of bounds\\\" \\\"Index out of bounds\\\" \\\"Index out of bounds\\\" \\\"Index out of bounds\\\" \\\"Index out of bounds\\\" \\\"Assert failed: subvec indices cannot be nil\\\" \\\"Assert failed: subvec indices cannot be nil\\\"]\""
+    provide { std.sys.Host } { provide { std.os.Libc } { provide { std.Unsafe } { provide { bbp.host.sys.BbpHostSys } {
+        assert_cljs(src, expected)
+    } } } }
+}
+
+test "stage14 jolt rt partitionv-all single seq and concatMany passthrough" {
+    let src = """
+(let [calls (atom 0)
+      src (reify ISeqable
+            (-seq [_]
+              (swap! calls inc)
+              (seq [1 2 3 4 5])))
+      pv (doall (partitionv-all 2 src))
+      pv-step (doall (partitionv-all 2 3 [1 2 3 4 5 6 7]))
+      pv-xf (into [] (partitionv-all 2) [1 2 3 4 5])
+      tail (vec (range 40))
+      c3 (concat [100] [200] tail)
+      c3-rest (next (next c3))
+      c4 (concat [] [] [1] tail)
+      c4-rest (next c4)]
+  (pr-str
+    [@calls
+     pv
+     pv-step
+     pv-xf
+     (chunked-seq? c3-rest)
+     (= (vec c3-rest) tail)
+     (reduce + 0 c3)
+     (chunked-seq? c4-rest)
+     (= (vec c4-rest) tail)]))
+"""
+    let expected = "\"[1 ([1 2] [3 4] [5]) ([1 2] [4 5] [7]) [[1 2] [3 4] [5]] true true 1080 true true]\""
+    provide { std.sys.Host } { provide { std.os.Libc } { provide { std.Unsafe } { provide { bbp.host.sys.BbpHostSys } {
+        assert_cljs(src, expected)
+    } } } }
+}
+
+test "stage14 jolt rt fnil all arities including 3-2 and undefined" {
+    let src = """
+(let [f1 (fnil vector 10)
+      f2 (fnil vector 10 11)
+      f3 (fnil vector 10 11 12)]
+  (pr-str
+    [(f1 nil)
+     (f1 js/undefined)
+     (f1 false)
+     (f1 0)
+     (f1 nil 2)
+     (f1 nil 2 3)
+     (f1 nil 2 3 4)
+     (f1 nil 2 3 4 5 6)
+     (f2 nil nil)
+     (f2 js/undefined js/undefined)
+     (f2 false 0)
+     (f2 nil nil 3)
+     (f2 nil nil 3 4 5 6)
+     (f3 nil nil)
+     (f3 js/undefined js/undefined)
+     (f3 nil nil nil)
+     (f3 1 nil 3)
+     (f3 nil nil nil 4 5 6)]))
+"""
+    let expected = "\"[[10] [10] [false] [0] [10 2] [10 2 3] [10 2 3 4] [10 2 3 4 5 6] [10 11] [10 11] [false 0] [10 11 3] [10 11 3 4 5 6] [10 11] [10 11] [10 11 12] [1 11 3] [10 11 12 4 5 6]]\""
+    provide { std.sys.Host } { provide { std.os.Libc } { provide { std.Unsafe } { provide { bbp.host.sys.BbpHostSys } {
+        assert_cljs(src, expected)
+    } } } }
+}
+
+test "stage14 jolt rt frequencies update-vals update-keys meta and map types" {
+    let src = """
+(let [big (zipmap (range 20) (range 20))
+      am (with-meta {:a 1 :b 2} {:tag :am})
+      hm (with-meta big {:tag :hm})
+      sm (with-meta (sorted-map :a 1 :b 2) {:tag :sm})
+      am-v (update-vals am inc)
+      hm-v (update-vals hm inc)
+      sm-v (update-vals sm inc)
+      am-k (update-keys am name)
+      hm-k (update-keys hm #(+ % 100))
+      sm-k (update-keys sm name)
+      freq-small (frequencies [:a :b :a nil :a nil])
+      freq-big (frequencies (concat (range 20) (range 10)))]
+  (pr-str
+    [freq-small
+     (count freq-big)
+     (get freq-big 0)
+     (get freq-big 15)
+     am-v
+     (meta am-v)
+     am
+     (= (get hm-v 0) 1)
+     (= (get hm-v 19) 20)
+     (= (get hm 0) 0)
+     (meta hm-v)
+     sm-v
+     (meta sm-v)
+     (update-vals nil inc)
+     (update-vals [10 20] inc)
+     am-k
+     (meta am-k)
+     (= (get hm-k 100) 0)
+     (= (get hm-k 119) 19)
+     (meta hm-k)
+     sm-k
+     (meta sm-k)
+     (update-keys nil name)]))
+"""
+    let expected = "\"[{:a 3, :b 1, nil 2} 20 2 1 {:a 2, :b 3} {:tag :am} {:a 1, :b 2} true true true {:tag :hm} {:a 2, :b 3} {:tag :sm} {} {0 11, 1 21} {\\\"a\\\" 1, \\\"b\\\" 2} {:tag :am} true true {:tag :hm} {\\\"a\\\" 1, \\\"b\\\" 2} {:tag :sm} {}]\""
+    provide { std.sys.Host } { provide { std.os.Libc } { provide { std.Unsafe } { provide { bbp.host.sys.BbpHostSys } {
+        assert_cljs(src, expected)
+    } } } }
+}
+
+test "stage14 jolt rt get-in assoc-in update-in short long empty custom seq and missing sentinel" {
+    let src = """
+(let [m {:a {:b {:c 1} :n nil} :nil nil :f false}
+      long-path (vec (range 35))
+      deep (assoc-in {} long-path :leaf)
+      deep2 (update-in deep long-path (fn [v] [v :ok]))
+      custom-path (reify ISeqable (-seq [_] (seq [:a :b :c])))]
+  (pr-str
+    [(get-in m [])
+     (get-in m [] :nf)
+     (get-in m [:a :b :c])
+     (get-in m [:a :n] :nf)
+     (get-in m [:a :n :x] :nf)
+     (get-in m [:nil :x] :nf)
+     (get-in m [:f] :nf)
+     (get-in m (list :a :b :c))
+     (get-in m custom-path)
+     (get-in deep long-path)
+     (get-in deep2 long-path)
+     (assoc-in {:a 1} [] :v)
+     (assoc-in {:a {:b 1}} [:a :b] 2)
+     (assoc-in nil [:a :b :c] 9)
+     (assoc-in {:a {:b 1}} (list :a :b) 3)
+     (update-in {:a 1} [] (fn [_] :empty-u))
+     (update-in {:a {:b 1}} [:a :b] inc)
+     (update-in {:a {:b 1}} [:a :b] + 10)
+     (update-in {:a {:b 1}} [:a :b] + 10 20)
+     (update-in {:a {:b 1}} [:a :b] + 10 20 30)
+     (update-in {:a {:b 1}} [:a :b] + 10 20 30 40 50)
+     (update-in {:a {:b 1}} (list :a :b) + 5)]))
+"""
+    let expected = "\"[{:a {:b {:c 1}, :n nil}, :nil nil, :f false} {:a {:b {:c 1}, :n nil}, :nil nil, :f false} 1 nil :nf :nf false 1 1 :leaf [:leaf :ok] {:a 1, nil :v} {:a {:b 2}} {:a {:b {:c 9}}} {:a {:b 3}} {:a 1, nil :empty-u} {:a {:b 2}} {:a {:b 11}} {:a {:b 31}} {:a {:b 61}} {:a {:b 151}} {:a {:b 6}}]\""
+    provide { std.sys.Host } { provide { std.os.Libc } { provide { std.Unsafe } { provide { bbp.host.sys.BbpHostSys } {
+        assert_cljs(src, expected)
+    } } } }
+}
+
+test "stage14 jolt rt range chunked slots suppliedCount and mapSeq1" {
+    let src = """
+(let [r10 (range 10)
+      r32 (range 32)
+      r33 (range 33)
+      r100 (range 100)
+      rneg (range 100 0 -3)
+      rflt (range 0.0 40.0 0.5)
+      m100 (map inc r100)]
+  (pr-str
+    [(count (chunk-first r10))
+     (empty? (chunk-rest r10))
+     (chunk-next r10)
+     (count (chunk-first r32))
+     (chunk-next r32)
+     (count (chunk-first r33))
+     (count (chunk-rest r33))
+     (first (chunk-next r33))
+     (count (rest r100))
+     (count (chunk-rest r100))
+     (first (chunk-rest r100))
+     (count (chunk-rest (chunk-rest r100)))
+     (count rneg)
+     (count (rest rneg))
+     (count (chunk-rest rneg))
+     (first (chunk-rest rneg))
+     (count (chunk-first rflt))
+     (first (chunk-next rflt))
+     (count (doall rflt))
+     (chunked-seq? (seq m100))
+     (first m100)
+     (last m100)
+     (count m100)]))
+"""
+    let expected = "\"[10 true nil 32 nil 32 1 32 99 68 32 36 34 33 2 4 32 16 80 true 1 100 100]\""
+    provide { std.sys.Host } { provide { std.os.Libc } { provide { std.Unsafe } { provide { bbp.host.sys.BbpHostSys } {
+        assert_cljs(src, expected)
+    } } } }
+}
+
+test "stage14 jolt rt distinct transducer and chunked lazy purity" {
+    let src = """
+(let [xf (distinct)
+      t1 (into [] xf [1 2 1 3 2 nil js/undefined 4])
+      t2 (into [] xf (concat (range 25) (range 15)))
+      ;; Chunked lazy distinct with all-duplicate middle chunk
+      v (vec (concat (range 32) (range 32) [99 100 99]))
+      d (distinct v)
+      sd (seq d)
+      c1 (chunk-first sd)
+      cr (chunk-rest sd)
+      ;; Re-evaluate branches from shared lazy seqs to check purity
+      b1 (vec cr)
+      b2 (vec cr)
+      b3 (vec d)
+      ;; Unchunked lazy seq input
+      u (vec (distinct (list :a :b :a :c nil :b nil)))]
+  (pr-str
+    [t1
+     (= t2 (vec (range 25)))
+     (chunked-seq? (seq d))
+     (count c1)
+     b1
+     (= b1 b2)
+     (= b3 (conj (vec (range 32)) 99 100))
+     u]))
+"""
+    let expected = "\"[[1 2 3 nil 4] true true 32 [99 100] true true [:a :b :c nil]]\""
+    provide { std.sys.Host } { provide { std.os.Libc } { provide { std.Unsafe } { provide { bbp.host.sys.BbpHostSys } {
+        assert_cljs(src, expected)
+    } } } }
+}
+
+test "stage14 jolt rt vecConjBatch multi-tail 32 33 64 70 and root growth" {
+    let src = """
+(let [v0 (with-meta [] {:m :v0})
+      v32 (apply conj v0 (range 32))
+      v33 (apply conj v0 (range 33))
+      v64 (apply conj v0 (range 64))
+      v70 (apply conj v0 (range 70))
+      base5 (with-meta [100 101 102 103 104] {:m :b5})
+      v5-70 (apply conj base5 (range 70))
+      base32 (vec (range 32))
+      v32-40 (apply conj base32 (range 32 72))
+      v-grow (apply conj [] (range 1070))
+      sv (subvec (vec (range 10)) 2 6)
+      sv-40 (apply conj sv (range 40))]
+  (pr-str
+    [(count v0)
+     (= v32 (vec (range 32)))
+     (meta v32)
+     (= v33 (vec (range 33)))
+     (= v64 (vec (range 64)))
+     (= v70 (vec (range 70)))
+     (meta v70)
+     (count base5)
+     (= v5-70 (into [100 101 102 103 104] (range 70)))
+     (meta v5-70)
+     (= v32-40 (vec (range 72)))
+     (count base32)
+     (= (count v-grow) 1070)
+     (= (nth v-grow 0) 0)
+     (= (nth v-grow 1023) 1023)
+     (= (nth v-grow 1024) 1024)
+     (= (nth v-grow 1055) 1055)
+     (= (nth v-grow 1056) 1056)
+     (= (nth v-grow 1069) 1069)
+     (= sv-40 (into [2 3 4 5] (range 40)))]))
+"""
+    let expected = "\"[0 true {:m :v0} true true true {:m :v0} 5 true {:m :b5} true 32 true true true true true true true true]\""
+    provide { std.sys.Host } { provide { std.os.Libc } { provide { std.Unsafe } { provide { bbp.host.sys.BbpHostSys } {
+        assert_cljs(src, expected)
+    } } } }
+}
+
+test "stage14 jolt rt direct helpers assocIn2/3 getIn2/3/Def updateIn2/3 reSeqCount assocKeywords distinctKeys" {
+    let rt_js = slice_for_bindings([
+        "assocIn2",
+        "assocIn3",
+        "getIn2",
+        "getIn3",
+        "getIn2Def",
+        "getIn3Def",
+        "updateIn2",
+        "updateIn3",
+        "reSeqCount",
+        "reSeq",
+        "assocKeywords",
+        "distinctKeysXf",
+        "distinctKeys",
+        "keyword",
+        "mapFromArray",
+        "vectorFromArray",
+        "sortedMap",
+        "withMeta",
+        "meta",
+        "equal",
+        "count",
+        "into",
+        "vec",
+        "get",
+        "prStr"
+    ])
+    let harness = """
+const rt = $rt_js;
+const kw = s => rt.keyword(null, s);
+const ka = kw("a"), kb = kw("b"), kc = kw("c"), knf = kw("nf"), km = kw("m");
+const map = (...xs) => rt.mapFromArray(xs);
+const vec = xs => rt.vectorFromArray(xs);
+
+// 1. assocIn2 / assocIn3
+const a2 = rt.assocIn2(null, ka, kb, 42);
+const a3 = rt.assocIn3(null, ka, kb, kc, 99);
+const a2v = rt.assocIn2(map(ka, vec([10, 20])), ka, 1, 77);
+
+// 2. getIn2 / getIn3 / getIn2Def / getIn3Def including missing sentinel
+const mNilInter = map(ka, null);
+const mNilLeaf2 = map(ka, map(kb, null));
+const mNilInter3 = map(ka, map(kb, null));
+const mNilLeaf3 = map(ka, map(kb, map(kc, null)));
+const gChecks = [
+  rt.getIn2(a2, ka, kb) === 42,
+  rt.getIn2(mNilInter, ka, kb) === null,
+  rt.getIn3(a3, ka, kb, kc) === 99,
+  rt.getIn2Def(mNilInter, ka, kb, knf) === knf,
+  rt.getIn2Def(mNilLeaf2, ka, kb, knf) === null,
+  rt.getIn2Def(map(), ka, kb, knf) === knf,
+  rt.getIn3Def(mNilInter3, ka, kb, kc, knf) === knf,
+  rt.getIn3Def(mNilLeaf3, ka, kb, kc, knf) === null,
+  rt.getIn3Def(map(), ka, kb, kc, knf) === knf,
+  rt.getIn2(a2v, ka, 1) === 77
+];
+
+// 3. updateIn2 / updateIn3
+const u2 = rt.updateIn2(a2, ka, kb, x => x + 8);
+const u3 = rt.updateIn3(a3, ka, kb, kc, x => x + 1);
+const uChecks = [
+  rt.getIn2(u2, ka, kb) === 50,
+  rt.getIn3(u3, ka, kb, kc) === 100
+];
+
+// 4. reSeqCount vs count(reSeq) across tricky patterns
+const rePairs = [
+  [/a/, "banana"],
+  [/(\\w+)=(\\d+)/, "x=1 y=22 z=333"],
+  [/a/i, "AbA"],
+  [/a*/, ""],
+  [/a*/, "a"],
+  [/a*/, "b"],
+  [/$$/, "ab"],
+  [/^a/m, "a\\na\\nb\\na"],
+  [/^./, "abc"],
+  [/(?<=a)b/, "abab"],
+  [/\\b\\w/, "abc"],
+  [/a/g, "aba"],
+  [/a/y, "aab"]
+];
+const reChecks = rePairs.map(([re, s]) => {
+  const c1 = rt.reSeqCount(re, s);
+  const re2 = new RegExp(re.source, re.flags);
+  const c2 = rt.count(rt.reSeq(re2, s));
+  return c1 === c2;
+});
+let reNonStrThrew = false;
+try { rt.reSeqCount(/a/, 123); } catch (e) { reNonStrThrew = e instanceof TypeError; }
+
+// 5. assocKeywords metadata preservation (array-map, promote, hash-map) and non-plain fallback
+const tag = map(km, 1);
+const am = rt.withMeta(map(ka, 1), tag);
+const amUpd = rt.assocKeywords(am, kb, 2, kc, 3);
+const ks = [];
+for (let i = 0; i < 12; i++) ks.push(kw("k" + i));
+const amProm = rt.assocKeywords(am, ks[0], 0, ks[1], 1, ks[2], 2, ks[3], 3, ks[4], 4, ks[5], 5, ks[6], 6, ks[7], 7, ks[8], 8, ks[9], 9);
+const hmUpd = rt.assocKeywords(amProm, ks[10], 10, ks[11], 11);
+const sm = rt.withMeta(rt.sortedMap(ka, 1), tag);
+const smUpd = rt.assocKeywords(sm, kb, 2, kc, 3);
+const akChecks = [
+  rt.equal(rt.meta(amUpd), tag),
+  rt.get(amUpd, kc) === 3,
+  rt.equal(rt.meta(amProm), tag),
+  rt.count(amProm) === 11,
+  rt.equal(rt.meta(hmUpd), tag),
+  rt.count(hmUpd) === 13,
+  rt.get(hmUpd, ks[11]) === 11,
+  rt.equal(rt.meta(smUpd), tag),
+  rt.get(smUpd, kb) === 2,
+  rt.get(smUpd, kc) === 3
+];
+
+// 6. distinctKeysXf transducer (no chunk/seq deps) + distinctKeys chunked lazy
+const dxf0 = rt.distinctKeysXf();
+const dt0 = rt.into(vec([]), dxf0, vec([1, 2, 1, 3, 2, 4, 5, 6, 7, 8, 9, 10, 9, 1]));
+const dxf = rt.distinctKeys();
+const dt1 = rt.into(vec([]), dxf, vec([1, 2, 1, 3, 2, 4, 5, 6, 7, 8, 9, 10, 9, 1]));
+const dt2 = rt.into(vec([]), dxf, vec([1, 2, 1]));
+const dl = rt.distinctKeys(vec([1, 2, 1, 3, 2, 4]));
+const dkChecks = [
+  rt.equal(dt0, dt1),
+  rt.count(dt1) === 10,
+  rt.count(dt2) === 2,
+  rt.equal(rt.vec(dl), vec([1, 2, 3, 4]))
+];
+
+JSON.stringify({
+  g: gChecks.every(Boolean),
+  u: uChecks.every(Boolean),
+  re: reChecks.every(Boolean),
+  reErr: reNonStrThrew,
+  ak: akChecks.every(Boolean),
+  dk: dkChecks.every(Boolean)
+});
+"""
+    let got = eval_js_in_bbp(harness)
+    if got != "{\"g\":true,\"u\":true,\"re\":true,\"reErr\":true,\"ak\":true,\"dk\":true}" {
+        dbg(got)
+        assert false
+    }
+}

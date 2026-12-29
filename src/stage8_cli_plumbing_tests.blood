@@ -252,9 +252,8 @@ test "stage8 dev_server and dev_nrepl cached boot inside fork" {
                             std.sys.IoError { .. } => { assert false; return }
                         }
                         let cache_dir = tmp.path().clone()
-                        let rt_src = light_cljs.runtime_source_data.dev_runtime_source()
-                        let img_key = bbp.vm.runtime_cache.cache_key_hex("rt-v4", rt_src, "repl-base-v5")
-                        let img_path = std.path.join_in(std.path.host_flavor(), cache_dir, bbp.vm.runtime_cache.image_filename("rt-v4", img_key))
+                        let img_key = light_cljs.repl_session.ReplSession.base_bbps_cache_key()
+                        let img_path = std.path.join_in(std.path.host_flavor(), cache_dir, bbp.vm.runtime_cache.image_filename("rt-v5", img_key))
                         assert !(std.sys.Fs.exists(img_path) catch { std.sys.IoError { .. } => true })
                         let st = light_cljs.dev_server.DevServerState.new(
                             "/tmp",

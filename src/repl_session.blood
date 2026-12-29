@@ -101,19 +101,7 @@ priv fn drain_out(mut s: ReplSession, mut out: Vec<u8>, mut err: Vec<u8>) {
     append_buf(mut err, e)
 }
 
-priv fn boot_base_repl_vm() -> Result<bbp.vm.eval_core.SessionVm, str> {
-    let vm = bbp.vm.eval_core.SessionVm.new()
-    let rt_src = light_cljs.runtime_source_data.dev_runtime_source()
-    let boot = "globalThis.__lightRt = $rt_src; null;"
-    let r0 = vm.eval_script(boot, BOOT_STEP_LIMIT)
-    if r0.status != .Returned {
-        let msg = if r0.status == .Thrown {
-            bbp.vm.eval_core.to_str_utf8(vm.heap, r0.value)
-        } else {
-            "VM fault during runtime boot: ${r0.fault}"
-        }
-        return .Err(move msg)
-    }
+priv fn repl_bridge_source() -> str {
     let init_b = std.bytes.Bytes.new()
     init_b.push_str(r"const rt = globalThis.__lightRt; const c = rt.core; ")
     init_b.push_str(r"c.printReadably = true; c.printNewline = true; ")
@@ -128,7 +116,29 @@ priv fn boot_base_repl_vm() -> Result<bbp.vm.eval_core.SessionVm, str> {
     init_b.push_str(r"globalThis.__lightReplMakeErr = (msg, phase, file, line, col) => { const r = globalThis.__lightRt; const entries = [r.keyword(null, 'phase'), r.keyword(null, phase)]; if (file != null) { entries.push(r.keyword(null, 'file'), file, r.keyword(null, 'line'), line, r.keyword(null, 'column'), col); } r.core.replError = r.core.exInfo(msg, r.mapFromArray(entries)); return null; }; ")
     init_b.push_str(r"globalThis.console = { log: (...a) => { globalThis.__lightHostWriteOut(a.map(v => String(v)).join(' ') + '\n'); }, info: (...a) => { globalThis.__lightHostWriteOut(a.map(v => String(v)).join(' ') + '\n'); }, warn: (...a) => { globalThis.__lightHostWriteErr(a.map(v => String(v)).join(' ') + '\n'); }, error: (...a) => { globalThis.__lightHostWriteErr(a.map(v => String(v)).join(' ') + '\n'); } }; ")
     init_b.push_str("null;")
-    let init_js = init_b.to_str() ?? "null;"
+    init_b.to_str() ?? "null;"
+}
+
+pub fn ReplSession.base_bbps_cache_key() -> str {
+    let rt_src = light_cljs.runtime_source_data.dev_runtime_source()
+    let extra = "repl-base-v6|${repl_bridge_source()}"
+    bbp.vm.runtime_cache.cache_key_hex("rt-v5", rt_src, extra)
+}
+
+priv fn boot_base_repl_vm() -> Result<bbp.vm.eval_core.SessionVm, str> {
+    let vm = bbp.vm.eval_core.SessionVm.new()
+    let rt_src = light_cljs.runtime_source_data.dev_runtime_source()
+    let boot = "globalThis.__lightRt = $rt_src; null;"
+    let r0 = vm.eval_script(boot, BOOT_STEP_LIMIT)
+    if r0.status != .Returned {
+        let msg = if r0.status == .Thrown {
+            bbp.vm.eval_core.to_str_utf8(vm.heap, r0.value)
+        } else {
+            "VM fault during runtime boot: ${r0.fault}"
+        }
+        return .Err(move msg)
+    }
+    let init_js = repl_bridge_source()
     let r1 = vm.eval_script(init_js, FORM_STEP_LIMIT)
     if r1.status != .Returned {
         let msg = if r1.status == .Thrown {
@@ -138,7 +148,19 @@ priv fn boot_base_repl_vm() -> Result<bbp.vm.eval_core.SessionVm, str> {
         }
         return .Err(move msg)
     }
+    let _ = vm.collect_gc()
     .Ok(move vm)
+}
+
+priv fn configure_repl_gc_headroom(mut vm: bbp.vm.eval_core.SessionVm) {
+    vm.heap.gc_worker_mode = false
+    vm.heap.gc_min_objs = 65536
+    vm.heap.gc_min_units = 1048576
+    vm.heap.gc_min_buf_bytes = 8388608
+    vm.heap.gc_byte_threshold = 33554432
+    if vm.heap.gc_threshold < 65536 { vm.heap.gc_threshold = 65536 }
+    if vm.heap.gc_units_threshold < 1048576 { vm.heap.gc_units_threshold = 1048576 }
+    if vm.heap.gc_buf_bytes_threshold < 8388608 { vm.heap.gc_buf_bytes_threshold = 8388608 }
 }
 
 priv fn finalize_repl_session(
@@ -146,6 +168,7 @@ priv fn finalize_repl_session(
     opts: light_cljs.eval_cli.EvalCliOptions
     roots: [str]
 ) -> Result<ReplSession, str> {
+    configure_repl_gc_headroom(mut vm)
     vm.install_repl_io()
     let plen = match opts.print.length {
         .Some(n) => "$n"
@@ -251,17 +274,21 @@ pub fn ReplSession.new_cached_in(
     opts: light_cljs.eval_cli.EvalCliOptions
     roots: [str]
 ) -> Result<ReplSession, str> needs { std.sys.Fs } {
-    let rt_src = light_cljs.runtime_source_data.dev_runtime_source()
-    let key = bbp.vm.runtime_cache.cache_key_hex("rt-v4", rt_src, "repl-base-v5")
-    let path = std.path.join_in(std.path.host_flavor(), dir, bbp.vm.runtime_cache.image_filename("rt-v4", key))
+    let key = ReplSession.base_bbps_cache_key()
+    let path = std.path.join_in(std.path.host_flavor(), dir, bbp.vm.runtime_cache.image_filename("rt-v5", key))
     let has_file = std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => false }
     if has_file {
         if (try std.sys.Fs.read(path)) is .Ok(bytes) {
-            if ReplSession.from_bbps_bytes(bytes, opts, roots) is .Ok(s) {
-                if light_cljs.macro_host.MacroHost.load_or_build_base_bbps_in(dir) is .Some(mb) {
-                    s.state.macro_host.set_base_bbps(mb.view_of())
+            if bbp.vm.service_image.validate_checksum(bytes.view_of()) {
+                let ctrl = bbp.vm.snapshot.SnapControl.default()
+                if bbp.vm.service_image.install_trusted_image(bytes.view_of(), mut ctrl) is .Some(vm) {
+                    if finalize_repl_session(move vm, opts, roots) is .Ok(s) {
+                        if light_cljs.macro_host.MacroHost.load_or_build_base_bbps_in(dir) is .Some(mb) {
+                            s.state.macro_host.set_base_bbps(mb.view_of())
+                        }
+                        return .Ok(move s)
+                    }
                 }
-                return .Ok(move s)
             }
         }
     }

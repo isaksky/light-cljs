@@ -48,6 +48,9 @@ int32_t blood_bbp_host_jit_write(uint64_t chunk, int64_t offset, const uint8_t *
     sys_icache_invalidate(dst, len);
     return 1;
 #else
+    if (offset != 0) {
+        return 0;
+    }
     long ps_raw = sysconf(_SC_PAGESIZE);
     uintptr_t ps = ps_raw > 0 ? (uintptr_t)ps_raw : 4096u;
     uintptr_t mask = ~(ps - 1u);
@@ -58,9 +61,6 @@ int32_t blood_bbp_host_jit_write(uint64_t chunk, int64_t offset, const uint8_t *
         return 0;
     }
     size_t page_len = (size_t)(page_end - page_start);
-    if (mprotect((void *)page_start, page_len, PROT_READ | PROT_WRITE) != 0) {
-        return 0;
-    }
     memcpy((void *)start, bytes, len);
     if (mprotect((void *)page_start, page_len, PROT_READ | PROT_EXEC) != 0) {
         return 0;

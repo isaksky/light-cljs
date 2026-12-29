@@ -782,6 +782,7 @@ pub fn MacroHost.compact_watch_scripts(mut mh: MacroHost) -> bool {
     // the native bound and zeroes any slots it grows back. Trace pages are
     // keyed by machine code, so only the active trace has stale heap IDs.
     if mh.jit_cache.fn_ptrs.len() > stable { mh.jit_cache.fn_ptrs.truncate(stable) }
+    mh.jit_cache.invalidate_watermarks()
     if mh.jit_loops.method_state.len() > stable {
         mh.jit_loops.method_state.truncate(stable)
         mh.jit_loops.method_hot.truncate(stable)
@@ -1267,7 +1268,7 @@ priv fn discover_identity_handles(mut vm: bbp.vm.eval_core.SessionVm, c: bbp.vm.
             let h1_f = bbp.vm.value.num(h1_res.value)
             let cands: Vec<u64> = []
             for oi in 0..scan_lim {
-                if (vm.heap.objs[oi].kind is .Cell) && vm.heap.objs[oi].cell_init
+                if (vm.heap.objs[oi].kind is .Cell) && vm.heap.objs[oi].is_cell_init()
                     && bbp.vm.value.is_number(vm.heap.objs[oi].cell_val)
                     && bbp.vm.value.num(vm.heap.objs[oi].cell_val) == h1_f {
                     cands.push(oi)
@@ -1297,7 +1298,7 @@ priv fn discover_identity_handles(mut vm: bbp.vm.eval_core.SessionVm, c: bbp.vm.
                 }
             }
             for oi in 0..scan_lim {
-                if (vm.heap.objs[oi].kind is .JsMap) && vm.heap.objs[oi].cell_immutable {
+                if (vm.heap.objs[oi].kind is .JsMap) && vm.heap.objs[oi].is_cell_immutable() {
                     let mid = vm.heap.objs[oi].func_id.to_u64()
                     if mid < vm.heap.map_entries.len() && !vm.heap.map_entries[mid].is_empty() {
                         let last = vm.heap.map_entries[mid].len() - 1
@@ -1331,15 +1332,15 @@ priv fn discover_interned_kw_oid(mut h: bbp.vm.eval_core.VmHeap, fn_kw: bbp.vm.v
     if !bbp.vm.value.is_object(fn_kw) || !bbp.vm.value.is_object(kw_locals) { return 0 }
     let oid = bbp.vm.value.id(fn_kw).to_u64()
     if oid >= h.objs.len() || !(h.objs[oid].kind is .Closure) { return 0 }
-    let cstart = h.objs[oid].captures_start
-    let clen = h.objs[oid].captures_len
+    let cstart = h.objs[oid].captures_start.to_u64()
+    let clen = h.objs[oid].captures_len.to_u64()
     for i in 0..clen {
         if cstart + i >= h.captures.len() { break }
         let cv = h.captures[cstart + i]
         if !bbp.vm.value.is_object(cv) { continue }
         let coid = bbp.vm.value.id(cv).to_u64()
         if coid >= h.objs.len() { continue }
-        if h.objs[coid].kind is .Cell && h.objs[coid].cell_init {
+        if h.objs[coid].kind is .Cell && h.objs[coid].is_cell_init() {
             cv = h.objs[coid].cell_val
             if !bbp.vm.value.is_object(cv) { continue }
             coid = bbp.vm.value.id(cv).to_u64()
@@ -3396,12 +3397,12 @@ priv fn MacroHost.flush_pending_units(mut mh: MacroHost) -> Result<(), str> {
 
 priv fn MacroHost.configure_watch_vm(mut mh: MacroHost) {
     mh.vm.track_scripts()
-    // Stay above reclaim's worker threshold (131072) so a fan-out
-    // reuses object storage and inline caches between collections.
     if mh.memory_limit is .Some(limit) && limit < 67108864 {
         configure_worker_macro_gc(mut mh.vm)
     } else {
+        mh.vm.heap.gc_worker_mode = false
         mh.vm.set_gc_thresholds(147456, 2097152, 8388608)
+        mh.vm.set_gc_byte_threshold(67108864)
     }
 }
 
@@ -3484,20 +3485,7 @@ priv fn split_macro_key(key: str) -> (str, str) {
     }
 }
 
-priv fn boot_base_macro_vm() -> Result<bbp.vm.eval_core.SessionVm, str> {
-    let vm = bbp.vm.eval_core.SessionVm.new()
-    let rt_src = light_cljs.runtime_source_data.dev_runtime_source()
-    let boot = "globalThis.__lightRt = $rt_src; null;"
-    let r0 = vm.eval_script(boot, BOOT_STEP_LIMIT)
-    if r0.status != .Returned {
-        let msg = if r0.status == .Thrown {
-            bbp.vm.eval_core.to_str_utf8(vm.heap, r0.value)
-        } else {
-            "VM fault during macro host boot: ${r0.fault}"
-        }
-        return .Err(move msg)
-    }
-    bbp.vm.eval_core.install_host_call_builtin(mut vm.heap)
+priv fn macro_bridge_source() -> str {
     let bridge_b = std.bytes.Bytes.new()
     bridge_b.push_str(r"const r = globalThis.__lightRt; ")
     bridge_b.push_str(light_cljs.emitter.APPLICATION_ROOTS)
@@ -3630,7 +3618,42 @@ priv fn boot_base_macro_vm() -> Result<bbp.vm.eval_core.SessionVm, str> {
     bridge_b.push_str(r"globalThis.lightCljsBuild = (")
     bridge_b.push_str(light_cljs.build_services.BUILD_OBJECT)
     bridge_b.push_str(r")(req => __bbpHostCall(req), () => mh.readerMode ? 'r\u0000' : (mh.initDepth > 0 ? ('i\u0000' + (mh.initStack.length > 0 ? mh.initStack.map(s => 'n:' + s).join(',') : '')) : 'e\u0000')); null;")
-    let bridge_js = bridge_b.to_str() ?? "null;"
+    bridge_b.to_str() ?? "null;"
+}
+
+priv fn macro_cache_extra() -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("bridge-v31|")
+    b.push_str(macro_bridge_source())
+    b.push_str("|bindings:")
+    let bindings = light_cljs.core_tables.core_public_bindings()
+    for bi in 0..bindings.len() {
+        b.push_str(bindings[bi].name)
+        b.push_byte(',')
+    }
+    b.to_str() ?? "bridge-v31"
+}
+
+pub fn MacroHost.base_bbps_cache_key() -> str {
+    let rt_src = light_cljs.runtime_source_data.dev_runtime_source()
+    bbp.vm.runtime_cache.cache_key_hex("mh-v31", rt_src, macro_cache_extra())
+}
+
+priv fn boot_base_macro_vm() -> Result<bbp.vm.eval_core.SessionVm, str> {
+    let vm = bbp.vm.eval_core.SessionVm.new()
+    let rt_src = light_cljs.runtime_source_data.dev_runtime_source()
+    let boot = "globalThis.__lightRt = $rt_src; null;"
+    let r0 = vm.eval_script(boot, BOOT_STEP_LIMIT)
+    if r0.status != .Returned {
+        let msg = if r0.status == .Thrown {
+            bbp.vm.eval_core.to_str_utf8(vm.heap, r0.value)
+        } else {
+            "VM fault during macro host boot: ${r0.fault}"
+        }
+        return .Err(move msg)
+    }
+    bbp.vm.eval_core.install_host_call_builtin(mut vm.heap)
+    let bridge_js = macro_bridge_source()
     let r1 = vm.eval_script(bridge_js, MACRO_STEP_LIMIT)
     if r1.status != .Returned {
         let msg = if r1.status == .Thrown {
@@ -3673,13 +3696,16 @@ priv fn boot_base_macro_vm() -> Result<bbp.vm.eval_core.SessionVm, str> {
             vm.heap.set_prop_own_flags(core_oid, bname, v_var, true)
         }
     }
+    let _ = vm.collect_gc()
     .Ok(move vm)
 }
 
 priv fn configure_macro_gc(mut vm: bbp.vm.eval_core.SessionVm) {
+    vm.heap.gc_worker_mode = false
     vm.heap.gc_min_objs = 1572864
     vm.heap.gc_min_units = 12582912
     vm.heap.gc_min_buf_bytes = 67108864
+    vm.heap.gc_byte_threshold = 268435456
     let want_objs = vm.heap.objs.len() * 2
     let want_strs = vm.heap.strings.len() * 2
     let want_ent = if want_objs > want_strs { want_objs } else { want_strs }
@@ -3691,9 +3717,11 @@ priv fn configure_macro_gc(mut vm: bbp.vm.eval_core.SessionVm) {
 }
 
 priv fn configure_worker_macro_gc(mut vm: bbp.vm.eval_core.SessionVm) {
+    vm.heap.gc_worker_mode = true
     vm.heap.gc_min_objs = 32768
     vm.heap.gc_min_units = 524288
     vm.heap.gc_min_buf_bytes = 8388608
+    vm.heap.gc_byte_threshold = 33554432
     let live_objs = vm.heap.objs.len()
     let live_strs = vm.heap.strings.len()
     let live_ent = if live_objs > live_strs { live_objs } else { live_strs }
@@ -3728,7 +3756,7 @@ priv fn MacroHost.ensure_booted(mut mh: MacroHost) -> Result<(), str> {
     let vm = match mh.base_bbps_cache {
         .Some(bytes) => {
             let ctrl = bbp.vm.snapshot.SnapControl.default()
-            match bbp.vm.service_image.install_image(bytes.view_of(), mut ctrl) {
+            match bbp.vm.service_image.install_trusted_image(bytes.view_of(), mut ctrl) {
                 .Some(installed) => move installed
                 .None => boot_base_macro_vm()?
             }
@@ -4028,12 +4056,11 @@ priv fn write_base_bbps_atomic(path: str, bytes: [u8]) -> bool needs { std.sys.F
 }
 
 pub fn MacroHost.load_or_build_base_bbps_in(dir: str) -> Option<Vec<u8>> needs { std.sys.Fs } {
-    let rt_src = light_cljs.runtime_source_data.dev_runtime_source()
-    let key = bbp.vm.runtime_cache.cache_key_hex("mh-v30", rt_src, "bridge-v30")
-    let path = std.path.join_in(std.path.host_flavor(), dir, bbp.vm.runtime_cache.image_filename("mh-v30", key))
+    let key = MacroHost.base_bbps_cache_key()
+    let path = std.path.join_in(std.path.host_flavor(), dir, bbp.vm.runtime_cache.image_filename("mh-v31", key))
     if std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => false } {
         if (try std.sys.Fs.read(path)) is .Ok(bytes) {
-            if !bytes.is_empty() {
+            if bbp.vm.service_image.validate_checksum(bytes.view_of()) {
                 return .Some(move bytes)
             }
         }
@@ -4055,18 +4082,18 @@ pub fn MacroHost.load_or_build_base_bbps_in(dir: str) -> Option<Vec<u8>> needs {
 }
 
 pub fn MacroHost.boot_cached() -> Result<MacroHost, str> needs { std.sys.Env, std.sys.Fs } {
-    let rt_src = light_cljs.runtime_source_data.dev_runtime_source()
-    let key = bbp.vm.runtime_cache.cache_key_hex("mh-v30", rt_src, "bridge-v30")
-    if bbp.vm.runtime_cache.load_cached_image("mh-v30", key) is .Some(bytes) {
-        if MacroHost.from_bbps_bytes(bytes) is .Ok(mh) {
-            return .Ok(move mh)
+    let key = MacroHost.base_bbps_cache_key()
+    if bbp.vm.runtime_cache.load_cached_image("mh-v31", key) is .Some(bytes) {
+        let ctrl = bbp.vm.snapshot.SnapControl.default()
+        if bbp.vm.service_image.install_trusted_image(bytes.view_of(), mut ctrl) is .Some(vm) {
+            return .Ok(finalize_macro_host(move vm))
         }
     }
     let vm = boot_base_macro_vm()?
     let ctrl = bbp.vm.snapshot.SnapControl.default()
     if bbp.vm.snapshot.capture(vm, mut ctrl) is .Some(snap) {
         let img = bbp.vm.service_image.encode(snap)
-        let _ = bbp.vm.runtime_cache.save_cached_image("mh-v30", key, img)
+        let _ = bbp.vm.runtime_cache.save_cached_image("mh-v31", key, img)
     }
     .Ok(finalize_macro_host(move vm))
 }
@@ -9735,4 +9762,57 @@ test "watch rebind restores native sequence tags and intrinsic dispatch after sc
     mh.collect_garbage()
     assert !mh.vm.heap.cljs_intrin.fid_to_op.is_empty()
     assert mh.vm.heap.str_as_utf8(mh.str_cons_val) == "cons"
+}
+
+test "corrupt MacroHost bbps cache self-heals and fork_worker preserves cold code" {
+    provide { std.sys.Host } {
+        let .Ok(td) = try std.r#test.TempDir.with_prefix("light-cljs-mh-heal-") else {
+            assert false
+            return
+        }
+        let dir = td.path().clone()
+        let key = MacroHost.base_bbps_cache_key()
+        let path = std.path.join_in(std.path.host_flavor(), dir, bbp.vm.runtime_cache.image_filename("mh-v31", key))
+        let corrupt: Vec<u8> = [0x42, 0x42, 0x50, 0x53, 0xFF, 0x00, 0x11, 0x22]
+        assert (try std.sys.Fs.write(path, corrupt)).is_ok()
+
+        let .Some(healed) = MacroHost.load_or_build_base_bbps_in(dir) else {
+            let _ = try td.close()
+            assert false
+            return
+        }
+        assert bbp.vm.service_image.validate_checksum(healed.view_of())
+
+        // Verify the on-disk file was atomically overwritten with valid bytes.
+        let .Ok(on_disk) = try std.sys.Fs.read(path) else {
+            let _ = try td.close()
+            assert false
+            return
+        }
+        assert bbp.vm.service_image.validate_checksum(on_disk.view_of())
+
+        // Boot from healed BBPS and verify fork_worker preserves untouched cold functions.
+        let mh = MacroHost.new()
+        mh.set_base_bbps(healed.view_of())
+        assert mh.ensure_booted().is_ok()
+        assert !mh.vm.code.cold_ins_bytes.is_empty()
+        let cold_before: u64 = 0
+        for off in mh.vm.code.cold_fn_offs {
+            if off != bbp.vm.code.COLD_THAWED { cold_before += 1 }
+        }
+        assert cold_before > 0
+
+        let .Ok(worker) = mh.fork_worker() else {
+            let _ = try td.close()
+            assert false
+            return
+        }
+        assert !worker.vm.code.cold_ins_bytes.is_empty()
+        let cold_after: u64 = 0
+        for off in worker.vm.code.cold_fn_offs {
+            if off != bbp.vm.code.COLD_THAWED { cold_after += 1 }
+        }
+        assert cold_after == cold_before
+        let _ = try td.close()
+    }
 }

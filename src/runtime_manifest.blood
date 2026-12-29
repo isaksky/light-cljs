@@ -2876,7 +2876,7 @@ pub fn readable_slice_marks(mut marks: light_cljs.source_map.Marks, text: str, a
 
 test "embedded runtime manifest parses cleanly" {
     let m = RuntimeManifest.embedded()
-    assert m.unit_count() == 2467
+    assert m.unit_count() == 2485
     assert m.unit_of("add").is_some()
     assert m.core_reference("add").is_some()
     assert m.core_dispatcher("ICounted/-count").is_some()

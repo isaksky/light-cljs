@@ -15,7 +15,7 @@ These commands run the verification tests, including the two defined
 alongside the code they exercise.
 
 ```sh
-blood test src/*_spec.blood src/*_property_tests.blood src/inference_join_tests.blood
+blood test src/*_spec.blood src/*_property_tests.blood src/bbp/*_property_tests.blood src/inference_join_tests.blood
 blood test -k 'cache miss planning keeps' -k 'stage10 bitset ops'
 ```
 
@@ -57,6 +57,8 @@ digest and a macro flag, and each individual commit must be next in order.
 | [Cache replay](../src/cache_prefix_property_tests.blood) | 42 | 512 | Two to six namespaces with speculative suffixes. Compare replayed edges, all eight key components, digests and declaration chains with fresh batch computation. |
 | [Definition snapshots](../src/name_index_property_tests.blood) | 83 | 256 | Branch from earlier roots, overwrite keys with persistent and transient inserts, then check every saved lookup against a copied table. |
 | [Incremental release](../src/incremental_release_property_tests.blood) | 1313 | 2 | Each history covers a cold build, unchanged input, leaf changes and reversion, prefix and arity changes, an added dependency and assertions. Check which fast path ran. Execute warm two- or four-worker output and fresh serial output in Node, checking arithmetic, errors, ordered effects and manifest sizes. |
+| [BBP NaN-boxing](../src/bbp/vm_value_property_tests.blood) | 101 | 1024 | Round-trip all `bbp.vm.value` constructors, `±0.0`, `±Inf`, `±sNaN`/`±qNaN`, the colliding NaN boundary (`18442240478377148416`), and invalid high words including `HIGH_WORD_UNUSED`, checking agreement among `valid_encoding`, `parts` and `tag`. |
+| [Value hashing](../src/value_hash_property_tests.blood) | 202, 203 | 512 | Random `ConstantPart` graphs verifying `same_parts` symmetry/reflexivity, `Equal` hash agreement, and `distinct`/`merge_items` equivalence across `±0.0`, distinct NaN payloads, `WithMeta`, slash names and UUID case folding; plus random `DatumArena` values checking `value_eq` symmetry/reflexivity and `value_eq => value_hash` congruence across `Integer`, `Double`, `Ratio`, `Map`, `Set` and sequences. |
 
 For a failing property, put its `bt1_…` token in the test's `verify` options
 as `replay: "…"` and rerun that file. This replays just the failing choices.

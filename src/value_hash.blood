@@ -624,7 +624,8 @@ priv fn scalar_key_of(ch: ConstantHashes, p: ConstantPart) -> Result<Option<Scal
         .Nil => .Ok(.Some(.Nil))
         .Bool(v) => .Ok(.Some(.Bool(v)))
         .Number(bits) => {
-            let norm = (std.f64.from_bits(bits) + 0.0).to_bits()
+            let f = std.f64.from_bits(bits)
+            let norm = if f.is_nan() { std.f64.NAN.to_bits() } else { (f + 0.0).to_bits() }
             .Ok(.Some(.Number(norm)))
         }
         .String(units) => .Ok(.Some(.String(clone_units(units))))

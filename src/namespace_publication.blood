@@ -2089,7 +2089,7 @@ priv fn analyze_overlay_impl(
     // Reclaim reusable worker scratch buffers on the worker thread BEFORE shipping
     // `NamespacePublication` to the coordinator (avoids remote-free in `std.rt.slab`).
     ws.reclaim_from(mut a)
-    let cb_out = std.mem.replace(mut a.core_bindings, light_cljs.compiler_reader.CoreBindings { entries: Map.new() })
+    let cb_out = std.mem.replace(mut a.core_bindings, light_cljs.compiler_reader.CoreBindings.empty())
     let mh_out = std.mem.replace(mut a.macro_host, light_cljs.macro_host.MacroHost.new())
     let mc_delta = a_macro_calls
     let side_items_v = mh_out.side_effect_exprs.items_view()
@@ -5402,7 +5402,7 @@ priv fn analyze_deferred_unit_job_impl(
     release_compact_delta(move d5_s)
     release_compact_delta(move delta_shared)
 
-    let cb_out = std.mem.replace(mut a.core_bindings, light_cljs.compiler_reader.CoreBindings { entries: Map.new() })
+    let cb_out = std.mem.replace(mut a.core_bindings, light_cljs.compiler_reader.CoreBindings.empty())
     let mh_out = std.mem.replace(mut a.macro_host, light_cljs.macro_host.MacroHost.new())
     if had_mh {
         mh_out.reset_sync_cursor()
@@ -6183,7 +6183,7 @@ pub fn analyze_deferred_batch_with_scratch_slot(
     release_compact_delta(move d4_s)
     release_compact_delta(move d5_s)
     release_compact_delta(move delta_shared)
-    let cb_out = std.mem.replace(mut a.core_bindings, light_cljs.compiler_reader.CoreBindings { entries: Map.new() })
+    let cb_out = std.mem.replace(mut a.core_bindings, light_cljs.compiler_reader.CoreBindings.empty())
     let mh_out = std.mem.replace(mut a.macro_host, light_cljs.macro_host.MacroHost.new())
     if had_mh {
         if job_trace_enabled {
@@ -6372,7 +6372,7 @@ pub fn NamespaceAnalysis.drain_front_with_results_batch_offload_io(
     pn.analyzer.program = std.mem.replace(mut na.program, light_cljs.ir.Program.new())
     pn.analyzer.globals_store = std.mem.replace(mut na.store, light_cljs.name_index.NameIndexStore.new())
     pn.analyzer.globals = na.globals
-    pn.analyzer.core_bindings = std.mem.replace(mut na.core_bindings, light_cljs.compiler_reader.CoreBindings { entries: Map.new() })
+    pn.analyzer.core_bindings = std.mem.replace(mut na.core_bindings, light_cljs.compiler_reader.CoreBindings.empty())
     pn.analyzer.macro_host = std.mem.replace(mut na.macro_host, light_cljs.macro_host.MacroHost.new())
     pn.analyzer.macro_host.set_analyzing_site(pn_src_idx, pn_ns, pn.analyzer.resolution.source_name)
     pn.analyzer.record_field_counts = std.mem.replace(mut na.record_field_counts, Map.new())

@@ -75,15 +75,10 @@ uint64_t blood_bbp_host_jit_alloc(uint64_t size) {
 }
 
 int32_t blood_bbp_host_jit_write(uint64_t chunk, int64_t offset, const uint8_t *bytes, size_t len) {
-    if (chunk == 0 || offset < 0 || bytes == NULL || len == 0) {
+    if (chunk == 0 || offset != 0 || bytes == NULL || len == 0) {
         return 0;
     }
-    uintptr_t u_chunk = (uintptr_t)chunk;
-    uintptr_t u_off = (uintptr_t)offset;
-    if (UINTPTR_MAX - u_chunk < u_off) {
-        return 0;
-    }
-    uintptr_t start = u_chunk + u_off;
+    uintptr_t start = (uintptr_t)chunk;
     if (UINTPTR_MAX - start < len) {
         return 0;
     }
@@ -99,9 +94,6 @@ int32_t blood_bbp_host_jit_write(uint64_t chunk, int64_t offset, const uint8_t *
     }
     size_t page_len = (size_t)(page_end - page_start);
     DWORD old_prot = 0;
-    if (!VirtualProtect((LPVOID)page_start, page_len, PAGE_READWRITE, &old_prot)) {
-        return 0;
-    }
     memcpy((void *)start, bytes, len);
     if (!VirtualProtect((LPVOID)page_start, page_len, PAGE_EXECUTE_READ, &old_prot)) {
         return 0;

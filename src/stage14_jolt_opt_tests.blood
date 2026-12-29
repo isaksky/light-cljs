@@ -1,0 +1,771 @@
+namespace light_cljs.stage14_jolt_opt_tests
+
+priv fn compile_advanced_js(src: str, pseudo_names: bool) -> str {
+    let .Ok(tree) = try light_cljs.parser.parse(src) else { assert false; return "" }
+    let .Ok(prog) = try light_cljs.analyzer.analyze(src, tree) else { assert false; return "" }
+    let opts = light_cljs.application.ApplicationOptions.new(.Advanced)
+    opts.pseudo_names = pseudo_names
+    let ctx = light_cljs.application.PrepareContext.embedded()
+    let app = light_cljs.application.prepare_owned_application_ctx(move prog, opts, ctx)
+    app.emit_js_ctx(ctx)
+}
+
+priv fn compile_none_js(src: str) -> str {
+    let .Ok(tree) = try light_cljs.parser.parse(src) else { assert false; return "" }
+    let .Ok(prog) = try light_cljs.analyzer.analyze(src, tree) else { assert false; return "" }
+    let opts = light_cljs.application.ApplicationOptions.new(.None)
+    let ctx = light_cljs.application.PrepareContext.for_level(.None, false)
+    let app = light_cljs.application.prepare_owned_application_ctx(move prog, opts, ctx)
+    app.emit_js_ctx(ctx)
+}
+
+priv fn run_node_script(label: str, js: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let tmp = std.r#test.TempDir.with_prefix("s14-jolt-opt-") catch {
+        std.sys.IoError { kind, .. } => {
+            dbg(kind.message())
+            assert false
+            return ""
+        }
+    }
+    let script_path = "${tmp.path()}/run.js"
+    try {
+        std.sys.write_text(script_path, js)?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            tmp.close_quiet()
+            dbg(kind.message())
+            assert false
+            return ""
+        }
+    }
+    let cmd = std.sys.command("node")
+    cmd.timeout_ns = 15_000_000_000
+    std.sys.arg(mut cmd, script_path)
+    let out = std.sys.run_bytes(cmd, 131072) catch {
+        std.sys.IoError { kind, .. } => {
+            tmp.close_quiet()
+            dbg(kind.message())
+            assert false
+            return ""
+        }
+    }
+    tmp.close_quiet()
+    if out.spawn is .Some(err) {
+        dbg(err.kind.message())
+        assert false
+        return ""
+    }
+    if out.timed_out {
+        dbg("node timed out")
+        assert false
+        return ""
+    }
+    let stderr = std.text.from_utf8_slice(out.stderr.view_of()) ?? ""
+    let stdout = std.text.from_utf8_slice(out.stdout.view_of()) ?? ""
+    if !(out.status is .Code { code } && code == 0) {
+        dbg(label.clone())
+        dbg(stderr)
+        dbg(stdout)
+        assert false
+        return ""
+    }
+    stdout.trim()
+}
+
+priv fn assert_node_parity(src: str, expected: str) needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let wrapped = "(js/console.log (pr-str (do $src)))"
+    let js_none = compile_none_js(wrapped)
+    let js_adv_pseudo = compile_advanced_js(wrapped, true)
+    let js_adv_short = compile_advanced_js(wrapped, false)
+    let r_none = run_node_script("none", js_none)
+    let r_pseudo = run_node_script("adv-pseudo", js_adv_pseudo)
+    let r_short = run_node_script("adv-short", js_adv_short)
+    if r_none != expected || r_pseudo != expected || r_short != expected {
+        dbg(expected.clone())
+        dbg(r_none)
+        dbg(r_pseudo)
+        dbg(r_short)
+        assert false
+    }
+}
+
+priv fn eval_bbp(src: str) -> str needs { std.sys.Host, std.os.Libc, std.Unsafe, bbp.host.sys.BbpHostSys } {
+    let opts = light_cljs.eval_cli.EvalCliOptions.new(false)
+    let mode = light_cljs.eval_cli.EvalSourceMode { stdin_eof_only: false, stream_io: false }
+    match light_cljs.eval_cli.eval_cljs_source_mode("<jolt-opt-bbp>.cljs", src, opts, mode) {
+        .Ok((_, _, rendered)) => rendered
+        .Err((_, _, e)) => {
+            dbg(e)
+            assert false
+            ""
+        }
+    }
+}
+
+priv fn eval_jsc(src: str) -> str needs { std.sys.Fs, light_cljs.jsc_host.JscFfi, std.Unsafe } {
+    let empty_roots: [str; 0] = []
+    let opts = light_cljs.jsc_host.JscEvalOptions { warning_mode: false, elide_asserts: false }
+    match light_cljs.jsc_host.eval_cljs_source_jsc("<jolt-opt-jsc>.cljs", src, empty_roots, opts) {
+        .Ok((_, _, rendered)) => rendered
+        .Err((_, _, e)) => {
+            dbg(e)
+            assert false
+            ""
+        }
+    }
+}
+
+priv fn count_occurrences(haystack: str, needle: str) -> u64 {
+    if needle.is_empty() { return 0 }
+    let count: u64 = 0
+    let pos: u64 = 0
+    while pos + needle.len() <= haystack.len() {
+        let found = haystack.find_from(needle, pos) catch { std.NotFound { .. } => break }
+        count += 1
+        pos = found + needle.len()
+    }
+    count
+}
+
+// 1. Exclusive loop-carried collection edits -> JS transients (codegen + Node E2E)
+
+test "stage14 loop edit fusion lowers fresh and guarded loops and preserves all negative edge cases" {
+    // Codegen checks: Phase A fresh []/{}/#{} lowers to transient / conjBang / assocBang / persistentBang.
+    let js_fresh_vec = compile_advanced_js(
+        "(defn build-v [n] (loop [i 0 acc []] (if (< i n) (recur (inc i) (if (even? i) (conj acc i) acc)) acc))) (js/console.log (build-v 40))",
+        true
+    )
+    assert js_fresh_vec.contains("transient")
+    assert js_fresh_vec.contains("conjBang")
+    assert js_fresh_vec.contains("persistentBang")
+
+    let js_fresh_map = compile_advanced_js(
+        "(defn build-m [n] (loop [i 0 acc {}] (if (< i n) (recur (inc i) (assoc acc i (* i 2))) acc))) (js/console.log (build-m 20))",
+        true
+    )
+    assert js_fresh_map.contains("transient")
+    assert js_fresh_map.contains("assocBang")
+    assert js_fresh_map.contains("persistentBang")
+
+    let js_fresh_set = compile_advanced_js(
+        "(defn build-s [n] (loop [i 0 acc #{}] (if (< i n) (recur (inc i) (conj acc i)) acc))) (js/console.log (build-s 20))",
+        true
+    )
+    assert js_fresh_set.contains("transient")
+    assert js_fresh_set.contains("conjBang")
+    assert js_fresh_set.contains("persistentBang")
+
+    // Codegen checks: Phase B guarded dissoc/disj/assoc/conj lowers with transient + bang ops.
+    let js_guarded_dissoc = compile_advanced_js(
+        "(defn drop-keys [m ks] (loop [acc m s (seq ks)] (if s (recur (dissoc acc (first s)) (next s)) acc))) (js/console.log (drop-keys {:a 1 :b 2} [:a]))",
+        true
+    )
+    assert js_guarded_dissoc.contains("dissocBang")
+    assert js_guarded_dissoc.contains("persistentBang")
+
+    let js_guarded_disj = compile_advanced_js(
+        "(defn drop-elems [st ks] (loop [acc st s (seq ks)] (if s (recur (disj acc (first s)) (next s)) acc))) (js/console.log (drop-elems #{1 2 3} [2]))",
+        true
+    )
+    assert js_guarded_disj.contains("disjBang")
+    assert js_guarded_disj.contains("persistentBang")
+
+    // Codegen negative checks: escape, self-ref, sibling recur ref, catch reading acc must NOT lower to transient!
+    let js_escape_fn = compile_advanced_js(
+        "(defn esc [n] (let [fns (array)] (loop [i 0 acc []] (if (< i n) (do (.push fns (fn [] acc)) (recur (inc i) (conj acc i))) [acc fns])))) (js/console.log (esc 3))",
+        true
+    )
+    assert !js_escape_fn.contains("conjBang")
+
+    let js_self_ref = compile_advanced_js(
+        "(defn self-v [n] (loop [i 0 v []] (if (< i n) (recur (inc i) (conj v v)) v))) (js/console.log (self-v 3))",
+        true
+    )
+    assert !js_self_ref.contains("conjBang")
+
+    let js_self_map = compile_advanced_js(
+        "(defn self-m [n] (loop [i 0 m {}] (if (< i n) (recur (inc i) (assoc m :prev m)) m))) (js/console.log (self-m 3))",
+        true
+    )
+    assert !js_self_map.contains("assocBang")
+
+    let js_sibling_recur = compile_advanced_js(
+        "(defn sib [n] (loop [i 0 prev nil acc []] (if (< i n) (recur (inc i) acc (conj acc i)) [prev acc]))) (js/console.log (sib 3))",
+        true
+    )
+    assert !js_sibling_recur.contains("conjBang")
+
+    let js_try_catch = compile_advanced_js(
+        "(defn try-acc [n] (loop [i 0 acc []] (if (< i n) (do (try (when (= i 2) (throw (js/Error. \"boom\"))) (catch :default _ acc)) (recur (inc i) (conj acc i))) acc))) (js/console.log (try-acc 4))",
+        true
+    )
+    assert !js_try_catch.contains("conjBang")
+
+    // Node E2E parity across :none, :advanced (pseudo), and :advanced (short-names).
+    let e2e = """
+    (defrecord Pt [x y])
+    (let [build-v (fn [n]
+                    (loop [i 0 acc []]
+                      (if (< i n)
+                        (recur (inc i) (if (even? i) (conj acc i) acc))
+                        [acc (count acc)])))
+          build-m (fn [n]
+                    (loop [i 0 acc {}]
+                      (if (< i n)
+                        (let [acc2 (assoc acc i (* i 10))]
+                          (recur (inc i) acc2))
+                        acc)))
+          build-s (fn [n]
+                    (loop [i 0 acc #{}]
+                      (if (< i n)
+                        (recur (inc i) (conj acc i))
+                        acc)))
+          drop-ks (fn [m ks]
+                    (loop [acc m s (seq ks)]
+                      (if s (recur (dissoc acc (first s)) (next s)) acc)))
+          drop-st (fn [st ks]
+                    (loop [acc st s (seq ks)]
+                      (if s (recur (disj acc (first s)) (next s)) acc)))
+          put-all (fn [m pairs]
+                    (loop [acc m s (seq pairs)]
+                      (if s
+                        (let [[k v] (first s)]
+                          (recur (assoc acc k v) (next s)))
+                        acc)))
+          add-all (fn [c xs]
+                    (loop [acc c s (seq xs)]
+                      (if s (recur (conj acc (first s)) (next s)) acc)))
+          ;; Negative/escape/edge cases
+          self-v (loop [i 0 v []] (if (< i 3) (recur (inc i) (conj v v)) v))
+          self-m (loop [i 0 m {}] (if (< i 2) (recur (inc i) (assoc m :prev m)) m))
+          sib (loop [i 0 prev nil acc []] (if (< i 3) (recur (inc i) acc (conj acc i)) [prev acc]))
+          snaps (let [a (array)]
+                  (loop [i 0 acc []]
+                    (if (< i 3)
+                      (do (.push a (fn [] acc)) (recur (inc i) (conj acc i)))
+                      (mapv #(%) a))))
+          try-r (let [caught (atom nil)]
+                  (loop [i 0 acc []]
+                    (if (< i 4)
+                      (do
+                        (try
+                          (when (= i 2) (throw (js/Error. "stop")))
+                          (catch :default _ (reset! caught acc)))
+                        (recur (inc i) (conj acc i)))
+                      @caught)))
+          ;; Phase B identity preservation and non-plain exclusions
+          m0 {:a 1 :b 2 :c 3}
+          m-noop (drop-ks m0 [:missing1 :missing2])
+          m-empty-ks (drop-ks m0 [])
+          m-rm (drop-ks m0 [:b :missing])
+          s0 #{1 2 3}
+          s-noop (drop-st s0 [99 100])
+          s-rm (drop-st s0 [2 99])
+          s-dup-conj (add-all s0 [1 2])
+          m-meta (with-meta {:a 1 :b 2} {:tag :keep})
+          m-meta-rm (drop-ks m-meta [:a])
+          m-meta-put (put-all m-meta [[:c 3] [:d 4]])
+          rec (->Pt 1 2)
+          rec-put (put-all rec [[:z 9] [:x 10]])
+          sm (sorted-map :c 3 :a 1 :b 2)
+          sm-rm (drop-ks sm [:b])
+          sm-put (put-all sm [[:d 4]])
+          ss (sorted-set 3 1 2)
+          ss-rm (drop-st ss [2])
+          ;; Preexisting user transient passed to a loop doing assoc/conj on transient fails
+          ;; on ordinary assoc/conj or preserves behavior without prematurely persisting.
+          tr0 (transient {:k 1})
+          tr-threw (try (put-all tr0 [[:a 2]]) false (catch :default _ true))
+          ;; Vector assoc with valid int indices vs invalid non-number key
+          v-upd (put-all [10 20 30] [[1 99] [3 40]])
+          v-bad (try (put-all [10 20] [[:bad 1]]) false (catch :default e (.-message e)))
+          ;; Big map promotion (> 8 keys) + HashMap no-op dissoc identity preservation
+          m-big (build-m 12)
+          m-big-noop (drop-ks m-big [:missing1 :missing2])]
+      [(build-v 6)
+       (count m-big)
+       (get m-big 11)
+       (count (build-s 12))
+       (= m-noop m0)
+       (= m-big-noop m-big)
+       (identical? m-empty-ks m0)
+       (= m-rm {:a 1 :c 3})
+       (identical? s-noop s0)
+       (= s-rm #{1 3})
+       (identical? s-dup-conj s0)
+       (meta m-meta-rm)
+       (= m-meta-rm {:b 2})
+       (meta m-meta-put)
+       (= m-meta-put {:a 1 :b 2 :c 3 :d 4})
+       (instance? Pt rec-put)
+       (:x rec-put)
+       (:z rec-put)
+       (sorted? sm-rm)
+       (vec (keys sm-rm))
+       (sorted? sm-put)
+       (vec (keys sm-put))
+       (sorted? ss-rm)
+       (vec ss-rm)
+       tr-threw
+       (= (persistent! tr0) {:k 1})
+       v-upd
+       v-bad
+       self-v
+       self-m
+       sib
+       snaps
+       try-r])
+    """
+    let expected = "[[[0 2 4] 3] 12 110 12 true true true true true true true {:tag :keep} true {:tag :keep} true true 10 9 true [:a :c] true [:a :b :c :d] true [1 3] true true [10 99 30 40] \"Vector key must be a number\" [[] [[]] [[] [[]]]] {:prev {:prev {}}} [[0 1] [0 1 2]] [[] [0] [0 1]] [0 1]]"
+    provide { std.sys.Host } {
+        assert_node_parity(e2e, expected)
+        // Verify Phase B lazy conversion preserves exact ArrayMapCell & HashMapCell identity on no-op dissoc in :advanced mode.
+        let noop_id_src = """
+        (let [drop-ks (fn [m ks]
+                        (loop [acc m s (seq ks)]
+                          (if s (recur (dissoc acc (first s)) (next s)) acc)))
+              m0 {:a 1 :b 2 :c 3}
+              m1 (into {} (for [i (range 12)] [(keyword (str "k" i)) i]))]
+          (js/console.log (pr-str [(identical? (drop-ks m0 [:missing1 :missing2]) m0)
+                                   (identical? (drop-ks m1 [:missing1 :missing2]) m1)])))
+        """
+        assert run_node_script("adv-noop-id", compile_advanced_js(noop_id_src, true)) == "[true true]"
+        assert run_node_script("adv-noop-id-short", compile_advanced_js(noop_id_src, false)) == "[true true]"
+    }
+}
+
+// 2. Short dynamic-path lowering for single assoc-in, get-in, update-in
+
+test "stage14 short dynamic-path lowering for assoc-in get-in update-in and empty-path edge cases" {
+    let js_paths = compile_advanced_js(
+        """
+        (defn f [m k1 k2 k3 v nf]
+          [(assoc-in m [k1] v)
+           (assoc-in m [k1 k2] v)
+           (assoc-in m [k1 k2 k3] v)
+           (get-in m [k1])
+           (get-in m [k1 k2])
+           (get-in m [k1 k2 k3])
+           (get-in m [k1] nf)
+           (get-in m [k1 k2] nf)
+           (get-in m [k1 k2 k3] nf)
+           (update-in m [k1] inc)
+           (update-in m [k1 k2] inc)
+           (update-in m [k1 k2 k3] inc)])
+        (js/console.log (f {} :a :b :c 1 :nf))
+        """,
+        true
+    )
+    assert js_paths.contains("assocSite")
+    assert js_paths.contains("assocIn2")
+    assert js_paths.contains("assocIn3")
+    assert js_paths.contains("getSite")
+    assert js_paths.contains("getSite3")
+    assert js_paths.contains("getIn2")
+    assert js_paths.contains("getIn3")
+    assert js_paths.contains("getIn2Def")
+    assert js_paths.contains("getIn3Def")
+    assert js_paths.contains("updateSite3")
+    assert js_paths.contains("updateIn2")
+    assert js_paths.contains("updateIn3")
+
+    let e2e = """
+    (let [k1 :a k2 :b k3 :c
+          m {:a {:b {:c 10} :nil-leaf nil} :nil-mid nil :v [10 20]}
+          f-all (fn [m a b c]
+                  [(assoc-in m [a] 1)
+                   (assoc-in m [a b] 2)
+                   (assoc-in m [a b c] 3)
+                   (get-in m [a])
+                   (get-in m [a b])
+                   (get-in m [a b c])
+                   (get-in m [a] :nf)
+                   (get-in m [:missing] :nf)
+                   (get-in m [:nil-mid b] :nf)
+                   (get-in m [:a :nil-leaf] :nf)
+                   (get-in m [:nil-mid b c] :nf)
+                   (get-in m [:a :b :missing] :nf)
+                   (update-in {:a 5} [a] inc)
+                   (update-in {:a 5} [a] + 10)
+                   (update-in {:a {:b 5}} [a b] inc)
+                   (update-in {:a {:b {:c 5}}} [a b c] inc)
+                   (assoc-in m [:v 1] 99)
+                   ;; Empty path [] MUST NOT be lowered to 1-key assocSite/getSite
+                   (assoc-in {:x 1} [] 42)
+                   (get-in {:x 1} [] :nf)
+                   (update-in {:x 1} [] assoc :y 2)
+                   ;; Metadata on path vector falls back cleanly
+                   (get-in m ^:keep [a b c])
+                   ;; 4-key path falls back cleanly
+                   (get-in {:a {:b {:c {:d 7}}}} [a b c :d])])]
+      (f-all m k1 k2 k3))
+    """
+    let expected = "[{:a 1, :nil-mid nil, :v [10 20]} {:a {:b 2, :nil-leaf nil}, :nil-mid nil, :v [10 20]} {:a {:b {:c 3}, :nil-leaf nil}, :nil-mid nil, :v [10 20]} {:b {:c 10}, :nil-leaf nil} {:c 10} 10 {:b {:c 10}, :nil-leaf nil} :nf :nf nil :nf :nf {:a 6} {:a 15} {:a {:b 6}} {:a {:b {:c 6}}} {:a {:b {:c 10}, :nil-leaf nil}, :nil-mid nil, :v [10 99]} {:x 1, nil 42} {:x 1} {:x 1, nil {:y 2}} 10 7]"
+    provide { std.sys.Host } {
+        assert_node_parity(e2e, expected)
+    }
+}
+
+// 3. Single-binding `for` -> map & nested `for` outer-tail threading
+
+test "stage14 single-binding for emits body once and nested for threads outer tail without concat" {
+    // Single-binding for: body must appear ONCE, not twice!
+    let js_single = compile_advanced_js(
+        "(defn single-for [xs] (for [x xs] (str \"UNIQUE_BODY_MARKER_73\" x))) (js/console.log (vec (single-for [1 2 3])))",
+        true
+    )
+    assert count_occurrences(js_single, "UNIQUE_BODY_MARKER_73") == 1
+
+    // Nested for: must NOT pull concat into the emitted program!
+    let js_nested = compile_advanced_js(
+        "(defn nested-for [xs ys] (for [x xs y ys] (+ x y))) (js/console.log (vec (nested-for [1 2] [10 20])))",
+        true
+    )
+    assert !js_nested.contains("function concat(")
+
+    let e2e = """
+    (let [seen (atom [])
+          ;; Single-binding laziness and chunking
+          s1 (for [x [1 2 3 4]] (do (swap! seen conj x) (* x 10)))
+          before-realize @seen
+          first-s1 (first s1)
+          ;; Shadowed map must still work
+          shadowed (let [map (fn [x] (+ x 100))] (vec (for [x [1 2]] (map x))))
+          ;; Nested 2-level and 3-level with :let, :when, :while, and local shadowing
+          nested-log (atom [])
+          xs (for [[x] [[0] [1] [2] [3] [4]]
+                   :let [seq (swap! nested-log conj x) let nil fn nil]
+                   :when (not= 1 x)
+                   :while (< x 4)
+                   first (do (swap! nested-log conj [:ys x]) (range x))
+                   :when (even? first)
+                   :while (< first 2)
+                   rest (do (swap! nested-log conj [:zs x first]) [nil false x])
+                   :when (some? rest)
+                   :let [concat (cljs.core/fn [] [x first rest])]]
+               concat)
+          nested-res (mapv #(%) xs)
+          ;; Inner chunked :while continues to outer next element!
+          chunk-while (vec (for [x [1 2] y (range 5) :while (< y 2)] [x y]))
+          ;; 10,000 empty inner iterations must stay flat without stack overflow!
+          flat-empty (vec (for [x (range 10000) y []] [x y]))
+          flat-when (vec (for [x (range 2000) y [1 2] :when false] [x y]))]
+      [before-realize first-s1 (vec s1) shadowed nested-res @nested-log chunk-while flat-empty flat-when])
+    """
+    let expected = "[[] 10 [10 20 30 40] [101 102] [[2 0 false] [2 0 2] [3 0 false] [3 0 3]] [0 [:ys 0] 1 2 [:ys 2] [:zs 2 0] 3 [:ys 3] [:zs 3 0] 4] [[1 0] [1 1] [2 0] [2 1]] [] []]"
+    provide { std.sys.Host } {
+        assert_node_parity(e2e, expected)
+    }
+}
+
+// 4. Non-escaping .Meta copy elision & projection folding + .Name/.Namespace folding
+
+test "stage14 meta copy elision and name/namespace constant folding with negative cases" {
+    let js_meta = compile_advanced_js(
+        """
+        (defn f [x]
+          [(meta nil)
+           (meta 42)
+           (meta [1 2])
+           (meta ^{:a 1} [1 2])
+           (meta (with-meta {:k 1} {:dyn x}))
+           (let [v (with-meta [1 2] {:let-m x})]
+             (meta v))
+           (name :foo/bar)
+           (name :baz)
+           (name 'ns/sym)
+           (name "plain")
+           (namespace :foo/bar)
+           (namespace :baz)
+           (namespace 'ns/sym)
+           (namespace 'sym)])
+        (js/console.log (f 7))
+        """,
+        true
+    )
+    // All meta/with-meta and name/namespace calls should be completely folded away!
+    assert !js_meta.contains("function withMeta(")
+    assert !js_meta.contains("function meta(")
+    assert !js_meta.contains("function name(")
+    assert !js_meta.contains("function namespace(")
+    assert js_meta.contains("\"bar\"")
+    assert js_meta.contains("\"foo\"")
+
+    let e2e = """
+    (deftype CustomMeta [m]
+      IMeta
+      (-meta [_] {:custom m})
+      IWithMeta
+      (-with-meta [_ m2] (CustomMeta. (assoc m2 :wrapped true))))
+    (let [log (atom [])
+          nullable (fn [flag]
+                     (let [v (if flag [1 2] nil)]
+                       (meta (with-meta v {:a 1}))))
+          eff-val (meta (with-meta (do (swap! log conj :val-effect) [1 2]) {:ok true}))
+          let-eff (let [v (with-meta (do (swap! log conj :let-val) [1]) (do (swap! log conj :let-meta) {:m 2}))]
+                    (swap! log conj :between)
+                    (meta v))
+          via-let-meta (fn [i] (let [x (with-meta [1 2 i] {:k i})] (meta x)))
+          via-let-kw (fn [i] (let [x (with-meta [1 2 i] {:k i})] (:k (meta x))))
+          via-let-const (fn [i] (let [x (with-meta [1 2 i] {:k 7})] (meta x)))
+          let-meta-loop (loop [i 0 acc 0]
+                          (if (< i 10)
+                            (let [x (with-meta [1 2 i] {:k i})]
+                              (recur (inc i) (+ acc (:k (meta x)))))
+                            acc))
+          cm (CustomMeta. {:init 1})
+          cm-m (meta (with-meta cm {:x 9}))
+          ;; Atom does NOT implement IWithMeta -> must still throw!
+          atom-threw (try (meta (with-meta (atom 1) {:a 1})) false (catch :default _ true))]
+      [(meta nil)
+       (meta 123)
+       (meta "s")
+       (meta :k)
+       (meta 'sym)
+       (meta [1 2])
+       (meta {:a 1})
+       (meta #{1})
+       (meta (fn [x] x))
+       (meta ^{:tag :vec} [1 2])
+       (meta (with-meta (fn [x] x) {:tag :fn}))
+       (meta (with-meta nil {:a 1}))
+       (nullable true)
+       (nullable false)
+       eff-val
+       let-eff
+       (via-let-meta 5)
+       (via-let-kw 6)
+       (via-let-const 9)
+       let-meta-loop
+       @log
+       cm-m
+       atom-threw
+       (name :foo/bar)
+       (name :bar)
+       (name 'a/b)
+       (name "str")
+       (namespace :foo/bar)
+       (namespace :bar)
+       (namespace 'a/b)
+       (namespace 'b)])
+    """
+    let expected = "[nil nil nil nil nil nil nil nil nil {:tag :vec} {:tag :fn} nil {:a 1} nil {:ok true} {:m 2} {:k 5} 6 {:k 7} 45 [:val-effect :let-val :let-meta :between] {:custom {:x 9, :wrapped true}} true \"bar\" \"bar\" \"b\" \"str\" \"foo\" nil \"a\" nil]"
+    provide { std.sys.Host } {
+        assert_node_parity(e2e, expected)
+    }
+}
+
+// 5. Non-escaping regex/name count projections
+
+test "stage14 count re-seq lowers to reSeqCount and count name lowers to .length" {
+    let js_re = compile_advanced_js(
+        "(defn f [re s x] [(count (re-seq re s)) (count (name x))]) (js/console.log (f #\"\\d+\" \"a1b22c333\" :foo/hello))",
+        true
+    )
+    assert js_re.contains("reSeqCount")
+    assert js_re.contains(".length")
+
+    let e2e = """
+    (let [dyn-re-cnt (fn [re s] (count (re-seq re s)))
+          dyn-name-cnt (fn [x] (count (name x)))
+          patterns [[#"\\d+" "a1b22c333"]
+                    [#"[a-z]+" "12345"]
+                    [#"^a" "aaa"]
+                    [#"(?<=a)b" "abab"]
+                    [#"\\b\\w+" "one two three"]
+                    [#"a*" "aba"]
+                    [#"|x" "xy"]
+                    [(js/RegExp. "a" "g") "aaa"]
+                    [(js/RegExp. "a" "y") "aab"]]]
+      [(mapv (fn [[re s]] [(dyn-re-cnt re s) (count (doall (re-seq re s)))]) patterns)
+       (dyn-name-cnt :foo/hello)
+       (dyn-name-cnt :abc)
+       (dyn-name-cnt 'ns/world)
+       (dyn-name-cnt "abcdef")])
+    """
+    let expected = "[[[3 3] [0 0] [3 3] [2 2] [3 3] [4 4] [3 3] [2 2] [1 1]] 5 3 5 6]"
+    provide { std.sys.Host } {
+        assert_node_parity(e2e, expected)
+    }
+}
+
+// 6. Parameter-base assoc chain fusion (edit_analysis.blood)
+
+test "stage14 parameter-base assoc chain fuses to assocKeywords with metadata and type safety" {
+    let js_kw = compile_advanced_js(
+        "(defn enrich [m a b] (assoc (assoc (assoc m :x a) :y b) :z 3)) (js/console.log enrich)",
+        true
+    )
+    assert js_kw.contains("assocKeywords")
+
+    let e2e = """
+    (defrecord User [id role])
+    (let [enrich (fn [m a b]
+                   (assoc (assoc (assoc m :x a) :y b) :z 3))
+          m-small {:w 0}
+          m-meta (with-meta {:w 0} {:src :small})
+          m-big (into {} (for [i (range 12)] [(keyword (str "k" i)) i]))
+          m-big-meta (with-meta m-big {:src :big})
+          sm (sorted-map :a 1 :m 2)
+          rec (->User 1 :guest)
+          ;; Shared local base: original m must stay untouched!
+          shared-res (let [base {:init 1}
+                           upd (assoc (assoc base :a 2) :b 3)]
+                       [base upd])]
+      [(enrich nil 1 2)
+       (enrich m-small 1 2)
+       m-small
+       (meta (enrich m-meta 1 2))
+       (= (enrich m-meta 1 2) {:w 0 :x 1 :y 2 :z 3})
+       (meta (enrich m-big-meta 1 2))
+       (count (enrich m-big-meta 1 2))
+       (sorted? (enrich sm 1 2))
+       (vec (keys (enrich sm 1 2)))
+       (instance? User (enrich rec 1 2))
+       (:z (enrich rec 1 2))
+       shared-res])
+    """
+    let expected = "[{:x 1, :y 2, :z 3} {:w 0, :x 1, :y 2, :z 3} {:w 0} {:src :small} true {:src :big} 15 true [:a :m :x :y :z] true 3 [{:init 1} {:init 1, :a 2, :b 3}]]"
+    provide { std.sys.Host } {
+        assert_node_parity(e2e, expected)
+    }
+}
+
+// 7. Small single-use dynamic-key map literal dispatch
+
+test "stage14 small single-use dynamic-key map literal dispatch lowers without map allocation" {
+    let js_disp = compile_advanced_js(
+        """
+        (defn http-method [m] ({:get "GET" :post "POST" :put "PUT"} m))
+        (defn code-name [c d] (get {200 "OK" 404 "NF" 500 "ERR"} c d))
+        (js/console.log http-method code-name)
+        """,
+        true
+    )
+    assert !js_disp.contains("arrayMapFromArray")
+    assert !js_disp.contains("mapFromArray")
+    assert js_disp.contains("keywordFqn")
+
+    let e2e = """
+    (let [http-method (fn [m] ({:get "GET" :post "POST" :put "PUT"} m))
+          http-def (fn [m d] ({:get "GET" :post "POST"} m d))
+          code-name (fn [c d] (get {200 "OK" 404 "NF" 500 "ERR"} c d))
+          str-disp (fn [s] (get {"a" 1 "b" 2} s 0))
+          bool-disp (fn [b] ({true :yes false :no} b :other))
+          empty-disp (fn [k] (get {} k :none))
+          ;; Effectful value MUST still run both values (cannot skip via ternary!)
+          log (atom [])
+          eff-v (let [f (fn [k] (get {:a (do (swap! log conj :eval-a) 1)
+                                      :b (do (swap! log conj :eval-b) 2)} k))]
+                  (f :a))
+          ;; Effectful default MUST still run even on hit!
+          eff-d (let [f (fn [k] (get {:a 1 :b 2} k (do (swap! log conj :eval-def) 99)))]
+                  (f :a))
+          ;; > 6 keys falls back cleanly
+          big7 (fn [k] ({:a 1 :b 2 :c 3 :d 4 :e 5 :f 6 :g 7} k))
+          ;; NaN key never matches
+          nan-test (fn [k] (get {##NaN :nan 0 :zero} k :miss))]
+      [(http-method :get)
+       (http-method :post)
+       (http-method :delete)
+       (http-def :delete "OTHER")
+       (code-name 200 "X")
+       (code-name 201 "X")
+       (str-disp "b")
+       (str-disp "z")
+       (bool-disp true)
+       (bool-disp false)
+       (bool-disp nil)
+       (empty-disp :k)
+       eff-v
+       eff-d
+       @log
+       (big7 :g)
+       (nan-test ##NaN)
+       (nan-test -0.0)])
+    """
+    let expected = "[\"GET\" \"POST\" nil \"OTHER\" \"OK\" \"X\" 2 0 :yes :no :other :none 1 1 [:eval-a :eval-b :eval-def] 7 :miss :zero]"
+    provide { std.sys.Host } {
+        assert_node_parity(e2e, expected)
+    }
+}
+
+// 8. Differential parity between BBP and JSC (--engine jsc) across all passes
+
+test "stage14 jolt opt bbp vs jsc differential parity" {
+    let src = """
+    (let [v (loop [i 0 acc []] (if (< i 20) (recur (inc i) (conj acc i)) acc))
+          m (loop [i 0 acc {}] (if (< i 12) (recur (inc i) (assoc acc (keyword (str "k" i)) i)) acc))
+          m-rm (loop [acc m ks [:k0 :k5 :missing]] (if (seq ks) (recur (dissoc acc (first ks)) (rest ks)) acc))
+          s0 #{1 2 3}
+          s-noop (loop [acc s0 ks [9 10]] (if (seq ks) (recur (disj acc (first ks)) (rest ks)) acc))
+          p1 (assoc-in {:a {:b {:c 1}}} [:a :b :c] 99)
+          p2 (get-in {:a nil} [:a :b] :nf)
+          p3 (assoc-in {:x 1} [] 7)
+          p4 (update-in {:a {:b 5}} [:a :b] inc)
+          f1 (vec (for [x [1 2 3]] (* x x)))
+          f2 (vec (for [x [1 2] y (range 4) :while (< y 2)] [x y]))
+          f3 (vec (for [x (range 500) y []] [x y]))
+          mt [(meta nil) (meta ^{:a 1} [1 2]) (meta (with-meta nil {:a 1})) (name :foo/bar) (namespace :foo/bar) (namespace :bar)]
+          rc [(count (re-seq #"\\d+" "1 22 333")) (count (re-seq #"^a" "aaa")) (count (name :ns/hello))]
+          kw (let [f (fn [x] (assoc (assoc x :a 1) :b 2))] (f (with-meta {:z 0} {:m true})))
+          dm [({:get "GET" :post "POST"} :post) (get {1 :one 2 :two} 3 :def)]]
+      (pr-str
+        [(count v)
+         (count m)
+         (count m-rm)
+         (identical? s-noop s0)
+         (get-in p1 [:a :b :c])
+         p2
+         p3
+         p4
+         f1
+         f2
+         f3
+         mt
+         rc
+         (meta kw)
+         (= kw {:z 0 :a 1 :b 2})
+         dm]))
+    """
+    provide { std.sys.Host } {
+        provide { std.os.Libc } {
+            provide { std.Unsafe } {
+                provide { bbp.host.sys.BbpHostSys } {
+                    provide { light_cljs.jsc_host.JscFfi } {
+                        let bbp_res = eval_bbp(src)
+                        let expected = "\"[20 12 10 true 99 :nf {:x 1, nil 7} {:a {:b 6}} [1 4 9] [[1 0] [1 1] [2 0] [2 1]] [] [nil {:a 1} nil \\\"bar\\\" \\\"foo\\\" nil] [3 3 5] {:m true} true [\\\"POST\\\" :def]]\""
+                        if bbp_res != expected {
+                            dbg(bbp_res)
+                            assert false
+                        }
+                        if std.os.target() is .MacOs {
+                            let jsc_res = eval_jsc(src)
+                            if bbp_res != jsc_res {
+                                dbg(bbp_res)
+                                dbg(jsc_res)
+                                assert false
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "stage14 loop edit fusion handles multiple accumulator slots without full rescan" {
+    let js_multi = compile_advanced_js(
+        "(defn split-both [n] (loop [i 0 vs [] ms {}] (if (< i n) (recur (inc i) (conj vs i) (assoc ms i (* i 10))) [vs ms]))) (js/console.log (pr-str (split-both 5)))",
+        true
+    )
+    assert js_multi.contains("conjBang")
+    assert js_multi.contains("assocBang")
+    assert js_multi.contains("persistentBang")
+    provide { std.sys.Host } {
+        assert_node_parity(
+            "(let [both (fn [n] (loop [i 0 vs [] ms {}] (if (< i n) (recur (inc i) (conj vs i) (assoc ms i (* i 10))) [vs ms]))) gboth (fn [v0 m0 n] (loop [i 0 vs v0 ms m0] (if (< i n) (recur (inc i) (conj vs i) (assoc ms i (* i 2))) [vs ms])))] [(both 4) (gboth [9] {:a 1} 3) (gboth [9] {:a 1} 0)])",
+            "[[[0 1 2 3] {0 0, 1 10, 2 20, 3 30}] [[9 0 1 2] {:a 1, 0 0, 1 2, 2 4}] [[9] {:a 1}]]"
+        )
+    }
+}
