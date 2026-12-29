@@ -168,6 +168,7 @@
     </tbody>
   </table>
   <p>Clean light-cljs builds used one job and <code>--no-cache</code>. Building with an empty cache and writing it took 13.89 s for release and 11.39 s for development. The clean shadow-cljs builds also wrote their caches.</p>
+  <p>After fixing a bug in parallel analysis, we <a href="https://github.com/isaksky/light-cljs/blob/master/benchmarks/penpot-comparison.md#parallel-builds">repeated clean builds with one and eight jobs</a> on the same compiler. Median release time was 10.59 s with one job and 11.72 s with eight. Both produced identical JavaScript.</p>
   <p>The clean release JavaScript totaled 2,720,745 bytes gzipped for the port and 3,564,422 bytes for upstream Penpot. We compressed each file separately and excluded source maps and npm packages. These totals include lazy modules and cover different entry points.</p>
   <p>See the <a href="https://github.com/isaksky/light-cljs/blob/master/benchmarks/penpot-comparison.md">Penpot report and reproduction steps</a> for time ranges, output checks and the standalone renderer. The <a href="https://github.com/isaksky/light-cljs/blob/master/benchmarks/results/penpot-2026-12-28.edn">45 samples</a> include cache counters and JavaScript sizes.</p>
 </section>

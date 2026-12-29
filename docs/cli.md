@@ -486,7 +486,7 @@ Passing `--stats` to `compile`, `release`, or `watch` prints structured diagnost
 
 Use `--jobs N` with `compile`, `release`, or `debug compile` to set the number of CPU work slots. The default is one. The calling thread uses one slot, so `--jobs 8` allows up to seven worker threads. In `light-cljs.edn`, use [`:compile-threads`](build-configuration.md#top-level-keys) to set the project default.
 
-The speedup depends on how much work can run independently. See the [generated project measurements](../benchmarks/three-way-comparison.md#parallel-builds) and the [Penpot comparison](../benchmarks/penpot-comparison.md).
+The speedup depends on how much work can run independently. See the [generated project measurements](../benchmarks/three-way-comparison.md#parallel-builds) and the [Penpot comparison](../benchmarks/penpot-comparison.md#parallel-builds).
 
 - **Parallel work** includes reading and parsing sources, analyzing deferred definition bodies and, when eligible, analyzing later namespaces speculatively. The coordinator merges results in source order.
 - **Determinism & stateful macros:** warnings and errors (first failing unit in source order; remaining work cancelled) match `--jobs 1`. Because each worker isolate has its own compile-time state, cross-namespace macro side effects are invisible across isolates unless the provider is declared with `--cache-blocker NS` (which pins `NS` and all namespaces referencing it to the coordinator isolate in source order; `^:light-cljs/no-cache` does not provide this affinity).

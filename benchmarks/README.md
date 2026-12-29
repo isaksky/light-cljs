@@ -9,7 +9,8 @@ The [Penpot comparison](penpot-comparison.md) measures the light-cljs port
 and the upstream shadow-cljs frontend in development and release mode.
 The [Babashka runner](penpot-comparison.bb) works on temporary copies and
 records clean builds, unchanged rebuilds and rebuilds after a comment edit.
-See the [individual samples](results/penpot-2026-12-28.edn).
+See the [individual samples](results/penpot-2026-12-28.edn) and the
+[separate comparison of one and eight jobs](penpot-comparison.md#parallel-builds).
 
 [Seeded large projects](generated-project/README.md) generate reproducible 5k,
 200k, or 800k-line applications in Babashka for light-cljs/shadow-cljs comparisons,
