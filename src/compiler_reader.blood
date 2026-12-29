@@ -685,6 +685,14 @@ priv fn split_name(text: str) -> light_cljs.compiler_data.Name {
     light_cljs.compiler_data.Name.new(.None, text)
 }
 
+priv fn fmt_name_display(n: light_cljs.compiler_data.Name) -> str {
+    let nm = light_cljs.compiler_data.utf16_to_utf8_lossy(n.name)
+    match n.ns {
+        .None => move nm
+        .Some(ns) => "${light_cljs.compiler_data.utf16_to_utf8_lossy(ns)}/$nm"
+    }
+}
+
 priv fn rust_fmt_name_debug(n: light_cljs.compiler_data.Name) -> str {
     let out = std.bytes.Bytes.new()
     out.push_str("Name { namespace: ")
@@ -1149,7 +1157,7 @@ priv fn source_scalar(
                 let .Some(missing) = alias else {
                     fail lower_err(source, span.start, span.end, "Lower(InvalidSyntax)")
                 }
-                fail lower_err(source, span.start, span.end, "Lower(MissingAlias(${rust_fmt_name_debug(missing)}))")
+                fail lower_err(source, span.start, span.end, "unresolved keyword namespace alias: ${fmt_name_display(missing)}")
             }
             let tns_copy = light_cljs.compiler_data.u16_slice_clone(target_ns.name)
             let rn_copy = light_cljs.compiler_data.u16_slice_clone(raw.name)
@@ -1837,7 +1845,7 @@ priv fn lower_namespaced_map(
                 let .Some(missing) = alias else {
                     fail lower_err(source, span.start, span.end, "Lower(InvalidSyntax)")
                 }
-                fail lower_err(source, ns_span.start, ns_span.end, "Lower(MissingAlias(${rust_fmt_name_debug(missing)}))")
+                fail lower_err(source, ns_span.start, ns_span.end, "unresolved keyword namespace alias: ${fmt_name_display(missing)}")
             }
         }
     } else {
@@ -2005,7 +2013,7 @@ priv fn lower_tagged(
             return fid
         }
     }
-    fail lower_err(source, span.start, span.end, "Lower(UnknownTag(${rust_fmt_name_debug(tag)}))")
+    fail lower_err(source, span.start, span.end, "unknown reader tag: ${fmt_name_display(tag)}")
 }
 
 priv fn lower_anonymous(

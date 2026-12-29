@@ -82,9 +82,17 @@ priv fn register_namespace_context(mut a: Analyzer) needs { ResolutionBase } {
         let _ = a.loaded_namespaces.insert(a.ns.clone())
         a.loaded_namespaces_indexed = a.program.namespaces.len()
     }
-    let aliases: Vec<(str, str)> = Vec.with_capacity(a.aliases.len())
+    let aliases: Vec<(str, str)> = Vec.with_capacity(a.aliases.len() + a.r#requires.len())
+    let seen_al: Set<str> = Set.new()
     for i in 0..a.aliases.len() {
+        let _ = seen_al.insert(a.aliases[i].alias.clone())
         aliases.push((a.aliases[i].alias.clone(), a.aliases[i].target.clone()))
+    }
+    for i in 0..a.r#requires.len() {
+        let rn = a.r#requires[i]
+        if rn != a.ns && seen_al.insert(rn.clone()) {
+            aliases.push((rn.clone(), rn.clone()))
+        }
     }
     let refers: Vec<(str, str, str)> = Vec.with_capacity(a.resolution.refers.len())
     for i in 0..a.resolution.refers.len() {
@@ -2030,6 +2038,29 @@ pub fn NamespaceAnalysis.merge_observation_log(
     na.macro_host.merge_observation_log(src)
 }
 
+pub fn NamespaceAnalysis.take_ns_registry_events(mut na: NamespaceAnalysis) -> Vec<(str, bool)> {
+    na.macro_host.take_ns_registry_events()
+}
+
+priv fn replay_artifact_registry(
+    mut na: NamespaceAnalysis
+    registry: [light_cljs.namespace_artifact.RegistryEntry]
+    has_macros: bool
+    frontier: u64
+) {
+    for ri in 0..registry.len() {
+        let entry = registry[ri]
+        if entry.registered {
+            na.macro_host.note_macro_defined_ns(entry.ns_name, na.program, frontier, false)
+        } else {
+            na.macro_host.note_macro_called_ns(entry.ns_name, false)
+        }
+    }
+    if has_macros && registry.is_empty() {
+        na.macro_host.note_macro_defined_ns("", na.program, frontier, false)
+    }
+}
+
 pub fn NamespaceAnalysis.data_reader_count(na: NamespaceAnalysis) -> u64 {
     na.macro_host.data_reader_count()
 }
@@ -2505,8 +2536,18 @@ priv fn NamespaceAnalysis.analyze_one_owned_io_inner(
     let reqs_save: Vec<str> = Vec.with_capacity(inp.r#requires.len())
     for ri in 0..inp.r#requires.len() { reqs_save.push(inp.r#requires[ri].clone()) }
 
-    let r_aliases: Vec<(str, str)> = Vec.with_capacity(aliases_c.len())
-    for ai in 0..aliases_c.len() { r_aliases.push((aliases_c[ai].alias.clone(), aliases_c[ai].target.clone())) }
+    let r_aliases: Vec<(str, str)> = Vec.with_capacity(aliases_c.len() + reqs_c.len())
+    let seen_al: Set<str> = Set.new()
+    for ai in 0..aliases_c.len() {
+        let _ = seen_al.insert(aliases_c[ai].alias.clone())
+        r_aliases.push((aliases_c[ai].alias.clone(), aliases_c[ai].target.clone()))
+    }
+    for ri in 0..reqs_c.len() {
+        let rn = reqs_c[ri]
+        if rn != inp.name && seen_al.insert(rn.clone()) {
+            r_aliases.push((rn.clone(), rn.clone()))
+        }
+    }
     let r_refers: Vec<(str, str, str)> = Vec.with_capacity(inp.resolution.refers.len())
     for ri in 0..inp.resolution.refers.len() {
         r_refers.push((inp.resolution.refers[ri].local.clone(), inp.resolution.refers[ri].ns.clone(), inp.resolution.refers[ri].original.clone()))
@@ -3157,6 +3198,124 @@ pub fn NamespaceAnalysis.capture_namespace(
     move res
 }
 
+priv fn compiler_datum_to_artifact(
+    arena: light_cljs.compiler_data.DatumArena
+    id: light_cljs.compiler_data.DatumId
+) -> light_cljs.namespace_artifact.Datum {
+    let entry = arena.entries[id.index]
+    let kind: light_cljs.namespace_artifact.DatumKind = match entry.kind {
+        .Nil => .Nil
+        .Boolean(b) => .Boolean(b)
+        .Integer(n) => .Integer(n)
+        .Double(x) => .Double(x)
+        .Ratio { numerator, denominator } => .Ratio { numerator, denominator }
+        .Character(c) => .Character(c)
+        .String(u) => .String(light_cljs.compiler_data.u16_slice_clone(u))
+        .Symbol(nm) => {
+            let nsc: Option<Vec<u16>> = match nm.ns {
+                .Some(nsu) => .Some(light_cljs.compiler_data.u16_slice_clone(nsu))
+                .None => .None
+            }
+            .Symbol { ns_units: move nsc, name_units: light_cljs.compiler_data.u16_slice_clone(nm.name) }
+        }
+        .Keyword(nm) => {
+            let nsc: Option<Vec<u16>> = match nm.ns {
+                .Some(nsu) => .Some(light_cljs.compiler_data.u16_slice_clone(nsu))
+                .None => .None
+            }
+            .Keyword { ns_units: move nsc, name_units: light_cljs.compiler_data.u16_slice_clone(nm.name) }
+        }
+        .List(cs) => {
+            let out: Vec<light_cljs.namespace_artifact.Datum> = Vec.with_capacity(cs.len())
+            for i in 0..cs.len() { out.push(compiler_datum_to_artifact(arena, cs[i])) }
+            .Collection { kind: .List, children: move out }
+        }
+        .Vector(cs) => {
+            let out: Vec<light_cljs.namespace_artifact.Datum> = Vec.with_capacity(cs.len())
+            for i in 0..cs.len() { out.push(compiler_datum_to_artifact(arena, cs[i])) }
+            .Collection { kind: .Vector, children: move out }
+        }
+        .Map(cs) => {
+            let out: Vec<light_cljs.namespace_artifact.Datum> = Vec.with_capacity(cs.len())
+            for i in 0..cs.len() { out.push(compiler_datum_to_artifact(arena, cs[i])) }
+            .Collection { kind: .Map, children: move out }
+        }
+        .Set(cs) => {
+            let out: Vec<light_cljs.namespace_artifact.Datum> = Vec.with_capacity(cs.len())
+            for i in 0..cs.len() { out.push(compiler_datum_to_artifact(arena, cs[i])) }
+            .Collection { kind: .Set, children: move out }
+        }
+        .CompilerLiteral { kind: lk, payload } => {
+            .CompilerLiteral { kind: lk, payload: Box.new(compiler_datum_to_artifact(arena, payload)) }
+        }
+    }
+    match entry.metadata {
+        .Some(mid) => light_cljs.namespace_artifact.Datum.with_meta(move kind, compiler_datum_to_artifact(arena, mid))
+        .None => light_cljs.namespace_artifact.Datum.new(move kind)
+    }
+}
+
+priv fn artifact_datum_into_compiler(
+    d: light_cljs.namespace_artifact.Datum
+    mut arena: light_cljs.compiler_data.DatumArena
+) -> light_cljs.compiler_data.DatumId {
+    let base_id = match d.kind {
+        .Nil => arena.nil()
+        .Boolean(b) => arena.boolean(b)
+        .Integer(n) => arena.integer(n)
+        .Double(x) => arena.double(x)
+        .Ratio { numerator, denominator } => arena.ratio(numerator, denominator)
+        .Character(c) => arena.character(c)
+        .String(u) => arena.string(light_cljs.compiler_data.u16_slice_clone(u))
+        .Symbol { ns_units, name_units } => {
+            let nsc: Option<Vec<u16>> = match ns_units {
+                .Some(nsu) => .Some(light_cljs.compiler_data.u16_slice_clone(nsu))
+                .None => .None
+            }
+            arena.symbol(light_cljs.compiler_data.Name.from_utf16(move nsc, light_cljs.compiler_data.u16_slice_clone(name_units)))
+        }
+        .Keyword { ns_units, name_units } => {
+            let nsc: Option<Vec<u16>> = match ns_units {
+                .Some(nsu) => .Some(light_cljs.compiler_data.u16_slice_clone(nsu))
+                .None => .None
+            }
+            arena.keyword(light_cljs.compiler_data.Name.from_utf16(move nsc, light_cljs.compiler_data.u16_slice_clone(name_units)))
+        }
+        .Collection { kind: ck, children } => {
+            let out: Vec<light_cljs.compiler_data.DatumId> = Vec.with_capacity(children.len())
+            for i in 0..children.len() { out.push(artifact_datum_into_compiler(children[i], mut arena)) }
+            match ck {
+                .List | .AnonymousFn => arena.list(move out)
+                .Vector => arena.vector(move out)
+                .Map => arena.map(move out)
+                .Set => arena.set(move out)
+            }
+        }
+        .CompilerLiteral { kind: lk, payload } => {
+            let pid = artifact_datum_into_compiler(payload.view(), mut arena)
+            arena.compiler_literal(lk, pid)
+        }
+    }
+    match d.metadata {
+        .Some(m) => {
+            let mid = artifact_datum_into_compiler(m.view(), mut arena)
+            arena.with_meta(base_id, mid) ?? base_id
+        }
+        .None => base_id
+    }
+}
+
+priv fn artifact_datum_to_compiler_form(d: light_cljs.namespace_artifact.Datum) -> light_cljs.compiler_data.Form {
+    let arena = light_cljs.compiler_data.DatumArena.new()
+    let rid = artifact_datum_into_compiler(d, mut arena)
+    light_cljs.compiler_data.Form.from_data(
+        move arena,
+        rid,
+        light_cljs.compiler_data.SpanRef { source_id: light_cljs.compiler_data.SourceId { id: 0 }, start: 0, end: 0 },
+        .Source
+    )
+}
+
 pub fn NamespaceAnalysis.capture_namespace_with_macros(
     mut na: NamespaceAnalysis,
     start: light_cljs.artifact_capture.CaptureStart,
@@ -3187,10 +3346,15 @@ pub fn NamespaceAnalysis.capture_namespace_with_macros(
             }
             .None => (input.path.clone(), 0, 0)
         }
+        let mgen = na.macro_host.macro_generation(key)
+        let mmeta: light_cljs.namespace_artifact.Datum = match na.macro_host.macro_metadata_form(key) {
+            .Some(mf) => compiler_datum_to_artifact(mf.arena, mf.data[mf.root.index])
+            .None => light_cljs.namespace_artifact.Datum.new(.Nil)
+        }
         macros.push(light_cljs.namespace_artifact.MacroDeclaration {
             name: mname.clone()
-            generation: 0
-            metadata: light_cljs.namespace_artifact.Datum.new(.Nil)
+            generation: mgen
+            metadata: move mmeta
             definition: light_cljs.namespace_artifact.Site {
                 source: move site_src
                 bytes: light_cljs.namespace_artifact.Bytes { start: s0.to_u32(), end: s1.to_u32() }
@@ -3203,6 +3367,27 @@ pub fn NamespaceAnalysis.capture_namespace_with_macros(
         })
     }
     let touched = collect_capture_touched(na, start.globals)
+    let reg_events = na.macro_host.take_ns_registry_events()
+    let registry: Vec<light_cljs.namespace_artifact.RegistryEntry> = Vec.with_capacity(reg_events.len() + 1)
+    let has_own_def = false
+    for ri in 0..reg_events.len() {
+        let (rns, rreg) = reg_events[ri]
+        if rreg && rns == input.ns_name {
+            has_own_def = true
+        }
+        registry.push(light_cljs.namespace_artifact.RegistryEntry {
+            ns_name: move rns
+            registered: rreg
+            unit: .None
+        })
+    }
+    if !macros.is_empty() && !has_own_def {
+        registry.push(light_cljs.namespace_artifact.RegistryEntry {
+            ns_name: input.ns_name.clone()
+            registered: true
+            unit: .None
+        })
+    }
     let res = light_cljs.artifact_capture.finish_tracked_with_macros(
         start,
         na.program,
@@ -3218,9 +3403,19 @@ pub fn NamespaceAnalysis.capture_namespace_with_macros(
         mut na.capture_tracker,
         touched.view_of()
     )
+    let res_out: Result<light_cljs.namespace_artifact.NamespaceArtifact, str> = match move res {
+        .Ok(art) => {
+            art.registry = move registry
+            art.validate() catch {
+                light_cljs.namespace_artifact.ArtifactError { msg } => return .Err(move msg)
+            }
+            .Ok(move art)
+        }
+        .Err(e) => .Err(move e)
+    }
     na.capture_active = false
     na.capture_touched_globals.clear()
-    move res
+    move res_out
 }
 
 pub fn NamespaceAnalysis.last_drained_placeholders_len(na: NamespaceAnalysis) -> u64 {
@@ -3279,10 +3474,15 @@ pub fn NamespaceAnalysis.build_macro_declarations(
             }
             .None => (path.clone(), 0, 0)
         }
+        let mgen = na.macro_host.macro_generation(key)
+        let mmeta: light_cljs.namespace_artifact.Datum = match na.macro_host.macro_metadata_form(key) {
+            .Some(mf) => compiler_datum_to_artifact(mf.arena, mf.data[mf.root.index])
+            .None => light_cljs.namespace_artifact.Datum.new(.Nil)
+        }
         macros.push(light_cljs.namespace_artifact.MacroDeclaration {
             name: mname.clone()
-            generation: 0
-            metadata: light_cljs.namespace_artifact.Datum.new(.Nil)
+            generation: mgen
+            metadata: move mmeta
             definition: light_cljs.namespace_artifact.Site {
                 source: move site_src
                 bytes: light_cljs.namespace_artifact.Bytes { start: s0.to_u32(), end: s1.to_u32() }
@@ -3336,6 +3536,7 @@ pub fn NamespaceAnalysis.install_cached_namespace_with_macros(
     mut index: light_cljs.artifact_install.InstallIndex
 ) -> Result<u64, str> {
     let saved_macros: Vec<(str, str, str, u64, u64)> = Vec.with_capacity(artifact.declarations.macros.len())
+    let saved_macro_meta: Vec<(str, u32, light_cljs.namespace_artifact.Datum)> = Vec.with_capacity(artifact.declarations.macros.len())
     for mi in 0..artifact.declarations.macros.len() {
         let m = artifact.declarations.macros[mi]
         saved_macros.push((
@@ -3345,7 +3546,9 @@ pub fn NamespaceAnalysis.install_cached_namespace_with_macros(
             m.definition.bytes.start.to_u64(),
             m.definition.bytes.end.to_u64()
         ))
+        saved_macro_meta.push((m.name.clone(), m.generation, light_cljs.artifact_install.clone_artifact_datum(m.metadata)))
     }
+    let saved_registry = light_cljs.artifact_install.clone_registry_entries(artifact.registry.view_of())
     let saved_fn_vars: Vec<(str, bool)> = Vec.with_capacity(artifact.declarations.globals.len())
     for gi in 0..artifact.declarations.globals.len() {
         let g = artifact.declarations.globals[gi]
@@ -3376,13 +3579,23 @@ pub fn NamespaceAnalysis.install_cached_namespace_with_macros(
         let (mname, unit_js, site_src, s0, s1) = saved_macros[mi]
         na.macro_host.register_cached_macro("$ns_name/$mname", unit_js, site_src, s0, s1)
     }
+    for mi in 0..saved_macro_meta.len() {
+        let (mname, mgen, mmeta) = saved_macro_meta[mi]
+        let eff_gen = if mgen > 0 { mgen } else { 1u32 }
+        let mf = if mmeta.kind is .Nil {
+            light_cljs.macro_host.MacroHost.default_macro_meta_form("$ns_name/$mname", eff_gen)
+        } else {
+            artifact_datum_to_compiler_form(mmeta)
+        }
+        na.macro_host.set_macro_meta("$ns_name/$mname", eff_gen, move mf)
+    }
     collect_top_level_side_effects(na.program, outcome.root, mut na.macro_host.side_effect_exprs)
     na.roots.push(outcome.root)
     na.macro_host.record_ns_requires(ns_name, outcome.reqs.view_of())
     na.ns_requires.push(move outcome.reqs)
     na.force_base_compact = true
+    replay_artifact_registry(mut na, saved_registry.view_of(), !saved_macros.is_empty(), source_index + 1)
     if !saved_macros.is_empty() {
-        na.macro_host.note_macro_reg_frontier(source_index + 1)
         na.macro_host.refresh_macro_dep_ns(na.program)
         na.macro_version += 1
     }
@@ -3398,6 +3611,7 @@ pub fn NamespaceAnalysis.install_cached_namespace_validated_with_macros(
     mut index: light_cljs.artifact_install.InstallIndex
 ) -> Result<u64, str> {
     let saved_macros: Vec<(str, str, str, u64, u64)> = Vec.with_capacity(artifact.declarations.macros.len())
+    let saved_macro_meta: Vec<(str, u32, light_cljs.namespace_artifact.Datum)> = Vec.with_capacity(artifact.declarations.macros.len())
     for mi in 0..artifact.declarations.macros.len() {
         let m = artifact.declarations.macros[mi]
         saved_macros.push((
@@ -3407,7 +3621,9 @@ pub fn NamespaceAnalysis.install_cached_namespace_validated_with_macros(
             m.definition.bytes.start.to_u64(),
             m.definition.bytes.end.to_u64()
         ))
+        saved_macro_meta.push((m.name.clone(), m.generation, light_cljs.artifact_install.clone_artifact_datum(m.metadata)))
     }
+    let saved_registry = light_cljs.artifact_install.clone_registry_entries(artifact.registry.view_of())
     let saved_fn_vars: Vec<(str, bool)> = Vec.with_capacity(artifact.declarations.globals.len())
     for gi in 0..artifact.declarations.globals.len() {
         let g = artifact.declarations.globals[gi]
@@ -3438,13 +3654,23 @@ pub fn NamespaceAnalysis.install_cached_namespace_validated_with_macros(
         let (mname, unit_js, site_src, s0, s1) = saved_macros[mi]
         na.macro_host.register_cached_macro("$ns_name/$mname", unit_js, site_src, s0, s1)
     }
+    for mi in 0..saved_macro_meta.len() {
+        let (mname, mgen, mmeta) = saved_macro_meta[mi]
+        let eff_gen = if mgen > 0 { mgen } else { 1u32 }
+        let mf = if mmeta.kind is .Nil {
+            light_cljs.macro_host.MacroHost.default_macro_meta_form("$ns_name/$mname", eff_gen)
+        } else {
+            artifact_datum_to_compiler_form(mmeta)
+        }
+        na.macro_host.set_macro_meta("$ns_name/$mname", eff_gen, move mf)
+    }
     collect_top_level_side_effects(na.program, outcome.root, mut na.macro_host.side_effect_exprs)
     na.roots.push(outcome.root)
     na.macro_host.record_ns_requires(ns_name, outcome.reqs.view_of())
     na.ns_requires.push(move outcome.reqs)
     na.force_base_compact = true
+    replay_artifact_registry(mut na, saved_registry.view_of(), !saved_macros.is_empty(), source_index + 1)
     if !saved_macros.is_empty() {
-        na.macro_host.note_macro_reg_frontier(source_index + 1)
         na.macro_host.refresh_macro_dep_ns(na.program)
         na.macro_version += 1
     }
@@ -3461,6 +3687,7 @@ pub fn NamespaceAnalysis.install_owned_cached_namespace_validated_with_macros(
     record_fn_vars: bool
 ) -> Result<u64, str> {
     let saved_macros: Vec<(str, str, str, u64, u64)> = Vec.with_capacity(artifact.declarations.macros.len())
+    let saved_macro_meta: Vec<(str, u32, light_cljs.namespace_artifact.Datum)> = Vec.with_capacity(artifact.declarations.macros.len())
     for mi in 0..artifact.declarations.macros.len() {
         let m = artifact.declarations.macros[mi]
         saved_macros.push((
@@ -3470,7 +3697,9 @@ pub fn NamespaceAnalysis.install_owned_cached_namespace_validated_with_macros(
             m.definition.bytes.start.to_u64(),
             m.definition.bytes.end.to_u64()
         ))
+        saved_macro_meta.push((m.name.clone(), m.generation, light_cljs.artifact_install.clone_artifact_datum(m.metadata)))
     }
+    let saved_registry = light_cljs.artifact_install.clone_registry_entries(artifact.registry.view_of())
     let want_fn_vars = record_fn_vars || !saved_macros.is_empty()
     let saved_fn_vars: Vec<(str, bool)> = if want_fn_vars {
         let out: Vec<(str, bool)> = Vec.with_capacity(artifact.declarations.globals.len())
@@ -3509,13 +3738,23 @@ pub fn NamespaceAnalysis.install_owned_cached_namespace_validated_with_macros(
         let (mname, unit_js, site_src, s0, s1) = saved_macros[mi]
         na.macro_host.register_cached_macro("$ns_name/$mname", unit_js, site_src, s0, s1)
     }
+    for mi in 0..saved_macro_meta.len() {
+        let (mname, mgen, mmeta) = saved_macro_meta[mi]
+        let eff_gen = if mgen > 0 { mgen } else { 1u32 }
+        let mf = if mmeta.kind is .Nil {
+            light_cljs.macro_host.MacroHost.default_macro_meta_form("$ns_name/$mname", eff_gen)
+        } else {
+            artifact_datum_to_compiler_form(mmeta)
+        }
+        na.macro_host.set_macro_meta("$ns_name/$mname", eff_gen, move mf)
+    }
     collect_top_level_side_effects(na.program, outcome.root, mut na.macro_host.side_effect_exprs)
     na.roots.push(outcome.root)
     na.macro_host.record_ns_requires(ns_name, outcome.reqs.view_of())
     na.ns_requires.push(move outcome.reqs)
     na.force_base_compact = true
+    replay_artifact_registry(mut na, saved_registry.view_of(), !saved_macros.is_empty(), source_index + 1)
     if !saved_macros.is_empty() {
-        na.macro_host.note_macro_reg_frontier(source_index + 1)
         na.macro_host.refresh_macro_dep_ns(na.program)
         na.macro_version += 1
     }
@@ -3712,8 +3951,8 @@ priv fn finish_cached_batch_install(
         if o.has_macros {
             want_fn_vars = true
             any_new_macros = true
-            na.macro_host.note_macro_reg_frontier(batch_base_ns + oi + 1)
         }
+        replay_artifact_registry(mut na, o.registry.view_of(), o.has_macros, batch_base_ns + oi + 1)
         if want_fn_vars {
             if hydrate_for_eval {
                 for fi in 0..o.saved_fn_vars.len() {
@@ -3728,6 +3967,16 @@ priv fn finish_cached_batch_install(
         for mi in 0..o.saved_macros.len() {
             let (mname, unit_js, site_src, s0, s1) = o.saved_macros[mi]
             na.macro_host.register_cached_macro("${o.ns_name}/$mname", unit_js, site_src, s0, s1)
+        }
+        for mi in 0..o.saved_macro_meta.len() {
+            let (mname, mgen, mmeta) = o.saved_macro_meta[mi]
+            let eff_gen = if mgen > 0 { mgen } else { 1u32 }
+            let mf = if mmeta.kind is .Nil {
+                light_cljs.macro_host.MacroHost.default_macro_meta_form("${o.ns_name}/$mname", eff_gen)
+            } else {
+                artifact_datum_to_compiler_form(mmeta)
+            }
+            na.macro_host.set_macro_meta("${o.ns_name}/$mname", eff_gen, move mf)
         }
         if want_fn_vars || !o.side_effect_exprs.is_empty() {
             if hydrate_for_eval {

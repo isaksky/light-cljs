@@ -293,6 +293,7 @@ pub struct NamespacePublication {
     pub entered_engine: bool
     pub reflected_namespaces: Vec<str>
     pub observations: light_cljs.dependency_manifest.ObservationLog
+    pub ns_registry_events: Vec<(str, bool)>
     pub macro_calls: u64
     pub macro_nodes: u64
     pub mfree_ver: u64
@@ -1801,8 +1802,18 @@ priv fn analyze_overlay_impl(
     let reqs_save = clone_str_vec(reqs_c.view_of())
     let fname = inp_res.source_name.clone() ?? ns_name.clone()
     let delta_prog = light_cljs.ir.Program.new()
-    let r_aliases: Vec<(str, str)> = Vec.with_capacity(aliases_c.len())
-    for ai in 0..aliases_c.len() { r_aliases.push((aliases_c[ai].alias.clone(), aliases_c[ai].target.clone())) }
+    let r_aliases: Vec<(str, str)> = Vec.with_capacity(aliases_c.len() + reqs_c.len())
+    let seen_al: Set<str> = Set.new()
+    for ai in 0..aliases_c.len() {
+        let _ = seen_al.insert(aliases_c[ai].alias.clone())
+        r_aliases.push((aliases_c[ai].alias.clone(), aliases_c[ai].target.clone()))
+    }
+    for ri in 0..reqs_c.len() {
+        let rn = reqs_c[ri]
+        if rn != ns_name && seen_al.insert(rn.clone()) {
+            r_aliases.push((rn.clone(), rn.clone()))
+        }
+    }
     let r_refers: Vec<(str, str, str)> = Vec.with_capacity(inp_res.refers.len())
     for ri in 0..inp_res.refers.len() {
         r_refers.push((inp_res.refers[ri].local.clone(), inp_res.refers[ri].ns.clone(), inp_res.refers[ri].original.clone()))
@@ -2095,6 +2106,7 @@ priv fn analyze_overlay_impl(
     let side_items_v = mh_out.side_effect_exprs.items_view()
     let side_effect_exprs: Vec<u64> = Vec.with_capacity(side_items_v.len())
     let obs_out = mh_out.take_observation_log()
+    let reg_events_out = mh_out.take_ns_registry_events()
     if entered_engine {
         obs_out.executes_ns(src_index)
     }
@@ -2222,6 +2234,7 @@ priv fn analyze_overlay_impl(
             entered_engine
             reflected_namespaces: move reflected_namespaces
             observations: move obs_out
+            ns_registry_events: move reg_events_out
             macro_calls: mc_delta
             macro_nodes: a_macro_nodes
             mfree_ver
@@ -3164,8 +3177,10 @@ pub struct PreCompiledMacroProvider {
     body_placeholders: Vec<(u64, u64)>
     pub has_deferred: bool
     pub macros: Vec<(str, str, str, u64, u64)>
+    pub macro_meta: Vec<(str, u32, light_cljs.compiler_data.Form)>
     pub delta_ops: Vec<light_cljs.macro_host.MacroDeltaOp>
     pub observations: light_cljs.dependency_manifest.ObservationLog
+    pub ns_registry_events: Vec<(str, bool)>
 }
 
 priv fn copy_expr_spans_into_out(
@@ -3580,7 +3595,9 @@ pub fn precompile_independent_macro_ns_io(
         }
     }
     let macros = local_na.macro_host.export_macro_units()
+    let macro_meta = local_na.macro_host.export_macro_meta()
     let obs = local_na.macro_host.take_observation_log()
+    let reg_events = local_na.macro_host.take_ns_registry_events()
     let body_prog = if has_deferred {
         extract_body_delta_program(move local_na.program, body_shared)
     } else {
@@ -3598,8 +3615,10 @@ pub fn precompile_independent_macro_ns_io(
         body_placeholders: move body_placeholders
         has_deferred
         macros: move macros
+        macro_meta: move macro_meta
         delta_ops: move delta_ops
         observations: move obs
+        ns_registry_events: move reg_events
     })
 }
 
@@ -3778,8 +3797,10 @@ pub fn NamespaceAnalysis.publish_precompiled_macro_top(
         body_placeholders
         has_deferred
         macros: _macros
+        macro_meta: _macro_meta
         delta_ops: _delta_ops
         observations
+        ns_registry_events
     } = move pre
     top_prog.root = top_root
     let top_shared = empty_shared_prefix(0, 0, 0, 0, 0, 0, 0, 0)
@@ -3807,9 +3828,10 @@ pub fn NamespaceAnalysis.publish_precompiled_macro_top(
     na.js_globals_indexed = js_indexed_in
     let end = na.program.exprs.len()
     na.macro_host.merge_observation_log(observations)
+    na.macro_host.merge_ns_registry_events(ns_registry_events.view_of())
     na.macro_host.record_ns_requires(ns_name, r#requires.view_of())
     if !_macros.is_empty() {
-        na.macro_host.note_macro_reg_frontier(na.program.namespaces.len())
+        na.macro_host.note_macro_defined_ns(ns_name, na.program, na.program.namespaces.len(), true)
     }
     index_deftypes_range(na.program, start, mut na.record_field_counts)
     na.roots.push(root)
@@ -3925,6 +3947,7 @@ pub fn NamespaceAnalysis.publish_overlay_namespace(
     a.checked_array_exprs = move new_checked
 
     na.macro_host.merge_observation_log(published.observations)
+    na.macro_host.merge_ns_registry_events(published.ns_registry_events.view_of())
     na.macro_host.record_ns_requires(published.ns_name, published.r#requires.view_of())
     na.add_macro_calls(published.source_index, published.macro_calls)
     if published.macro_nodes > 0 {
@@ -6443,6 +6466,14 @@ pub fn NamespaceAnalysis.drain_front_with_results_batch_offload_io(
                     .Some(dn) => pn.analyzer.macro_host.is_on_demand_compiled("${pn.analyzer.ns}/$dn")
                     .None => false
                 }
+                let u_def_key_opt: Option<str> = if u_is_def_init {
+                    match u_def_name {
+                        .Some(dn) => .Some("${pn.analyzer.ns}/$dn")
+                        .None => .None
+                    }
+                } else {
+                    .None
+                }
                 let used_pre = false
 
                 // 1. Check batched shared-Program publication first (zero per-unit Program frees).
@@ -6535,6 +6566,7 @@ pub fn NamespaceAnalysis.drain_front_with_results_batch_offload_io(
                         let ph_sp = pn.analyzer.program.push_expr1(mapped_root)
                         pn.analyzer.program.exprs[u_placeholder.index].kind = .Do(ph_sp)
                         na.last_drained_placeholders.push((u_placeholder.index, mapped_root.index))
+                        pn.analyzer.macro_host.clear_drained_deferred(u_placeholder.index, u_def_key_opt)
                         for wi in um.warn_start..um.warn_end {
                             pn.analyzer.warnings.push(batch_pubs[bpos].warnings[wi].clone())
                         }
@@ -6554,6 +6586,7 @@ pub fn NamespaceAnalysis.drain_front_with_results_batch_offload_io(
                         if !u_skip_tr {
                             if um.macro_calls > 0 {
                                 pn.analyzer.macro_calls += um.macro_calls
+                                pn.analyzer.macro_host.note_macro_called_ns(pn.analyzer.ns, true)
                             }
                             if um.macro_nodes > 0 {
                                 pn.analyzer.macro_nodes += um.macro_nodes
@@ -6642,6 +6675,16 @@ pub fn NamespaceAnalysis.drain_front_with_results_batch_offload_io(
                         du_pub.program.root = du_pub.root
                         let du_has_recs = !du_pub.program.record_constructors.is_empty()
                         let unit_expr_start = pn.analyzer.program.exprs.len()
+                        let saved_du_meta: Vec<(u64, Option<light_cljs.ir.ExprId>, bool)> = []
+                        if !u_is_def_init && !du_pub.changed_globals.is_empty() {
+                            for ci in 0..du_pub.changed_globals.len() {
+                                let cgi = du_pub.changed_globals[ci].0
+                                if cgi < glen {
+                                    let gb = pn.analyzer.program.globals[cgi]
+                                    saved_du_meta.push((cgi, gb.metadata, gb.declared))
+                                }
+                            }
+                        }
                         let prog_in = std.mem.replace(mut pn.analyzer.program, light_cljs.ir.Program.new())
                         let store_in = std.mem.replace(mut pn.analyzer.globals_store, light_cljs.name_index.NameIndexStore.new())
                         let js_idx_in = std.mem.replace(mut pn.analyzer.js_globals_index, Map.new())
@@ -6664,31 +6707,45 @@ pub fn NamespaceAnalysis.drain_front_with_results_batch_offload_io(
                         pn.analyzer.globals = next_g
                         pn.analyzer.js_globals_index = move js_idx_in
                         pn.analyzer.js_globals_indexed = js_indexed_in
+                        if !u_is_def_init {
+                            for smi in 0..saved_du_meta.len() {
+                                let (cgi, old_meta, old_decl) = saved_du_meta[smi]
+                                if cgi < pn.analyzer.program.globals.len() {
+                                    pn.analyzer.program.globals[cgi].metadata = old_meta
+                                    pn.analyzer.program.globals[cgi].declared = old_decl
+                                }
+                            }
+                        }
                         if !du_pub.changed_globals.is_empty() || du_has_recs {
                             index_deftypes_range(pn.analyzer.program, unit_expr_start, mut pn.analyzer.record_field_counts)
                             for ci in 0..du_pub.changed_globals.len() {
                                 let gi = fdr_global(ids, light_cljs.ir.GlobalId { index: du_pub.changed_globals[ci].0 }).index
-                                let _ = mutated_in_ns.insert(gi)
-                                pn.analyzer.dirty_meta_globals.push(gi)
+                                if u_is_def_init {
+                                    let _ = mutated_in_ns.insert(gi)
+                                    pn.analyzer.dirty_meta_globals.push(gi)
+                                }
                                 na.mutated_base_globals.push(gi)
                                 if na.capture_active && gi < na.capture_globals_start {
                                     na.capture_touched_globals.push(gi)
                                 }
                             }
                         }
-                        for mi in 0..du_pub.global_mutations.len() {
-                            let m = du_pub.global_mutations[mi]
-                            pn.analyzer.global_mutations.push(GlobalMutation {
-                                global_idx: fdr_global(ids, light_cljs.ir.GlobalId { index: m.global_idx }).index
-                                old_metadata: fdr_opt_expr(ids, m.old_metadata)
-                                old_declared: m.old_declared
-                                new_metadata: fdr_opt_expr(ids, m.new_metadata)
-                                new_declared: m.new_declared
-                            })
+                        if u_is_def_init {
+                            for mi in 0..du_pub.global_mutations.len() {
+                                let m = du_pub.global_mutations[mi]
+                                pn.analyzer.global_mutations.push(GlobalMutation {
+                                    global_idx: fdr_global(ids, light_cljs.ir.GlobalId { index: m.global_idx }).index
+                                    old_metadata: fdr_opt_expr(ids, m.old_metadata)
+                                    old_declared: m.old_declared
+                                    new_metadata: fdr_opt_expr(ids, m.new_metadata)
+                                    new_declared: m.new_declared
+                                })
+                            }
                         }
                         let ph_sp = pn.analyzer.program.push_expr1(body_root)
                         pn.analyzer.program.exprs[u_placeholder.index].kind = .Do(ph_sp)
                         na.last_drained_placeholders.push((u_placeholder.index, body_root.index))
+                        pn.analyzer.macro_host.clear_drained_deferred(u_placeholder.index, u_def_key_opt)
                         for wi in 0..du_pub.warnings.len() {
                             pn.analyzer.warnings.push(du_pub.warnings[wi].clone())
                         }
@@ -6700,6 +6757,7 @@ pub fn NamespaceAnalysis.drain_front_with_results_batch_offload_io(
                         if !du_skip_tr {
                             if du_pub.macro_calls > 0 {
                                 pn.analyzer.macro_calls += du_pub.macro_calls
+                                pn.analyzer.macro_host.note_macro_called_ns(pn.analyzer.ns, true)
                             }
                             if du_pub.macro_nodes > 0 {
                                 pn.analyzer.macro_nodes += du_pub.macro_nodes
@@ -6870,6 +6928,7 @@ pub fn NamespaceAnalysis.drain_front_with_results_batch_offload_io(
                     let ph_sp = pn.analyzer.program.push_expr1(body_root)
                     pn.analyzer.program.exprs[an_expr_idx(pn.analyzer, u_placeholder)].kind = .Do(ph_sp)
                     na.last_drained_placeholders.push((an_expr_idx(pn.analyzer, u_placeholder), body_root.index))
+                    pn.analyzer.macro_host.clear_drained_deferred(u_placeholder.index, u_def_key_opt)
                 }
                 for mi in m_pre..pn.analyzer.global_mutations.len() {
                     let _ = mutated_in_ns.insert(pn.analyzer.global_mutations[mi].global_idx)

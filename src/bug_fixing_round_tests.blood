@@ -1,0 +1,445 @@
+namespace light_cljs.bug_fixing_round_tests
+
+// Regression tests for valid bugs from the Blood-rewrite test report.
+
+priv fn write_text_err(path: str, text: str) -> Result<(), str> needs { std.sys.Fs } {
+    try {
+        std.sys.write_text(path, text)?
+        .Ok(())
+    } catch {
+        std.sys.IoError { kind, .. } => .Err("write $path: ${kind.message()}")
+    }
+}
+
+priv fn mkdir_err(path: str) -> Result<(), str> needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.make_dir_all(path)?
+        .Ok(())
+    } catch {
+        std.sys.IoError { kind, .. } => .Err("mkdir $path: ${kind.message()}")
+    }
+}
+
+priv fn emit_js_level(
+    move prog: light_cljs.ir.Program
+    level: light_cljs.opt_level.OptimizationLevel
+) -> str {
+    let ctx = light_cljs.application.PrepareContext.for_level(level, false)
+    let app_opts = light_cljs.application.ApplicationOptions.new(.None)
+    let prep = light_cljs.application.prepare_owned_application_ctx(move prog, app_opts, ctx)
+    prep.emit_js_ctx(ctx)
+}
+
+priv fn compile_mem_none(
+    entry: str
+    files: [(str, str)]
+    jobs: u64
+    warn_mode: bool
+) -> Result<str, str> needs { std.sys.Fs, std.tasks.Tasks } {
+    let prov = light_cljs.source_provider.MemorySourceProvider.new(files)
+    let opts = light_cljs.analyzer.default_options()
+    opts.warning_mode = warn_mode
+    let cfg = light_cljs.compiler.CompileConfig {
+        options: opts
+        scope_override: .Some(4242)
+        assertions_enabled: true
+        slots: light_cljs.scheduler.Slots { count: jobs }
+    }
+    let compiled = match try light_cljs.compiler.analyze_entry_with_backend(entry, .None, .Memory(move prov), cfg) {
+        .Ok(c) => move c
+        .Err(e) => return .Err(e.format())
+    }
+    .Ok(emit_js_level(move compiled.program, .None))
+}
+
+priv fn compile_cached_dir_none(
+    root: str
+    cache_dir: str
+    entry: str
+    jobs: u64
+) -> Result<(str, light_cljs.compile_stats.CacheCounts), str> needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    let prov = match try light_cljs.source_provider.FileSourceProvider.from_roots([root.clone()]) {
+        .Ok(p) => move p
+        .Err(e) => return .Err(e.message())
+    }
+    let cc = light_cljs.compiler.CompileConfig {
+        options: light_cljs.analyzer.default_options()
+        scope_override: .Some(4242)
+        assertions_enabled: true
+        slots: light_cljs.scheduler.Slots { count: jobs }
+    }
+    let copts = light_cljs.compile_cache.CacheOptions.for_dir(cache_dir)
+    let res = match try light_cljs.compiler.analyze_entry_with_backend_cached_config(
+        entry, .None, .Files(move prov), cc, copts, light_cljs.build_config.BuildConfiguration.new()
+    ) {
+        .Ok(r) => move r
+        .Err(e) => return .Err(e.format())
+    }
+    .Ok((emit_js_level(move res.compiled.program, .None), move res.cache_counts))
+}
+
+priv fn compile_clean_dir_none(
+    root: str
+    entry: str
+    jobs: u64
+) -> Result<str, str> needs { std.sys.Fs, std.tasks.Tasks } {
+    let prov = match try light_cljs.source_provider.FileSourceProvider.from_roots([root.clone()]) {
+        .Ok(p) => move p
+        .Err(e) => return .Err(e.message())
+    }
+    let cc = light_cljs.compiler.CompileConfig {
+        options: light_cljs.analyzer.default_options()
+        scope_override: .Some(4242)
+        assertions_enabled: true
+        slots: light_cljs.scheduler.Slots { count: jobs }
+    }
+    let comp = match try light_cljs.compiler.analyze_entry_with_backend_config(
+        entry, .None, .Files(move prov), cc, light_cljs.build_config.BuildConfiguration.new()
+    ) {
+        .Ok(c) => move c
+        .Err(e) => return .Err(e.format())
+    }
+    .Ok(emit_js_level(move comp.program, .None))
+}
+
+test "bfr bugs B and C compiler literal macro round-trip" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let files: Vec<(str, str)> = [
+            ("bfr/mac.cljc", "(ns bfr.mac)\n(defmacro id-form [x] x)\n(defmacro mk-uuid [] #uuid \"f81d4fae-7dec-11d0-a765-00a0c91e6bf6\")\n(defmacro mk-inst [] #inst \"2024-01-02T03:04:05.000Z\")\n(defmacro mk-queue [] #queue [1 2 3])\n(defmacro mk-js-arr [] #js [1 2])\n(defmacro mk-js-obj [] #js {:a 1})\n(defmacro mk-re [] (re-pattern \"(?i)abc\"))\n(defmacro mk-bi [] 42N)\n"),
+            ("bfr/main.cljs", "(ns bfr.main (:require [bfr.mac :as m] [cljs.test :refer [deftest is]]))\n(def u1 (m/id-form #uuid \"f81d4fae-7dec-11d0-a765-00a0c91e6bf6\"))\n(def u2 (m/mk-uuid))\n(def i1 (m/id-form #inst \"2024-01-02T03:04:05.000Z\"))\n(def i2 (m/mk-inst))\n(def q1 (m/id-form #queue [1 2]))\n(def q2 (m/mk-queue))\n(def a1 (m/id-form #js [1 2]))\n(def a2 (m/mk-js-arr))\n(def o1 (m/id-form #js {:k 1}))\n(def o2 (m/mk-js-obj))\n(def r1 (m/mk-re))\n(def b1 (m/mk-bi))\n(deftest lit-test (is (array? #js [1 2])) (is (object? #js {:a 1})) (is (uuid? #uuid \"f81d4fae-7dec-11d0-a765-00a0c91e6bf6\")) (is (inst? #inst \"2024-01-02T03:04:05.000Z\")))\n")
+        ]
+        let js1 = match compile_mem_none("bfr.main", files.view_of(), 1, false) {
+            .Ok(s) => move s
+            .Err(e) => { dbg(e); assert false; return }
+        }
+        let js4 = match compile_mem_none("bfr.main", files.view_of(), 4, false) {
+            .Ok(s) => move s
+            .Err(e) => { dbg(e); assert false; return }
+        }
+        assert js1.contains("f81d4fae-7dec-11d0-a765-00a0c91e6bf6")
+        assert js1.contains("(?i)abc") || js1.contains("abc")
+        assert js1 == js4
+    }
+}
+
+test "bfr bug D env light-cljs macros unchecked-arrays async and cache hit" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("blood-cljs-bfr-d")?
+        defer { let _ = try tmp.close() }
+        let flavor = std.path.host_flavor()
+        let base = tmp.path()
+        let root = std.path.join_in(flavor, base, "src")
+        let cache_dir = std.path.join_in(flavor, base, "cache")
+        assert mkdir_err(std.path.join_in(flavor, root, "bfrd")).is_ok()
+        let mac_src = "(ns bfrd.mac)\n(defmacro sample \"sample doc\" {:custom 99} [x] (list '+ x 1))\n(defmacro ^{:arglists '([a b])} custom-al [x] x)\n(defmacro inspect-env [sym]\n  (let [mm (get (:light-cljs/macros &env) sym)\n        ua (:light-cljs/unchecked-arrays &env)\n        as? (boolean (:async &env))]\n    (pr-str {:ns (str (:ns mm)) :name (str (:name mm)) :macro (:macro mm) :doc (:doc mm) :custom (:custom mm) :arglists (pr-str (:arglists mm)) :gen-pos? (pos? (:light-cljs/generation mm)) :ua ua :async as?})))\n"
+        let main_src = "(ns bfrd.main (:require [bfrd.mac :as m]))\n(def info1 (m/inspect-env bfrd.mac/sample))\n(def info2 (m/inspect-env bfrd.mac/custom-al))\n(js/console.log info1 info2)\n"
+        assert write_text_err(std.path.join_in(flavor, root, "bfrd/mac.cljc"), mac_src).is_ok()
+        assert write_text_err(std.path.join_in(flavor, root, "bfrd/main.cljs"), main_src).is_ok()
+
+        let (js_warm, _) = match compile_cached_dir_none(root, cache_dir, "bfrd.main", 1) {
+            .Ok(p) => move p
+            .Err(e) => { dbg(e); assert false; return }
+        }
+        assert js_warm.contains("sample doc")
+        assert js_warm.contains(":custom 99")
+        assert js_warm.contains(":gen-pos? true")
+        assert js_warm.contains(":macro true")
+        assert js_warm.contains("([a b])")
+        assert js_warm.contains(":ua false")
+
+        // Edit only bfrd.main so bfrd.mac comes from cache.
+        let main_src2 = "(ns bfrd.main (:require [bfrd.mac :as m]))\n(def info1 (m/inspect-env bfrd.mac/sample))\n(def info2 (m/inspect-env bfrd.mac/custom-al))\n(def info3 :after-edit)\n(js/console.log info1 info2 info3)\n"
+        assert write_text_err(std.path.join_in(flavor, root, "bfrd/main.cljs"), main_src2).is_ok()
+        let (js_hit, counts) = match compile_cached_dir_none(root, cache_dir, "bfrd.main", 1) {
+            .Ok(p) => move p
+            .Err(e) => { dbg(e); assert false; return }
+        }
+        assert counts.hits >= 1
+        assert js_hit.contains("sample doc")
+        assert js_hit.contains(":custom 99")
+        assert js_hit.contains(":gen-pos? true")
+        assert js_hit.contains("([a b])")
+
+        // Also check parallel --jobs 4 (PreCompiledMacroProvider + PutMacroMeta).
+        let js_j4 = match compile_clean_dir_none(root, "bfrd.main", 4) {
+            .Ok(s) => move s
+            .Err(e) => { dbg(e); assert false; return }
+        }
+        assert js_j4.contains("sample doc")
+        assert js_j4.contains(":custom 99")
+        assert js_j4.contains(":gen-pos? true")
+        assert js_j4.contains("([a b])")
+    }
+}
+
+test "bfr bug E macro calling function in earlier unrequired namespace" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("blood-cljs-bfr-e")?
+        defer { let _ = try tmp.close() }
+        let flavor = std.path.host_flavor()
+        let base = tmp.path()
+        let root = std.path.join_in(flavor, base, "src")
+        let cache_dir = std.path.join_in(flavor, base, "cache")
+        assert mkdir_err(std.path.join_in(flavor, root, "bfre")).is_ok()
+        assert write_text_err(std.path.join_in(flavor, root, "bfre/early.cljc"), "(ns bfre.early)\n(defn helper [x] (+ x 40))\n").is_ok()
+        assert write_text_err(std.path.join_in(flavor, root, "bfre/mac.cljc"), "(ns bfre.mac)\n(defmacro call-early [x] (bfre.early/helper x))\n").is_ok()
+        assert write_text_err(std.path.join_in(flavor, root, "bfre/main.cljs"), "(ns bfre.main (:require [bfre.early] [bfre.mac :as m]))\n(def out (m/call-early 2))\n").is_ok()
+
+        let (js1, _) = match compile_cached_dir_none(root, cache_dir, "bfre.main", 1) {
+            .Ok(p) => move p
+            .Err(e) => { dbg(e); assert false; return }
+        }
+        assert js1.contains("42")
+        let js4 = match compile_clean_dir_none(root, "bfre.main", 4) {
+            .Ok(s) => move s
+            .Err(e) => { dbg(e); assert false; return }
+        }
+        assert js4.contains("42")
+
+        // Cached macro hit after editing main.
+        assert write_text_err(std.path.join_in(flavor, root, "bfre/main.cljs"), "(ns bfre.main (:require [bfre.early] [bfre.mac :as m]))\n(def out (m/call-early 5))\n").is_ok()
+        let (js_hit, counts) = match compile_cached_dir_none(root, cache_dir, "bfre.main", 1) {
+            .Ok(p) => move p
+            .Err(e) => { dbg(e); assert false; return }
+        }
+        assert counts.hits >= 1
+        assert js_hit.contains("45")
+    }
+}
+
+test "bfr bug F auto-resolved full required namespace keyword and clean error" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let ok_files: Vec<(str, str)> = [
+            ("bfrf/target.cljs", "(ns bfrf.target)\n(def v 1)\n"),
+            ("bfrf/mac.cljc", "(ns bfrf.mac (:require [bfrf.target]))\n(defmacro kw [] `::bfrf.target/vec)\n"),
+            ("bfrf/main.cljs", "(ns bfrf.main (:require [bfrf.target] [bfrf.mac :as m]))\n(def k1 ::bfrf.target/vec)\n(def k2 (m/kw))\n")
+        ]
+        let js = match compile_mem_none("bfrf.main", ok_files.view_of(), 1, false) {
+            .Ok(s) => move s
+            .Err(e) => { dbg(e); assert false; return }
+        }
+        assert js.contains("bfrf.target")
+
+        // Unrequired self-ns must still fail.
+        let self_bad: Vec<(str, str)> = [
+            ("bfrf/selfbad.cljs", "(ns bfrf.selfbad)\n(def k ::bfrf.selfbad/x)\n")
+        ]
+        assert compile_mem_none("bfrf.selfbad", self_bad.view_of(), 1, false).is_err()
+
+        // Reader error must not leak Lower(MissingAlias(...)).
+        let bad_alias: Vec<(str, str)> = [
+            ("bfrf/bad.cljs", "(ns bfrf.bad)\n(def k (quote ::nope/x))\n")
+        ]
+        match compile_mem_none("bfrf.bad", bad_alias.view_of(), 1, false) {
+            .Ok(_) => assert false
+            .Err(msg) => {
+                assert msg.contains("unresolved keyword namespace alias")
+                assert !msg.contains("Lower(MissingAlias")
+            }
+        }
+    }
+}
+
+test "bfr bug G cross-namespace deferred macro compilation" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let files: Vec<(str, str)> = [
+            ("bfrg/printer.cljc", "(ns bfrg.printer)\n(defn fmt [x] (str \"P:\" x))\n"),
+            ("bfrg/core.cljc", "(ns bfrg.core (:require [bfrg.printer :as p]))\n(defn mk [x] (p/fmt x))\n(defmacro defparser [nm v] (let [s (mk v)] (list 'def nm s)))\n"),
+            ("bfrg/user.cljs", "(ns bfrg.user (:require [bfrg.core :as c]))\n(c/defparser my-p \"hi\")\n")
+        ]
+        let js1 = match compile_mem_none("bfrg.user", files.view_of(), 1, false) {
+            .Ok(s) => move s
+            .Err(e) => { dbg(e); assert false; return }
+        }
+        let js4 = match compile_mem_none("bfrg.user", files.view_of(), 4, false) {
+            .Ok(s) => move s
+            .Err(e) => { dbg(e); assert false; return }
+        }
+        assert js1.contains("P:hi")
+        assert js1 == js4
+    }
+}
+
+test "bfr bug H cross-namespace defmethod assert-expr visibility" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let files: Vec<(str, str)> = [
+            ("bfrh/util.cljc", "(ns bfrh.util)\n(defn label [s] (str \"EX:\" s))\n"),
+            ("bfrh/helpers.cljc", "(ns bfrh.helpers (:require [cljs.test] [bfrh.util :as u]))\n(defn wrap-msg [s] (u/label s))\n(defmethod cljs.test/assert-expr 'bfrh-eq? [menv msg form]\n  (let [a (second form) b (nth form 2)]\n    (list 'cljs.test/do-report {:type :pass :message (wrap-msg (str msg a b))})))\n"),
+            ("bfrh/suite.cljs", "(ns bfrh.suite (:require [cljs.test :refer [deftest is]] [bfrh.helpers]))\n(deftest check (is (bfrh-eq? 1 2) \"ok\"))\n")
+        ]
+        let js1 = match compile_mem_none("bfrh.suite", files.view_of(), 1, false) {
+            .Ok(s) => move s
+            .Err(e) => { dbg(e); assert false; return }
+        }
+        let js4 = match compile_mem_none("bfrh.suite", files.view_of(), 4, false) {
+            .Ok(s) => move s
+            .Err(e) => { dbg(e); assert false; return }
+        }
+        assert js1.contains("EX:")
+        assert js1 == js4
+    }
+}
+
+test "bfr bug I parallel isolated unit metadata parity" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let files: Vec<(str, str)> = [
+            ("bfri/mac.cljc", "(ns bfri.mac)\n(defmacro wrap [x] x)\n"),
+            ("bfri/main.cljs", "(ns bfri.main (:require [bfri.mac :as m]))\n(declare ->Cursor)\n(defrecord Cursor [a b])\n(defn f [x] (m/wrap (->Cursor x 2)))\n(def meta-doc (:doc (meta #'->Cursor)))\n(def meta-decl (:declared (meta #'->Cursor)))\n")
+        ]
+        let js1 = match compile_mem_none("bfri.main", files.view_of(), 1, false) {
+            .Ok(s) => move s
+            .Err(e) => { dbg(e); assert false; return }
+        }
+        let js4 = match compile_mem_none("bfri.main", files.view_of(), 4, false) {
+            .Ok(s) => move s
+            .Err(e) => { dbg(e); assert false; return }
+        }
+        assert js1 == js4
+    }
+}
+
+test "bfr S19b and S19c reflection and unrequired direct read invalidate cache" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("blood-cljs-bfr-s19")?
+        defer { let _ = try tmp.close() }
+        let flavor = std.path.host_flavor()
+        let base = tmp.path()
+        let root = std.path.join_in(flavor, base, "src")
+        let cache_dir = std.path.join_in(flavor, base, "cache")
+        assert mkdir_err(std.path.join_in(flavor, root, "s19")).is_ok()
+        assert write_text_err(std.path.join_in(flavor, root, "s19/p.cljs"), "(ns s19.p)\n(def ^{:k 1} x 10)\n(def y 20)\n").is_ok()
+        assert write_text_err(std.path.join_in(flavor, root, "s19/m.cljc"), "(ns s19.m)\n(defmacro intern-keys [] (apply str (interpose \",\" (sort (map name (keys (ns-interns 's19.p)))))))\n(defmacro pub-k [] (str (:k (meta (get (ns-publics 's19.p) 'x)))))\n").is_ok()
+        assert write_text_err(std.path.join_in(flavor, root, "s19/b.cljs"), "(ns s19.b (:require [s19.m :as m]))\n(def ik (m/intern-keys))\n(def pk (m/pub-k))\n").is_ok()
+        assert write_text_err(std.path.join_in(flavor, root, "s19/core.cljs"), "(ns s19.core (:require [s19.p] [s19.b :as b]))\n(def out [b/ik b/pk])\n").is_ok()
+
+        let (js0, _) = match compile_cached_dir_none(root, cache_dir, "s19.core", 1) {
+            .Ok(p) => move p
+            .Err(e) => { dbg(e); assert false; return }
+        }
+        assert js0.contains("\"x,y\"")
+        assert js0.contains("\"1\"")
+
+        // S19b + S19c: rename y -> yy and change :k 1 -> :k 2.
+        assert write_text_err(std.path.join_in(flavor, root, "s19/p.cljs"), "(ns s19.p)\n(def ^{:k 2} x 10)\n(def yy 20)\n").is_ok()
+        let (js1, _) = match compile_cached_dir_none(root, cache_dir, "s19.core", 1) {
+            .Ok(p) => move p
+            .Err(e) => { dbg(e); assert false; return }
+        }
+        assert js1.contains("\"x,yy\"")
+        assert js1.contains("\"2\"")
+    }
+}
+
+test "bfr S20 cached run-all-tests retains remaining test namespace" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("blood-cljs-bfr-s20")?
+        defer { let _ = try tmp.close() }
+        let flavor = std.path.host_flavor()
+        let base = tmp.path()
+        let root = std.path.join_in(flavor, base, "src")
+        let cache_dir = std.path.join_in(flavor, base, "cache")
+        assert mkdir_err(std.path.join_in(flavor, root, "s20")).is_ok()
+        assert write_text_err(std.path.join_in(flavor, root, "s20/a_test.cljs"), "(ns s20.a-test (:require [cljs.test :refer [deftest is]]))\n(deftest t-a (is (= 1 1)))\n").is_ok()
+        assert write_text_err(std.path.join_in(flavor, root, "s20/b_test.cljs"), "(ns s20.b-test (:require [cljs.test :refer [deftest is]]))\n(deftest t-b (is (= 2 2)))\n").is_ok()
+        assert write_text_err(std.path.join_in(flavor, root, "s20/core.cljs"), "(ns s20.core (:require [cljs.test] [s20.a-test] [s20.b-test]))\n(cljs.test/run-all-tests)\n").is_ok()
+
+        let (_, _) = match compile_cached_dir_none(root, cache_dir, "s20.core", 1) {
+            .Ok(p) => move p
+            .Err(e) => { dbg(e); assert false; return }
+        }
+        assert write_text_err(std.path.join_in(flavor, root, "s20/core.cljs"), "(ns s20.core (:require [cljs.test] [s20.a-test]))\n(cljs.test/run-all-tests)\n").is_ok()
+        let (js_hit, _) = match compile_cached_dir_none(root, cache_dir, "s20.core", 1) {
+            .Ok(p) => move p
+            .Err(e) => { dbg(e); assert false; return }
+        }
+        assert js_hit.contains("s20.a-test")
+    }
+}
+
+test "bfr N5 all five variants cached rebuild matches clean build" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("blood-cljs-bfr-n5")?
+        defer { let _ = try tmp.close() }
+        let flavor = std.path.host_flavor()
+        let variants: [(str, bool, bool, bool, bool)] = [
+            ("min4", true, true, true, false),
+            ("min4-findns", true, true, true, true),
+            ("min4-noz", false, true, true, false),
+            ("min4-z-nomacro", true, false, true, false),
+            ("min4-b-nomacrouse", true, true, false, false)
+        ]
+        for vi in 0..variants.len() {
+            let (label, core_has_z, z_has_macro, b_uses_macro, use_find_ns) = variants[vi]
+            let base = std.path.join_in(flavor, tmp.path(), label)
+            let root = std.path.join_in(flavor, base, "src")
+            let cache_dir = std.path.join_in(flavor, base, "cache")
+            assert mkdir_err(std.path.join_in(flavor, root, "n5")).is_ok()
+            let mac_src = "(ns n5.m)\n(defmacro id [x] x)\n(defmacro snap-ns [] (let [names (sort (map (comp str ns-name) (all-ns)))] (list 'quote (vec names))))\n(defmacro has-b? [] (boolean (find-ns 'n5.b)))\n"
+            let a_src = "(ns n5.a)\n(def a 1)\n"
+            let b_src = if b_uses_macro {
+                "(ns n5.b (:require [n5.m :as m]))\n(def b (m/id 2))\n"
+            } else {
+                "(ns n5.b)\n(def b 2)\n"
+            }
+            let z_src = if z_has_macro {
+                "(ns n5.z)\n(defmacro zm [x] x)\n"
+            } else {
+                "(ns n5.z)\n(def z 3)\n"
+            }
+            let core_warm = if core_has_z {
+                "(ns n5.core (:require [n5.a] [n5.b] [n5.z]))\n(def c 0)\n"
+            } else {
+                "(ns n5.core (:require [n5.a] [n5.b]))\n(def c 0)\n"
+            }
+            let n_src = if use_find_ns {
+                "(ns n5.n (:require [n5.m :as m]))\n(def seen-b (m/has-b?))\n"
+            } else {
+                "(ns n5.n (:require [n5.m :as m]))\n(def seen (m/snap-ns))\n"
+            }
+            let core_next = if core_has_z {
+                "(ns n5.core (:require [n5.a] [n5.b] [n5.z] [n5.n]))\n(def c n5.n/seen)\n"
+            } else {
+                "(ns n5.core (:require [n5.a] [n5.b] [n5.n]))\n(def c n5.n/seen)\n"
+            }
+            if use_find_ns {
+                core_next = "(ns n5.core (:require [n5.a] [n5.b] [n5.z] [n5.n]))\n(def c n5.n/seen-b)\n"
+            }
+            assert write_text_err(std.path.join_in(flavor, root, "n5/m.cljc"), mac_src).is_ok()
+            assert write_text_err(std.path.join_in(flavor, root, "n5/a.cljs"), a_src).is_ok()
+            assert write_text_err(std.path.join_in(flavor, root, "n5/b.cljs"), b_src).is_ok()
+            assert write_text_err(std.path.join_in(flavor, root, "n5/z.cljs"), z_src).is_ok()
+            assert write_text_err(std.path.join_in(flavor, root, "n5/core.cljs"), core_warm).is_ok()
+
+            let (_, _) = match compile_cached_dir_none(root, cache_dir, "n5.core", 1) {
+                .Ok(p) => move p
+                .Err(e) => { dbg(e); assert false; return }
+            }
+            assert write_text_err(std.path.join_in(flavor, root, "n5/n.cljs"), n_src).is_ok()
+            assert write_text_err(std.path.join_in(flavor, root, "n5/core.cljs"), core_next).is_ok()
+            let (js_cached, _) = match compile_cached_dir_none(root, cache_dir, "n5.core", 1) {
+                .Ok(p) => move p
+                .Err(e) => { dbg(e); assert false; return }
+            }
+            let js_clean = match compile_clean_dir_none(root, "n5.core", 1) {
+                .Ok(s) => move s
+                .Err(e) => { dbg(e); assert false; return }
+            }
+            let has_cached = if use_find_ns { js_cached.contains("= true") } else { js_cached.contains("\"n5.b\"") }
+            let has_clean = if use_find_ns { js_clean.contains("= true") } else { js_clean.contains("\"n5.b\"") }
+            if has_cached != has_clean {
+                dbg("N5 mismatch in $label: cached=$has_cached clean=$has_clean")
+            }
+            assert has_cached == has_clean
+        }
+    }
+}
+
+test "bfr S4 valid no-resolve forward def compiles" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let files: Vec<(str, str)> = [
+            ("bfrs4/mac.cljc", "(ns bfrs4.mac)\n(defmacro fwd [] `(do (def ~'cache-x 1) ^:cljs.analyzer/no-resolve ~'cache-x))\n"),
+            ("bfrs4/main.cljs", "(ns bfrs4.main (:require [bfrs4.mac :as m]))\n(def out (m/fwd))\n")
+        ]
+        assert compile_mem_none("bfrs4.main", files.view_of(), 1, false).is_ok()
+    }
+}

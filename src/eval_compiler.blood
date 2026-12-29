@@ -2901,9 +2901,17 @@ pub fn InteractiveCompiler.finish_directive(mut c: InteractiveCompiler, move sta
     }
     let taken = std.mem.replace(mut c.program, .None)
     if taken is .Some(p) {
-        let r_aliases: Vec<(str, str)> = Vec.with_capacity(c.aliases.len())
+        let r_aliases: Vec<(str, str)> = Vec.with_capacity(c.aliases.len() + c.r#requires.len())
+        let seen_al: Set<str> = Set.new()
         for i in 0..c.aliases.len() {
+            let _ = seen_al.insert(c.aliases[i].alias.clone())
             r_aliases.push((c.aliases[i].alias.clone(), c.aliases[i].target.clone()))
+        }
+        for i in 0..c.r#requires.len() {
+            let rn = c.r#requires[i]
+            if rn != c.ns_name && seen_al.insert(rn.clone()) {
+                r_aliases.push((rn.clone(), rn.clone()))
+            }
         }
         let r_refers: Vec<(str, str, str)> = Vec.with_capacity(c.resolution.refers.len())
         for i in 0..c.resolution.refers.len() {

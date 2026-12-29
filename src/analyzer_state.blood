@@ -3147,11 +3147,22 @@ priv fn an_ensure_reader_view_for(mut a: Analyzer, has_sq: bool) -> light_cljs.c
         .Some(v) => v
         .None => {
             let v = light_cljs.compiler_reader.NamespaceView.new(a.ns, a.source_id)
+            let seen_al: Set<str> = Set.new()
             for i in 0..a.aliases.len() {
+                let _ = seen_al.insert(a.aliases[i].alias.clone())
                 v.aliases.insert(
                     light_cljs.compiler_data.Name.new(.None, a.aliases[i].alias),
                     light_cljs.compiler_data.Name.new(.None, a.aliases[i].target)
                 )
+            }
+            for i in 0..a.r#requires.len() {
+                let rn = a.r#requires[i]
+                if rn != a.ns && seen_al.insert(rn.clone()) {
+                    v.aliases.insert(
+                        light_cljs.compiler_data.Name.new(.None, rn),
+                        light_cljs.compiler_data.Name.new(.None, rn)
+                    )
+                }
             }
             a.reader_view_has_sq = false
             a.reader_view_globals = 0
@@ -3681,7 +3692,13 @@ priv fn an_keyword_name(
                 }
                 match found {
                     .Some(t) => .Some(t)
-                    .None => fail an_error(a, id, .UnresolvedSymbol("keyword namespace alias $alias"))
+                    .None => {
+                        if alias != a.ns && an_required(a, alias) {
+                            .Some(alias.clone())
+                        } else {
+                            fail an_error(a, id, .UnresolvedSymbol("keyword namespace alias $alias"))
+                        }
+                    }
                 }
             }
         }
