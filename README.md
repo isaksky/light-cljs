@@ -46,7 +46,7 @@ Under Closure Compiler `:advanced`, a missing `^js` type hint can silently mangl
 ;; light-cljs release              => browser.newPage()
 ```
 
-light-cljs optimizes while the code is still Clojure—whole-program dead-code elimination, protocol specialization, collection edit fusing, constant folding (including `^:const` map lookups), and runtime slicing—and leaves JavaScript property names alone. Skipping Closure does not mean shipping larger or slower bundles on real codebases: on 50k–200k-line benchmarks, gzipped output is 7–15% smaller and steady-state runtime is 14–16% faster than shadow-cljs.
+light-cljs optimizes while the code is still Clojure—whole-program dead-code elimination, protocol specialization, collection edit fusing, constant folding (including `^:const` map lookups), and runtime slicing—and leaves JavaScript property names alone. On the generated 50k and 200k projects, light-cljs produced gzipped bundles 22.1% and 30.3% smaller than shadow-cljs and used 14.5% and 17.1% less time per iteration in Node, respectively.
 
 ### Fast release builds, not just fast watch reloads
 
@@ -56,27 +56,31 @@ Read [Why light-cljs exists](docs/rationale.md) for the full design rationale.
 
 ## Benchmarks
 
-On a generated 200,000-line ClojureScript codebase (`:advanced` release, default single job `--jobs 1`, Apple M3 Ultra VM, December 2026):
+On December 28, 2026, we compared `:advanced` releases of a generated 200,000-line ClojureScript project on an Apple M3 Ultra VM. These figures compare light-cljs using its default single job with shadow-cljs.
 
-- **22.6× faster** clean release builds (`1.76 s` vs. `39.72 s` in shadow-cljs; **`0.50 s`** with `--jobs 16`)
-- **5.8× less RAM** peak build memory (`0.70 GB` vs. `4.07 GB`)
-- **15.4% smaller** gzipped output (`848 KB` vs. `1,003 KB`)
-- **16% faster** steady-state runtime (`17.85` vs. `21.25 ms/iter` on Node 26)
+- **22.7× faster** clean release builds (`1.89 s` vs. `43.02 s`)
+- **76% less peak build memory** (`0.96 GB` vs. `4.04 GB`)
+- **30.3% smaller** gzipped output (`699 KB` vs. `1,003 KB`)
+- **17.1% less time per iteration** in steady state (`20.04 ms/iter` vs. `24.17 ms/iter` on Node 26)
 
 | Measure | Size | light-cljs (BBP) | shadow-cljs 3.5.3 | clojurific (Vite 8) | light vs. shadow |
 | --- | --- | ---: | ---: | ---: | ---: |
-| Clean release build | 50k | **0.47 s** (0.27 GB) | 16.08 s (2.52 GB) | 5.12 s (1.86 GB) | **33.9× faster, 9.5× less RAM** |
-| Cached (no changes) | 50k | **0.07 s** (0.09 GB) | 13.25 s (5.98 s warm JVM) | 2.87 s (1.16 GB) | **190× faster** (86× warm) |
-| Cached (one-file edit) | 50k | **0.27 s** (0.15 GB) | 13.48 s (1.75 GB) | 3.06 s (1.16 GB) | **49× faster** |
-| Clean release build | 200k | **1.76 s** (0.70 GB) | 39.72 s (4.07 GB) | 9.67 s (3.24 GB) | **22.6× faster, 5.8× less RAM** |
-| Cached (no changes) | 200k | **0.23 s** (0.28 GB) | 32.90 s (23.54 s warm JVM) | 6.24 s (3.25 GB) | **140× faster** (100× warm) |
-| Cached (one-file edit) | 200k | **0.99 s** (0.48 GB) | 32.53 s (3.64 GB) | 6.40 s (3.30 GB) | **33× faster** |
-| Gzipped bundle (`gzip -9`) | 50k / 200k | **260 KB / 848 KB** | 281 KB / 1,003 KB | 372 KB / 1,295 KB | **-7.4% / -15.4%** |
-| Steady state (Node 26) | 50k / 200k | **3.98 / 17.85 ms/iter** | 4.65 / 21.25 ms/iter | 4.22 / 19.44 ms/iter | **14% / 16% faster** |
+| Clean release build | 50k | **0.47 s** (0.29 GB) | 16.43 s (2.71 GB) | 5.24 s (1.91 GB) | **35.0× faster, 89% less RAM** |
+| Cached (no changes) | 50k | **0.071 s** (0.12 GB) | 13.96 s (6.09 s best warm JVM) | 2.95 s (1.18 GB) | **195× faster (85× warm)** |
+| Cached (one-file edit) | 50k | **0.27 s** (0.18 GB) | 14.07 s (1.99 GB) | 3.19 s (1.22 GB) | **53.0× faster** |
+| Clean release build | 200k | **1.89 s** (0.96 GB) | 43.02 s (4.04 GB) | 10.24 s (3.30 GB) | **22.7× faster, 76% less RAM** |
+| Cached (no changes) | 200k | **0.26 s** (0.43 GB) | 35.07 s (26.35 s best warm JVM) | 6.66 s (3.31 GB) | **134× faster (100× warm)** |
+| Cached (one-file edit) | 200k | **1.05 s** (0.54 GB) | 35.09 s (3.44 GB) | 6.88 s (3.24 GB) | **33.4× faster** |
+| Gzipped bundle (`gzip -9`) | 50k / 200k | **219 KB / 699 KB** | 281 KB / 1,003 KB | 372 KB / 1,295 KB | **22.1% / 30.3% smaller** |
+| Steady state (Node 26) | 50k / 200k | **4.60 / 20.04 ms/iter** | 5.38 / 24.17 ms/iter | 4.92 / 22.12 ms/iter | **14.5% / 17.1% less time** |
 
-*Parallel `--jobs 8` / `--jobs 16` drops clean builds to **0.16 s** (50k) and **0.50 s** (200k), unchanged cached rebuilds to **0.02 s** / **0.06 s**, and one-file edits to **0.18 s** / **0.40 s**. Full tables, ranges, and reproduction steps are in the [benchmarks page](https://isaksky.github.io/light-cljs/benchmarks/) and [benchmarks/three-way-comparison.md](benchmarks/three-way-comparison.md).*
+With `--jobs 8` at 50k and `--jobs 16` at 200k, clean builds took **0.19 s** and **0.60 s**. Unchanged rebuilds took 0.025 s and 0.075 s, and one-file edits took 0.12 s and 0.33 s.
 
-**Where light-cljs still loses:** cold 1-iteration startup on Node is 1–8% slower than shadow-cljs (overtaken within 10 iterations). We [target bundle size on 50k+ line projects](docs/rationale.md#which-projects-do-we-optimize-for-size), so small apps under 10k lines can be larger after gzip—for example, in our [Chromium browser benchmarks](benchmarks/runtime-vs-shadow.md), TodoMVC was 13% larger gzipped and took 1.23× longer to become interactive, while adding 1,000 todos faster (`753 ms` vs. `935 ms`). Some lazy-seq pipelines also remain slower than upstream ClojureScript.
+Comparisons use unrounded medians. The warm-JVM time is the best of four shadow-cljs releases in one process. See the [benchmark tables](https://isaksky.github.io/light-cljs/benchmarks/) or the [full report, samples and reproduction steps](benchmarks/three-way-comparison.md).
+
+**Startup.** In a fresh Node process, light-cljs produced its first output after 283 ms at 200k, compared with 311 ms for shadow-cljs. At 50k the medians were close (124 ms vs. 127 ms) and the ranges overlapped.
+
+**Small apps.** We [optimize bundle size for projects with 50k+ lines](docs/rationale.md#which-projects-do-we-optimize-for-size). In the separate [November 2026 Chromium benchmarks](benchmarks/runtime-vs-shadow.md#2026-11-24-the-real-workloads-after-the-second-round-light-cljs-1126), TodoMVC was 13% larger gzipped and took 23% longer to become interactive, but added 1,000 todos in `753 ms` vs. `935 ms`. Some lazy-seq pipelines also remain slower than upstream ClojureScript.
 
 ## What's included
 

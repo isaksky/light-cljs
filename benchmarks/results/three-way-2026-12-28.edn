@@ -1,0 +1,583 @@
+;; Samples from generated-project/compare-three-way.bb and the parallel runs in three-way-comparison.md.
+;; Rounds and positions are zero-based. Parallel keys are job counts. Load is [1m 5m 15m].
+;; Times are in seconds unless marked -ms. Memory is peak RSS in decimal GB.
+{:environment
+ {:light-cljs
+  {:sha256
+   "d5d590609fd3171b9f2a71af450194b8bc325d63907202fddcd7d5ede8061a96",
+   :commit "9aaf5af724ad03653bc5842a448788d1df563c50"},
+  :shadow-cljs "3.5.3",
+  :date "2026-12-28",
+  :timezone "America/Denver",
+  :pgo "bb scripts/build_pgo.bb",
+  :babashka "1.13.230",
+  :v8 "14.6.202.34-node.40",
+  :jdk "openjdk version \"25.0.2\" 2026-01-20",
+  :node "v26.12.1",
+  :machine
+  {:model "VirtualMac2,1",
+   :cpu "Apple M3 Ultra (Virtual)",
+   :cpus 24,
+   :memory-gib 32},
+  :os "macOS 15.7.3",
+  :blood "0.0.26",
+  :clojure-cli "Clojure CLI version 1.12.7.1681",
+  :clojurific
+  {:commit "10171dd17e5d47db1e2de67485d29e0fb5b28336",
+   :package-version "0.12.17",
+   :vite "8.4.5",
+   :rolldown "1.5.1"}}
+ :paired-200k-clean
+ {:binaries
+  {:previous {:commit "c4b96fbb9d0a558dd7362abfa3b0ad4869c98126", :sha256 "ba2635724c09b1c6cfc70d590c75257168d61b4294f6559524fe719313cc64b3"}
+   :current {:commit "9aaf5af724ad03653bc5842a448788d1df563c50", :sha256 "d5d590609fd3171b9f2a71af450194b8bc325d63907202fddcd7d5ede8061a96"}}
+  :samples
+  {:previous
+   [{:load [5.81 7.53 8.1], :user-s 1.85, :peak-memory-gb 0.703512576, :wall-s 2.077392375, :round 0, :output-sha256 "63d8bcad10b4b24852214d4eb8104540930027f0804d2fb26d15d34503d3426f", :position 0, :system-s 0.21}
+    {:load [5.83 7.51 8.09], :user-s 1.79, :peak-memory-gb 0.693387264, :wall-s 1.982485375, :round 1, :output-sha256 "63d8bcad10b4b24852214d4eb8104540930027f0804d2fb26d15d34503d3426f", :position 1, :system-s 0.17}
+    {:load [5.68 7.45 8.07], :user-s 1.78, :peak-memory-gb 0.69246976, :wall-s 1.942860166, :round 2, :output-sha256 "63d8bcad10b4b24852214d4eb8104540930027f0804d2fb26d15d34503d3426f", :position 0, :system-s 0.14}
+    {:load [5.63 7.41 8.05], :user-s 1.77, :peak-memory-gb 0.74948608, :wall-s 1.978235167, :round 3, :output-sha256 "63d8bcad10b4b24852214d4eb8104540930027f0804d2fb26d15d34503d3426f", :position 1, :system-s 0.19}
+    {:load [5.63 7.41 8.05], :user-s 1.83, :peak-memory-gb 0.81477632, :wall-s 2.040016334, :round 4, :output-sha256 "63d8bcad10b4b24852214d4eb8104540930027f0804d2fb26d15d34503d3426f", :position 0, :system-s 0.19}
+    {:load [5.52 7.33 8.01], :user-s 1.85, :peak-memory-gb 0.69009408, :wall-s 2.016484125, :round 5, :output-sha256 "63d8bcad10b4b24852214d4eb8104540930027f0804d2fb26d15d34503d3426f", :position 1, :system-s 0.16}]
+   :current
+   [{:load [5.81 7.53 8.1], :user-s 1.8, :peak-memory-gb 0.90791936, :wall-s 1.952779542, :round 0, :output-sha256 "9c94cc4054d6f41df91e0c0e620424f66549f0c7589fff9bb45e9487c4dffb9f", :position 1, :system-s 0.14}
+    {:load [5.83 7.51 8.09], :user-s 1.78, :peak-memory-gb 0.988135424, :wall-s 1.958515792, :round 1, :output-sha256 "9c94cc4054d6f41df91e0c0e620424f66549f0c7589fff9bb45e9487c4dffb9f", :position 0, :system-s 0.15}
+    {:load [5.68 7.45 8.07], :user-s 1.73, :peak-memory-gb 0.947437568, :wall-s 1.866364792, :round 2, :output-sha256 "9c94cc4054d6f41df91e0c0e620424f66549f0c7589fff9bb45e9487c4dffb9f", :position 1, :system-s 0.12}
+    {:load [5.68 7.45 8.07], :user-s 1.73, :peak-memory-gb 1.041186816, :wall-s 1.906820167, :round 3, :output-sha256 "9c94cc4054d6f41df91e0c0e620424f66549f0c7589fff9bb45e9487c4dffb9f", :position 0, :system-s 0.16}
+    {:load [5.74 7.4 8.04], :user-s 1.74, :peak-memory-gb 1.01720064, :wall-s 1.931803791, :round 4, :output-sha256 "9c94cc4054d6f41df91e0c0e620424f66549f0c7589fff9bb45e9487c4dffb9f", :position 1, :system-s 0.17}
+    {:load [5.74 7.4 8.04], :user-s 1.71, :peak-memory-gb 1.006174208, :wall-s 1.865422709, :round 5, :output-sha256 "9c94cc4054d6f41df91e0c0e620424f66549f0c7589fff9bb45e9487c4dffb9f", :position 0, :system-s 0.14}]}}
+ :previous-cached-outputs
+ {50000
+  {:bytes 1064040,
+   :gzip 260157,
+   :sha256
+   "68150262fcac2815d7c4d49e235da6aa66e3fa035798c6be242fdd2eec2c4036",
+   :checksum "183853"},
+  200000
+  {:bytes 3593857,
+   :gzip 847974,
+   :sha256
+   "4c580226de8fc1d58555a9167398aa9aba446c11ac54faa2326ed82351ca2018",
+   :checksum "484264"}}
+ :workloads
+ {50000
+   {:manifest
+    {:waste-expectations
+     {:best-effort 275,
+      :compile-time 28,
+      :never-loaded 21,
+      :removable 704,
+      :retained 102},
+     :top-level-forms 3854,
+     :code-lines 50073,
+     :physical-lines 53778,
+     :worker-namespaces 112,
+     :source-namespaces 149,
+     :bytes 2500573,
+     :distinct-line-ratio 0.7475,
+     :generator-options {:seed 42, :lines 50000, :namespace-lines 400}}
+    :leaf "src/workload/daigroulhe.cljs"
+    :options
+    {:build-runs 5,
+     :runtime-runs 9,
+     :runtime [1 20 80],
+     :import-runs 9,
+     :cold-cljf-runs 2,
+     :warm-jvm 4,
+     :max-load 1000.0}
+    :builds
+    {:clean
+      {:light
+       [{:load [10.2 8.14 6.52], :user-s 0.42, :peak-memory-gb 0.294977536, :wall-s 0.459706, :round 0, :position 0, :system-s 0.03}
+        {:load [11.84 8.77 6.82], :user-s 0.43, :peak-memory-gb 0.271630336, :wall-s 0.474744541, :round 1, :position 2, :system-s 0.03}
+        {:load [10.93 8.68 6.81], :user-s 0.43, :peak-memory-gb 0.260112384, :wall-s 0.469567875, :round 2, :position 1, :system-s 0.03}
+        {:load [11.8 8.97 6.95], :user-s 0.43, :peak-memory-gb 0.29958144, :wall-s 0.474193292, :round 3, :position 0, :system-s 0.03}
+        {:load [11.52 9.31 7.17], :user-s 0.42, :peak-memory-gb 0.287686656, :wall-s 0.465273292, :round 4, :position 1, :system-s 0.03}]
+       :shadow
+       [{:load [10.2 8.14 6.52], :user-s 70.99, :peak-memory-gb 2.746236928, :wall-s 16.395714375, :round 0, :position 1, :system-s 28.49}
+        {:load [9.95 8.21 6.58], :user-s 71.71, :peak-memory-gb 2.669019136, :wall-s 16.341077125, :round 1, :position 0, :system-s 29.35}
+        {:load [10.93 8.68 6.81], :user-s 70.48, :peak-memory-gb 2.606153728, :wall-s 17.119123458, :round 2, :position 2, :system-s 29.45}
+        {:load [11.98 9.06 6.99], :user-s 73.33, :peak-memory-gb 2.705850368, :wall-s 16.434032708, :round 3, :position 2, :system-s 30.72}
+        {:load [12.53 9.33 7.13], :user-s 71.65, :peak-memory-gb 2.713714688, :wall-s 16.831976834, :round 4, :position 0, :system-s 33.16}]
+       :clojurific
+       [{:load [9.77 8.14 6.55], :user-s 27.76, :peak-memory-gb 1.810087936, :cljf-removed-stmts 7867, :wall-s 5.235086583, :cljf-compile-s 3.637, :cljf-minify-s 0.21, :round 0, :cljf-vite-s 1.35, :cljf-prune-s 0.745, :position 2, :cljf-renamed-props 644, :system-s 11.88}
+        {:load [11.91 8.73 6.8], :user-s 28.36, :peak-memory-gb 1.90980096, :cljf-removed-stmts 7867, :wall-s 5.304706375, :cljf-compile-s 3.774, :cljf-minify-s 0.196, :round 1, :cljf-vite-s 1.29, :cljf-prune-s 0.72, :position 1, :cljf-renamed-props 644, :system-s 12.78}
+        {:load [11.84 8.77 6.82], :user-s 28.19, :peak-memory-gb 2.29285888, :cljf-removed-stmts 7867, :wall-s 5.534917875, :cljf-compile-s 3.958, :cljf-minify-s 0.209, :round 2, :cljf-vite-s 1.33, :cljf-prune-s 0.711, :position 0, :cljf-renamed-props 644, :system-s 16.09}
+        {:load [11.8 8.97 6.95], :user-s 27.29, :peak-memory-gb 1.996865536, :cljf-removed-stmts 7867, :wall-s 5.227637042, :cljf-compile-s 3.739, :cljf-minify-s 0.204, :round 3, :cljf-vite-s 1.28, :cljf-prune-s 0.71, :position 1, :cljf-renamed-props 644, :system-s 13.73}
+        {:load [11.52 9.31 7.17], :user-s 28.87, :peak-memory-gb 1.778597888, :cljf-removed-stmts 7867, :wall-s 5.23075075, :cljf-compile-s 3.634, :cljf-minify-s 0.211, :round 4, :cljf-vite-s 1.34, :cljf-prune-s 0.754, :position 2, :cljf-renamed-props 644, :system-s 11.53}]}
+      :cached
+      {:light
+       [{:load [13.47 10.04 7.51], :user-s 0.05, :peak-memory-gb 0.11902976, :wall-s 0.071802708, :round 0, :position 0, :system-s 0.01}
+        {:load [11.11 9.8 7.51], :user-s 0.05, :peak-memory-gb 0.11902976, :wall-s 0.071472083, :round 1, :position 2, :system-s 0.01}
+        {:load [10.87 9.77 7.51], :user-s 0.05, :peak-memory-gb 0.11902976, :wall-s 0.068718958, :round 2, :position 1, :system-s 0.01}
+        {:load [10.09 9.65 7.51], :user-s 0.05, :peak-memory-gb 0.11902976, :wall-s 0.072081041, :round 3, :position 0, :system-s 0.01}
+        {:load [10.45 9.84 7.65], :user-s 0.05, :peak-memory-gb 0.11902976, :wall-s 0.0681905, :round 4, :position 1, :system-s 0.01}]
+       :shadow
+       [{:load [13.47 10.04 7.51], :user-s 65.13, :peak-memory-gb 2.56704512, :wall-s 14.061870875, :round 0, :position 1, :system-s 8.26}
+        {:load [12.29 9.94 7.52], :user-s 64.03, :peak-memory-gb 1.729773568, :wall-s 13.934014958, :round 1, :position 0, :system-s 8.52}
+        {:load [10.87 9.77 7.51], :user-s 65.85, :peak-memory-gb 1.873772544, :wall-s 14.112528833, :round 2, :position 2, :system-s 9.01}
+        {:load [10.09 9.65 7.51], :user-s 65.5, :peak-memory-gb 1.536720896, :wall-s 13.959402459, :round 3, :position 2, :system-s 8.7}
+        {:load [11.74 10.04 7.68], :user-s 64.83, :peak-memory-gb 1.682997248, :wall-s 13.638256, :round 4, :position 0, :system-s 7.06}]
+       :clojurific
+       [{:load [12.4 9.93 7.5], :user-s 8.88, :peak-memory-gb 1.237090304, :cljf-removed-stmts 7867, :wall-s 3.032748958, :cljf-compile-s 1.388, :cljf-minify-s 0.213, :round 0, :cljf-vite-s 1.36, :cljf-prune-s 0.753, :position 2, :cljf-renamed-props 644, :system-s 4.27}
+        {:load [11.11 9.8 7.51], :user-s 8.93, :peak-memory-gb 1.161281536, :cljf-removed-stmts 7867, :wall-s 2.962843584, :cljf-compile-s 1.383, :cljf-minify-s 0.216, :round 1, :cljf-vite-s 1.33, :cljf-prune-s 0.75, :position 1, :cljf-renamed-props 644, :system-s 3.91}
+        {:load [11.11 9.8 7.51], :user-s 8.81, :peak-memory-gb 1.156677632, :cljf-removed-stmts 7867, :wall-s 2.945330417, :cljf-compile-s 1.396, :cljf-minify-s 0.209, :round 2, :cljf-vite-s 1.31, :cljf-prune-s 0.741, :position 0, :cljf-renamed-props 644, :system-s 3.82}
+        {:load [10.09 9.65 7.51], :user-s 8.6, :peak-memory-gb 1.179369472, :cljf-removed-stmts 7867, :wall-s 2.942354541, :cljf-compile-s 1.374, :cljf-minify-s 0.2, :round 3, :cljf-vite-s 1.32, :cljf-prune-s 0.719, :position 1, :cljf-renamed-props 644, :system-s 4.48}
+        {:load [10.45 9.84 7.65], :user-s 8.83, :peak-memory-gb 1.210138624, :cljf-removed-stmts 7867, :wall-s 2.946520208, :cljf-compile-s 1.357, :cljf-minify-s 0.212, :round 4, :cljf-vite-s 1.34, :cljf-prune-s 0.745, :position 2, :cljf-renamed-props 644, :system-s 3.99}]}
+      :leaf
+      {:light
+       [{:load [10.45 9.84 7.65], :user-s 0.23, :peak-memory-gb 0.156237824, :wall-s 0.260220875, :round 0, :position 0, :system-s 0.02}
+        {:load [8.54 9.43 7.59], :user-s 0.24, :peak-memory-gb 0.186089472, :wall-s 0.285802, :round 1, :position 2, :system-s 0.03}
+        {:load [8.74 9.46 7.61], :user-s 0.23, :peak-memory-gb 0.178765824, :wall-s 0.267209208, :round 2, :position 1, :system-s 0.02}
+        {:load [8.63 9.4 7.62], :user-s 0.23, :peak-memory-gb 0.157351936, :wall-s 0.260637875, :round 3, :position 0, :system-s 0.02}
+        {:load [8.3 9.26 7.63], :user-s 0.23, :peak-memory-gb 0.180666368, :wall-s 0.265622333, :round 4, :position 1, :system-s 0.02}]
+       :shadow
+       [{:load [9.93 9.74 7.63], :user-s 66.01, :peak-memory-gb 1.90111744, :wall-s 14.135949667, :round 0, :position 1, :system-s 8.72}
+        {:load [9.47 9.64 7.63], :user-s 66.92, :peak-memory-gb 2.120613888, :wall-s 13.962382334, :round 1, :position 0, :system-s 7.84}
+        {:load [8.74 9.46 7.61], :user-s 66.21, :peak-memory-gb 1.757609984, :wall-s 14.017119625, :round 2, :position 2, :system-s 9.02}
+        {:load [8.58 9.38 7.62], :user-s 68.25, :peak-memory-gb 2.226372608, :wall-s 14.27964375, :round 3, :position 2, :system-s 8.3}
+        {:load [9.03 9.45 7.67], :user-s 66.26, :peak-memory-gb 1.99196672, :wall-s 14.066261708, :round 4, :position 0, :system-s 8.0}]
+       :clojurific
+       [{:load [9.25 9.6 7.6], :user-s 10.37, :peak-memory-gb 1.23510784, :cljf-removed-stmts 7867, :wall-s 3.125570875, :cljf-compile-s 1.568, :cljf-minify-s 0.197, :round 0, :cljf-vite-s 1.3, :cljf-prune-s 0.711, :position 2, :cljf-renamed-props 644, :system-s 4.55}
+        {:load [8.54 9.43 7.59], :user-s 10.14, :peak-memory-gb 1.15195904, :cljf-removed-stmts 7867, :wall-s 3.188102292, :cljf-compile-s 1.548, :cljf-minify-s 0.211, :round 1, :cljf-vite-s 1.38, :cljf-prune-s 0.749, :position 1, :cljf-renamed-props 644, :system-s 4.49}
+        {:load [8.54 9.43 7.59], :user-s 10.19, :peak-memory-gb 1.223000064, :cljf-removed-stmts 7867, :wall-s 3.186344709, :cljf-compile-s 1.602, :cljf-minify-s 0.214, :round 2, :cljf-vite-s 1.33, :cljf-prune-s 0.737, :position 0, :cljf-renamed-props 644, :system-s 4.27}
+        {:load [8.63 9.4 7.62], :user-s 10.11, :peak-memory-gb 1.15359744, :cljf-removed-stmts 7867, :wall-s 3.2297015, :cljf-compile-s 1.612, :cljf-minify-s 0.21, :round 3, :cljf-vite-s 1.37, :cljf-prune-s 0.748, :position 1, :cljf-renamed-props 644, :system-s 4.97}
+        {:load [8.3 9.26 7.63], :user-s 10.78, :peak-memory-gb 1.226768384, :cljf-removed-stmts 7867, :wall-s 3.18223025, :cljf-compile-s 1.594, :cljf-minify-s 0.198, :round 4, :cljf-vite-s 1.34, :cljf-prune-s 0.733, :position 2, :cljf-renamed-props 644, :system-s 4.38}]}}
+    :parallel
+    {:reference-sha256 "b824cbcc21ac56cbc3cb2aee1590cc8c03c1d1fcaac4cc0b2f684b798bd41492"
+     :leaf-sha256 ["b824cbcc21ac56cbc3cb2aee1590cc8c03c1d1fcaac4cc0b2f684b798bd41492" "b824cbcc21ac56cbc3cb2aee1590cc8c03c1d1fcaac4cc0b2f684b798bd41492" "b824cbcc21ac56cbc3cb2aee1590cc8c03c1d1fcaac4cc0b2f684b798bd41492"]
+     :clean
+     {8
+      [{:load [5.44 7.62 8.15], :user-s 0.69, :peak-memory-gb 0.437420032, :wall-s 0.185143875, :round 0, :position 0, :system-s 0.12}
+       {:load [5.44 7.62 8.15], :user-s 0.69, :peak-memory-gb 0.432963584, :wall-s 0.18351325, :round 1, :position 1, :system-s 0.12}
+       {:load [5.44 7.62 8.15], :user-s 0.71, :peak-memory-gb 0.427393024, :wall-s 0.189883459, :round 2, :position 0, :system-s 0.13}]
+      16
+      [{:load [5.44 7.62 8.15], :user-s 0.76, :peak-memory-gb 0.498597888, :wall-s 0.17877975, :round 0, :position 1, :system-s 0.21}
+       {:load [5.44 7.62 8.15], :user-s 0.77, :peak-memory-gb 0.47529984, :wall-s 0.183372166, :round 1, :position 0, :system-s 0.23}
+       {:load [5.44 7.62 8.15], :user-s 0.76, :peak-memory-gb 0.480198656, :wall-s 0.179958083, :round 2, :position 1, :system-s 0.21}]}
+     :cached
+     {8
+      [{:load [5.44 7.62 8.15], :user-s 0.04, :peak-memory-gb 0.125976576, :wall-s 0.025139542, :round 0, :position 0, :system-s 0.02}
+       {:load [5.44 7.62 8.15], :user-s 0.04, :peak-memory-gb 0.128057344, :wall-s 0.025752375, :round 1, :position 1, :system-s 0.02}
+       {:load [5.44 7.62 8.15], :user-s 0.03, :peak-memory-gb 0.125304832, :wall-s 0.02457425, :round 2, :position 0, :system-s 0.02}]
+      16
+      [{:load [5.44 7.62 8.15], :user-s 0.04, :peak-memory-gb 0.129253376, :wall-s 0.023907083, :round 0, :position 1, :system-s 0.03}
+       {:load [5.44 7.62 8.15], :user-s 0.04, :peak-memory-gb 0.129957888, :wall-s 0.02498825, :round 1, :position 0, :system-s 0.04}
+       {:load [5.44 7.62 8.15], :user-s 0.04, :peak-memory-gb 0.12918784, :wall-s 0.025566333, :round 2, :position 1, :system-s 0.04}]}
+     :leaf
+     {8
+      [{:load [5.44 7.62 8.15], :user-s 0.25, :peak-memory-gb 0.194379776, :wall-s 0.115435083, :round 0, :position 0, :system-s 0.05}
+       {:load [5.33 7.56 8.13], :user-s 0.26, :peak-memory-gb 0.200835072, :wall-s 0.116940958, :round 1, :position 1, :system-s 0.06}
+       {:load [5.33 7.56 8.13], :user-s 0.25, :peak-memory-gb 0.200425472, :wall-s 0.115845, :round 2, :position 0, :system-s 0.06}]
+      16
+      [{:load [5.44 7.62 8.15], :user-s 0.28, :peak-memory-gb 0.196837376, :wall-s 0.121097291, :round 0, :position 1, :system-s 0.15}
+       {:load [5.44 7.62 8.15], :user-s 0.28, :peak-memory-gb 0.200409088, :wall-s 0.11835025, :round 1, :position 0, :system-s 0.12}
+       {:load [5.33 7.56 8.13], :user-s 0.29, :peak-memory-gb 0.19685376, :wall-s 0.150426417, :round 2, :position 1, :system-s 0.29}]}}
+    :cljf-cold
+    [{:load [8.53 9.25 7.68], :user-s 37.24, :peak-memory-gb 2.19471872, :cljf-removed-stmts 7867, :wall-s 7.232392834, :cljf-compile-s 5.688, :cljf-minify-s 0.2, :round 0, :cljf-vite-s 1.3, :cljf-prune-s 0.713, :cljf-renamed-props 644, :system-s 16.52}
+     {:load [8.81 9.3 7.7], :user-s 37.26, :peak-memory-gb 2.06954496, :cljf-removed-stmts 7867, :wall-s 7.296966084, :cljf-compile-s 5.728, :cljf-minify-s 0.201, :round 1, :cljf-vite-s 1.31, :cljf-prune-s 0.708, :cljf-renamed-props 644, :system-s 17.44}]
+    :warm-jvm
+    {:builds
+     [{:wall-s 10.363451375, :cpu-s 58.317351}
+      {:wall-s 6.830062458, :cpu-s 15.309824}
+      {:wall-s 6.087808209, :cpu-s 8.938741}
+      {:wall-s 6.257609542, :cpu-s 9.140335}],
+     :process
+     {:wall-s 33.115644291,
+      :user-s 96.47,
+      :system-s 10.24,
+      :peak-memory-gb 2.326003712,
+      :peak-footprint-gb 2.07592768,
+      :load [8.29 9.17 7.67]}}
+    :outputs
+    {:light
+     {:path "out/light/workload.main.js",
+      :bytes 792741,
+      :gzip 218994,
+      :checksum "183853",
+      :waste-strict-ok true,
+      :waste-report
+      "out/light/workload.main.js: 792741 bytes, 100/1130 waste markers retained\n  arity          best-effort   14/51\n  chain          removable     0/112\n  common         removable     0/2\n  defmethod      retained      86/102\n  extension      best-effort   0/112\n  helper         removable     0/224\n  idle           removable     0/21\n  kernel         removable     0/121\n  macro          compile-time  0/28\n  orphan         never-loaded  0/21\n  protocol-impl  best-effort   0/112\n  record         removable     0/112\n  waste-only     removable     0/112"},
+     :shadow
+     {:path "out/shadow.js",
+      :bytes 1167005,
+      :gzip 280970,
+      :checksum "183853",
+      :waste-strict-ok true,
+      :waste-report
+      "out/shadow.js: 1167005 bytes, 116/1130 waste markers retained\n  arity          best-effort   14/51\n  chain          removable     0/112\n  common         removable     0/2\n  defmethod      retained      102/102\n  extension      best-effort   0/112\n  helper         removable     0/224\n  idle           removable     0/21\n  kernel         removable     0/121\n  macro          compile-time  0/28\n  orphan         never-loaded  0/21\n  protocol-impl  best-effort   0/112\n  record         removable     0/112\n  waste-only     removable     0/112"},
+     :clojurific
+     {:path "cljf-run/dist/bench.mjs",
+      :bytes 1811275,
+      :gzip 372003,
+      :checksum "183853",
+      :waste-strict-ok false,
+      :waste-report
+      "cljf-run/dist/bench.mjs: 1811275 bytes, 327/1130 waste markers retained\n  arity          best-effort   20/51\n  chain          removable     0/112\n  common         removable     0/2\n  defmethod      retained      102/102\n  extension      best-effort   0/112\n  helper         removable     112/224\n  idle           removable     7/21\n  kernel         removable     0/121\n  macro          compile-time  0/28\n  orphan         never-loaded  0/21\n  protocol-impl  best-effort   86/112\n  record         removable     0/112\n  waste-only     removable     0/112\n  STRICT: removable markers survived"}}
+    :runtime
+    {1
+      {:expected "27915"
+       :light
+       [{:load [7.09 8.78 7.59], :user-s 0.13, :peak-memory-gb 0.067600384, :first-output-s 0.123933875, :wall-s 0.126639416, :round 0, :position 0, :system-s 0.01}
+        {:load [7.09 8.78 7.59], :user-s 0.13, :peak-memory-gb 0.069271552, :first-output-s 0.123673334, :wall-s 0.126522084, :round 1, :position 2, :system-s 0.01}
+        {:load [7.09 8.78 7.59], :user-s 0.13, :peak-memory-gb 0.069124096, :first-output-s 0.123904958, :wall-s 0.126722917, :round 2, :position 1, :system-s 0.01}
+        {:load [7.09 8.78 7.59], :user-s 0.13, :peak-memory-gb 0.069632, :first-output-s 0.123044459, :wall-s 0.125765875, :round 3, :position 0, :system-s 0.01}
+        {:load [7.09 8.78 7.59], :user-s 0.13, :peak-memory-gb 0.068665344, :first-output-s 0.122307041, :wall-s 0.125210416, :round 4, :position 1, :system-s 0.01}
+        {:load [7.09 8.78 7.59], :user-s 0.13, :peak-memory-gb 0.0692224, :first-output-s 0.122883292, :wall-s 0.125798, :round 5, :position 2, :system-s 0.01}
+        {:load [7.09 8.78 7.59], :user-s 0.13, :peak-memory-gb 0.067928064, :first-output-s 0.124700333, :wall-s 0.127287875, :round 6, :position 0, :system-s 0.01}
+        {:load [6.84 8.7 7.57], :user-s 0.13, :peak-memory-gb 0.067928064, :first-output-s 0.129010084, :wall-s 0.131502917, :round 7, :position 2, :system-s 0.01}
+        {:load [6.84 8.7 7.57], :user-s 0.13, :peak-memory-gb 0.067469312, :first-output-s 0.123611041, :wall-s 0.126107916, :round 8, :position 1, :system-s 0.01}]
+       :shadow
+       [{:load [7.09 8.78 7.59], :user-s 0.13, :peak-memory-gb 0.066371584, :first-output-s 0.129402666, :wall-s 0.132067583, :round 0, :position 1, :system-s 0.01}
+        {:load [7.09 8.78 7.59], :user-s 0.13, :peak-memory-gb 0.066568192, :first-output-s 0.130065083, :wall-s 0.132815583, :round 1, :position 0, :system-s 0.01}
+        {:load [7.09 8.78 7.59], :user-s 0.13, :peak-memory-gb 0.066568192, :first-output-s 0.126888708, :wall-s 0.129535291, :round 2, :position 2, :system-s 0.01}
+        {:load [7.09 8.78 7.59], :user-s 0.13, :peak-memory-gb 0.06619136, :first-output-s 0.1272505, :wall-s 0.129881, :round 3, :position 2, :system-s 0.01}
+        {:load [7.09 8.78 7.59], :user-s 0.13, :peak-memory-gb 0.065257472, :first-output-s 0.126583833, :wall-s 0.1291265, :round 4, :position 0, :system-s 0.01}
+        {:load [7.09 8.78 7.59], :user-s 0.13, :peak-memory-gb 0.065814528, :first-output-s 0.1272245, :wall-s 0.129778167, :round 5, :position 1, :system-s 0.01}
+        {:load [7.09 8.78 7.59], :user-s 0.13, :peak-memory-gb 0.065486848, :first-output-s 0.128302125, :wall-s 0.130664834, :round 6, :position 1, :system-s 0.01}
+        {:load [7.09 8.78 7.59], :user-s 0.13, :peak-memory-gb 0.06660096, :first-output-s 0.12559525, :wall-s 0.128229917, :round 7, :position 0, :system-s 0.01}
+        {:load [6.84 8.7 7.57], :user-s 0.13, :peak-memory-gb 0.066895872, :first-output-s 0.128289667, :wall-s 0.130867334, :round 8, :position 2, :system-s 0.01}]
+       :clojurific
+       [{:load [7.09 8.78 7.59], :user-s 0.14, :peak-memory-gb 0.104251392, :first-output-s 0.145679792, :wall-s 0.148706625, :round 0, :position 2, :system-s 0.01}
+        {:load [7.09 8.78 7.59], :user-s 0.14, :peak-memory-gb 0.103170048, :first-output-s 0.147288709, :wall-s 0.15019675, :round 1, :position 1, :system-s 0.01}
+        {:load [7.09 8.78 7.59], :user-s 0.14, :peak-memory-gb 0.103727104, :first-output-s 0.145200083, :wall-s 0.148252, :round 2, :position 0, :system-s 0.01}
+        {:load [7.09 8.78 7.59], :user-s 0.14, :peak-memory-gb 0.10371072, :first-output-s 0.143903333, :wall-s 0.146884042, :round 3, :position 1, :system-s 0.01}
+        {:load [7.09 8.78 7.59], :user-s 0.14, :peak-memory-gb 0.103841792, :first-output-s 0.146791125, :wall-s 0.150011, :round 4, :position 2, :system-s 0.01}
+        {:load [7.09 8.78 7.59], :user-s 0.15, :peak-memory-gb 0.104579072, :first-output-s 0.147537167, :wall-s 0.15086625, :round 5, :position 0, :system-s 0.01}
+        {:load [7.09 8.78 7.59], :user-s 0.14, :peak-memory-gb 0.102875136, :first-output-s 0.145746291, :wall-s 0.148923083, :round 6, :position 2, :system-s 0.01}
+        {:load [6.84 8.7 7.57], :user-s 0.14, :peak-memory-gb 0.102547456, :first-output-s 0.144362083, :wall-s 0.147400958, :round 7, :position 1, :system-s 0.01}
+        {:load [6.84 8.7 7.57], :user-s 0.14, :peak-memory-gb 0.102957056, :first-output-s 0.145210416, :wall-s 0.148299833, :round 8, :position 0, :system-s 0.01}]}
+      20
+      {:expected "415383"
+       :light
+       [{:load [6.84 8.7 7.57], :user-s 0.35, :peak-memory-gb 0.084934656, :first-output-s 0.237666875, :wall-s 0.244344375, :round 0, :position 0, :system-s 0.03}
+        {:load [6.84 8.7 7.57], :user-s 0.35, :peak-memory-gb 0.084836352, :first-output-s 0.240285459, :wall-s 0.246384709, :round 1, :position 2, :system-s 0.03}
+        {:load [6.84 8.7 7.57], :user-s 0.35, :peak-memory-gb 0.085344256, :first-output-s 0.243032625, :wall-s 0.249578, :round 2, :position 1, :system-s 0.03}
+        {:load [6.84 8.7 7.57], :user-s 0.35, :peak-memory-gb 0.086163456, :first-output-s 0.240796916, :wall-s 0.247480083, :round 3, :position 0, :system-s 0.03}
+        {:load [6.84 8.7 7.57], :user-s 0.36, :peak-memory-gb 0.087343104, :first-output-s 0.247046875, :wall-s 0.254461042, :round 4, :position 1, :system-s 0.03}
+        {:load [7.02 8.71 7.58], :user-s 0.39, :peak-memory-gb 0.088457216, :first-output-s 0.269556666, :wall-s 0.276116791, :round 5, :position 2, :system-s 0.04}
+        {:load [7.02 8.71 7.58], :user-s 0.37, :peak-memory-gb 0.08798208, :first-output-s 0.253611667, :wall-s 0.2605215, :round 6, :position 0, :system-s 0.03}
+        {:load [7.02 8.71 7.58], :user-s 0.34, :peak-memory-gb 0.08544256, :first-output-s 0.235966042, :wall-s 0.242009083, :round 7, :position 2, :system-s 0.03}
+        {:load [7.02 8.71 7.58], :user-s 0.35, :peak-memory-gb 0.084017152, :first-output-s 0.242989542, :wall-s 0.2494825, :round 8, :position 1, :system-s 0.03}]
+       :shadow
+       [{:load [6.84 8.7 7.57], :user-s 0.37, :peak-memory-gb 0.116211712, :first-output-s 0.256138209, :wall-s 0.260850042, :round 0, :position 1, :system-s 0.03}
+        {:load [6.84 8.7 7.57], :user-s 0.37, :peak-memory-gb 0.116031488, :first-output-s 0.255555416, :wall-s 0.259933208, :round 1, :position 0, :system-s 0.03}
+        {:load [6.84 8.7 7.57], :user-s 0.38, :peak-memory-gb 0.117030912, :first-output-s 0.2613755, :wall-s 0.266223875, :round 2, :position 2, :system-s 0.03}
+        {:load [6.84 8.7 7.57], :user-s 0.37, :peak-memory-gb 0.118226944, :first-output-s 0.257556542, :wall-s 0.262108834, :round 3, :position 2, :system-s 0.03}
+        {:load [6.84 8.7 7.57], :user-s 0.39, :peak-memory-gb 0.1191936, :first-output-s 0.272042458, :wall-s 0.276821375, :round 4, :position 0, :system-s 0.04}
+        {:load [7.02 8.71 7.58], :user-s 0.38, :peak-memory-gb 0.119586816, :first-output-s 0.266220125, :wall-s 0.27097725, :round 5, :position 1, :system-s 0.03}
+        {:load [7.02 8.71 7.58], :user-s 0.38, :peak-memory-gb 0.11649024, :first-output-s 0.2655205, :wall-s 0.27027275, :round 6, :position 1, :system-s 0.03}
+        {:load [7.02 8.71 7.58], :user-s 0.36, :peak-memory-gb 0.117112832, :first-output-s 0.249794792, :wall-s 0.253686833, :round 7, :position 0, :system-s 0.03}
+        {:load [7.02 8.71 7.58], :user-s 0.37, :peak-memory-gb 0.117784576, :first-output-s 0.258441375, :wall-s 0.262988666, :round 8, :position 2, :system-s 0.03}]
+       :clojurific
+       [{:load [6.84 8.7 7.57], :user-s 0.39, :peak-memory-gb 0.15220736, :first-output-s 0.265517833, :wall-s 0.270036292, :round 0, :position 2, :system-s 0.03}
+        {:load [6.84 8.7 7.57], :user-s 0.4, :peak-memory-gb 0.153452544, :first-output-s 0.270843625, :wall-s 0.275268709, :round 1, :position 1, :system-s 0.03}
+        {:load [6.84 8.7 7.57], :user-s 0.39, :peak-memory-gb 0.15335424, :first-output-s 0.269266125, :wall-s 0.273899917, :round 2, :position 0, :system-s 0.03}
+        {:load [6.84 8.7 7.57], :user-s 0.4, :peak-memory-gb 0.155533312, :first-output-s 0.268566083, :wall-s 0.2734715, :round 3, :position 1, :system-s 0.03}
+        {:load [6.84 8.7 7.57], :user-s 0.4, :peak-memory-gb 0.154894336, :first-output-s 0.276460125, :wall-s 0.281106, :round 4, :position 2, :system-s 0.04}
+        {:load [7.02 8.71 7.58], :user-s 0.4, :peak-memory-gb 0.154796032, :first-output-s 0.276027959, :wall-s 0.280916834, :round 5, :position 0, :system-s 0.04}
+        {:load [7.02 8.71 7.58], :user-s 0.38, :peak-memory-gb 0.148619264, :first-output-s 0.263372208, :wall-s 0.2679485, :round 6, :position 2, :system-s 0.03}
+        {:load [7.02 8.71 7.58], :user-s 0.38, :peak-memory-gb 0.14884864, :first-output-s 0.261211084, :wall-s 0.265554792, :round 7, :position 1, :system-s 0.03}
+        {:load [7.02 8.71 7.58], :user-s 0.39, :peak-memory-gb 0.15024128, :first-output-s 0.267172, :wall-s 0.271558791, :round 8, :position 0, :system-s 0.03}]}
+      80
+      {:expected "560377"
+       :light
+       [{:load [7.02 8.71 7.58], :user-s 0.73, :peak-memory-gb 0.12632064, :first-output-s 0.488722875, :wall-s 0.49339175, :round 0, :position 0, :system-s 0.05}
+        {:load [7.01 8.68 7.58], :user-s 0.73, :peak-memory-gb 0.120766464, :first-output-s 0.484022208, :wall-s 0.488459, :round 1, :position 2, :system-s 0.04}
+        {:load [7.01 8.68 7.58], :user-s 0.74, :peak-memory-gb 0.124731392, :first-output-s 0.494105333, :wall-s 0.498294666, :round 2, :position 1, :system-s 0.04}
+        {:load [7.01 8.68 7.58], :user-s 0.72, :peak-memory-gb 0.120651776, :first-output-s 0.485678791, :wall-s 0.4899455, :round 3, :position 0, :system-s 0.04}
+        {:load [6.77 8.6 7.56], :user-s 0.72, :peak-memory-gb 0.121094144, :first-output-s 0.482689916, :wall-s 0.487057666, :round 4, :position 1, :system-s 0.04}
+        {:load [6.77 8.6 7.56], :user-s 0.71, :peak-memory-gb 0.122519552, :first-output-s 0.473470958, :wall-s 0.477523416, :round 5, :position 2, :system-s 0.04}
+        {:load [6.77 8.6 7.56], :user-s 0.73, :peak-memory-gb 0.1220608, :first-output-s 0.484013875, :wall-s 0.488355417, :round 6, :position 0, :system-s 0.04}
+        {:load [6.71 8.56 7.55], :user-s 0.74, :peak-memory-gb 0.124403712, :first-output-s 0.49495625, :wall-s 0.499341583, :round 7, :position 2, :system-s 0.05}
+        {:load [6.71 8.56 7.55], :user-s 0.73, :peak-memory-gb 0.123994112, :first-output-s 0.491900625, :wall-s 0.496235084, :round 8, :position 1, :system-s 0.05}]
+       :shadow
+       [{:load [7.01 8.68 7.58], :user-s 0.83, :peak-memory-gb 0.1912832, :first-output-s 0.542618125, :wall-s 0.552807167, :round 0, :position 1, :system-s 0.06}
+        {:load [7.01 8.68 7.58], :user-s 0.83, :peak-memory-gb 0.190971904, :first-output-s 0.538203375, :wall-s 0.548126458, :round 1, :position 0, :system-s 0.05}
+        {:load [7.01 8.68 7.58], :user-s 0.84, :peak-memory-gb 0.194510848, :first-output-s 0.544316667, :wall-s 0.554347375, :round 2, :position 2, :system-s 0.05}
+        {:load [6.77 8.6 7.56], :user-s 0.86, :peak-memory-gb 0.192299008, :first-output-s 0.552545791, :wall-s 0.562494708, :round 3, :position 2, :system-s 0.05}
+        {:load [6.77 8.6 7.56], :user-s 0.84, :peak-memory-gb 0.192544768, :first-output-s 0.540378292, :wall-s 0.551374167, :round 4, :position 0, :system-s 0.05}
+        {:load [6.77 8.6 7.56], :user-s 0.84, :peak-memory-gb 0.194183168, :first-output-s 0.547007, :wall-s 0.556559541, :round 5, :position 1, :system-s 0.06}
+        {:load [6.77 8.6 7.56], :user-s 0.84, :peak-memory-gb 0.193544192, :first-output-s 0.543240041, :wall-s 0.554766708, :round 6, :position 1, :system-s 0.05}
+        {:load [6.71 8.56 7.55], :user-s 0.85, :peak-memory-gb 0.190562304, :first-output-s 0.550617709, :wall-s 0.560458542, :round 7, :position 0, :system-s 0.06}
+        {:load [6.71 8.56 7.55], :user-s 0.85, :peak-memory-gb 0.193593344, :first-output-s 0.547686958, :wall-s 0.557921041, :round 8, :position 2, :system-s 0.06}]
+       :clojurific
+       [{:load [7.01 8.68 7.58], :user-s 0.87, :peak-memory-gb 0.227033088, :first-output-s 0.526765834, :wall-s 0.538581375, :round 0, :position 2, :system-s 0.06}
+        {:load [7.01 8.68 7.58], :user-s 0.86, :peak-memory-gb 0.229834752, :first-output-s 0.525822417, :wall-s 0.537409667, :round 1, :position 1, :system-s 0.06}
+        {:load [7.01 8.68 7.58], :user-s 0.86, :peak-memory-gb 0.229359616, :first-output-s 0.527835709, :wall-s 0.539571, :round 2, :position 0, :system-s 0.06}
+        {:load [6.77 8.6 7.56], :user-s 0.86, :peak-memory-gb 0.228671488, :first-output-s 0.521946167, :wall-s 0.533015708, :round 3, :position 1, :system-s 0.06}
+        {:load [6.77 8.6 7.56], :user-s 0.85, :peak-memory-gb 0.227934208, :first-output-s 0.519982333, :wall-s 0.530787625, :round 4, :position 2, :system-s 0.05}
+        {:load [6.77 8.6 7.56], :user-s 0.85, :peak-memory-gb 0.225460224, :first-output-s 0.517712584, :wall-s 0.528918917, :round 5, :position 0, :system-s 0.05}
+        {:load [6.71 8.56 7.55], :user-s 0.86, :peak-memory-gb 0.228507648, :first-output-s 0.527709375, :wall-s 0.539510167, :round 6, :position 2, :system-s 0.06}
+        {:load [6.71 8.56 7.55], :user-s 0.84, :peak-memory-gb 0.221380608, :first-output-s 0.51200225, :wall-s 0.523049, :round 7, :position 1, :system-s 0.05}
+        {:load [6.71 8.56 7.55], :user-s 0.86, :peak-memory-gb 0.226197504, :first-output-s 0.525412708, :wall-s 0.537309167, :round 8, :position 0, :system-s 0.05}]}}
+    :imports
+    {:empty
+     [{:import-ms 0.0013, :proc-wall-ms 51.43725}
+      {:import-ms 0.0012, :proc-wall-ms 51.097916}
+      {:import-ms 0.0015, :proc-wall-ms 53.778042}
+      {:import-ms 0.0012, :proc-wall-ms 52.239542}
+      {:import-ms 0.0015, :proc-wall-ms 51.013208}
+      {:import-ms 0.0017, :proc-wall-ms 51.569958}
+      {:import-ms 0.001, :proc-wall-ms 51.244583}
+      {:import-ms 0.0012, :proc-wall-ms 53.870458}
+      {:import-ms 0.0012, :proc-wall-ms 54.400833}]
+     :light
+     [{:import-ms 24.6221, :proc-wall-ms 76.827166}
+      {:import-ms 24.4852, :proc-wall-ms 78.04425}
+      {:import-ms 25.8262, :proc-wall-ms 78.173833}
+      {:import-ms 24.9103, :proc-wall-ms 77.088083}
+      {:import-ms 24.8419, :proc-wall-ms 77.338708}
+      {:import-ms 24.4183, :proc-wall-ms 77.250334}
+      {:import-ms 25.4262, :proc-wall-ms 77.35375}
+      {:import-ms 24.6369, :proc-wall-ms 76.482084}
+      {:import-ms 24.478, :proc-wall-ms 77.374709}]
+     :clojurific
+     [{:import-ms 75.2818, :proc-wall-ms 128.283167}
+      {:import-ms 76.3421, :proc-wall-ms 128.538917}
+      {:import-ms 76.5751, :proc-wall-ms 130.149458}
+      {:import-ms 75.0915, :proc-wall-ms 129.177375}
+      {:import-ms 74.2092, :proc-wall-ms 125.529209}
+      {:import-ms 75.1061, :proc-wall-ms 128.018958}
+      {:import-ms 76.3308, :proc-wall-ms 128.469542}
+      {:import-ms 75.3295, :proc-wall-ms 128.113083}
+      {:import-ms 76.5247, :proc-wall-ms 132.609875}]}}
+  200000
+   {:manifest
+    {:waste-expectations
+     {:best-effort 1104,
+      :compile-time 114,
+      :never-loaded 87,
+      :removable 2815,
+      :retained 406},
+     :top-level-forms 15450,
+     :code-lines 199128,
+     :physical-lines 213982,
+     :worker-namespaces 450,
+     :source-namespaces 596,
+     :bytes 9966424,
+     :distinct-line-ratio 0.7408,
+     :generator-options {:seed 42, :lines 200000, :namespace-lines 400}}
+    :leaf "src/workload/jourklijo.cljs"
+    :options
+    {:build-runs 3,
+     :runtime-runs 7,
+     :runtime [1 10 40],
+     :import-runs 7,
+     :cold-cljf-runs 1,
+     :warm-jvm 4,
+     :max-load 1000.0}
+    :builds
+    {:clean
+      {:light
+       [{:load [6.25 8.3 7.48], :user-s 1.71, :peak-memory-gb 0.961363968, :wall-s 1.847295875, :round 0, :position 0, :system-s 0.12}
+        {:load [11.57 9.83 8.19], :user-s 1.71, :peak-memory-gb 0.935804928, :wall-s 1.891200875, :round 1, :position 2, :system-s 0.17}
+        {:load [14.2 10.51 8.46], :user-s 1.8, :peak-memory-gb 1.023377408, :wall-s 1.986121834, :round 2, :position 1, :system-s 0.17}]
+       :shadow
+       [{:load [6.25 8.3 7.48], :user-s 129.62, :peak-memory-gb 3.976429568, :wall-s 43.022699917, :round 0, :position 1, :system-s 112.41}
+        {:load [10.74 9.26 7.89], :user-s 128.63, :peak-memory-gb 4.04455424, :wall-s 43.527165, :round 1, :position 0, :system-s 119.78}
+        {:load [14.2 10.51 8.46], :user-s 129.11, :peak-memory-gb 4.092608512, :wall-s 42.1537145, :round 2, :position 2, :system-s 115.81}]
+       :clojurific
+       [{:load [8.58 8.78 7.71], :user-s 60.25, :peak-memory-gb 3.300507648, :cljf-removed-stmts 29806, :wall-s 10.200252583, :cljf-compile-s 5.536, :cljf-minify-s 0.748, :round 0, :cljf-vite-s 4.38, :cljf-prune-s 2.59, :position 2, :cljf-renamed-props 644, :system-s 23.42}
+        {:load [11.57 9.77 8.15], :user-s 59.97, :peak-memory-gb 3.319791616, :cljf-removed-stmts 29806, :wall-s 10.287019333, :cljf-compile-s 5.495, :cljf-minify-s 0.759, :round 1, :cljf-vite-s 4.49, :cljf-prune-s 2.614, :position 1, :cljf-renamed-props 644, :system-s 26.33}
+        {:load [11.77 9.9 8.22], :user-s 61.95, :peak-memory-gb 3.236151296, :cljf-removed-stmts 29806, :wall-s 10.243073292, :cljf-compile-s 5.468, :cljf-minify-s 0.757, :round 2, :cljf-vite-s 4.5, :cljf-prune-s 2.648, :position 0, :cljf-renamed-props 644, :system-s 24.33}]}
+      :cached
+      {:light
+       [{:load [14.31 11.18 8.92], :user-s 0.19, :peak-memory-gb 0.438910976, :wall-s 0.323884916, :round 0, :position 0, :system-s 0.07}
+        {:load [9.15 10.52 8.9], :user-s 0.18, :peak-memory-gb 0.433815552, :wall-s 0.258796667, :round 1, :position 2, :system-s 0.06}
+        {:load [8.73 10.41 8.87], :user-s 0.18, :peak-memory-gb 0.433815552, :wall-s 0.262673208, :round 2, :position 1, :system-s 0.06}]
+       :shadow
+       [{:load [14.31 11.18 8.92], :user-s 101.53, :peak-memory-gb 3.465576448, :wall-s 35.899956583, :round 0, :position 1, :system-s 12.23}
+        {:load [13.66 11.39 9.1], :user-s 104.34, :peak-memory-gb 2.923593728, :wall-s 34.771843917, :round 1, :position 0, :system-s 14.37}
+        {:load [8.73 10.41 8.87], :user-s 108.45, :peak-memory-gb 3.254255616, :wall-s 35.068203875, :round 2, :position 2, :system-s 12.76}]
+       :clojurific
+       [{:load [12.93 11.21 9.03], :user-s 16.64, :peak-memory-gb 3.3419264, :cljf-removed-stmts 29806, :wall-s 6.840576708, :cljf-compile-s 2.025, :cljf-minify-s 0.777, :round 0, :cljf-vite-s 4.5, :cljf-prune-s 2.631, :position 2, :cljf-renamed-props 644, :system-s 7.54}
+        {:load [9.82 10.69 8.94], :user-s 16.2, :peak-memory-gb 3.247980544, :cljf-removed-stmts 29806, :wall-s 6.605974917, :cljf-compile-s 1.899, :cljf-minify-s 0.745, :round 1, :cljf-vite-s 4.41, :cljf-prune-s 2.556, :position 1, :cljf-renamed-props 644, :system-s 6.94}
+        {:load [9.15 10.52 8.9], :user-s 16.3, :peak-memory-gb 3.31251712, :cljf-removed-stmts 29806, :wall-s 6.664374708, :cljf-compile-s 1.852, :cljf-minify-s 0.741, :round 2, :cljf-vite-s 4.54, :cljf-prune-s 2.739, :position 0, :cljf-renamed-props 644, :system-s 6.99}]}
+      :leaf
+      {:light
+       [{:load [8.85 10.26 8.88], :user-s 0.94, :peak-memory-gb 0.62357504, :wall-s 1.194217458, :round 0, :position 0, :system-s 0.13}
+        {:load [7.39 9.61 8.77], :user-s 0.93, :peak-memory-gb 0.52928512, :wall-s 1.050088209, :round 1, :position 2, :system-s 0.11}
+        {:load [7.99 9.67 8.8], :user-s 0.93, :peak-memory-gb 0.543916032, :wall-s 1.050055083, :round 2, :position 1, :system-s 0.1}]
+       :shadow
+       [{:load [8.85 10.26 8.88], :user-s 101.06, :peak-memory-gb 4.066934784, :wall-s 35.311858291, :round 0, :position 1, :system-s 11.05}
+        {:load [8.66 10.1 8.89], :user-s 103.27, :peak-memory-gb 3.442655232, :wall-s 35.087454375, :round 1, :position 0, :system-s 10.5}
+        {:load [7.99 9.67 8.8], :user-s 107.31, :peak-memory-gb 2.9892608, :wall-s 34.944215541, :round 2, :position 2, :system-s 12.51}]
+       :clojurific
+       [{:load [8.99 10.21 8.92], :user-s 17.81, :peak-memory-gb 3.236806656, :cljf-removed-stmts 29806, :wall-s 6.883016, :cljf-compile-s 2.1, :cljf-minify-s 0.754, :round 0, :cljf-vite-s 4.49, :cljf-prune-s 2.667, :position 2, :cljf-renamed-props 644, :system-s 7.28}
+        {:load [7.77 9.72 8.8], :user-s 17.67, :peak-memory-gb 3.312484352, :cljf-removed-stmts 29806, :wall-s 6.784249041, :cljf-compile-s 2.018, :cljf-minify-s 0.769, :round 1, :cljf-vite-s 4.48, :cljf-prune-s 2.629, :position 1, :cljf-renamed-props 644, :system-s 7.15}
+        {:load [7.39 9.61 8.77], :user-s 17.39, :peak-memory-gb 3.234660352, :cljf-removed-stmts 29806, :wall-s 6.876563708, :cljf-compile-s 2.061, :cljf-minify-s 0.771, :round 2, :cljf-vite-s 4.54, :cljf-prune-s 2.657, :position 0, :cljf-renamed-props 644, :system-s 6.98}]}}
+    :parallel
+    {:reference-sha256 "9c94cc4054d6f41df91e0c0e620424f66549f0c7589fff9bb45e9487c4dffb9f"
+     :leaf-sha256 ["9c94cc4054d6f41df91e0c0e620424f66549f0c7589fff9bb45e9487c4dffb9f" "9c94cc4054d6f41df91e0c0e620424f66549f0c7589fff9bb45e9487c4dffb9f" "9c94cc4054d6f41df91e0c0e620424f66549f0c7589fff9bb45e9487c4dffb9f"]
+     :clean
+     {8
+      [{:load [5.33 7.56 8.13], :user-s 2.75, :peak-memory-gb 1.037336576, :wall-s 0.627690416, :round 0, :position 0, :system-s 0.4}
+       {:load [5.54 7.56 8.12], :user-s 2.72, :peak-memory-gb 1.057767424, :wall-s 0.620811417, :round 1, :position 1, :system-s 0.37}
+       {:load [5.54 7.56 8.12], :user-s 2.76, :peak-memory-gb 1.084227584, :wall-s 0.630460834, :round 2, :position 0, :system-s 0.39}]
+      16
+      [{:load [5.33 7.56 8.13], :user-s 3.05, :peak-memory-gb 1.15605504, :wall-s 0.600481916, :round 0, :position 1, :system-s 0.69}
+       {:load [5.33 7.56 8.13], :user-s 3.09, :peak-memory-gb 1.133330432, :wall-s 0.597692958, :round 1, :position 0, :system-s 0.7}
+       {:load [5.54 7.56 8.12], :user-s 3.41, :peak-memory-gb 1.117372416, :wall-s 0.711838208, :round 2, :position 1, :system-s 1.0}]}
+     :cached
+     {8
+      [{:load [6.06 7.64 8.15], :user-s 0.17, :peak-memory-gb 0.463650816, :wall-s 0.083295833, :round 0, :position 0, :system-s 0.1}
+       {:load [6.06 7.64 8.15], :user-s 0.18, :peak-memory-gb 0.45867008, :wall-s 0.086149667, :round 1, :position 1, :system-s 0.11}
+       {:load [6.06 7.64 8.15], :user-s 0.16, :peak-memory-gb 0.46186496, :wall-s 0.082254459, :round 2, :position 0, :system-s 0.09}]
+      16
+      [{:load [6.06 7.64 8.15], :user-s 0.15, :peak-memory-gb 0.473137152, :wall-s 0.075362208, :round 0, :position 1, :system-s 0.13}
+       {:load [6.06 7.64 8.15], :user-s 0.16, :peak-memory-gb 0.467779584, :wall-s 0.076236292, :round 1, :position 0, :system-s 0.13}
+       {:load [6.06 7.64 8.15], :user-s 0.15, :peak-memory-gb 0.468058112, :wall-s 0.074829834, :round 2, :position 1, :system-s 0.12}]}
+     :leaf
+     {8
+      [{:load [6.06 7.64 8.15], :user-s 0.96, :peak-memory-gb 0.658325504, :wall-s 0.360118791, :round 0, :position 0, :system-s 0.17}
+       {:load [5.97 7.59 8.13], :user-s 0.97, :peak-memory-gb 0.647856128, :wall-s 0.367100917, :round 1, :position 1, :system-s 0.18}
+       {:load [5.97 7.59 8.13], :user-s 0.97, :peak-memory-gb 0.668237824, :wall-s 0.368973458, :round 2, :position 0, :system-s 0.18}]
+      16
+      [{:load [6.06 7.64 8.15], :user-s 1.03, :peak-memory-gb 0.639336448, :wall-s 0.335066542, :round 0, :position 1, :system-s 0.31}
+       {:load [5.97 7.59 8.13], :user-s 1.03, :peak-memory-gb 0.656162816, :wall-s 0.334580167, :round 1, :position 0, :system-s 0.31}
+       {:load [5.97 7.59 8.13], :user-s 1.04, :peak-memory-gb 0.639729664, :wall-s 0.334897875, :round 2, :position 1, :system-s 0.29}]}}
+    :cljf-cold
+    [{:load [7.98 9.33 8.75], :user-s 66.33, :peak-memory-gb 3.231809536, :cljf-removed-stmts 29806, :wall-s 12.088685791, :cljf-compile-s 7.389, :cljf-minify-s 0.766, :round 0, :cljf-vite-s 4.42, :cljf-prune-s 2.58, :cljf-renamed-props 644, :system-s 27.33}]
+    :warm-jvm
+    {:builds
+     [{:wall-s 32.611588917, :cpu-s 99.744857}
+      {:wall-s 26.465314875, :cpu-s 44.479949}
+      {:wall-s 26.35109575, :cpu-s 42.724936}
+      {:wall-s 26.776892292, :cpu-s 40.733364}],
+     :process
+     {:wall-s 115.645303583,
+      :user-s 228.14,
+      :system-s 14.0,
+      :peak-memory-gb 4.745265152,
+      :peak-footprint-gb 4.463374272,
+      :load [7.74 9.19 8.72]}}
+    :outputs
+    {:light
+     {:path "out/light/workload.main.js",
+      :bytes 2574798,
+      :gzip 699104,
+      :checksum "484264",
+      :waste-strict-ok true,
+      :waste-report
+      "out/light/workload.main.js: 2574798 bytes, 418/4526 waste markers retained\n  arity          best-effort   49/204\n  chain          removable     0/450\n  common         removable     0/2\n  defmethod      retained      369/406\n  extension      best-effort   0/450\n  helper         removable     0/900\n  idle           removable     0/87\n  kernel         removable     0/476\n  macro          compile-time  0/114\n  orphan         never-loaded  0/87\n  protocol-impl  best-effort   0/450\n  record         removable     0/450\n  waste-only     removable     0/450"},
+     :shadow
+     {:path "out/shadow.js",
+      :bytes 4067637,
+      :gzip 1002909,
+      :checksum "484264",
+      :waste-strict-ok true,
+      :waste-report
+      "out/shadow.js: 4067637 bytes, 457/4526 waste markers retained\n  arity          best-effort   51/204\n  chain          removable     0/450\n  common         removable     0/2\n  defmethod      retained      406/406\n  extension      best-effort   0/450\n  helper         removable     0/900\n  idle           removable     0/87\n  kernel         removable     0/476\n  macro          compile-time  0/114\n  orphan         never-loaded  0/87\n  protocol-impl  best-effort   0/450\n  record         removable     0/450\n  waste-only     removable     0/450"},
+     :clojurific
+     {:path "cljf-run/dist/bench.mjs",
+      :bytes 6206989,
+      :gzip 1294921,
+      :checksum "484264",
+      :waste-strict-ok false,
+      :waste-report
+      "cljf-run/dist/bench.mjs: 6206989 bytes, 1307/4526 waste markers retained\n  arity          best-effort   81/204\n  chain          removable     0/450\n  common         removable     0/2\n  defmethod      retained      406/406\n  extension      best-effort   0/450\n  helper         removable     450/900\n  idle           removable     29/87\n  kernel         removable     0/476\n  macro          compile-time  0/114\n  orphan         never-loaded  0/87\n  protocol-impl  best-effort   341/450\n  record         removable     0/450\n  waste-only     removable     0/450\n  STRICT: removable markers survived"}}
+    :runtime
+    {1
+      {:expected "978769"
+       :light
+       [{:load [5.79 8.08 8.34], :user-s 0.35, :peak-memory-gb 0.117997568, :first-output-s 0.290307958, :wall-s 0.294518125, :round 0, :position 0, :system-s 0.03}
+        {:load [5.79 8.08 8.34], :user-s 0.35, :peak-memory-gb 0.119996416, :first-output-s 0.29058325, :wall-s 0.294780708, :round 1, :position 2, :system-s 0.03}
+        {:load [5.79 8.08 8.34], :user-s 0.35, :peak-memory-gb 0.1224704, :first-output-s 0.287616625, :wall-s 0.29165075, :round 2, :position 1, :system-s 0.03}
+        {:load [5.72 8.03 8.32], :user-s 0.34, :peak-memory-gb 0.12156928, :first-output-s 0.282663916, :wall-s 0.286619666, :round 3, :position 0, :system-s 0.02}
+        {:load [5.72 8.03 8.32], :user-s 0.34, :peak-memory-gb 0.1212416, :first-output-s 0.277715708, :wall-s 0.281650083, :round 4, :position 1, :system-s 0.02}
+        {:load [5.72 8.03 8.32], :user-s 0.33, :peak-memory-gb 0.121307136, :first-output-s 0.281602167, :wall-s 0.285350542, :round 5, :position 2, :system-s 0.02}
+        {:load [5.72 8.03 8.32], :user-s 0.33, :peak-memory-gb 0.119635968, :first-output-s 0.276205625, :wall-s 0.280091208, :round 6, :position 0, :system-s 0.02}]
+       :shadow
+       [{:load [5.79 8.08 8.34], :user-s 0.37, :peak-memory-gb 0.12132352, :first-output-s 0.323519084, :wall-s 0.327680209, :round 0, :position 1, :system-s 0.03}
+        {:load [5.79 8.08 8.34], :user-s 0.37, :peak-memory-gb 0.121257984, :first-output-s 0.317044916, :wall-s 0.321332375, :round 1, :position 0, :system-s 0.03}
+        {:load [5.72 8.03 8.32], :user-s 0.36, :peak-memory-gb 0.121044992, :first-output-s 0.313618792, :wall-s 0.317585875, :round 2, :position 2, :system-s 0.02}
+        {:load [5.72 8.03 8.32], :user-s 0.35, :peak-memory-gb 0.120455168, :first-output-s 0.3065535, :wall-s 0.310378625, :round 3, :position 2, :system-s 0.02}
+        {:load [5.72 8.03 8.32], :user-s 0.36, :peak-memory-gb 0.119701504, :first-output-s 0.309942458, :wall-s 0.313927916, :round 4, :position 0, :system-s 0.02}
+        {:load [5.72 8.03 8.32], :user-s 0.36, :peak-memory-gb 0.121307136, :first-output-s 0.310596583, :wall-s 0.314510375, :round 5, :position 1, :system-s 0.02}
+        {:load [5.72 8.03 8.32], :user-s 0.36, :peak-memory-gb 0.120799232, :first-output-s 0.309191375, :wall-s 0.31317925, :round 6, :position 1, :system-s 0.02}]
+       :clojurific
+       [{:load [5.79 8.08 8.34], :user-s 0.44, :peak-memory-gb 0.250249216, :first-output-s 0.380616792, :wall-s 0.38641625, :round 0, :position 2, :system-s 0.03}
+        {:load [5.79 8.08 8.34], :user-s 0.46, :peak-memory-gb 0.253313024, :first-output-s 0.391596875, :wall-s 0.398175625, :round 1, :position 1, :system-s 0.04}
+        {:load [5.79 8.08 8.34], :user-s 0.45, :peak-memory-gb 0.260358144, :first-output-s 0.394928166, :wall-s 0.400996333, :round 2, :position 0, :system-s 0.04}
+        {:load [5.72 8.03 8.32], :user-s 0.43, :peak-memory-gb 0.25083904, :first-output-s 0.3734435, :wall-s 0.3792695, :round 3, :position 1, :system-s 0.03}
+        {:load [5.72 8.03 8.32], :user-s 0.43, :peak-memory-gb 0.253116416, :first-output-s 0.374290959, :wall-s 0.379634709, :round 4, :position 2, :system-s 0.03}
+        {:load [5.72 8.03 8.32], :user-s 0.43, :peak-memory-gb 0.251117568, :first-output-s 0.373803708, :wall-s 0.379419458, :round 5, :position 0, :system-s 0.03}
+        {:load [5.72 8.03 8.32], :user-s 0.43, :peak-memory-gb 0.250527744, :first-output-s 0.373781333, :wall-s 0.37947975, :round 6, :position 2, :system-s 0.03}]}
+      10
+      {:expected "887567"
+       :light
+       [{:load [5.9 8.03 8.32], :user-s 0.73, :peak-memory-gb 0.171474944, :first-output-s 0.506142917, :wall-s 0.511778459, :round 0, :position 0, :system-s 0.05}
+        {:load [5.9 8.03 8.32], :user-s 0.73, :peak-memory-gb 0.1687552, :first-output-s 0.499927667, :wall-s 0.505380167, :round 1, :position 2, :system-s 0.04}
+        {:load [5.9 8.03 8.32], :user-s 0.73, :peak-memory-gb 0.167886848, :first-output-s 0.505265458, :wall-s 0.510645583, :round 2, :position 1, :system-s 0.05}
+        {:load [5.83 7.98 8.3], :user-s 0.73, :peak-memory-gb 0.165167104, :first-output-s 0.506608167, :wall-s 0.51236625, :round 3, :position 0, :system-s 0.04}
+        {:load [5.83 7.98 8.3], :user-s 0.74, :peak-memory-gb 0.169852928, :first-output-s 0.51038275, :wall-s 0.515793833, :round 4, :position 1, :system-s 0.04}
+        {:load [5.76 7.93 8.28], :user-s 0.77, :peak-memory-gb 0.175341568, :first-output-s 0.531910583, :wall-s 0.537604416, :round 5, :position 2, :system-s 0.05}
+        {:load [5.76 7.93 8.28], :user-s 0.74, :peak-memory-gb 0.172408832, :first-output-s 0.513724625, :wall-s 0.519136666, :round 6, :position 0, :system-s 0.05}]
+       :shadow
+       [{:load [5.9 8.03 8.32], :user-s 0.78, :peak-memory-gb 0.199704576, :first-output-s 0.567748375, :wall-s 0.574268333, :round 0, :position 1, :system-s 0.05}
+        {:load [5.9 8.03 8.32], :user-s 0.77, :peak-memory-gb 0.200802304, :first-output-s 0.56273375, :wall-s 0.569073833, :round 1, :position 0, :system-s 0.05}
+        {:load [5.83 7.98 8.3], :user-s 0.78, :peak-memory-gb 0.206487552, :first-output-s 0.569948, :wall-s 0.576443209, :round 2, :position 2, :system-s 0.05}
+        {:load [5.83 7.98 8.3], :user-s 0.84, :peak-memory-gb 0.205602816, :first-output-s 0.619984833, :wall-s 0.626919, :round 3, :position 2, :system-s 0.06}
+        {:load [5.83 7.98 8.3], :user-s 0.8, :peak-memory-gb 0.196165632, :first-output-s 0.592534542, :wall-s 0.598837542, :round 4, :position 0, :system-s 0.06}
+        {:load [5.83 7.98 8.3], :user-s 0.78, :peak-memory-gb 0.205799424, :first-output-s 0.56595, :wall-s 0.572304292, :round 5, :position 1, :system-s 0.05}
+        {:load [5.76 7.93 8.28], :user-s 0.8, :peak-memory-gb 0.206995456, :first-output-s 0.581740042, :wall-s 0.588762542, :round 6, :position 1, :system-s 0.06}]
+       :clojurific
+       [{:load [5.9 8.03 8.32], :user-s 0.87, :peak-memory-gb 0.255131648, :first-output-s 0.627088625, :wall-s 0.634162125, :round 0, :position 2, :system-s 0.06}
+        {:load [5.9 8.03 8.32], :user-s 0.86, :peak-memory-gb 0.336330752, :first-output-s 0.61945675, :wall-s 0.627624625, :round 1, :position 1, :system-s 0.06}
+        {:load [5.9 8.03 8.32], :user-s 0.86, :peak-memory-gb 0.3260416, :first-output-s 0.619884042, :wall-s 0.628587375, :round 2, :position 0, :system-s 0.06}
+        {:load [5.83 7.98 8.3], :user-s 0.87, :peak-memory-gb 0.331251712, :first-output-s 0.624322125, :wall-s 0.633223125, :round 3, :position 1, :system-s 0.06}
+        {:load [5.83 7.98 8.3], :user-s 0.87, :peak-memory-gb 0.329138176, :first-output-s 0.617922833, :wall-s 0.626159041, :round 4, :position 2, :system-s 0.06}
+        {:load [5.83 7.98 8.3], :user-s 0.86, :peak-memory-gb 0.338378752, :first-output-s 0.617630917, :wall-s 0.625854125, :round 5, :position 0, :system-s 0.06}
+        {:load [5.76 7.93 8.28], :user-s 0.89, :peak-memory-gb 0.332890112, :first-output-s 0.643585333, :wall-s 0.652093167, :round 6, :position 2, :system-s 0.07}]}
+      40
+      {:expected "899716"
+       :light
+       [{:load [5.94 7.93 8.28], :user-s 1.42, :peak-memory-gb 0.225738752, :first-output-s 1.034003458, :wall-s 1.041249, :round 0, :position 0, :system-s 0.07}
+        {:load [5.79 7.86 8.25], :user-s 1.43, :peak-memory-gb 0.222035968, :first-output-s 1.038659167, :wall-s 1.045743959, :round 1, :position 2, :system-s 0.07}
+        {:load [5.79 7.86 8.25], :user-s 1.47, :peak-memory-gb 0.222265344, :first-output-s 1.065463917, :wall-s 1.072562542, :round 2, :position 1, :system-s 0.07}
+        {:load [5.56 7.78 8.22], :user-s 1.5, :peak-memory-gb 0.231784448, :first-output-s 1.087179375, :wall-s 1.094919083, :round 3, :position 0, :system-s 0.08}
+        {:load [5.68 7.77 8.21], :user-s 1.47, :peak-memory-gb 0.225656832, :first-output-s 1.067919375, :wall-s 1.075259958, :round 4, :position 1, :system-s 0.08}
+        {:load [5.62 7.72 8.19], :user-s 1.46, :peak-memory-gb 0.224395264, :first-output-s 1.060678625, :wall-s 1.06808225, :round 5, :position 2, :system-s 0.08}
+        {:load [5.62 7.72 8.19], :user-s 1.45, :peak-memory-gb 0.223461376, :first-output-s 1.054541791, :wall-s 1.061986583, :round 6, :position 0, :system-s 0.07}]
+       :shadow
+       [{:load [5.94 7.93 8.28], :user-s 1.76, :peak-memory-gb 0.262176768, :first-output-s 1.254252292, :wall-s 1.262869334, :round 0, :position 1, :system-s 0.09}
+        {:load [5.94 7.93 8.28], :user-s 1.72, :peak-memory-gb 0.271220736, :first-output-s 1.218583958, :wall-s 1.226902917, :round 1, :position 0, :system-s 0.08}
+        {:load [5.56 7.78 8.22], :user-s 1.84, :peak-memory-gb 0.27795456, :first-output-s 1.300483417, :wall-s 1.30980675, :round 2, :position 2, :system-s 0.1}
+        {:load [5.56 7.78 8.22], :user-s 1.75, :peak-memory-gb 0.269860864, :first-output-s 1.251896417, :wall-s 1.260807667, :round 3, :position 2, :system-s 0.09}
+        {:load [5.68 7.77 8.21], :user-s 1.76, :peak-memory-gb 0.267730944, :first-output-s 1.246042833, :wall-s 1.2552475, :round 4, :position 0, :system-s 0.09}
+        {:load [5.62 7.72 8.19], :user-s 1.76, :peak-memory-gb 0.26591232, :first-output-s 1.24829475, :wall-s 1.257044875, :round 5, :position 1, :system-s 0.09}
+        {:load [5.62 7.72 8.19], :user-s 1.75, :peak-memory-gb 0.268075008, :first-output-s 1.242662583, :wall-s 1.25106775, :round 6, :position 1, :system-s 0.09}]
+       :clojurific
+       [{:load [5.94 7.93 8.28], :user-s 1.74, :peak-memory-gb 0.337641472, :first-output-s 1.228352, :wall-s 1.238172166, :round 0, :position 2, :system-s 0.1}
+        {:load [5.79 7.86 8.25], :user-s 1.73, :peak-memory-gb 0.407584768, :first-output-s 1.215459291, :wall-s 1.226023125, :round 1, :position 1, :system-s 0.1}
+        {:load [5.79 7.86 8.25], :user-s 1.82, :peak-memory-gb 0.402358272, :first-output-s 1.283776958, :wall-s 1.294806666, :round 2, :position 0, :system-s 0.11}
+        {:load [5.56 7.78 8.22], :user-s 1.8, :peak-memory-gb 0.398278656, :first-output-s 1.266457875, :wall-s 1.277551375, :round 3, :position 1, :system-s 0.11}
+        {:load [5.68 7.77 8.21], :user-s 1.78, :peak-memory-gb 0.411844608, :first-output-s 1.255677708, :wall-s 1.267218333, :round 4, :position 2, :system-s 0.1}
+        {:load [5.68 7.77 8.21], :user-s 1.75, :peak-memory-gb 0.399392768, :first-output-s 1.231265, :wall-s 1.242186542, :round 5, :position 0, :system-s 0.1}
+        {:load [5.62 7.72 8.19], :user-s 1.73, :peak-memory-gb 0.399015936, :first-output-s 1.21627825, :wall-s 1.22737025, :round 6, :position 2, :system-s 0.1}]}}
+    :imports
+    {:empty
+     [{:import-ms 0.0015, :proc-wall-ms 49.268209}
+      {:import-ms 0.0013, :proc-wall-ms 48.89275}
+      {:import-ms 0.0012, :proc-wall-ms 48.553208}
+      {:import-ms 0.0012, :proc-wall-ms 50.372125}
+      {:import-ms 0.0015, :proc-wall-ms 53.690375}
+      {:import-ms 0.0011, :proc-wall-ms 50.115333}
+      {:import-ms 0.0016, :proc-wall-ms 50.548833}]
+     :light
+     [{:import-ms 70.9213, :proc-wall-ms 121.049459}
+      {:import-ms 70.489, :proc-wall-ms 121.149084}
+      {:import-ms 69.8803, :proc-wall-ms 120.215667}
+      {:import-ms 75.1386, :proc-wall-ms 130.0475}
+      {:import-ms 73.7557, :proc-wall-ms 126.22475}
+      {:import-ms 72.3299, :proc-wall-ms 124.635333}
+      {:import-ms 72.5595, :proc-wall-ms 124.274875}]
+     :clojurific
+     [{:import-ms 252.1755, :proc-wall-ms 303.77175}
+      {:import-ms 254.6062, :proc-wall-ms 308.528667}
+      {:import-ms 255.4316, :proc-wall-ms 307.967625}
+      {:import-ms 257.6972, :proc-wall-ms 310.149917}
+      {:import-ms 252.1812, :proc-wall-ms 308.805625}
+      {:import-ms 261.2051, :proc-wall-ms 316.320917}
+      {:import-ms 260.2712, :proc-wall-ms 317.8155}]}}}}

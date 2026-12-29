@@ -93,18 +93,24 @@ cargo test --release --test frontend parser_corpus::parse_clojurescript_checkout
 
 ## Benchmarks
 
-See [benchmarks/README.md](../benchmarks/README.md) for full details.
+The README and the site use the [50k and 200k comparison](../benchmarks/three-way-comparison.md).
+Follow its [reproduction steps](../benchmarks/three-way-comparison.md#reproduction)
+to build the PGO binary, run all three compilers and collect the samples.
+The harness checks every timed Node run against a Babashka model and checks
+the resulting bundles for tagged dead code.
+
+To generate just the two input projects and check their reference results,
+run these commands from the repository root.
 
 ```sh
-cargo bench --bench tokenizer   # also: parser, subset, compiler, evaluator
-cargo bench --locked --bench compiler -- --levels --output DIR   # startup & steady-state by --optimize level in Node
-cargo bench --locked --bench compiler -- --callees               # call costs in Node
+work=$(mktemp -d)
+for size in 50k 200k; do
+  bb benchmarks/generated-project/generate.bb "$work/$size" --seed 42 --lines "$size"
+  (cd "$work/$size" && bb oracle.bb 42 3)
+done
+# Expected checksums in order are 183853 and 484264.
 ```
 
-To generate large synthetic ClojureScript applications (shared with shadow-cljs benchmarks, with a checksum oracle and tagged dead code):
-
-```sh
-bb benchmarks/generated-project/generate.bb /tmp/cljs-200k --seed 42 --lines 200k
-```
-
-See [benchmarks/generated-project/README.md](../benchmarks/generated-project/README.md) and [benchmarks/compiler.md](../benchmarks/compiler.md#startup-and-steady-state-by-optimization-level--october-13-2026).
+See the [generator guide](../benchmarks/generated-project/README.md) for
+workload options and the [benchmark index](../benchmarks/README.md) for
+other suites and historical measurements.
