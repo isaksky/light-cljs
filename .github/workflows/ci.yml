@@ -5,6 +5,7 @@ name: CI
 # - Ordinary PRs selectively run jobs based on changed files via `ci/plan.bb`.
 # - Feature branches only run via `pull_request` (no duplicate branch pushes).
 # - Superseded PR runs cancel automatically; master runs always finish.
+# - The final `CI gate` job aggregates all planned jobs as the single required check.
 on:
   push:
     branches: [master]
@@ -188,3 +189,73 @@ jobs:
         with:
           bb: latest
       - run: bb site/build.bb build --docs-only
+
+  ci-gate:
+    name: CI gate
+    needs: [plan, lint, test-blood, node-runtime, wasm, site]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Verify planned CI jobs passed
+        shell: bash
+        env:
+          PLAN_RESULT: ${{ needs.plan.result }}
+          PLAN_REASON: ${{ needs.plan.outputs.reason }}
+          PLAN_BLOOD: ${{ needs.plan.outputs.blood }}
+          PLAN_NODE_RUNTIME: ${{ needs.plan.outputs.node_runtime }}
+          PLAN_WASM: ${{ needs.plan.outputs.wasm }}
+          PLAN_SITE: ${{ needs.plan.outputs.site }}
+          LINT_RESULT: ${{ needs.lint.result }}
+          TEST_BLOOD_RESULT: ${{ needs.test-blood.result }}
+          NODE_RUNTIME_RESULT: ${{ needs.node-runtime.result }}
+          WASM_RESULT: ${{ needs.wasm.result }}
+          SITE_RESULT: ${{ needs.site.result }}
+        run: |
+          set -euo pipefail
+          echo "Plan reason: ${PLAN_REASON:-<none>}"
+          echo "  plan:         ${PLAN_RESULT:-<empty>}"
+          echo "  lint:         ${LINT_RESULT:-<empty>} (planned: ${PLAN_BLOOD:-false})"
+          echo "  test-blood:   ${TEST_BLOOD_RESULT:-<empty>} (planned: ${PLAN_BLOOD:-false})"
+          echo "  node-runtime: ${NODE_RUNTIME_RESULT:-<empty>} (planned: ${PLAN_NODE_RUNTIME:-false}, blood: ${PLAN_BLOOD:-false})"
+          echo "  wasm:         ${WASM_RESULT:-<empty>} (planned: ${PLAN_WASM:-false})"
+          echo "  site:         ${SITE_RESULT:-<empty>} (planned: ${PLAN_SITE:-false})"
+
+          if [ "${PLAN_RESULT:-}" != "success" ]; then
+            echo "::error::Plan CI jobs did not succeed (result: ${PLAN_RESULT:-<empty>})"
+            exit 1
+          fi
+
+          failed=0
+          check_job() {
+            local job="$1"
+            local res="$2"
+            local expected_to_run="$3"
+            if [ "$expected_to_run" = "true" ]; then
+              if [ "$res" != "success" ]; then
+                echo "::error::Planned job '$job' did not succeed (result: ${res:-<empty>})"
+                failed=1
+              fi
+            else
+              case "$res" in
+                success|skipped) ;;
+                *)
+                  echo "::error::Job '$job' did not pass (result: ${res:-<empty>})"
+                  failed=1
+                  ;;
+              esac
+            fi
+          }
+
+          run_node_runtime="false"
+          if [ "${PLAN_NODE_RUNTIME:-}" = "true" ] && [ "${PLAN_BLOOD:-}" != "true" ]; then
+            run_node_runtime="true"
+          fi
+
+          check_job "lint" "${LINT_RESULT:-}" "${PLAN_BLOOD:-false}"
+          check_job "test-blood" "${TEST_BLOOD_RESULT:-}" "${PLAN_BLOOD:-false}"
+          check_job "node-runtime" "${NODE_RUNTIME_RESULT:-}" "$run_node_runtime"
+          check_job "wasm" "${WASM_RESULT:-}" "${PLAN_WASM:-false}"
+          check_job "site" "${SITE_RESULT:-}" "${PLAN_SITE:-false}"
+
+          exit "$failed"
