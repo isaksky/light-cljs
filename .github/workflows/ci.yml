@@ -67,7 +67,15 @@ jobs:
       - uses: ./.github/actions/setup-blood
       - run: blood pkg fetch
       - run: blood check
-      - run: blood lint
+      - name: Require zero Blood lint findings
+        shell: bash
+        # Blood exits successfully for advice-only runs.
+        run: &strict-lint |
+          blood lint --json | jq -es '
+            if length == 1 and .[0].schema_version == 1 and .[0].findings == []
+            then true
+            else .[], false
+            end'
 
   test-blood:
     name: Test Blood (${{ matrix.name }})
@@ -170,6 +178,10 @@ jobs:
         with:
           node-version: '26.12.0'
       - run: blood pkg fetch
+      - name: Require zero Blood lint findings on WASM-only changes
+        if: needs.plan.outputs.blood != 'true'
+        shell: bash
+        run: *strict-lint
       - run: bb playground/build.bb lint
       - run: bb playground/build.bb build
       - run: bb playground/build.bb check

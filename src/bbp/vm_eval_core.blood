@@ -6825,7 +6825,6 @@ priv fn prop_ic_to_shape_ic(pc: u64, ic: PropIc) -> Option<ShapeIc> {
     })
 }
 
-@overflow(wrap)
 priv fn record_prop_ic(mut h: VmHeap, pc: u64, ic: PropIc) {
     if h.prop_ics.is_empty() {
         let cap = if h.gc_worker_mode { PROP_IC_LEN_WORKER } else { PROP_IC_LEN_MAIN }

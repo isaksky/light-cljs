@@ -74,6 +74,12 @@ priv fn clone_delta_op(op: MacroDeltaOp) -> MacroDeltaOp {
     }
 }
 
+@derive(Copy)
+pub struct MacroEnvFlags {
+    pub unchecked_arrays: bool = false
+    pub is_async: bool = false
+}
+
 pub struct MacroEnvStatic {
     pub ns: str
     pub file: str
@@ -3565,6 +3571,13 @@ pub fn MacroHost.is_macro_dep_ns(mh: MacroHost, ns: str) -> bool {
     mh.macro_dep_ns.contains(ns)
 }
 
+priv fn MacroHost.has_macro_dep_trigger(mh: MacroHost, keys: [str]) -> bool {
+    for key in keys {
+        let (ns, _) = split_macro_key(key)
+        if !ns.is_empty() && mh.is_macro_dep_ns(ns) { break true }
+    } else { false }
+}
+
 pub fn MacroHost.add_macro_dep_ns(mut mh: MacroHost, ns: str) {
     if mh.macro_dep_ns.insert(ns.clone()) {
         mh.dirty_dep_ns.push(ns.clone())
@@ -5911,8 +5924,7 @@ priv fn MacroHost.build_native_env(
     ctx_tag: u8,
     line: u64,
     col: u64,
-    unchecked_arrays: bool,
-    is_async: bool
+    flags: MacroEnvFlags
 ) -> Result<bbp.vm.value.Value, str> {
     let eb_val = mh.vm.heap.objs[mh.mh_oid.to_u64()].props[mh.env_base_pi].value
     if !bbp.vm.value.is_object(eb_val) {
@@ -5974,9 +5986,9 @@ priv fn MacroHost.build_native_env(
                 mh.kw_col, bbp.vm.value.number(col.to_f64()),
                 mh.kw_rctx, eb_rctx,
                 mh.kw_lc_macros, macros_meta_val,
-                mh.kw_lc_unchecked, bbp.vm.value.boolean(unchecked_arrays)
+                mh.kw_lc_unchecked, bbp.vm.value.boolean(flags.unchecked_arrays)
             ]
-            if is_async {
+            if flags.is_async {
                 flat.push(mh.kw_async)
                 flat.push(bbp.vm.value.boolean(true))
             }
@@ -8252,14 +8264,7 @@ priv fn MacroHost.sync_definitions_impl_sh(
                         )
                         for hi in 0..cross_hits.len() {
                             let (child_ei, tkeys) = cross_hits[hi]
-                            let matched_dep = false
-                            for ti in 0..tkeys.len() {
-                                let (t_ns, _) = split_macro_key(tkeys[ti])
-                                if !t_ns.is_empty() && mh.macro_dep_ns.contains(t_ns) {
-                                    matched_dep = true
-                                    break
-                                }
-                            }
+                            let matched_dep = mh.has_macro_dep_trigger(tkeys.view_of())
                             if matched_dep {
                                 stack.push((ns_s.clone(), child_ei))
                                 mh.add_macro_dep_ns(ns_s)
@@ -8385,14 +8390,7 @@ priv fn MacroHost.sync_definitions_impl_sh(
                                     }
                                     let dk = "__se__:$se_ns:$cur_ei"
                                     if mh.deferred_form_by_name.contains(dk) && !mh.on_demand_compiled.contains(dk) && !mh.demanded_keys.contains(dk) {
-                                        let trig_dep = false
-                                        for ti in 0..tkeys.len() {
-                                            let (t_ns, _) = split_macro_key(tkeys[ti])
-                                            if !t_ns.is_empty() && mh.macro_dep_ns.contains(t_ns) {
-                                                trig_dep = true
-                                                break
-                                            }
-                                        }
+                                        let trig_dep = mh.has_macro_dep_trigger(tkeys.view_of())
                                         if is_ch || (!se_ns.is_empty() && mh.macro_dep_ns.contains(se_ns)) || trig_dep {
                                             if trig_dep && !se_ns.is_empty() && !mh.macro_dep_ns.contains(se_ns) {
                                                 mh.add_macro_dep_ns(se_ns)
@@ -9323,7 +9321,7 @@ pub fn MacroHost.expand_macro_fast_at(
 ) -> Result<light_cljs.compiler_data.Form, str> {
     provide { light_cljs.build_services.ResourceIo.Absent } {
         provide { light_cljs.host_evaluator.ScriptHost.None } {
-            mh.expand_macro_fast_at_sh(key, prog, form, form_root, env_static, locals, ctx_tag, line, col, false, false)
+            mh.expand_macro_fast_at_sh(key, prog, form, form_root, env_static, locals, ctx_tag, line, col, MacroEnvFlags {})
         }
     }
 }
@@ -9339,8 +9337,7 @@ pub fn MacroHost.expand_macro_fast_at_sh(
     ctx_tag: u8
     line: u64
     col: u64
-    unchecked_arrays: bool
-    is_async: bool
+    flags: MacroEnvFlags
 ) -> Result<light_cljs.compiler_data.Form, str> needs { light_cljs.build_services.ResourceIo, light_cljs.host_evaluator.ScriptHost } {
     mh.ensure_booted_sh()?
     mh.sync_definitions_sh(prog)?
@@ -9401,8 +9398,8 @@ pub fn MacroHost.expand_macro_fast_at_sh(
         ab.push_u64(max_d)
         ab.push_byte(',')
         ab.push_u64(max_n)
-        ab.push_str(if unchecked_arrays { ",true," } else { ",false," })
-        ab.push_str(if is_async { "true]" } else { "false]" })
+        ab.push_str(if flags.unchecked_arrays { ",true," } else { ",false," })
+        ab.push_str(if flags.is_async { "true]" } else { "false]" })
         let prev_exp = mh.in_macro_expansion
         let prev_ns = mh.analyzing_ns.clone()
         mh.in_macro_expansion = true
@@ -9428,7 +9425,7 @@ pub fn MacroHost.expand_macro_fast_at_sh(
         return .Ok(build_expansion_form(move out_arena, out_id, form, form_root, origin, mut orig_ids))
     }
     if !(std.os.target() is .Wasm) {
-        return mh.expand_macro_fast_at_bbp_io(key, prog, form, form_root, env_static, locals, ctx_tag, line, col, unchecked_arrays, is_async)
+        return mh.expand_macro_fast_at_bbp_io(key, prog, form, form_root, env_static, locals, ctx_tag, line, col, flags)
     }
     .Err(light_cljs.host_evaluator.NO_ENGINE_ERROR)
 }
@@ -9444,8 +9441,7 @@ priv fn MacroHost.expand_macro_fast_at_bbp_io(
     ctx_tag: u8
     line: u64
     col: u64
-    unchecked_arrays: bool
-    is_async: bool
+    flags: MacroEnvFlags
 ) -> Result<light_cljs.compiler_data.Form, str> needs { light_cljs.build_services.ResourceIo } {
     mh.ensure_booted()?
     mh.sync_definitions_io(prog)?
@@ -9514,7 +9510,7 @@ priv fn MacroHost.expand_macro_fast_at_bbp_io(
             mh.clear_ids_and_literals()
             return .Err(move e)
         }
-        let env_val = match mh.build_native_env(locals, ctx_tag, line, col, unchecked_arrays, is_async) {
+        let env_val = match mh.build_native_env(locals, ctx_tag, line, col, flags) {
             .Ok(ev) => ev
             .Err(e) => {
                 mh.in_macro_expansion = prev_exp
@@ -9570,8 +9566,8 @@ priv fn MacroHost.expand_macro_fast_at_bbp_io(
         bbp.vm.value.number(ctx_tag.to_f64()),
         bbp.vm.value.number(line.to_f64()),
         bbp.vm.value.number(col.to_f64()),
-        bbp.vm.value.boolean(unchecked_arrays),
-        bbp.vm.value.boolean(is_async)
+        bbp.vm.value.boolean(flags.unchecked_arrays),
+        bbp.vm.value.boolean(flags.is_async)
     ]
     let prev_exp = mh.in_macro_expansion
     let prev_ns = mh.analyzing_ns.clone()
@@ -9737,7 +9733,7 @@ pub fn MacroHost.expand_macro_fast_sh(
     line: u64
     col: u64
 ) -> Result<light_cljs.compiler_data.Form, str> needs { light_cljs.build_services.ResourceIo, light_cljs.host_evaluator.ScriptHost } {
-    mh.expand_macro_fast_at_sh(key, prog, form, form.root, env_static, locals, ctx_tag, line, col, false, false)
+    mh.expand_macro_fast_at_sh(key, prog, form, form.root, env_static, locals, ctx_tag, line, col, MacroEnvFlags {})
 }
 
 pub fn MacroHost.expand_macro(
@@ -9764,8 +9760,7 @@ pub fn MacroHost.expand_macro_fast_at_jit_io(
     ctx_tag: u8
     line: u64
     col: u64
-    unchecked_arrays: bool
-    is_async: bool
+    flags: MacroEnvFlags
 ) -> Result<light_cljs.compiler_data.Form, str> needs { light_cljs.build_services.ResourceIo, bbp.host.sys.BbpHostSys, std.Unsafe } {
     mh.ensure_booted()?
     mh.sync_definitions_io(prog)?
@@ -9834,7 +9829,7 @@ pub fn MacroHost.expand_macro_fast_at_jit_io(
             mh.clear_ids_and_literals()
             return .Err(move e)
         }
-        let env_val = match mh.build_native_env(locals, ctx_tag, line, col, unchecked_arrays, is_async) {
+        let env_val = match mh.build_native_env(locals, ctx_tag, line, col, flags) {
             .Ok(ev) => ev
             .Err(e) => {
                 mh.in_macro_expansion = prev_exp
@@ -9890,8 +9885,8 @@ pub fn MacroHost.expand_macro_fast_at_jit_io(
         bbp.vm.value.number(ctx_tag.to_f64()),
         bbp.vm.value.number(line.to_f64()),
         bbp.vm.value.number(col.to_f64()),
-        bbp.vm.value.boolean(unchecked_arrays),
-        bbp.vm.value.boolean(is_async)
+        bbp.vm.value.boolean(flags.unchecked_arrays),
+        bbp.vm.value.boolean(flags.is_async)
     ]
     let prev_exp = mh.in_macro_expansion
     let prev_ns = mh.analyzing_ns.clone()
