@@ -734,16 +734,18 @@ test "stage14 jolt opt bbp vs jsc differential parity" {
                 provide { bbp.host.sys.BbpHostSys } {
                     provide { light_cljs.jsc_host.JscFfi } {
                         let bbp_res = eval_bbp(src)
-                        let jsc_res = eval_jsc(src)
-                        if bbp_res != jsc_res {
-                            dbg(bbp_res)
-                            dbg(jsc_res)
-                            assert false
-                        }
                         let expected = "\"[20 12 10 true 99 :nf {:x 1, nil 7} {:a {:b 6}} [1 4 9] [[1 0] [1 1] [2 0] [2 1]] [] [nil {:a 1} nil \\\"bar\\\" \\\"foo\\\" nil] [3 3 5] {:m true} true [\\\"POST\\\" :def]]\""
                         if bbp_res != expected {
                             dbg(bbp_res)
                             assert false
+                        }
+                        if std.os.target() is .MacOs {
+                            let jsc_res = eval_jsc(src)
+                            if bbp_res != jsc_res {
+                                dbg(bbp_res)
+                                dbg(jsc_res)
+                                assert false
+                            }
                         }
                     }
                 }
