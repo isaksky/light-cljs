@@ -63,6 +63,29 @@ test "stage11 parallel defrecord deftype defmulti and macro deferred units match
     }
 }
 
+test "isolated definitions do not leak JS global IDs into the next batch" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        for source in [
+            // A stale package ID would index an empty JS global table.
+            "(ns repro (:require [dep] [\"transit-js\" :as t])) (deftype A [] Object (f [_] t/tagged)) (def x t/writer)",
+            // An in-bounds stale ID would silently turn Number.MAX_VALUE into Date.MAX_VALUE.
+            "(ns repro (:require [dep])) (defmulti op js/Number) (def x [js/Date Number/MAX_VALUE])"
+        ] {
+            let files: Vec<(str, str)> = [("dep.cljs", "(ns dep)"), ("repro.cljs", source.clone())]
+            let serial = compile_mem("repro", files.view_of(), 1, false) catch {
+                _ => { assert false; return }
+            }
+            for jobs in [2u64, 8u64] {
+                let parallel = compile_mem("repro", files.view_of(), jobs, false) catch {
+                    _ => { assert false; return }
+                }
+                assert parallel.stats.deferred_units.pooled >= 2
+                assert parallel.js == serial.js
+            }
+        }
+    }
+}
+
 test "stage11 small macro-free deferred units are pooled and byte-exact" {
     provide { std.sys.MemFs, std.tasks.PoolTasks } {
         let b = std.bytes.Bytes.new()
