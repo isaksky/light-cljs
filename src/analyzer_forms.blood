@@ -993,6 +993,13 @@ priv fn an_expand_namespace_reflection(
     if a.base_active {
         a.reflected_namespaces.push(ns_name.clone())
     }
+    if ns_name != a.ns && ns_name != "cljs.core" && ns_name != "clojure.core" {
+        a.macro_host.observe_named_for(
+            a.source_index.to_u32(),
+            ns_name,
+            light_cljs.dependency_manifest.EdgeKinds.observed()
+        )
+    }
     let decls: Vec<(str, str)> = []
     if op == "ns-refers" {
         if a.base_active {
@@ -1412,6 +1419,109 @@ priv fn an_restore_checkpoint(mut a: Analyzer, move cp: CompileTimeCheckpoint) {
     a.recur_target = cp.recur_target
 }
 
+priv fn an_build_macro_meta_form(
+    form: light_cljs.compiler_data.Form
+    m_ns: str
+    m_name: str
+    gen: u32
+) -> light_cljs.compiler_data.Form {
+    let arena = light_cljs.compiler_data.DatumArena.new()
+    let empty_pairs: Vec<light_cljs.compiler_data.DatumId> = []
+    let map_id = arena.map(move empty_pairs)
+    let kw_arglists = arena.keyword(light_cljs.compiler_data.Name.new(.None, "arglists"))
+    let root_datum = form.data[form.root.index]
+    if form.arena.elements(root_datum) is .Some(parts) {
+        if parts.len() >= 2 {
+            // 1. Metadata attached to macro name symbol
+            if form.arena.metadata(parts[1]) is .Some(mid) {
+                if form.arena.entries[mid.index].kind is .Map(mcs) {
+                    let i: u64 = 0
+                    while i + 1 < mcs.len() {
+                        let k = light_cljs.macro_host.clone_datum_into(form.arena, mcs[i], mut arena)
+                        let v = light_cljs.macro_host.clone_datum_into(form.arena, mcs[i + 1], mut arena)
+                        if arena.assoc(map_id, k, v) is .Some(nm) { map_id = nm }
+                        i += 2
+                    }
+                }
+            }
+            let start: u64 = 2
+            // 2. Optional docstring
+            if start < parts.len() {
+                if form.arena.entries[parts[start].index].kind is .String(_) {
+                    let dk = arena.keyword(light_cljs.compiler_data.Name.new(.None, "doc"))
+                    let dv = light_cljs.macro_host.clone_datum_into(form.arena, parts[start], mut arena)
+                    if arena.assoc(map_id, dk, dv) is .Some(nm) { map_id = nm }
+                    start += 1
+                }
+            }
+            // 3. Optional leading attr-map
+            if start < parts.len() {
+                if form.arena.entries[parts[start].index].kind is .Map(mcs) {
+                    let i: u64 = 0
+                    while i + 1 < mcs.len() {
+                        let k = light_cljs.macro_host.clone_datum_into(form.arena, mcs[i], mut arena)
+                        let v = light_cljs.macro_host.clone_datum_into(form.arena, mcs[i + 1], mut arena)
+                        if arena.assoc(map_id, k, v) is .Some(nm) { map_id = nm }
+                        i += 2
+                    }
+                    start += 1
+                }
+            }
+            // 4. Arglists (user parameter vectors without &form/&env) + trailing attr-map
+            let arglists: Vec<light_cljs.compiler_data.DatumId> = []
+            if start < parts.len() {
+                if form.arena.entries[parts[start].index].kind is .Vector(_) {
+                    arglists.push(light_cljs.macro_host.clone_datum_into(form.arena, parts[start], mut arena))
+                } else {
+                    for di in start..parts.len() {
+                        let d = parts[di]
+                        match form.arena.entries[d.index].kind {
+                            .Map(mcs) => {
+                                let i: u64 = 0
+                                while i + 1 < mcs.len() {
+                                    let k = light_cljs.macro_host.clone_datum_into(form.arena, mcs[i], mut arena)
+                                    let v = light_cljs.macro_host.clone_datum_into(form.arena, mcs[i + 1], mut arena)
+                                    if arena.assoc(map_id, k, v) is .Some(nm) { map_id = nm }
+                                    i += 2
+                                }
+                            }
+                            _ => {
+                                if form.arena.elements(d) is .Some(ms) {
+                                    if !ms.is_empty() && (form.arena.entries[ms[0].index].kind is .Vector(_)) {
+                                        arglists.push(light_cljs.macro_host.clone_datum_into(form.arena, ms[0], mut arena))
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if !arglists.is_empty() && arena.get(map_id, kw_arglists).is_none() {
+                let al_id = arena.list(move arglists)
+                if arena.assoc(map_id, kw_arglists, al_id) is .Some(nm) { map_id = nm }
+            }
+        }
+    }
+    let k_ns = arena.keyword(light_cljs.compiler_data.Name.new(.None, "ns"))
+    let v_ns = arena.symbol(light_cljs.compiler_data.Name.new(.None, m_ns))
+    if arena.assoc(map_id, k_ns, v_ns) is .Some(nm) { map_id = nm }
+    let k_name = arena.keyword(light_cljs.compiler_data.Name.new(.None, "name"))
+    let v_name = arena.symbol(light_cljs.compiler_data.Name.new(.None, m_name))
+    if arena.assoc(map_id, k_name, v_name) is .Some(nm) { map_id = nm }
+    let k_mac = arena.keyword(light_cljs.compiler_data.Name.new(.None, "macro"))
+    let v_mac = arena.boolean(true)
+    if arena.assoc(map_id, k_mac, v_mac) is .Some(nm) { map_id = nm }
+    let k_gen = arena.keyword(light_cljs.compiler_data.Name.new(.Some("light-cljs"), "generation"))
+    let v_gen = arena.integer(gen.to_i64())
+    if arena.assoc(map_id, k_gen, v_gen) is .Some(nm) { map_id = nm }
+    light_cljs.compiler_data.Form.from_data(
+        move arena,
+        map_id,
+        form.spans[form.root.index],
+        .Source
+    )
+}
+
 priv fn an_defmacro_form(
     mut a: Analyzer
     id: light_cljs.parser.NodeId
@@ -1459,7 +1569,12 @@ priv fn an_defmacro_form(
         let fn_expr = an_form(mut a, fn_nid, .Value)?
         let (def_ln, def_col) = an_source_line_column(mut a, sp.start) ?? (1, 1)
         match a.macro_host.register_macro_at(mkey, a.program, fn_expr, site_path, sp.start, sp.end) {
-            .Ok(_) => a.macro_host.record_macro_def_location(mkey, site_path, def_ln, def_col)
+            .Ok(_) => {
+                let gen = a.macro_host.macro_generation(mkey)
+                let meta_form = an_build_macro_meta_form(form, a.ns, lowering.name, gen)
+                a.macro_host.set_macro_meta(mkey, gen, move meta_form)
+                a.macro_host.record_macro_def_location(mkey, site_path, def_ln, def_col)
+            }
             .Err(msg) => fail an_error(a, id, .MacroExpansion(msg))
         }
     }
@@ -1614,6 +1729,54 @@ priv fn an_compile_deferred_key_io(
         for bi in 0..df.bundle_names.len() { d_bnames.push(df.bundle_names[bi].clone()) }
         let d_form = move df.form
         let empty_bn_tr: [str; 0] = []
+        let switched_ns = d_ns != a.ns
+        let saved_ns = ""
+        let saved_aliases: Vec<AliasPair> = []
+        let saved_reqs: Vec<str> = []
+        let saved_res = NamespaceResolution.empty()
+        let saved_rv: Option<light_cljs.compiler_reader.NamespaceView> = .None
+        let saved_rv_sq = false
+        let saved_rv_g: u64 = 0
+        let saved_env_st: Option<light_cljs.macro_host.MacroEnvStatic> = .None
+        if switched_ns {
+            saved_ns = std.mem.replace(mut a.ns, d_ns.clone())
+            let next_aliases: Vec<AliasPair> = []
+            let next_reqs = a.macro_host.ns_requires_for(d_ns)
+            let req_seen: Set<str> = Set.new()
+            for ri in 0..next_reqs.len() { let _ = req_seen.insert(next_reqs[ri].clone()) }
+            let next_res = NamespaceResolution.empty()
+            if a.program.reader_contexts.get_view(d_ns) is .Some(rc) {
+                for ai in 0..rc.aliases.len() {
+                    let al = rc.aliases[ai].0
+                    let tg = rc.aliases[ai].1
+                    next_aliases.push(AliasPair { alias: al.clone(), target: tg.clone() })
+                    if tg != d_ns && req_seen.insert(tg.clone()) {
+                        next_reqs.push(tg.clone())
+                    }
+                }
+                for ri in 0..rc.refers.len() {
+                    let r = rc.refers[ri]
+                    next_res.refers.push(ReferEntry { local: r.0.clone(), ns: r.1.clone(), original: r.2.clone() })
+                }
+                for ei in 0..rc.excludes.len() {
+                    next_res.excludes.push(rc.excludes[ei].clone())
+                }
+            }
+            if a.program.namespace_imports.get_view(d_ns) is .Some(imps) {
+                for ii in 0..imps.len() {
+                    next_res.namespace_imports.push((imps[ii].0.clone(), imps[ii].1.clone()))
+                }
+            }
+            saved_aliases = std.mem.replace(mut a.aliases, move next_aliases)
+            saved_reqs = std.mem.replace(mut a.r#requires, move next_reqs)
+            saved_res = std.mem.replace(mut a.resolution, move next_res)
+            saved_rv = std.mem.replace(mut a.reader_view, .None)
+            saved_rv_sq = a.reader_view_has_sq
+            saved_rv_g = a.reader_view_globals
+            a.reader_view_has_sq = false
+            a.reader_view_globals = 0
+            saved_env_st = std.mem.replace(mut a.env_static, .None)
+        }
         let tr_uid_opt: Option<u32> = if a.trace_rec.is_some() {
             a.trace_unit_id_by_key.lookup(cur_key)
         } else {
@@ -1693,6 +1856,16 @@ priv fn an_compile_deferred_key_io(
         }
         let _ = empty_bn_tr
         an_restore_checkpoint(mut a, move cp)
+        if switched_ns {
+            a.ns = move saved_ns
+            a.aliases = move saved_aliases
+            a.r#requires = move saved_reqs
+            a.resolution = move saved_res
+            a.reader_view = move saved_rv
+            a.reader_view_has_sq = saved_rv_sq
+            a.reader_view_globals = saved_rv_g
+            a.env_static = move saved_env_st
+        }
         a.hidden_globals_start = saved_hs
         a.hidden_globals_end = saved_he
         a.hidden_declared_overrides = move saved_ho
@@ -1873,7 +2046,8 @@ priv fn an_expand_quoted_source(
         let user_m = an_resolve_user_macro(a, hname)
         let next_opt: Option<light_cljs.compiler_data.Form> = if user_m is .Some((m_ns, m_name)) {
             if !a.base_active && (m_ns == a.ns || a.macro_host.is_macro_dep_ns(a.ns)) {
-                match an_compile_deferred_side_effects_io(mut a, a.ns, sp) {
+                let cur_ns = a.ns.clone()
+                match an_compile_deferred_side_effects_io(mut a, cur_ns, sp) {
                     .Ok(_) => ()
                     .Err(msg) => fail light_cljs.ir.AnalysisError { kind: .MacroExpansion("while expanding $hname: $msg"), span: sp }
                 }
@@ -2052,7 +2226,8 @@ priv fn an_expand_macro(
             fail light_cljs.ir.AnalysisError { kind: .MacroExpansion("while expanding $name: compiler macro expansion depth limit exceeded"), span: call_sp }
         }
         if !a.base_active && (m_ns == a.ns || a.macro_host.is_macro_dep_ns(a.ns)) {
-            match an_compile_deferred_side_effects_io(mut a, a.ns, call_sp) {
+            let cur_ns = a.ns.clone()
+            match an_compile_deferred_side_effects_io(mut a, cur_ns, call_sp) {
                 .Ok(_) => ()
                 .Err(msg) => fail light_cljs.ir.AnalysisError { kind: .MacroExpansion("while expanding $name: $msg"), span: call_sp }
             }
@@ -2080,12 +2255,12 @@ priv fn an_expand_macro(
                     }
                     a.entered_engine = true
                     let gfs = std.mem.replace(mut a.generated_forms, [])
-                    let rr = a.macro_host.expand_macro_fast_at_sh("$m_ns/$m_name", light_cljs.ir.Program.new(), gfs[gref.form_idx], gref.root, env_st, locals.view_of(), ctx_to_tag(context), ln, col)
+                    let rr = a.macro_host.expand_macro_fast_at_sh("$m_ns/$m_name", light_cljs.ir.Program.new(), gfs[gref.form_idx], gref.root, env_st, locals.view_of(), ctx_to_tag(context), ln, col, a.unchecked_arrays, a.asynchronous)
                     a.generated_forms = move gfs
                     move rr
                 } else {
                     let gfs = std.mem.replace(mut a.generated_forms, [])
-                    let rr = a.macro_host.expand_macro_fast_at_sh("$m_ns/$m_name", a.program, gfs[gref.form_idx], gref.root, env_st, locals.view_of(), ctx_to_tag(context), ln, col)
+                    let rr = a.macro_host.expand_macro_fast_at_sh("$m_ns/$m_name", a.program, gfs[gref.form_idx], gref.root, env_st, locals.view_of(), ctx_to_tag(context), ln, col, a.unchecked_arrays, a.asynchronous)
                     a.generated_forms = move gfs
                     move rr
                 }
@@ -2138,9 +2313,9 @@ priv fn an_expand_macro(
                         fail light_cljs.ir.AnalysisError { kind: .MacroExpansion("worker bail: local def before macro"), span: call_sp }
                     }
                     a.entered_engine = true
-                    a.macro_host.expand_macro_fast_at_sh("$m_ns/$m_name", light_cljs.ir.Program.new(), form, form.root, env_st, locals.view_of(), ctx_to_tag(context), ln, col)
+                    a.macro_host.expand_macro_fast_at_sh("$m_ns/$m_name", light_cljs.ir.Program.new(), form, form.root, env_st, locals.view_of(), ctx_to_tag(context), ln, col, a.unchecked_arrays, a.asynchronous)
                 } else {
-                    a.macro_host.expand_macro_fast_at_sh("$m_ns/$m_name", a.program, form, form.root, env_st, locals.view_of(), ctx_to_tag(context), ln, col)
+                    a.macro_host.expand_macro_fast_at_sh("$m_ns/$m_name", a.program, form, form.root, env_st, locals.view_of(), ctx_to_tag(context), ln, col, a.unchecked_arrays, a.asynchronous)
                 }
                 if std.mem.replace(mut a.trace_rec, .None) is .Some(rec) {
                     rec.engine_exit(std.perf.now_ns(), "expandMacro")
@@ -4639,6 +4814,13 @@ priv fn an_resolve(
                 }
             }
             let loaded = an_has_loaded_namespace(mut a, eff_ns)
+            if eff_ns != a.ns && !an_required(a, eff_ns) && eff_ns != "js" && eff_ns != "goog" && eff_ns != "cljs.core" && eff_ns != "clojure.core" {
+                a.macro_host.observe_named_for(
+                    a.source_index.to_u32(),
+                    eff_ns,
+                    light_cljs.dependency_manifest.EdgeKinds.observed()
+                )
+            }
             if eff_ns != a.ns && !an_required(a, eff_ns) && !loaded {
                 if an_metadata_is(a, id, "cljs.analyzer/no-resolve", "true") {
                     return an_resolve(mut a, id, "js/$eff_ns.$sym_s")?
@@ -4694,6 +4876,9 @@ priv fn an_resolve(
                 let loaded = prefix == a.ns || an_has_loaded_namespace(mut a, prefix)
                 if loaded {
                     return an_resolve(mut a, id, "$prefix/$member")?
+                }
+                if prefix != a.ns && valid_namespace(prefix) {
+                    a.macro_host.observe_absent_ns(a.source_index, prefix)
                 }
             }
         }

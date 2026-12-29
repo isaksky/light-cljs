@@ -353,6 +353,57 @@ pub fn InstallIndex.extend(mut idx: InstallIndex, program: light_cljs.ir.Program
     idx.indexed_lazy_namespaces = program.lazy_namespaces.len()
 }
 
+pub fn clone_artifact_datum(d: light_cljs.namespace_artifact.Datum) -> light_cljs.namespace_artifact.Datum {
+    let kind: light_cljs.namespace_artifact.DatumKind = match d.kind {
+        .Nil => .Nil
+        .Boolean(b) => .Boolean(b)
+        .Integer(n) => .Integer(n)
+        .Double(x) => .Double(x)
+        .Ratio { numerator, denominator } => .Ratio { numerator, denominator }
+        .Character(c) => .Character(c)
+        .String(u) => .String(light_cljs.compiler_data.u16_slice_clone(u))
+        .Symbol { ns_units, name_units } => {
+            let nsc: Option<Vec<u16>> = match ns_units {
+                .Some(u) => .Some(light_cljs.compiler_data.u16_slice_clone(u))
+                .None => .None
+            }
+            .Symbol { ns_units: move nsc, name_units: light_cljs.compiler_data.u16_slice_clone(name_units) }
+        }
+        .Keyword { ns_units, name_units } => {
+            let nsc: Option<Vec<u16>> = match ns_units {
+                .Some(u) => .Some(light_cljs.compiler_data.u16_slice_clone(u))
+                .None => .None
+            }
+            .Keyword { ns_units: move nsc, name_units: light_cljs.compiler_data.u16_slice_clone(name_units) }
+        }
+        .Collection { kind: ck, children } => {
+            let out: Vec<light_cljs.namespace_artifact.Datum> = Vec.with_capacity(children.len())
+            for i in 0..children.len() { out.push(clone_artifact_datum(children[i])) }
+            .Collection { kind: ck, children: move out }
+        }
+        .CompilerLiteral { kind: lk, payload } => {
+            .CompilerLiteral { kind: lk, payload: Box.new(clone_artifact_datum(payload.view())) }
+        }
+    }
+    match d.metadata {
+        .Some(m) => light_cljs.namespace_artifact.Datum.with_meta(move kind, clone_artifact_datum(m.view()))
+        .None => light_cljs.namespace_artifact.Datum.new(move kind)
+    }
+}
+
+pub fn clone_registry_entries(src: [light_cljs.namespace_artifact.RegistryEntry]) -> Vec<light_cljs.namespace_artifact.RegistryEntry> {
+    let out: Vec<light_cljs.namespace_artifact.RegistryEntry> = Vec.with_capacity(src.len())
+    for i in 0..src.len() {
+        let e = src[i]
+        out.push(light_cljs.namespace_artifact.RegistryEntry {
+            ns_name: e.ns_name.clone()
+            registered: e.registered
+            unit: .None
+        })
+    }
+    out
+}
+
 pub struct InstallSource {
     pub ns_name: str
     pub path: str
@@ -2392,7 +2443,9 @@ pub struct BatchItemOutcome {
     pub fn_globals: Vec<(u64, bool)>
     pub side_effect_exprs: Vec<u64>
     pub saved_macros: Vec<(str, str, str, u64, u64)>
+    pub saved_macro_meta: Vec<(str, u32, light_cljs.namespace_artifact.Datum)>
     pub saved_fn_vars: Vec<(str, bool)>
+    pub registry: Vec<light_cljs.namespace_artifact.RegistryEntry>
 }
 
 pub struct BatchInstallResult {
@@ -2450,7 +2503,9 @@ priv struct RemappedBatchItem {
     fn_globals: Vec<(u64, bool)>
     side_effect_exprs: Vec<u64>
     saved_macros: Vec<(str, str, str, u64, u64)>
+    saved_macro_meta: Vec<(str, u32, light_cljs.namespace_artifact.Datum)>
     saved_fn_vars: Vec<(str, bool)>
+    registry: Vec<light_cljs.namespace_artifact.RegistryEntry>
     patch_names: Vec<(str, str)>
 }
 
@@ -2646,7 +2701,9 @@ priv struct RemappedItemMeta {
     fn_globals: Vec<(u64, bool)>
     side_effect_exprs: Vec<u64>
     saved_macros: Vec<(str, str, str, u64, u64)>
+    saved_macro_meta: Vec<(str, u32, light_cljs.namespace_artifact.Datum)>
     saved_fn_vars: Vec<(str, bool)>
+    registry: Vec<light_cljs.namespace_artifact.RegistryEntry>
 }
 
 priv struct RemappedChunk {
@@ -2766,6 +2823,7 @@ priv fn remap_prepared_chunk(move chunk: Vec<PreparedBatchItem>) -> RemappedChun
             collect_patch_names
         } = move item
         let saved_macros: Vec<(str, str, str, u64, u64)> = Vec.with_capacity(artifact.declarations.macros.len())
+        let saved_macro_meta: Vec<(str, u32, light_cljs.namespace_artifact.Datum)> = Vec.with_capacity(artifact.declarations.macros.len())
         for mi in 0..artifact.declarations.macros.len() {
             let m = artifact.declarations.macros[mi]
             saved_macros.push((
@@ -2775,7 +2833,9 @@ priv fn remap_prepared_chunk(move chunk: Vec<PreparedBatchItem>) -> RemappedChun
                 m.definition.bytes.start.to_u64(),
                 m.definition.bytes.end.to_u64()
             ))
+            saved_macro_meta.push((m.name.clone(), m.generation, clone_artifact_datum(m.metadata)))
         }
+        let saved_registry = clone_registry_entries(artifact.registry.view_of())
         let want_fn_vars = record_fn_vars || !saved_macros.is_empty()
         let saved_fn_vars: Vec<(str, bool)> = if want_fn_vars {
             let out: Vec<(str, bool)> = Vec.with_capacity(artifact.declarations.globals.len())
@@ -2944,7 +3004,9 @@ priv fn remap_prepared_chunk(move chunk: Vec<PreparedBatchItem>) -> RemappedChun
             fn_globals: move fn_globals
             side_effect_exprs: move side_effect_exprs
             saved_macros: move saved_macros
+            saved_macro_meta: move saved_macro_meta
             saved_fn_vars: move saved_fn_vars
+            registry: move saved_registry
         })
     }
 
@@ -3597,7 +3659,9 @@ pub fn install_owned_batch_validated_len_with_macros(
                 fn_globals: move r.fn_globals
                 side_effect_exprs: move r.side_effect_exprs
                 saved_macros: move r.saved_macros
+                saved_macro_meta: move r.saved_macro_meta
                 saved_fn_vars: move r.saved_fn_vars
+                registry: move r.registry
             })
         }
     }
@@ -3730,6 +3794,7 @@ priv fn decode_and_remap_shell_chunk(
             skip_macro_scans
         } = move item
         let saved_macros: Vec<(str, str, str, u64, u64)> = Vec.with_capacity(shell.artifact.declarations.macros.len())
+        let saved_macro_meta: Vec<(str, u32, light_cljs.namespace_artifact.Datum)> = Vec.with_capacity(shell.artifact.declarations.macros.len())
         for mi in 0..shell.artifact.declarations.macros.len() {
             let m = shell.artifact.declarations.macros[mi]
             saved_macros.push((
@@ -3739,7 +3804,9 @@ priv fn decode_and_remap_shell_chunk(
                 m.definition.bytes.start.to_u64(),
                 m.definition.bytes.end.to_u64()
             ))
+            saved_macro_meta.push((m.name.clone(), m.generation, clone_artifact_datum(m.metadata)))
         }
+        let saved_registry = clone_registry_entries(shell.artifact.registry.view_of())
         let want_fn_vars = !skip_post_expr_scans && !skip_macro_scans && (record_fn_vars || !saved_macros.is_empty())
         let saved_fn_vars: Vec<(str, bool)> = if want_fn_vars {
             let out: Vec<(str, bool)> = Vec.with_capacity(shell.artifact.declarations.globals.len())
@@ -4040,7 +4107,9 @@ priv fn decode_and_remap_shell_chunk(
             fn_globals: move fn_globals
             side_effect_exprs: move side_effect_exprs
             saved_macros: move saved_macros
+            saved_macro_meta: move saved_macro_meta
             saved_fn_vars: move saved_fn_vars
+            registry: move saved_registry
         })
     }
 
@@ -5180,7 +5249,9 @@ priv fn merge_remapped_side_tables(
                 fn_globals: move r.fn_globals
                 side_effect_exprs: move r.side_effect_exprs
                 saved_macros: move r.saved_macros
+                saved_macro_meta: move r.saved_macro_meta
                 saved_fn_vars: move r.saved_fn_vars
+                registry: move r.registry
             })
         }
     }

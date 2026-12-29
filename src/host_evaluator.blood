@@ -632,6 +632,59 @@ pub fn write_datum_desc_json(
                 }
                 out.push_byte(']')
             }
+            .BigInteger => {
+                let x = match arena.entries[payload.index].kind {
+                    .Integer(n) => n.to_f64()
+                    .Double(d) => d
+                    .String(u) => light_cljs.reader_literals.parse_f64_compat(light_cljs.compiler_data.utf16_to_utf8_lossy(u)) ?? std.f64.NAN
+                    _ => std.f64.NAN
+                }
+                write_json_f64(mut out, x)
+            }
+            .Uuid => {
+                trackable = true
+                out.push_str("[15,")
+                match arena.entries[payload.index].kind {
+                    .String(u) => write_json_u16_str(mut out, u.view_of())
+                    _ => out.push_str("\"\"")
+                }
+                if attach_oid {
+                    out.push_byte(',')
+                    out.push_u64(id.index)
+                }
+                out.push_byte(']')
+            }
+            .Instant => {
+                trackable = true
+                out.push_str("[16,")
+                let ms = match arena.entries[payload.index].kind {
+                    .Double(d) => d
+                    .Integer(n) => n.to_f64()
+                    _ => std.f64.NAN
+                }
+                write_json_f64(mut out, ms)
+                if attach_oid {
+                    out.push_byte(',')
+                    out.push_u64(id.index)
+                }
+                out.push_byte(']')
+            }
+            .Queue => {
+                trackable = true
+                out.push_str("[17,[")
+                if arena.entries[payload.index].kind is .Vector(cs) {
+                    for i in 0..cs.len() {
+                        if i > 0 { out.push_byte(',') }
+                        write_datum_desc_json(mut out, arena, cs[i], track_ids)
+                    }
+                }
+                out.push_byte(']')
+                if attach_oid {
+                    out.push_byte(',')
+                    out.push_u64(id.index)
+                }
+                out.push_byte(']')
+            }
             .JsObject => {
                 trackable = true
                 out.push_str("[14,[")
@@ -648,7 +701,6 @@ pub fn write_datum_desc_json(
                 }
                 out.push_byte(']')
             }
-            _ => write_datum_desc_json(mut out, arena, payload, track_ids)
         }
     }
     if has_meta {
@@ -920,7 +972,7 @@ priv fn parse_desc_inner(
         expect_byte(bs, mut cur, ']')?
         return .Ok(res_id)
     }
-    if (tag >= 6 && tag <= 9) || tag == 13 || tag == 14 {
+    if (tag >= 6 && tag <= 9) || tag == 13 || tag == 14 || tag == 17 {
         expect_byte(bs, mut cur, ',')?
         expect_byte(bs, mut cur, '[')?
         let items: Vec<light_cljs.compiler_data.DatumId> = []
@@ -945,6 +997,9 @@ priv fn parse_desc_inner(
         } else if tag == 13 {
             let vec_id = arena.vector(move items)
             arena.compiler_literal(.JsArray, vec_id)
+        } else if tag == 17 {
+            let vec_id = arena.vector(move items)
+            arena.compiler_literal(.Queue, vec_id)
         } else {
             let map_id = arena.map(move items)
             arena.compiler_literal(.JsObject, map_id)
@@ -989,6 +1044,39 @@ priv fn parse_desc_inner(
         set_orig_id(mut orig_ids, inner_id.index, oid)
         expect_byte(bs, mut cur, ']')?
         return .Ok(inner_id)
+    }
+    if tag == 15 {
+        expect_byte(bs, mut cur, ',')?
+        let u = parse_json_str_u16(bs, mut cur)?
+        let .Some(us) = light_cljs.compiler_data.utf16_to_utf8_strict(u) else {
+            return .Err("unsupported invalid UUID")
+        }
+        let .Some(canon) = light_cljs.reader_literals.uuid(us) else {
+            return .Err("unsupported invalid UUID")
+        }
+        let pid = arena.string(light_cljs.compiler_data.utf8_to_utf16(canon))
+        let res_id = arena.compiler_literal(.Uuid, pid)
+        if try_consume_comma(bs, mut cur) {
+            let oid = parse_json_number_f64(bs, mut cur)?.to_u64()
+            set_orig_id(mut orig_ids, res_id.index, oid)
+        }
+        expect_byte(bs, mut cur, ']')?
+        return .Ok(res_id)
+    }
+    if tag == 16 {
+        expect_byte(bs, mut cur, ',')?
+        let ms = parse_json_number_f64(bs, mut cur)?
+        if ms.is_nan() || ms == std.f64.INFINITY || ms == -std.f64.INFINITY {
+            return .Err("unsupported invalid instant")
+        }
+        let pid = arena.double(ms)
+        let res_id = arena.compiler_literal(.Instant, pid)
+        if try_consume_comma(bs, mut cur) {
+            let oid = parse_json_number_f64(bs, mut cur)?.to_u64()
+            set_orig_id(mut orig_ids, res_id.index, oid)
+        }
+        expect_byte(bs, mut cur, ']')?
+        return .Ok(res_id)
     }
     .Err("unknown macro descriptor tag: $tag")
 }
@@ -1069,7 +1157,7 @@ pub fn build_services_script() -> str {
     b.push_str(" = Object.create(null);\n")
     b.push_str(r"const mh = { roots: globalThis.")
     b.push_str(light_cljs.emitter.APPLICATION_ROOTS)
-    b.push_str(r", nsSideEffects: Object.create(null), nsSideEffectsDone: Object.create(null), pendingNsSeCount: 0, triggers: Object.create(null), dirtyTriggerKeys: [], forcedKeys: Object.create(null), traceReads: false, traceEvents: [], neededDef: null, macros: Object.create(null), dataReaders: Object.create(null), defaultDataReader: null, initDepth: 0, initStack: [], readerMode: false, configMap: Object.create(null), coreKinds: Object.create(null), progKinds: Object.create(null), resources: Object.create(null), ids: new Map(), literals: new Map(), envBase: null, savedNs: null, emptyList: r.listFromArray([]), emptyMap: r.mapFromArray([]), kwLocals: r.keyword(null, 'locals'), kwNs: r.keyword(null, 'ns'), kwCtx: r.keyword(null, 'context'), kwFile: r.keyword(null, 'file'), kwLine: r.keyword(null, 'line'), kwCol: r.keyword(null, 'column'), kwRctx: r.keyword('light-cljs', 'reader-context'), kwName: r.keyword(null, 'name'), kwReqs: r.keyword(null, 'requires'), kwRefers: r.keyword(null, 'refers'), kwExcl: r.keyword(null, 'excludes'), kwExpr: r.keyword(null, 'expr'), kwStmt: r.keyword(null, 'statement'), kwRet: r.keyword(null, 'return') };")
+    b.push_str(r", nsSideEffects: Object.create(null), nsSideEffectsDone: Object.create(null), pendingNsSeCount: 0, triggers: Object.create(null), dirtyTriggerKeys: [], forcedKeys: Object.create(null), traceReads: false, traceEvents: [], neededDef: null, macros: Object.create(null), macrosMetaMap: r.mapFromArray([]), dataReaders: Object.create(null), defaultDataReader: null, initDepth: 0, initStack: [], readerMode: false, configMap: Object.create(null), coreKinds: Object.create(null), progKinds: Object.create(null), resources: Object.create(null), ids: new Map(), literals: new Map(), envBase: null, savedNs: null, emptyList: r.listFromArray([]), emptyMap: r.mapFromArray([]), kwLocals: r.keyword(null, 'locals'), kwNs: r.keyword(null, 'ns'), kwCtx: r.keyword(null, 'context'), kwFile: r.keyword(null, 'file'), kwLine: r.keyword(null, 'line'), kwCol: r.keyword(null, 'column'), kwRctx: r.keyword('light-cljs', 'reader-context'), kwLcMacros: r.keyword('light-cljs', 'macros'), kwLcUnchecked: r.keyword('light-cljs', 'unchecked-arrays'), kwAsync: r.keyword(null, 'async'), kwName: r.keyword(null, 'name'), kwReqs: r.keyword(null, 'requires'), kwRefers: r.keyword(null, 'refers'), kwExcl: r.keyword(null, 'excludes'), kwExpr: r.keyword(null, 'expr'), kwStmt: r.keyword(null, 'statement'), kwRet: r.keyword(null, 'return') };")
     b.push_byte('\n')
     b.push_str(r"mh.runSrc = function(s) { return (0, eval)('(' + s + ')')(r); };")
     b.push_byte('\n')
@@ -1091,7 +1179,9 @@ pub fn build_services_script() -> str {
     b.push_byte('\n')
     b.push_str(r"mh.defineDemand = function(key) { const roots = mh.roots; Object.defineProperty(roots, key, { configurable: true, enumerable: true, get: function() { mh.neededDef = key; throw { __lightNeedDef: key }; }, set: function(v) { Object.defineProperty(roots, key, { value: v, writable: true, configurable: true, enumerable: true }); mh.forcedKeys[key] = true; mh.runTriggers(key); } }); };")
     b.push_byte('\n')
-    b.push_str(r"mh.defineDemandWithTriggers = function(key, triggers) { mh.defineDemand(key); for (let i = 0; i < triggers.length; i++) mh.addTrigger(triggers[i], () => mh.roots[key]); };")
+    b.push_str(r"mh.defineDemandWithTriggers = function(key, triggers) { mh.defineDemand(key); for (let i = 0; i < triggers.length; i++) mh.addTrigger(triggers[i], () => { if (Object.prototype.hasOwnProperty.call(mh.roots, key)) mh.roots[key]; }); };")
+    b.push_byte('\n')
+    b.push_str(r"mh.disarmDemand = function(key) { if (Object.prototype.hasOwnProperty.call(mh.roots, key)) { const desc = Object.getOwnPropertyDescriptor(mh.roots, key); if (desc && desc.get) delete mh.roots[key]; } };")
     b.push_byte('\n')
     b.push_str(r"mh.addTriggerSrc = function(triggers, src, ns) { if (!mh.triggerSrcs) mh.triggerSrcs = Object.create(null); const _k = triggers.join('\0') + '\1' + src; if (mh.triggerSrcs[_k]) return; mh.triggerSrcs[_k] = true; const _tNs = ns || (triggers.length > 0 && triggers[0].indexOf('/') >= 0 ? triggers[0].slice(0, triggers[0].indexOf('/')) : ''); let _done = false; const _fn = () => { if (_done) return; _done = true; mh.initDepth++; mh.initStack.push(_tNs); try { mh.runSrc(src); } catch (_e) { if (mh.neededDef !== null) _done = false; throw _e; } finally { mh.initStack.pop(); mh.initDepth--; } }; for (let i = 0; i < triggers.length; i++) mh.addTrigger(triggers[i], _fn, _tNs); };")
     b.push_byte('\n')
@@ -1099,11 +1189,13 @@ pub fn build_services_script() -> str {
     b.push_byte('\n')
     b.push_str(r"mh.recId = function(o, id) { if (o && typeof o === 'object') { const p = mh.ids.get(o); if (p === undefined) mh.ids.set(o, id); else if (p !== id) mh.ids.set(o, -1); } };")
     b.push_byte('\n')
-    b.push_str(r"mh.fromDesc = function(d) { if (d === null || typeof d !== 'object') return d; const t = d[0]; if (t === 12) { const obj = mh.fromDesc(d[2]); mh.recId(obj, d[1]); return obj; } if (t === 0) return null; if (t === 1 || t === 2 || t === 3) return d[1]; let obj, oid; if (t === 4) { obj = r.symbol(d[1], d[2]); oid = d.length > 3 ? d[3] : undefined; } else if (t === 5) { obj = r.keyword(d[1], d[2]); oid = d.length > 3 ? d[3] : undefined; } else if (t === 6) { obj = r.listFromArray(mh.mapFromInPlace(d[1])); oid = d.length > 2 ? d[2] : undefined; } else if (t === 7) { obj = r.vectorFromArray(mh.mapFromInPlace(d[1])); oid = d.length > 2 ? d[2] : undefined; } else if (t === 8) { obj = r.mapFromArray(mh.mapFromInPlace(d[1])); oid = d.length > 2 ? d[2] : undefined; } else if (t === 9) { obj = r.setFromArray(mh.mapFromInPlace(d[1])); oid = d.length > 2 ? d[2] : undefined; } else if (t === 10) { obj = r.core.withMeta(mh.fromDesc(d[2]), mh.fromDesc(d[1])); oid = d.length > 3 ? d[3] : undefined; } else if (t === 11) { obj = r.core.rePattern(d[1]); oid = d.length > 2 ? d[2] : undefined; } else if (t === 13) { obj = mh.mapFromInPlace(d[1]); mh.literals.set(obj, 13); } else if (t === 14) { const flat = mh.mapFromInPlace(d[1]); const pairs = new Array(flat.length); for (let i = 0; i < flat.length; i += 2) { const kk = flat[i]; pairs[i] = typeof kk === 'string' ? kk : r.core.name(kk); pairs[i + 1] = flat[i + 1]; } obj = r.jsObject(pairs); mh.literals.set(obj, 14); } else throw new Error('unknown macro descriptor tag: ' + t); if (oid !== undefined) mh.recId(obj, oid); return obj; };")
+    b.push_str(r"mh.fromDesc = function(d) { if (d === null || typeof d !== 'object') return d; const t = d[0]; if (t === 12) { const obj = mh.fromDesc(d[2]); mh.recId(obj, d[1]); return obj; } if (t === 0) return null; if (t === 1 || t === 2 || t === 3) return d[1]; let obj, oid; if (t === 4) { obj = r.symbol(d[1], d[2]); oid = d.length > 3 ? d[3] : undefined; } else if (t === 5) { obj = r.keyword(d[1], d[2]); oid = d.length > 3 ? d[3] : undefined; } else if (t === 6) { obj = r.listFromArray(mh.mapFromInPlace(d[1])); oid = d.length > 2 ? d[2] : undefined; } else if (t === 7) { obj = r.vectorFromArray(mh.mapFromInPlace(d[1])); oid = d.length > 2 ? d[2] : undefined; } else if (t === 8) { obj = r.mapFromArray(mh.mapFromInPlace(d[1])); oid = d.length > 2 ? d[2] : undefined; } else if (t === 9) { obj = r.setFromArray(mh.mapFromInPlace(d[1])); oid = d.length > 2 ? d[2] : undefined; } else if (t === 10) { obj = r.core.withMeta(mh.fromDesc(d[2]), mh.fromDesc(d[1])); oid = d.length > 3 ? d[3] : undefined; } else if (t === 11) { obj = r.core.rePattern(d[1]); oid = d.length > 2 ? d[2] : undefined; } else if (t === 13) { obj = mh.mapFromInPlace(d[1]); mh.literals.set(obj, 13); oid = d.length > 2 ? d[2] : undefined; } else if (t === 14) { const flat = mh.mapFromInPlace(d[1]); const pairs = new Array(flat.length); for (let i = 0; i < flat.length; i += 2) { const kk = flat[i]; pairs[i] = typeof kk === 'string' ? kk : r.core.name(kk); pairs[i + 1] = flat[i + 1]; } obj = r.jsObject(pairs); mh.literals.set(obj, 14); oid = d.length > 2 ? d[2] : undefined; } else if (t === 15) { obj = r.core.uuid(d[1]); oid = d.length > 2 ? d[2] : undefined; } else if (t === 16) { obj = new Date(d[1]); oid = d.length > 2 ? d[2] : undefined; } else if (t === 17) { obj = r.queueFromArray(mh.mapFromInPlace(d[1])); oid = d.length > 2 ? d[2] : undefined; } else throw new Error('unknown macro descriptor tag: ' + t); if (oid !== undefined) mh.recId(obj, oid); return obj; };")
     b.push_byte('\n')
     b.push_str(r"mh.describeUnsupported = function(v) { if (v === undefined) return 'undefined'; if (typeof v === 'function') return 'function'; if (typeof v === 'symbol') return 'symbol'; if (typeof v === 'bigint') return 'bigint'; if (v && typeof v === 'object') { const k = v.cljs$lang$kind$$LKEY; if (k === 38) return 'atom'; if (k === 39) return 'volatile'; if (k === 40) return 'delay'; if (k === 45) return 'var'; if (k === 41) return 'multifn'; if (k === 36) return 'queue'; if (k === 42) return 'uuid'; if (k === 48) return 'error'; if (v instanceof Date) return 'date'; if (v instanceof Error) return 'error'; if (v instanceof Map) return 'Map'; if (v instanceof Set) return 'Set'; } return String(v); };")
     b.push_byte('\n')
-    b.push_str(r"mh.toDesc = function(v, depth, path, maxDepth, maxNodes, state, active) { if (depth > maxDepth) throw new Error('Unsupported macro result depth limit at ' + path); if (++state.nodes > maxNodes) throw new Error('Unsupported macro result node limit at ' + path); if (v == null) return null; const tv = typeof v; if (tv === 'boolean' || tv === 'number' || tv === 'string') return v; if (tv !== 'object') throw new Error('Unsupported macro result ' + mh.describeUnsupported(v) + ' at ' + path); if (active.has(v)) throw new Error('Unsupported macro result cyclic data at ' + path); active.add(v); try { const _roid = mh.ids.size > 0 ? mh.ids.get(v) : undefined; const oid = (_roid !== undefined && _roid >= 0) ? _roid : undefined; const k = v.cljs$lang$kind$$LKEY; if (k === undefined && v instanceof RegExp) return oid !== undefined ? [11, v.source, oid] : [11, v.source]; const info = r.inspect(v); if (!info) { if (k === 16 || r.core.isSeq(v)) { const out = []; let i = 0; for (let cur = r.core.seq(v); cur != null; cur = r.core.next(cur), i++) out.push(mh.toDesc(r.core.first(cur), depth + 1, path + '[' + i + ']', maxDepth, maxNodes, state, active)); let inner = [6, out]; const m = r.core.meta(v); if (m != null) inner = [10, mh.toDesc(m, depth + 1, path + '.$meta', maxDepth, maxNodes, state, active), inner]; if (oid !== undefined) inner.push(oid); return inner; } const lit = mh.literals.get(v); if (lit === 13 || Array.isArray(v)) { const out = new Array(v.length); for (let i = 0; i < v.length; i++) out[i] = mh.toDesc(v[i], depth + 1, path + '[' + i + ']', maxDepth, maxNodes, state, active); let inner = [13, out]; const m = r.core.meta(v); if (m != null) inner = [10, mh.toDesc(m, depth + 1, path + '.$meta', maxDepth, maxNodes, state, active), inner]; return inner; } if (lit === 14 || (k === undefined && !(v instanceof Date) && (Object.getPrototypeOf(v) === Object.prototype || Object.getPrototypeOf(v) === null))) { const ks = Object.keys(v); const flat = []; for (let i = 0; i < ks.length; i++) { const kk = ks[i]; if (kk === 'meta$$LKEY') continue; flat.push(kk); flat.push(mh.toDesc(v[kk], depth + 1, path + '.' + kk, maxDepth, maxNodes, state, active)); } let inner = [14, flat]; const m = r.core.meta(v); if (m != null) inner = [10, mh.toDesc(m, depth + 1, path + '.$meta', maxDepth, maxNodes, state, active), inner]; return inner; } throw new Error('Unsupported macro result ' + mh.describeUnsupported(v) + ' at ' + path); } let inner; if (info.kind === 'symbol') inner = [4, info.namespace, info.name]; else if (info.kind === 'keyword') inner = [5, info.namespace, info.name]; else if (info.kind === 'list' || info.kind === 'seq') { const it = info.items, out = new Array(it.length); for (let i = 0; i < it.length; i++) out[i] = mh.toDesc(it[i], depth + 1, path + '[' + i + ']', maxDepth, maxNodes, state, active); inner = [6, out]; } else if (info.kind === 'vector') { const it = info.items, out = new Array(it.length); for (let i = 0; i < it.length; i++) out[i] = mh.toDesc(it[i], depth + 1, path + '[' + i + ']', maxDepth, maxNodes, state, active); inner = [7, out]; } else if (info.kind === 'map') { const es = info.entries, en = es.length, flat = new Array(en * 2); for (let i = 0; i < en; i++) { const p = es[i]; flat[i * 2] = mh.toDesc(p[0], depth + 1, path + '[' + i + '].k', maxDepth, maxNodes, state, active); flat[i * 2 + 1] = mh.toDesc(p[1], depth + 1, path + '[' + i + '].v', maxDepth, maxNodes, state, active); } inner = [8, flat]; } else if (info.kind === 'set') { const it = info.items, out = new Array(it.length); for (let i = 0; i < it.length; i++) out[i] = mh.toDesc(it[i], depth + 1, path + '[' + i + ']', maxDepth, maxNodes, state, active); inner = [9, out]; } else throw new Error('Unsupported macro result ' + (info.kind === 'opaque' ? mh.describeUnsupported(v) : info.kind) + ' at ' + path); if (info.kind !== 'keyword') { const m = r.core.meta(v); if (m != null) inner = [10, mh.toDesc(m, depth + 1, path + '.$meta', maxDepth, maxNodes, state, active), inner]; } if (oid !== undefined) inner.push(oid); return inner; } finally { active.delete(v); } };")
+    b.push_str(r"mh.toDesc = function(v, depth, path, maxDepth, maxNodes, state, active) { if (depth > maxDepth) throw new Error('Unsupported macro result depth limit at ' + path); if (++state.nodes > maxNodes) throw new Error('Unsupported macro result node limit at ' + path); if (v == null) return null; const tv = typeof v; if (tv === 'boolean' || tv === 'number' || tv === 'string') return v; if (tv !== 'object') throw new Error('Unsupported macro result ' + mh.describeUnsupported(v) + ' at ' + path); if (active.has(v)) throw new Error('Unsupported macro result cyclic data at ' + path); active.add(v); try { const _roid = mh.ids.size > 0 ? mh.ids.get(v) : undefined; const oid = (_roid !== undefined && _roid >= 0) ? _roid : undefined; const k = v.cljs$lang$kind$$LKEY; if (k === undefined && v instanceof RegExp) { const _p = v.flags ? '(?' + v.flags + ')' + v.source : v.source; return oid !== undefined ? [11, _p, oid] : [11, _p]; } if (k === undefined && v instanceof Date) { const _ms = v.getTime(); if (!Number.isFinite(_ms)) throw new Error('Unsupported macro result invalid date at ' + path); return oid !== undefined ? [16, _ms, oid] : [16, _ms]; } if (k === 42 && v.uuid$LKEY !== undefined) return oid !== undefined ? [15, v.uuid$LKEY, oid] : [15, v.uuid$LKEY]; if (k === 36 && v.cnt$LKEY !== undefined) { const _qa = r.core.toArray(v), out = new Array(_qa.length); for (let i = 0; i < _qa.length; i++) out[i] = mh.toDesc(_qa[i], depth + 1, path + '[' + i + ']', maxDepth, maxNodes, state, active); let inner = [17, out]; const m = r.core.meta(v); if (m != null) inner = [10, mh.toDesc(m, depth + 1, path + '.$meta', maxDepth, maxNodes, state, active), inner]; if (oid !== undefined) inner.push(oid); return inner; } const info = r.inspect(v); if (!info) { if (k === 16 || r.core.isSeq(v)) { const out = []; let i = 0; for (let cur = r.core.seq(v); cur != null; cur = r.core.next(cur), i++) out.push(mh.toDesc(r.core.first(cur), depth + 1, path + '[' + i + ']', maxDepth, maxNodes, state, active)); let inner = [6, out]; const m = r.core.meta(v); if (m != null) inner = [10, mh.toDesc(m, depth + 1, path + '.$meta', maxDepth, maxNodes, state, active), inner]; if (oid !== undefined) inner.push(oid); return inner; } const lit = mh.literals.get(v); if (lit === 13 || Array.isArray(v)) { const out = new Array(v.length); for (let i = 0; i < v.length; i++) out[i] = mh.toDesc(v[i], depth + 1, path + '[' + i + ']', maxDepth, maxNodes, state, active); let inner = [13, out]; const m = r.core.meta(v); if (m != null) inner = [10, mh.toDesc(m, depth + 1, path + '.$meta', maxDepth, maxNodes, state, active), inner]; if (oid !== undefined) inner.push(oid); return inner; } if (lit === 14 || (k === undefined && !(v instanceof Date) && (Object.getPrototypeOf(v) === Object.prototype || Object.getPrototypeOf(v) === null))) { const ks = Object.keys(v); const flat = []; for (let i = 0; i < ks.length; i++) { const kk = ks[i]; if (kk === 'meta$LKEY') continue; flat.push(kk); flat.push(mh.toDesc(v[kk], depth + 1, path + '.' + kk, maxDepth, maxNodes, state, active)); } let inner = [14, flat]; const m = r.core.meta(v); if (m != null) inner = [10, mh.toDesc(m, depth + 1, path + '.$meta', maxDepth, maxNodes, state, active), inner]; if (oid !== undefined) inner.push(oid); return inner; } throw new Error('Unsupported macro result ' + mh.describeUnsupported(v) + ' at ' + path); } let inner; if (info.kind === 'symbol') inner = [4, info.namespace, info.name]; else if (info.kind === 'keyword') inner = [5, info.namespace, info.name]; else if (info.kind === 'list' || info.kind === 'seq') { const it = info.items, out = new Array(it.length); for (let i = 0; i < it.length; i++) out[i] = mh.toDesc(it[i], depth + 1, path + '[' + i + ']', maxDepth, maxNodes, state, active); inner = [6, out]; } else if (info.kind === 'vector') { const it = info.items, out = new Array(it.length); for (let i = 0; i < it.length; i++) out[i] = mh.toDesc(it[i], depth + 1, path + '[' + i + ']', maxDepth, maxNodes, state, active); inner = [7, out]; } else if (info.kind === 'map') { const es = info.entries, en = es.length, flat = new Array(en * 2); for (let i = 0; i < en; i++) { const p = es[i]; flat[i * 2] = mh.toDesc(p[0], depth + 1, path + '[' + i + '].k', maxDepth, maxNodes, state, active); flat[i * 2 + 1] = mh.toDesc(p[1], depth + 1, path + '[' + i + '].v', maxDepth, maxNodes, state, active); } inner = [8, flat]; } else if (info.kind === 'set') { const it = info.items, out = new Array(it.length); for (let i = 0; i < it.length; i++) out[i] = mh.toDesc(it[i], depth + 1, path + '[' + i + ']', maxDepth, maxNodes, state, active); inner = [9, out]; } else throw new Error('Unsupported macro result ' + (info.kind === 'opaque' ? mh.describeUnsupported(v) : info.kind) + ' at ' + path); if (info.kind !== 'keyword') { const m = r.core.meta(v); if (m != null) inner = [10, mh.toDesc(m, depth + 1, path + '.$meta', maxDepth, maxNodes, state, active), inner]; } if (oid !== undefined) inner.push(oid); return inner; } finally { active.delete(v); } };")
+    b.push_byte('\n')
+    b.push_str(r"mh.putMacroMeta = function(ns, name, metaDesc) { mh.macrosMetaMap = r.core.assoc(mh.macrosMetaMap, r.symbol(ns, name), mh.fromDesc(metaDesc)); return null; };")
     b.push_byte('\n')
     b.push_str(r"mh.setEnvBase = function(nsName, fileStr, reqFlat, refersFlat, excludesArr) { const reqPairs = new Array(reqFlat.length); for (let i = 0; i < reqFlat.length; i += 2) { reqPairs[i] = r.symbol(null, reqFlat[i]); reqPairs[i + 1] = r.symbol(null, reqFlat[i + 1]); } const nsMap = r.mapFromArray([mh.kwName, r.symbol(null, nsName), mh.kwReqs, r.mapFromArray(reqPairs)]); const refN = (refersFlat.length / 3) | 0; const refVecs = new Array(refN); for (let i = 0; i < refN; i++) { const o = i * 3; refVecs[i] = r.vectorFromArray([refersFlat[o], refersFlat[o + 1], refersFlat[o + 2]]); } const rctxMap = r.mapFromArray([mh.kwRefers, r.vectorFromArray(refVecs), mh.kwExcl, r.vectorFromArray(excludesArr)]); mh.envBase = { ns: nsMap, nsName: nsName, nsObj: nsName ? r.core.createNs(r.symbol(null, nsName)) : null, file: fileStr, rctx: rctxMap }; return null; };")
     b.push_byte('\n')
@@ -1129,7 +1221,7 @@ pub fn build_services_script() -> str {
     b.push_byte('\n')
     b.push_str(r"  checkBridge: () => { r.compilerForms.check(); },")
     b.push_byte('\n')
-    b.push_str(r"  clear: () => { mh.ids.clear(); mh.literals.clear(); mh.macros = Object.create(null); mh.dataReaders = Object.create(null); mh.defaultDataReader = null; },")
+    b.push_str(r"  clear: () => { mh.ids.clear(); mh.literals.clear(); mh.macros = Object.create(null); mh.macrosMetaMap = mh.emptyMap; mh.dataReaders = Object.create(null); mh.defaultDataReader = null; },")
     b.push_byte('\n')
     b.push_str(r"  setAssertions: (on) => { r.core.assertions = Boolean(on); return null; },")
     b.push_byte('\n')
@@ -1153,9 +1245,15 @@ pub fn build_services_script() -> str {
     b.push_byte('\n')
     b.push_str(r"  defineDemandWithTriggers: (k, trigs) => { mh.defineDemandWithTriggers(k, trigs); return null; },")
     b.push_byte('\n')
+    b.push_str(r"  disarmDemand: (k) => { mh.disarmDemand(k); return null; },")
+    b.push_byte('\n')
     b.push_str(r"  addTriggerSrc: (trigs, src, ns) => { mh.addTriggerSrc(trigs, src, ns); return null; },")
     b.push_byte('\n')
     b.push_str(r"  addNsSideEffect: (ns, src) => { mh.addNsSideEffect(ns, src); return null; },")
+    b.push_byte('\n')
+    b.push_str(r"  putMacroMeta: (ns, name, metaDesc) => mh.putMacroMeta(ns, name, metaDesc),")
+    b.push_byte('\n')
+    b.push_str(r"  putMacroMetaJson: (ns, name, s) => mh.putMacroMeta(ns, name, JSON.parse(s)),")
     b.push_byte('\n')
     b.push_str(r"  registerMacro: (key, unit) => { try { mh.macros[key] = (0, eval)('(' + unit + ')')(r); return null; } catch (e) { mh.rethrow(e); } },")
     b.push_byte('\n')
@@ -1165,7 +1263,7 @@ pub fn build_services_script() -> str {
     b.push_byte('\n')
     b.push_str(r"  evalUnitBatch: (units) => { mh.neededDef = null; mh.initDepth++; try { for (let i = 0; i < units.length; i++) { (0, eval)('(' + units[i] + ')')(r); if (mh.neededDef !== null) return ['need', mh.neededDef]; } return ['ok', null]; } catch (e) { if (mh.neededDef !== null) return ['need', mh.neededDef]; mh.rethrow(e); } finally { mh.initDepth--; } },")
     b.push_byte('\n')
-    b.push_str(r"  invokeFast: (key, formDesc, localsArr, ctxTag, line, col, maxDepth, maxNodes) => { const f = mh.macros[key]; if (!f) throw new Error('missing macro: ' + key); const eb = mh.envBase; const prevNs = r.core.currentNs; mh.neededDef = null; mh.ids.clear(); mh.literals.clear(); try { if (eb && eb.nsObj) r.core.currentNs = eb.nsObj; if (mh.dirtyTriggerKeys.length > 0) mh.retryDirtyTriggers(); if (mh.pendingNsSeCount > 0) { const _sl = key.indexOf('/'); if (_sl >= 0) mh.runNsSideEffects(key.slice(0, _sl)); } let localsMap = mh.emptyMap; if (localsArr !== null) { const ln = localsArr.length; const lp = new Array(ln * 2); for (let i = 0; i < ln; i++) { const sym = r.symbol(null, localsArr[i]); lp[i * 2] = sym; lp[i * 2 + 1] = r.mapFromArray([mh.kwName, sym]); } localsMap = r.mapFromArray(lp); } const ctxKw = ctxTag === 0 ? mh.kwExpr : (ctxTag === 1 ? mh.kwStmt : mh.kwRet); const envVal = r.mapFromArray([mh.kwLocals, localsMap, mh.kwNs, eb.ns, mh.kwCtx, ctxKw, mh.kwFile, eb.file, mh.kwLine, line, mh.kwCol, col, mh.kwRctx, eb.rctx]); let formVal, items; if (Array.isArray(formDesc) && formDesc[0] === 6) { items = mh.mapFromInPlace(formDesc[1]); formVal = r.listFromArray(items); if (formDesc.length > 2) mh.recId(formVal, formDesc[2]); } else { formVal = mh.fromDesc(formDesc); items = r.inspect(formVal).items; } const args = new Array(items.length < 1 ? 2 : items.length + 1); args[0] = formVal; args[1] = envVal; for (let i = 1; i < items.length; i++) args[i + 1] = items[i]; const out = f.apply(null, args); if (mh.neededDef !== null) return ['need', mh.neededDef]; return ['ok', mh.toDesc(out, 0, '$', maxDepth, maxNodes, { nodes: 0 }, new Set())]; } catch (e) { if (mh.neededDef !== null) return ['need', mh.neededDef]; mh.rethrow(e); } finally { r.core.currentNs = prevNs; mh.ids.clear(); mh.literals.clear(); } },")
+    b.push_str(r"  invokeFast: (key, formDesc, localsArr, ctxTag, line, col, maxDepth, maxNodes, uncheckedArrays, isAsync) => { const f = mh.macros[key]; if (!f) throw new Error('missing macro: ' + key); const eb = mh.envBase; const prevNs = r.core.currentNs; mh.neededDef = null; mh.ids.clear(); mh.literals.clear(); try { if (eb && eb.nsObj) r.core.currentNs = eb.nsObj; if (mh.dirtyTriggerKeys.length > 0) mh.retryDirtyTriggers(); if (mh.pendingNsSeCount > 0) { const _sl = key.indexOf('/'); if (_sl >= 0) mh.runNsSideEffects(key.slice(0, _sl)); } let localsMap = mh.emptyMap; if (localsArr !== null) { const ln = localsArr.length; const lp = new Array(ln * 2); for (let i = 0; i < ln; i++) { const sym = r.symbol(null, localsArr[i]); lp[i * 2] = sym; lp[i * 2 + 1] = r.mapFromArray([mh.kwName, sym]); } localsMap = r.mapFromArray(lp); } const ctxKw = ctxTag === 0 ? mh.kwExpr : (ctxTag === 1 ? mh.kwStmt : mh.kwRet); const envArr = [mh.kwLocals, localsMap, mh.kwNs, eb.ns, mh.kwCtx, ctxKw, mh.kwFile, eb.file, mh.kwLine, line, mh.kwCol, col, mh.kwRctx, eb.rctx, mh.kwLcMacros, mh.macrosMetaMap, mh.kwLcUnchecked, Boolean(uncheckedArrays)]; if (isAsync) { envArr.push(mh.kwAsync); envArr.push(true); } const envVal = r.mapFromArray(envArr); let formVal, items; if (Array.isArray(formDesc) && formDesc[0] === 6) { items = mh.mapFromInPlace(formDesc[1]); formVal = r.listFromArray(items); if (formDesc.length > 2) mh.recId(formVal, formDesc[2]); } else { formVal = mh.fromDesc(formDesc); items = r.inspect(formVal).items; } const args = new Array(items.length < 1 ? 2 : items.length + 1); args[0] = formVal; args[1] = envVal; for (let i = 1; i < items.length; i++) args[i + 1] = items[i]; const out = f.apply(null, args); if (mh.neededDef !== null) return ['need', mh.neededDef]; return ['ok', mh.toDesc(out, 0, '$', maxDepth, maxNodes, { nodes: 0 }, new Set())]; } catch (e) { if (mh.neededDef !== null) return ['need', mh.neededDef]; mh.rethrow(e); } finally { r.core.currentNs = prevNs; mh.ids.clear(); mh.literals.clear(); } },")
     b.push_byte('\n')
     b.push_str(r"  invoke: (key, formDesc, envDesc, maxDepth, maxNodes) => { const f = mh.macros[key]; if (!f) throw new Error('missing macro: ' + key); const _sl = key.indexOf('/'); const _mNs = _sl >= 0 ? key.slice(0, _sl) : ''; const prevNs = r.core.currentNs; mh.neededDef = null; mh.ids.clear(); mh.literals.clear(); try { mh.retryDirtyTriggers(); if (_mNs) mh.runNsSideEffects(_mNs); const formVal = mh.fromDesc(formDesc); const envVal = mh.fromDesc(envDesc); const _envNs = r.core.get(envVal, mh.kwNs); const _envNsSym = _envNs != null ? r.core.get(_envNs, mh.kwName) : null; if (_envNsSym != null) r.core.currentNs = r.core.createNs(_envNsSym); const items = r.inspect(formVal).items; const args = [formVal, envVal]; for (let i = 1; i < items.length; i++) args.push(items[i]); const out = f.apply(null, args); if (mh.neededDef !== null) return ['need', mh.neededDef]; return ['ok', mh.toDesc(out, 0, '$', maxDepth, maxNodes, { nodes: 0 }, new Set())]; } catch (e) { if (mh.neededDef !== null) return ['need', mh.neededDef]; mh.rethrow(e); } finally { r.core.currentNs = prevNs; mh.ids.clear(); mh.literals.clear(); } },")
     b.push_byte('\n')

@@ -210,7 +210,7 @@ test "stage12 zero-copy bridge enforces depth limit and rejects unsupported macr
     let files_unsup: [(str, str)] = [
         ("app/u.cljs", r#"
             (ns app.u)
-            (defmacro bad [] (js/Date. 0))
+            (defmacro bad [] (js/Date. js/NaN))
         "#),
         ("app/m.cljs", "(ns app.m (:require [app.u :as u])) (u/bad)")
     ]

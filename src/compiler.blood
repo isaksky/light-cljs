@@ -4542,6 +4542,10 @@ priv fn clone_delta_op_local(op: light_cljs.macro_host.MacroDeltaOp) -> light_cl
             bindings: clone_strs(bindings.view_of()),
             added
         }
+        .DisarmDemand { key } => .DisarmDemand { key: key.clone() }
+        .PutMacroMeta { ns, name, meta_json } => .PutMacroMeta {
+            ns: ns.clone(), name: name.clone(), meta_json: meta_json.clone()
+        }
     }
 }
 
@@ -4665,6 +4669,10 @@ priv fn precompile_macro_providers_at_t0(
                 for mac_i in 0..pre.macros.len() {
                     let (k, u, sp, s0, s1) = pre.macros[mac_i]
                     na.macro_host.register_cached_macro(k, u, sp, s0, s1)
+                }
+                let mm_taken = std.mem.take(mut pre.macro_meta)
+                std.Vec.drain_with(move mm_taken) { move mm =>
+                    na.macro_host.set_macro_meta(mm.0, mm.1, move mm.2)
                 }
                 non_reg_ops.clear()
                 let ops_taken = std.mem.take(mut pre.delta_ops)
@@ -7514,6 +7522,7 @@ priv fn drain_one_cached_capture(
     let pre = deferred_results.remove(pidx) ?? Map.new()
     let bpre = deferred_batches.remove(pidx) ?? []
     let _ = na.take_observation_log()
+    let _ = na.take_ns_registry_events()
     let b_start = na.begin_capture(pc.index)
     let warn_before = na.warnings.len()
     let mc_before = na.macro_host_call_count()
@@ -7552,6 +7561,7 @@ priv fn drain_one_cached_capture(
     }
 
     let d_obs = na.take_observation_log()
+    let d_reg = na.take_ns_registry_events()
     pc.top_obs.merge_from(d_obs)
     if na.macro_host_call_count() > mc_before {
         pc.top_obs.executes_ns(pc.index)
@@ -7564,6 +7574,36 @@ priv fn drain_one_cached_capture(
     let final_art_res: Result<light_cljs.namespace_artifact.NamespaceArtifact, str> = match move pc.art_res {
         .Err(msg) => .Err(move msg)
         .Ok(art) => {
+            for ri in 0..d_reg.len() {
+                let (rns, rreg) = d_reg[ri]
+                let dup = for ei in 0..art.registry.len() {
+                    let e = art.registry[ei]
+                    if e.ns_name == rns && (e.registered == rreg || e.registered) {
+                        break true
+                    }
+                } else { false }
+                if !dup {
+                    art.registry.push(light_cljs.namespace_artifact.RegistryEntry {
+                        ns_name: move rns
+                        registered: rreg
+                        unit: .None
+                    })
+                }
+            }
+            if ns_has_macros {
+                let has_own = for ei in 0..art.registry.len() {
+                    if art.registry[ei].registered && art.registry[ei].ns_name == pc.ns_name {
+                        break true
+                    }
+                } else { false }
+                if !has_own {
+                    art.registry.push(light_cljs.namespace_artifact.RegistryEntry {
+                        ns_name: pc.ns_name.clone()
+                        registered: true
+                        unit: .None
+                    })
+                }
+            }
             let attach_err: Option<str> = if has_bodies_work {
                 match na.capture_bodies(b_start, pc.top_exprs, pc.index, pc.ns_name) {
                     .Ok(bodies) => {
@@ -8105,6 +8145,7 @@ priv fn analyze_entry_with_backend_cached_parallel(
                 let inp = build_namespace_input_owned(mut ld.ordered[index], index, move resolution)
                 parsed_trees.released(index)
                 let _ = na.take_observation_log()
+                let _ = na.take_ns_registry_events()
                 let cap_start = na.begin_capture(index)
                 let start_exprs = na.program.exprs.len()
                 let start_globals = na.program.globals.len()
@@ -8980,6 +9021,7 @@ priv fn analyze_entry_with_backend_cached_parallel(
                 }
 
                 let _ = na.take_observation_log()
+                let _ = na.take_ns_registry_events()
                 let cap_start = na.begin_capture(index)
                 let start_exprs = na.program.exprs.len()
                 let start_globals = na.program.globals.len()
@@ -9517,6 +9559,7 @@ pub fn analyze_entry_with_backend_cached_config(
             let inp = build_namespace_input_owned(mut ld.ordered[index], index, move resolution)
             parsed_trees.released(index)
             let _ = na.take_observation_log()
+            let _ = na.take_ns_registry_events()
             let cap_start = na.begin_capture(index)
             let start_exprs = na.program.exprs.len()
             let start_globals = na.program.globals.len()
