@@ -3507,7 +3507,8 @@ pub fn terse_program_slices(
             let named: Vec<Option<str>> = Vec.with_capacity(nbind)
             for _ in 0..nbind { named.push(.None) }
             let aliased: Vec<(u64, str)> = []
-            for b in runtime.bindings {
+            for pos in 0..runtime.bindings.len() {
+                let b = runtime.bindings[pos]
                 let bi = rt.binding_index(b)
                 let rw = "rt$$$b"
                 if rt.keeps_name(rt.bindings[bi]) {
@@ -3765,7 +3766,7 @@ pub fn terse_program_slices(
         let sr = joined_slices[i]
         if sr.text.is_empty() {
             if mapped && sr.has_marks {
-                prefix_marks.absorb(move sr.marks, total_len)
+                prefix_marks.absorb(sr.marks.clone(), total_len)
             }
             continue
         }

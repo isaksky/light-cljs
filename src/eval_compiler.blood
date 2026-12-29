@@ -251,7 +251,7 @@ pub fn NamePolicy.check_program(
                 if gid.index < prog.globals.len() {
                     let b = prog.globals[gid.index]
                     let key = "${b.ns}/${b.name}"
-                    if !p.permits(.Some(b.ns), b.name, exposed.contains(key)) {
+                    if !p.permits(.Some(b.ns.clone()), b.name, exposed.contains(key)) {
                         return .Err(("name policy denies $key", expr.span))
                     }
                 }

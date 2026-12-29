@@ -16,7 +16,7 @@ Some of our non-goals:
 
 ## Blood Workspace & Repository Layout
 
-The compiler is implemented in **Blood `0.0.22`** at the repository root:
+The compiler is implemented in **Blood `0.0.26`** at the repository root:
 
 - `workspace.blood` / `package.blood` (`name: "light_cljs"`, `entry: "light_cljs.cli.main"`): root workspace containing `.`, `playground/wasm`, and `scripter/wasm`.
 - `blood-lint.json`: lint configuration (allows `unwired_export` for hybrid library + CLI binary exports exercised by tests and workspace WASM members).

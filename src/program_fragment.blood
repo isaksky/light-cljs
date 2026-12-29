@@ -717,7 +717,7 @@ priv fn remap_program_side_tables(mut prog: light_cljs.ir.Program, ids: [light_c
 }
 
 priv fn compact_expressions(mut prog: light_cljs.ir.Program) -> Option<Vec<u64>> {
-    provide { light_cljs.program_facts.SerialTasks } {
+    provide { std.tasks.Tasks.Deterministic } {
         match compact_expressions_with_live_scratch(mut prog, .None, [], light_cljs.scheduler.SLOTS_ONE) {
             .Some((origins, _)) => .Some(move origins)
             .None => .None
@@ -4906,7 +4906,7 @@ test "stage14 compact_expressions serial and parallel reclaim extra pools" {
     })
     prog.root = light_cljs.ir.ExprId { index: 8 }
 
-    provide { light_cljs.program_facts.SerialTasks } {
+    provide { std.tasks.Tasks.Deterministic } {
         let .Some((origins, _)) = compact_expressions_with_live_scratch(
             mut prog, .None, [], light_cljs.scheduler.SLOTS_ONE
         ) else { assert false; return }
@@ -5089,7 +5089,7 @@ test "stage14 phase2a ExprKind and Expr compact sizes and helper pools" {
         kind: .Do(r_sp), span: light_cljs.tokenizer.Span { start: 0, end: 0 }
         context: .Return, source_index: 0, compile_half: false
     })
-    provide { light_cljs.program_facts.SerialTasks } {
+    provide { std.tasks.Tasks.Deterministic } {
         let .Some((origins, _)) = compact_expressions_with_live_scratch(
             mut prog, .None, [], light_cljs.scheduler.SLOTS_ONE
         ) else { assert false; return }

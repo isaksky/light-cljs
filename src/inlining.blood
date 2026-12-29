@@ -2590,7 +2590,7 @@ pub fn inline_with_facts_checked(
     facts: light_cljs.program_facts.ProgramFacts,
     ops: [light_cljs.core_operations.Operation]
 ) -> InlineResult {
-    provide { light_cljs.program_facts.SerialTasks } {
+    provide { std.tasks.Tasks.Deterministic } {
         inline_with_facts_checked_with_slots(mut prog, shapes, mut growth, mut built, facts, ops, light_cljs.scheduler.SLOTS_ONE)
     }
 }

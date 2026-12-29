@@ -3370,8 +3370,7 @@ pub fn NamespaceAnalysis.capture_namespace_with_macros(
     let reg_events = na.macro_host.take_ns_registry_events()
     let registry: Vec<light_cljs.namespace_artifact.RegistryEntry> = Vec.with_capacity(reg_events.len() + 1)
     let has_own_def = false
-    for ri in 0..reg_events.len() {
-        let (rns, rreg) = reg_events[ri]
+    for (rns, rreg) in move reg_events {
         if rreg && rns == input.ns_name {
             has_own_def = true
         }
@@ -4763,7 +4762,7 @@ pub fn analyze_for_emit_sh(
                 let g = a.program.globals[gi]
                 if !g.unbound {
                     reader.refers.insert(light_cljs.compiler_data.Name.new(.None, g.name),
-                        light_cljs.compiler_data.Name.new(.Some(g.ns), g.name))
+                        light_cljs.compiler_data.Name.new(.Some(g.ns.clone()), g.name))
                 }
             }
         }

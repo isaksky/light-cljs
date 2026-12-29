@@ -418,17 +418,17 @@ priv fn run_fallbacks() -> Result<(), str> needs { std.sys.Env, std.sys.Fs, std.
 }
 
 test "inc-prep Fast Path A hits on comment-only leaf edit with byte-exact output" {
-    let res = provide { std.sys.Host, light_cljs.program_facts.SerialTasks } { run_fast_path_a() }
+    let res = provide { std.sys.Host, std.tasks.Tasks.Deterministic } { run_fast_path_a() }
     assert res is .Ok(_)
 }
 
 test "inc-prep Fast Path B handles real semantic leaf edits sequentially and eliminates dead helper" {
-    let res = provide { std.sys.Host, light_cljs.program_facts.SerialTasks } { run_fast_path_b() }
+    let res = provide { std.sys.Host, std.tasks.Tasks.Deterministic } { run_fast_path_b() }
     assert res is .Ok(_)
 }
 
 test "inc-prep falls back cleanly on runtime, dropped-dep, non-leaf, define, deftype, and corrupt cache" {
-    let res = provide { std.sys.Host, light_cljs.program_facts.SerialTasks } { run_fallbacks() }
+    let res = provide { std.sys.Host, std.tasks.Tasks.Deterministic } { run_fallbacks() }
     assert res is .Ok(_)
 }
 
@@ -520,7 +520,7 @@ priv fn run_assert_and_side_effect_regressions() -> Result<(), str> needs { std.
 }
 
 test "inc-prep P0-1 and P0-2 regressions: assertions cache key and no cloned prefix defs" {
-    let res = provide { std.sys.Host, light_cljs.program_facts.SerialTasks } { run_assert_and_side_effect_regressions() }
+    let res = provide { std.sys.Host, std.tasks.Tasks.Deterministic } { run_assert_and_side_effect_regressions() }
     assert res is .Ok(_)
 }
 
@@ -699,7 +699,7 @@ priv fn run_side_review_regressions() -> Result<(), str> needs { std.sys.Env, st
 }
 
 test "inc-prep side-review regressions: defines, content-id swap, retention, and shared constants" {
-    let res = provide { std.sys.Host, light_cljs.program_facts.SerialTasks } { run_side_review_regressions() }
+    let res = provide { std.sys.Host, std.tasks.Tasks.Deterministic } { run_side_review_regressions() }
     assert res is .Ok(_)
 }
 
@@ -789,7 +789,7 @@ priv fn run_batch1_regressions() -> Result<(), str> needs { std.sys.Env, std.sys
 }
 
 test "inc-prep GlobalFactsMask preserves cross-namespace with-redefs, set!, and IEquiv" {
-    let res = provide { std.sys.Host, light_cljs.program_facts.SerialTasks } { run_batch1_regressions() }
+    let res = provide { std.sys.Host, std.tasks.Tasks.Deterministic } { run_batch1_regressions() }
     assert res is .Ok(_)
 }
 
@@ -836,7 +836,7 @@ priv fn run_inc_leaf_binding_isolation() -> Result<(), str> needs { std.sys.Env,
 }
 
 test "inc-prep isolates leaf-local multi-arity compiler bindings from prefix names" {
-    let res = provide { std.sys.Host, light_cljs.program_facts.SerialTasks } { run_inc_leaf_binding_isolation() }
+    let res = provide { std.sys.Host, std.tasks.Tasks.Deterministic } { run_inc_leaf_binding_isolation() }
     assert res is .Ok(_)
 }
 
@@ -1044,7 +1044,7 @@ priv fn run_batch4e_ns_reg_frontier() -> Result<(), str> needs { std.sys.Env, st
 }
 
 test "batch4e binary build id invalidates namespace, output, and inc-prep caches" {
-    let res = provide { std.sys.Host, light_cljs.program_facts.SerialTasks } {
+    let res = provide { std.sys.Host, std.tasks.Tasks.Deterministic } {
         provide { std.Unsafe } {
             provide { bbp.host.sys.BbpHostSys } {
                 run_batch4e_compiler_identity()
@@ -1055,16 +1055,16 @@ test "batch4e binary build id invalidates namespace, output, and inc-prep caches
 }
 
 test "batch4e unaliased require survives macro provider cache replay" {
-    let res = provide { std.sys.Host, light_cljs.program_facts.SerialTasks } { run_batch4e_unaliased_require_replay() }
+    let res = provide { std.sys.Host, std.tasks.Tasks.Deterministic } { run_batch4e_unaliased_require_replay() }
     assert res is .Ok(_)
 }
 
 test "batch4e helper initializer resource propagates to sibling macro consumers" {
-    let res = provide { std.sys.Host, light_cljs.program_facts.SerialTasks } { run_batch4e_helper_init_resource() }
+    let res = provide { std.sys.Host, std.tasks.Tasks.Deterministic } { run_batch4e_helper_init_resource() }
     assert res is .Ok(_)
 }
 
 test "batch4e all-ns order and macro registration frontier match Rust" {
-    let res = provide { std.sys.Host, light_cljs.program_facts.SerialTasks } { run_batch4e_ns_reg_frontier() }
+    let res = provide { std.sys.Host, std.tasks.Tasks.Deterministic } { run_batch4e_ns_reg_frontier() }
     assert res is .Ok(_)
 }

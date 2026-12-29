@@ -3430,7 +3430,7 @@ pub fn Inference.new(
     move facts: light_cljs.program_facts.ProgramFacts,
     closed: light_cljs.call_shapes_scan.ClosedFunctions
 ) -> Inference {
-    provide { light_cljs.program_facts.SerialTasks } {
+    provide { std.tasks.Tasks.Deterministic } {
         Inference.new_with_slots(prog, ops, move facts, closed, light_cljs.scheduler.SLOTS_ONE)
     }
 }

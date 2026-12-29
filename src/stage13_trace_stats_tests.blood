@@ -47,7 +47,7 @@ test "stage13 batch3 compile_trace Recorder unit execution and read edges" {
 }
 
 test "stage13 batch3 analyze_module records full trace and partial error stats" {
-    provide { std.sys.Host, light_cljs.program_facts.SerialTasks } {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic } {
         try {
             let td = std.r#test.TempDir.with_prefix("stage13-trace-")?
             let root = td.path().clone()

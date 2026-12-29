@@ -3191,7 +3191,7 @@ priv fn an_ensure_reader_view_for(mut a: Analyzer, has_sq: bool) -> light_cljs.c
                 let r = a.resolution.refers[i]
                 view.refers.insert(
                     light_cljs.compiler_data.Name.new(.None, r.local),
-                    light_cljs.compiler_data.Name.new(.Some(r.ns), r.original)
+                    light_cljs.compiler_data.Name.new(.Some(r.ns.clone()), r.original)
                 )
             }
             if a.base_active {
@@ -3217,7 +3217,7 @@ priv fn an_ensure_reader_view_for(mut a: Analyzer, has_sq: bool) -> light_cljs.c
             if g.ns == a.ns && !g.unbound {
                 view.refers.insert(
                     light_cljs.compiler_data.Name.new(.None, g.name),
-                    light_cljs.compiler_data.Name.new(.Some(g.ns), g.name)
+                    light_cljs.compiler_data.Name.new(.Some(g.ns.clone()), g.name)
                 )
             }
         }

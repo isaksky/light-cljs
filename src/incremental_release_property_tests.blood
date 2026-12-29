@@ -146,7 +146,7 @@ priv fn run_history(base: str, edits: [ReleaseEdit], job_phase: u64) -> Result<(
         if warm.kind == 1 && (warm.js != previous || warm.prepare_ns != 0) {
             return .Err("$step: Fast Path A changed output or repeated preparation")
         }
-        let fresh_result = provide { light_cljs.program_facts.SerialTasks } { fresh_release(src, e.checks) }
+        let fresh_result = provide { std.tasks.Tasks.Deterministic } { fresh_release(src, e.checks) }
         let (js, manifest) = match fresh_result {
             .Ok(fresh) => move fresh
             .Err(err) => return .Err("$step fresh: $err")

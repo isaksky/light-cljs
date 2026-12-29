@@ -5,7 +5,7 @@ inputs:
   version:
     description: Blood release version to install (without leading 'v').
     required: false
-    default: '0.0.22'
+    default: '0.0.26'
   wasm:
     description: Ensure lld (wasm-ld) and clang are available on Linux for wasm32 builds.
     required: false
@@ -26,15 +26,15 @@ runs:
         case "$platform" in
           "Linux x86_64")
             host=linux-x86_64
-            pinned=f2189452575967f00d754e8a9c67dc6a915f9d8e8110b65514dcf52547e20b7b
+            pinned=48d8559540831112ae35d5699db990eec5176566eee8e3ac29505fd34e62c1e6
             ;;
           "Linux aarch64")
             host=linux-arm64
-            pinned=2a40114ff137097ea3910351f8859762712af567d5d4387ccf92ed15071da468
+            pinned=5dfb7513c951b806aa32caf6c2bfedefd07e509571634624f5f27062ad219870
             ;;
           "Darwin arm64")
             host=macos-arm64
-            pinned=c25990eff1787df0a1be04a66173f5f46c32d0c9c90766ec3b28a70d6f17d5c4
+            pinned=d057a989731a975d68da322a5cee546b72dff5a0553ae9a7df0bf3cdbe2bf028
             ;;
           *)
             echo "unsupported platform for prebuilt Blood ${BLOOD_VER}: ${platform}" >&2
@@ -54,12 +54,12 @@ runs:
           grep "  ${archive}$" SHA256SUMS.txt > archive.sha256
           if command -v sha256sum >/dev/null 2>&1; then
             sha256sum -c archive.sha256
-            if [ "$BLOOD_VER" = "0.0.22" ]; then
+            if [ "$BLOOD_VER" = "0.0.26" ]; then
               echo "${pinned}  ${archive}" | sha256sum -c -
             fi
           else
             shasum -a 256 -c archive.sha256
-            if [ "$BLOOD_VER" = "0.0.22" ]; then
+            if [ "$BLOOD_VER" = "0.0.26" ]; then
               echo "${pinned}  ${archive}" | shasum -a 256 -c -
             fi
           fi
@@ -93,7 +93,7 @@ runs:
       run: |
         $ErrorActionPreference = 'Stop'
         $archive = "blood-$env:BLOOD_VER-windows-x86_64.zip"
-        $pinned = '52292dd17861f8f33edab7b8f395e52487d184c5da01c6e2392d2cb2132cfbff'
+        $pinned = '99ce754484151e748bb0a02d67c5e2889c25ba56f1b1a805a28bc4d96d3f3cbb'
         $base = "https://github.com/anomalyco/blood/releases/download/v$env:BLOOD_VER"
         $tmp = Join-Path $env:RUNNER_TEMP 'blood-dl'
         $installDir = Join-Path $env:RUNNER_TEMP 'blood'
@@ -108,8 +108,8 @@ runs:
         if (-not $matchLine) { throw "missing checksum entry for $archive in SHA256SUMS.txt" }
         $expected = ($matchLine -split '\s+')[0].ToLowerInvariant()
         if ($actual -ne $expected) { throw "SHA-256 mismatch against SHA256SUMS.txt: got $actual, expected $expected" }
-        if ($env:BLOOD_VER -eq '0.0.22' -and $actual -ne $pinned) {
-          throw "SHA-256 mismatch against pinned v0.0.22 digest: got $actual, expected $pinned"
+        if ($env:BLOOD_VER -eq '0.0.26' -and $actual -ne $pinned) {
+          throw "SHA-256 mismatch against pinned v0.0.26 digest: got $actual, expected $pinned"
         }
         Expand-Archive -Path $zipPath -DestinationPath $installDir -Force
         Remove-Item -Recurse -Force $tmp

@@ -1790,7 +1790,7 @@ pub fn analyze(
     candidates: [bool],
     exports: [light_cljs.ir.GlobalId]
 ) -> TypeAnalysis {
-    provide { light_cljs.program_facts.SerialTasks } {
+    provide { std.tasks.Tasks.Deterministic } {
         analyze_with_slots(prog, inf, candidates, exports, light_cljs.scheduler.SLOTS_ONE)
     }
 }

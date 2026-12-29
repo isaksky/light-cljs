@@ -4613,7 +4613,7 @@ pub fn fold_with_facts(
     facts: light_cljs.program_facts.ProgramFacts,
     ops: [light_cljs.core_operations.Operation]
 ) -> u64 {
-    provide { light_cljs.program_facts.SerialTasks } {
+    provide { std.tasks.Tasks.Deterministic } {
         fold_with_facts_with_slots(mut prog, mut built, facts, ops, light_cljs.scheduler.SLOTS_ONE)
     }
 }
@@ -4680,7 +4680,7 @@ pub fn reachable_bitset_with_slots(
 }
 
 priv fn reachable_bitset(prog: light_cljs.ir.Program) -> light_cljs.bitset.BitSet {
-    provide { light_cljs.program_facts.SerialTasks } {
+    provide { std.tasks.Tasks.Deterministic } {
         reachable_bitset_with_slots(prog, light_cljs.scheduler.SLOTS_ONE)
     }
 }
@@ -4962,7 +4962,7 @@ pub fn entry_lookups(
     prog: light_cljs.ir.Program,
     facts: light_cljs.program_facts.ProgramFacts
 ) -> Map<light_cljs.ir.ExprId, u64> {
-    provide { light_cljs.program_facts.SerialTasks } {
+    provide { std.tasks.Tasks.Deterministic } {
         entry_lookups_with_slots(prog, facts, light_cljs.scheduler.SLOTS_ONE)
     }
 }

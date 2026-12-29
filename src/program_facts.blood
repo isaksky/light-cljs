@@ -2473,13 +2473,13 @@ pub fn ProgramFacts.new_light_with_emitted_with_slots(
 }
 
 pub fn ProgramFacts.new(prog: light_cljs.ir.Program, top: [light_cljs.ir.ExprId]) -> ProgramFacts {
-    provide { SerialTasks } {
+    provide { std.tasks.Tasks.Deterministic } {
         build_facts_with_emitted_with_slots(prog, top, true, .None, light_cljs.scheduler.SLOTS_ONE)
     }
 }
 
 pub fn ProgramFacts.new_light(prog: light_cljs.ir.Program, top: [light_cljs.ir.ExprId]) -> ProgramFacts {
-    provide { SerialTasks } {
+    provide { std.tasks.Tasks.Deterministic } {
         build_facts_with_emitted_with_slots(prog, top, false, .None, light_cljs.scheduler.SLOTS_ONE)
     }
 }
@@ -2718,41 +2718,6 @@ pub fn ProgramFacts.protocol_keys_sorted(f: ProgramFacts) -> Vec<str> {
     }
     out.sort()
     out
-}
-
-priv fn serial_tasks_scope_enter() -> std.tasks.ScopeFrame {
-    assert false
-    serial_tasks_scope_enter()
-}
-
-priv fn serial_tasks_cancel_token() -> std.tasks.CancelToken {
-    assert false
-    serial_tasks_cancel_token()
-}
-
-priv fn serial_tasks_fork() -> std.tasks.Task<(), std.tasks.NoError> {
-    assert false
-    serial_tasks_fork()
-}
-
-priv fn serial_tasks_join_raw(move task: std.tasks.Task<(), std.tasks.NoError>) {
-    assert false
-    serial_tasks_join_raw(move task)
-}
-
-pub layer SerialTasks: std.tasks.Tasks {
-    fn scope_enter(_parent: std.tasks.CancelToken, _max_concurrency: Option<u64>) -> std.tasks.ScopeFrame { serial_tasks_scope_enter() }
-    fn scope_exit(_frame: std.tasks.ScopeFrame) { assert false }
-    fn token(frame: std.tasks.ScopeFrame) -> std.tasks.CancelToken { std.tasks.ScopeFrame.token(frame) }
-    fn scope_context(_next: Option<std.tasks.CancelToken>) -> std.tasks.CancelToken { serial_tasks_cancel_token() }
-    fn fork(_frame: std.tasks.ScopeFrame, _job: || -> ()) -> std.tasks.Task<(), std.tasks.NoError> { serial_tasks_fork() }
-    fn join(_task_id: u64, _cell: std.tasks.TaskCell) { assert false }
-    fn join_raw(move task: std.tasks.Task<(), std.tasks.NoError>) { serial_tasks_join_raw(move task) }
-    fn cancel(_token: std.tasks.CancelToken) { assert false }
-    fn is_cancelled(_token: std.tasks.CancelToken) -> bool { false }
-    fn yield_now(_frame: std.tasks.ScopeFrame) -> u64 { 0u64 }
-    fn width() -> u64 { 1u64 }
-    fn carrier_limit() -> u64 { 1u64 }
 }
 
 test "program facts basic flags" {

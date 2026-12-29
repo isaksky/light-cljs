@@ -84,7 +84,7 @@ pub fn Emitter.hoisted_method(
             e.constant_record_kit_sites.push(RecordKitSite {
                 range: ByteRange { start: hs.range.start + at, end: hs.range.end + at }
                 expr: hs.expr
-                prefix: hs.prefix
+                prefix: hs.prefix.clone()
                 sole: hs.sole
             })
         }
