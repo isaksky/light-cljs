@@ -80,6 +80,8 @@ Comparisons use unrounded medians. The warm-JVM time is the best of four shadow-
 
 **Startup.** In a fresh Node process, light-cljs produced its first output after 283 ms at 200k, compared with 311 ms for shadow-cljs. At 50k the medians were close (124 ms vs. 127 ms) and the ranges overlapped.
 
+**Penpot.** A release took 11.29 s for the light-cljs port with caching off and 13.89 s when filling an empty cache. Upstream Penpot took 65.13 s with shadow-cljs, including cache writes. Unchanged rebuilds took 0.37 s and 41.19 s, respectively. The port compiles `app.main` into one module. Upstream includes extra entry points and release source maps. See the [Penpot comparison](benchmarks/penpot-comparison.md) for development builds, edits, peak memory and output sizes.
+
 **Small apps.** We [optimize bundle size for projects with 50k+ lines](docs/rationale.md#which-projects-do-we-optimize-for-size). In the separate [November 2026 Chromium benchmarks](benchmarks/runtime-vs-shadow.md#2026-11-24-the-real-workloads-after-the-second-round-light-cljs-1126), TodoMVC was 13% larger gzipped and took 23% longer to become interactive, but added 1,000 todos in `753 ms` vs. `935 ms`. Some lazy-seq pipelines also remain slower than upstream ClojureScript.
 
 ## What's included

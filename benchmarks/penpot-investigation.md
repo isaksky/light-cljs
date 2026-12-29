@@ -1,16 +1,18 @@
 # Penpot compiler performance investigation — October 16–17, 2026
 
-QuickJS was removed from light-cljs. Results that use it are historical.
+For current results, see the [December 28 Penpot comparison](penpot-comparison.md)
+of the Blood compiler with embedded BBP and upstream Penpot with shadow-cljs.
+The October measurements below used earlier compiler versions.
 
 See the [October 27 regression check and repair](#default-v8-regression-check-october-27-2026)
 for the later default-compiler slowdown and restored Penpot timings, and the
 [October 29 comparison with shadow-cljs, cached and uncached](#re-measured-against-shadow-cljs-cached-and-uncached-october-29-2026-at-0ad2514f)
-for the latest numbers. The
+for the final October comparison. The
 [October 30 Pants-build profile of `app.main`](#where-the-pants-builds-time-goes-on-appmain-october-30-2026-at-9907e916)
 is the baseline the real-core redesign (docs/real-core-design.md) is measured
 against.
 
-Latest validated production rerun (phase112): **21.97 s / 0.948 GB RSS** for
+October production rerun (phase112): **21.97 s / 0.948 GB RSS** for
 main none, **28.24 s / 1.178 GB** for advanced, and **3.73 s / 0.498 GB** for
 render. Fresh Shadow dev is **32.08 s / 2.551 GB** and release is **59.12 s /
 3.901 GB**. Native clean compilations now use the pinned, quota-aware V8 backend

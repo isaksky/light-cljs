@@ -5,6 +5,12 @@ cached rebuilds, peak memory, bundle size and Node runtime for light-cljs,
 shadow-cljs and Clojurific. It includes the individual samples and
 [reproduction steps](three-way-comparison.md#reproduction).
 
+The [Penpot comparison](penpot-comparison.md) measures the light-cljs port
+and the upstream shadow-cljs frontend in development and release mode.
+The [Babashka runner](penpot-comparison.bb) works on temporary copies and
+records clean builds, unchanged rebuilds and rebuilds after a comment edit.
+See the [individual samples](results/penpot-2026-12-28.edn).
+
 [Seeded large projects](generated-project/README.md) generate reproducible 5k,
 200k, or 800k-line applications in Babashka for light-cljs/shadow-cljs comparisons,
 with an independent model interpreter and mandatory, classified unused code for

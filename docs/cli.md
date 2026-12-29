@@ -453,11 +453,14 @@ The flags `--macro-expansions`, `--macro-nodes`, `--macro-timeout-ms` and `--mac
 
 - **Namespace caching:** a namespace whose source, resolution, dependencies, `light.build` inputs, compiler options, `--config` map, and compiler version are unchanged is installed from its cached artifact without re-running its macros.
 - **Output caching:** when every namespace has a cached artifact and emission options match (chunked builds, or single-file builds without source maps or `--size-report`), the cached JS output is written directly without re-running preparation or emission.
-- **Determinism & opt-outs:** for macros obeying the [cache contract](compiler-cache.md#cache-contract), cached output is byte-for-byte identical to an uncached build. Macros with cross-namespace compile-time side effects do not re-run on a hit; declare them with `--cache-blocker NS` (repeatable) to bypass caching for `NS` and its compilation dependents. Namespace metadata `^:dev/always` bypasses caching for the namespace and its consumers; `^:light-cljs/no-cache` bypasses only that namespace.
+- **Output identity.** A full output hit reuses the previously emitted bytes. A separate build with `--no-cache` can assign different names to generated variables, as in the [Penpot output checks](../benchmarks/penpot-comparison.md#javascript-output).
+- **Opting out.** Macros with cross-namespace compile-time side effects do not re-run on a hit. See the [cache contract](compiler-cache.md#cache-contract). Use `--cache-blocker NS` (repeatable) to bypass caching for `NS` and its compilation dependents. Namespace metadata `^:dev/always` bypasses caching for the namespace and its consumers. `^:light-cljs/no-cache` bypasses only that namespace.
 - **Retention:** the cache directory is disposable derived data (add `.light-cljs/` to `.gitignore`), bounded by default to 3 artifacts per namespace, 3 cached outputs, and 1 GiB total. Pass `--cache-retention N` (positive integer) when sharing one cache across more than 3 build configurations.
 - **Interactive vs. clean isolation:** cache keys distinguish interactive (`watch`) from clean (`compile`/`release`) builds so both can safely share one cache directory.
 
-On Penpot, a warm no-op build takes ~7% of an uncached build's time, and cold cache population adds ~10% ([benchmarks/compiler-cache.md](../benchmarks/compiler-cache.md)). Embedders can use `light_cljs::compiler::analyze_namespace_entry_cached` or `light_cljs::dev_session::DevSession::compile_entry`.
+In the [Penpot port benchmark](../benchmarks/penpot-comparison.md), a release took 11.29 s with `--no-cache`, 13.89 s to populate an empty cache and 0.37 s to rebuild with no changes.
+
+Embedders can use [`light_cljs.compiler.analyze_module_from_roots_cached`](../src/compiler.blood).
 
 ---
 
@@ -481,7 +484,7 @@ Passing `--stats` to `compile`, `release`, or `watch` prints structured diagnost
 
 ## Parallel compilation
 
-`--jobs N` (experimental) with `compile`, `release`, or `debug compile` grants `N` CPU work slots including the calling thread (at most `N - 1` worker threads). The default is `1`: on Penpot, 8 jobs take ~0.79× wall time at ~1.8× peak memory (missing the 0.5× / 1.5× gate in [benchmarks/compiler-concurrency.md](../benchmarks/compiler-concurrency.md#stage-a-gate-light-cljs-343-october-19-2026)), though programs with hundreds of definitions per namespace reach ~0.45×.
+`--jobs N` (experimental) with `compile`, `release`, or `debug compile` grants `N` CPU work slots including the calling thread (at most `N - 1` worker threads). The default is `1`. See the [parallel build measurements](../benchmarks/three-way-comparison.md#parallel-builds) for the generated projects. The [December Penpot release](../benchmarks/penpot-comparison.md#compiler-compatibility) built with one job and hit an analyzer bounds check with `--jobs 8`. The [October Penpot results](../benchmarks/compiler-concurrency.md#stage-a-gate-light-cljs-343-october-19-2026) used an earlier compiler.
 
 - **Parallel work** includes reading and parsing sources, analyzing deferred definition bodies and, when eligible, analyzing later namespaces speculatively. The coordinator merges results in source order.
 - **Determinism & stateful macros:** warnings and errors (first failing unit in source order; remaining work cancelled) match `--jobs 1`. Because each worker isolate has its own compile-time state, cross-namespace macro side effects are invisible across isolates unless the provider is declared with `--cache-blocker NS` (which pins `NS` and all namespaces referencing it to the coordinator isolate in source order; `^:light-cljs/no-cache` does not provide this affinity).

@@ -1,4 +1,4 @@
-<p>Full production-build, output-size, load-time, and steady-state runtime measurements for <strong>light-cljs</strong> (embedding <a href="runtime/#bbp">big-boy-pants-js</a>), <strong>shadow-cljs</strong>, and <strong>clojurific</strong> on seeded 50,000- and 200,000-line ClojureScript codebases.</p>
+<p>We measured release builds, output size, startup and runtime for <strong>light-cljs</strong> (embedding <a href="runtime/#bbp">big-boy-pants-js</a>), <strong>shadow-cljs</strong> and <strong>clojurific</strong> on generated 50,000- and 200,000-line projects. The separate <a href="#penpot">Penpot comparison</a> covers development and release builds of the light-cljs port and the upstream shadow-cljs frontend.</p>
 
 <section id="summary">
   <h2>Executive summary</h2>
@@ -140,7 +140,7 @@
 </section>
 
 <section id="methodology">
-  <h2>Setup and reproduction</h2>
+  <h2>Setup and reproduction for generated projects</h2>
   <p>We ran the benchmarks on December 28, 2026 using an unreserved Apple M3 Ultra VM (<code>VirtualMac2,1</code>, 24 CPUs, 32 GiB RAM, macOS 15.7.3).</p>
   <ul>
     <li><strong>light-cljs</strong> at <code>9aaf5af72</code> used Blood <code>0.0.26</code> with LLVM profile-guided optimization, embedded <code>big-boy-pants-js</code>, <code>:advanced</code> and <code>:target :esm</code>.</li>
@@ -150,4 +150,24 @@
   </ul>
   <p>All 144 timed Node runs matched the independent <code>oracle.bb</code> checksums. For input 42 and three iterations, all three compilers returned <code>183853</code> at 50k and <code>484264</code> at 200k.</p>
   <p>See the <a href="https://github.com/isaksky/light-cljs/blob/master/benchmarks/three-way-comparison.md">report and reproduction steps</a>, <a href="https://github.com/isaksky/light-cljs/blob/master/benchmarks/results/three-way-2026-12-28.edn">individual samples</a>, <a href="https://github.com/isaksky/light-cljs/blob/master/benchmarks/generated-project/compare-three-way.bb">Babashka harness</a> and <a href="https://github.com/isaksky/light-cljs/blob/master/benchmarks/generated-project/README.md">project generator</a>.</p>
+</section>
+
+<section id="penpot">
+  <h2>Penpot builds</h2>
+  <p>On December 28, 2026 we built the Penpot port with light-cljs and the upstream frontend with shadow-cljs. The port compiles <code>app.main</code> into one ES module and uses library shims. Penpot’s own <code>:main</code> build emits ten modules, including the renderer and rasterizer, and generates release source maps.</p>
+  <p>Each cell shows the median of three fresh processes on the same M3 Ultra VM. Times include JVM startup for shadow-cljs. The edit added a comment in the workspace palette namespace.</p>
+  <table>
+    <thead><tr><th>Build</th><th>Scenario</th><th>light-cljs time</th><th>light-cljs peak RSS</th><th>shadow-cljs time</th><th>shadow-cljs peak RSS</th></tr></thead>
+    <tbody>
+      <tr><td>Release</td><td>Clean</td><td>11.29 s</td><td>1.580 GB</td><td>65.13 s</td><td>4.887 GB</td></tr>
+      <tr><td>Release</td><td>Unchanged</td><td>0.37 s</td><td>0.401 GB</td><td>41.19 s</td><td>4.447 GB</td></tr>
+      <tr><td>Release</td><td>Comment edit</td><td>1.83 s</td><td>0.741 GB</td><td>41.29 s</td><td>3.852 GB</td></tr>
+      <tr><td>Development</td><td>Clean</td><td>10.27 s</td><td>1.497 GB</td><td>32.82 s</td><td>2.373 GB</td></tr>
+      <tr><td>Development</td><td>Unchanged</td><td>0.38 s</td><td>0.395 GB</td><td>13.05 s</td><td>2.123 GB</td></tr>
+      <tr><td>Development</td><td>Comment edit</td><td>0.88 s</td><td>0.697 GB</td><td>13.24 s</td><td>2.331 GB</td></tr>
+    </tbody>
+  </table>
+  <p>Clean light-cljs builds used one job and <code>--no-cache</code>. Building with an empty cache and writing it took 13.89 s for release and 11.39 s for development. The clean shadow-cljs builds also wrote their caches.</p>
+  <p>The clean release JavaScript totaled 2,720,745 bytes gzipped for the port and 3,564,422 bytes for upstream Penpot. We compressed each file separately and excluded source maps and npm packages. These totals include lazy modules and cover different entry points.</p>
+  <p>See the <a href="https://github.com/isaksky/light-cljs/blob/master/benchmarks/penpot-comparison.md">Penpot report and reproduction steps</a> for time ranges, output checks and the standalone renderer. The <a href="https://github.com/isaksky/light-cljs/blob/master/benchmarks/results/penpot-2026-12-28.edn">45 samples</a> include cache counters and JavaScript sizes.</p>
 </section>
