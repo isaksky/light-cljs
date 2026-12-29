@@ -89,7 +89,7 @@ On a generated 200,000-line ClojureScript codebase (`:advanced` release, default
 
 ### Build
 
-light-cljs is written in [Blood](https://github.com/anomalyco/blood) (`0.0.22`) and embeds big-boy-pants-js directly. With Blood `0.0.22` and Clang 16+ installed:
+light-cljs is written in [Blood](https://github.com/anomalyco/blood) (`0.0.26`) and embeds big-boy-pants-js directly. With Blood `0.0.26` and Clang 16+ installed:
 
 ```sh
 git clone https://github.com/isaksky/light-cljs.git

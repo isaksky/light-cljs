@@ -2247,6 +2247,10 @@ priv fn an_expand_macro(
                     rec.engine_enter(std.perf.now_ns())
                     a.trace_rec = .Some(move rec)
                 }
+                let flags = light_cljs.macro_host.MacroEnvFlags {
+                    unchecked_arrays: a.unchecked_arrays
+                    is_async: a.asynchronous
+                }
                 let r = if a.base_active {
                     if a.local_defs_dirty && (a.macro_host.uses_classify() || a.compile_half || a.macro_host.is_macro_dep_ns(a.ns)) {
                         a.env_static = .Some(move env_st)
@@ -2255,12 +2259,12 @@ priv fn an_expand_macro(
                     }
                     a.entered_engine = true
                     let gfs = std.mem.replace(mut a.generated_forms, [])
-                    let rr = a.macro_host.expand_macro_fast_at_sh("$m_ns/$m_name", light_cljs.ir.Program.new(), gfs[gref.form_idx], gref.root, env_st, locals.view_of(), ctx_to_tag(context), ln, col, a.unchecked_arrays, a.asynchronous)
+                    let rr = a.macro_host.expand_macro_fast_at_sh("$m_ns/$m_name", light_cljs.ir.Program.new(), gfs[gref.form_idx], gref.root, env_st, locals.view_of(), ctx_to_tag(context), ln, col, flags)
                     a.generated_forms = move gfs
                     move rr
                 } else {
                     let gfs = std.mem.replace(mut a.generated_forms, [])
-                    let rr = a.macro_host.expand_macro_fast_at_sh("$m_ns/$m_name", a.program, gfs[gref.form_idx], gref.root, env_st, locals.view_of(), ctx_to_tag(context), ln, col, a.unchecked_arrays, a.asynchronous)
+                    let rr = a.macro_host.expand_macro_fast_at_sh("$m_ns/$m_name", a.program, gfs[gref.form_idx], gref.root, env_st, locals.view_of(), ctx_to_tag(context), ln, col, flags)
                     a.generated_forms = move gfs
                     move rr
                 }
@@ -2306,6 +2310,10 @@ priv fn an_expand_macro(
                     rec.engine_enter(std.perf.now_ns())
                     a.trace_rec = .Some(move rec)
                 }
+                let flags = light_cljs.macro_host.MacroEnvFlags {
+                    unchecked_arrays: a.unchecked_arrays
+                    is_async: a.asynchronous
+                }
                 let r = if a.base_active {
                     if a.local_defs_dirty && (a.macro_host.uses_classify() || a.compile_half || a.macro_host.is_macro_dep_ns(a.ns)) {
                         a.env_static = .Some(move env_st)
@@ -2313,9 +2321,9 @@ priv fn an_expand_macro(
                         fail light_cljs.ir.AnalysisError { kind: .MacroExpansion("worker bail: local def before macro"), span: call_sp }
                     }
                     a.entered_engine = true
-                    a.macro_host.expand_macro_fast_at_sh("$m_ns/$m_name", light_cljs.ir.Program.new(), form, form.root, env_st, locals.view_of(), ctx_to_tag(context), ln, col, a.unchecked_arrays, a.asynchronous)
+                    a.macro_host.expand_macro_fast_at_sh("$m_ns/$m_name", light_cljs.ir.Program.new(), form, form.root, env_st, locals.view_of(), ctx_to_tag(context), ln, col, flags)
                 } else {
-                    a.macro_host.expand_macro_fast_at_sh("$m_ns/$m_name", a.program, form, form.root, env_st, locals.view_of(), ctx_to_tag(context), ln, col, a.unchecked_arrays, a.asynchronous)
+                    a.macro_host.expand_macro_fast_at_sh("$m_ns/$m_name", a.program, form, form.root, env_st, locals.view_of(), ctx_to_tag(context), ln, col, flags)
                 }
                 if std.mem.replace(mut a.trace_rec, .None) is .Some(rec) {
                     rec.engine_exit(std.perf.now_ns(), "expandMacro")

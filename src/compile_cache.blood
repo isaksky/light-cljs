@@ -675,11 +675,13 @@ priv fn CompileCache.lookup_namespace_inner(
         .Ok(list) => list
         .Err(.Missing) => {
             c.note_miss("no-artifact", "no artifact was published")
-            []
+            c.counts.validate_time_ns += std.sys.Clock.now() - t0
+            return .Miss
         }
         .Err(err) => {
             c.note_miss("index", err.format())
-            []
+            c.counts.validate_time_ns += std.sys.Clock.now() - t0
+            return .Miss
         }
     }
     for ci in 0..cands.len() {

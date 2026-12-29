@@ -6,7 +6,7 @@ Unlike an interpreter, code compiles to real JavaScript via `light-cljs`'s incre
 
 ## Quick start
 
-Requires the same Blood `0.0.22`, Clang/`wasm-ld`, and `bb` setup as [playground/README.md](../playground/README.md).
+Requires the same Blood `0.0.26`, Clang/`wasm-ld`, and `bb` setup as [playground/README.md](../playground/README.md).
 
 ```sh
 bb scripter/build.bb build   # compile scripter/wasm -> scripter/dist

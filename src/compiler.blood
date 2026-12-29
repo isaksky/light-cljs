@@ -4191,8 +4191,7 @@ priv fn analyze_entry_with_backend_config_serial_sh(
     if !ch_entries.is_empty() {
         let ch_idxs: Vec<Option<u64>> = Vec.with_capacity(files.len())
         for _ in 0..files.len() { ch_idxs.push(.None) }
-        for ci in 0..ch_entries.len() {
-            let (si, cp, cs) = ch_entries[ci]
+        for (si, cp, cs) in move ch_entries {
             let extra = files.len()
             files.push(SourceFileEntry { path: move cp, source: move cs })
             ch_idxs[si] = .Some(extra)
@@ -6659,8 +6658,7 @@ priv fn analyze_entry_with_backend_config_parallel(
     if !ch_entries.is_empty() {
         let ch_idxs: Vec<Option<u64>> = Vec.with_capacity(files.len())
         for _ in 0..files.len() { ch_idxs.push(.None) }
-        for ci in 0..ch_entries.len() {
-            let (si, cp, cs) = ch_entries[ci]
+        for (si, cp, cs) in move ch_entries {
             let extra = files.len()
             files.push(SourceFileEntry { path: move cp, source: move cs })
             ch_idxs[si] = .Some(extra)
@@ -7348,8 +7346,7 @@ priv fn finish_cached_program(
     if !ch_entries.is_empty() {
         let ch_idxs: Vec<Option<u64>> = Vec.with_capacity(files.len())
         for _ in 0..files.len() { ch_idxs.push(.None) }
-        for ci in 0..ch_entries.len() {
-            let (si, cp, cs) = ch_entries[ci]
+        for (si, cp, cs) in move ch_entries {
             let extra = files.len()
             files.push(SourceFileEntry { path: move cp, source: move cs })
             ch_idxs[si] = .Some(extra)
@@ -7574,8 +7571,7 @@ priv fn drain_one_cached_capture(
     let final_art_res: Result<light_cljs.namespace_artifact.NamespaceArtifact, str> = match move pc.art_res {
         .Err(msg) => .Err(move msg)
         .Ok(art) => {
-            for ri in 0..d_reg.len() {
-                let (rns, rreg) = d_reg[ri]
+            for (rns, rreg) in move d_reg {
                 let dup = for ei in 0..art.registry.len() {
                     let e = art.registry[ei]
                     if e.ns_name == rns && (e.registered == rreg || e.registered) {
@@ -9739,8 +9735,7 @@ pub fn analyze_entry_with_backend_cached_config(
     if !ch_entries.is_empty() {
         let ch_idxs: Vec<Option<u64>> = Vec.with_capacity(files.len())
         for _ in 0..files.len() { ch_idxs.push(.None) }
-        for ci in 0..ch_entries.len() {
-            let (si, cp, cs) = ch_entries[ci]
+        for (si, cp, cs) in move ch_entries {
             let extra = files.len()
             files.push(SourceFileEntry { path: move cp, source: move cs })
             ch_idxs[si] = .Some(extra)

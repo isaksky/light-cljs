@@ -1,5 +1,6 @@
 Package {
     name: "light_cljs"
+    src: "src"
     entry: "light_cljs.cli.main"
     ffi: Ffi {
         symbols: [

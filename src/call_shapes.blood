@@ -3068,7 +3068,7 @@ pub fn analyze_with_inference(
     inf: light_cljs.inference.Inference,
     exports: [light_cljs.ir.GlobalId]
 ) -> CallShapes {
-    provide { light_cljs.program_facts.SerialTasks } {
+    provide { std.tasks.Tasks.Deterministic } {
         analyze_with_inference_with_slots(prog, ops, inf, exports, light_cljs.scheduler.SLOTS_ONE)
     }
 }
@@ -3149,7 +3149,7 @@ pub fn analyze_for_inlining(
     ops: [light_cljs.core_operations.Operation],
     exports: [light_cljs.ir.GlobalId]
 ) -> CallShapes {
-    provide { light_cljs.program_facts.SerialTasks } {
+    provide { std.tasks.Tasks.Deterministic } {
         analyze_for_inlining_with_slots(prog, ops, exports, light_cljs.scheduler.SLOTS_ONE)
     }
 }

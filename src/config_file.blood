@@ -1015,7 +1015,7 @@ priv fn single_node_kind(text: str) -> Option<light_cljs.parser.NodeKind> {
     if tree.roots.len() != 1 { return .None }
     let node = tree.nodes[tree.roots[0].index]
     if node.span.start == 0 && node.span.end == text.len() {
-        .Some(node.kind)
+        .Some(node.kind.clone())
     } else {
         .None
     }

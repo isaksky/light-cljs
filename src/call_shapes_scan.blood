@@ -1733,7 +1733,7 @@ pub fn closed_functions_with_slots(
 }
 
 pub fn closed_functions(prog: light_cljs.ir.Program, ops: [light_cljs.core_operations.Operation], exports: [light_cljs.ir.GlobalId]) -> ClosedFunctions {
-    provide { light_cljs.program_facts.SerialTasks } {
+    provide { std.tasks.Tasks.Deterministic } {
         closed_functions_with_slots(prog, ops, exports, light_cljs.scheduler.SLOTS_ONE)
     }
 }

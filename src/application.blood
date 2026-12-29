@@ -1378,7 +1378,7 @@ pub fn prepare_owned_application_ctx(
     options: ApplicationOptions
     ctx: PrepareContext
 ) -> PreparedApplication {
-    provide { light_cljs.program_facts.SerialTasks } {
+    provide { std.tasks.Tasks.Deterministic } {
         prepare_owned_application_with_slots(move prog, options, ctx, light_cljs.scheduler.SLOTS_ONE)
     }
 }
@@ -1626,7 +1626,7 @@ pub fn PreparedApplication.short_names_with_slots(
 }
 
 pub fn PreparedApplication.short_names_ctx(p: PreparedApplication, ctx: PrepareContext) -> Vec<light_cljs.runtime_key.ShortNamePair> {
-    provide { light_cljs.program_facts.SerialTasks } {
+    provide { std.tasks.Tasks.Deterministic } {
         p.short_names_with_slots(ctx, light_cljs.scheduler.SLOTS_ONE)
     }
 }
@@ -1641,7 +1641,7 @@ pub fn PreparedApplication.emit_js_with_slots(
 }
 
 pub fn PreparedApplication.emit_js_ctx(p: PreparedApplication, ctx: PrepareContext) -> str {
-    provide { light_cljs.program_facts.SerialTasks } {
+    provide { std.tasks.Tasks.Deterministic } {
         p.emit_js_with_slots(ctx, light_cljs.scheduler.SLOTS_ONE)
     }
 }
@@ -1656,7 +1656,7 @@ pub fn PreparedApplication.emit_esm_with_slots(
 }
 
 pub fn PreparedApplication.emit_esm_ctx(p: PreparedApplication, ctx: PrepareContext) -> str {
-    provide { light_cljs.program_facts.SerialTasks } {
+    provide { std.tasks.Tasks.Deterministic } {
         p.emit_esm_with_slots(ctx, light_cljs.scheduler.SLOTS_ONE)
     }
 }
@@ -1680,7 +1680,7 @@ pub fn PreparedApplication.emit_js_mapped_ctx(
     p: PreparedApplication
     ctx: PrepareContext
 ) -> (str, light_cljs.source_map.SourceMapping) {
-    provide { light_cljs.program_facts.SerialTasks } {
+    provide { std.tasks.Tasks.Deterministic } {
         p.emit_js_mapped_with_slots(ctx, light_cljs.scheduler.SLOTS_ONE)
     }
 }
@@ -1704,7 +1704,7 @@ pub fn PreparedApplication.emit_esm_mapped_ctx(
     p: PreparedApplication
     ctx: PrepareContext
 ) -> (str, light_cljs.source_map.SourceMapping) {
-    provide { light_cljs.program_facts.SerialTasks } {
+    provide { std.tasks.Tasks.Deterministic } {
         p.emit_esm_mapped_with_slots(ctx, light_cljs.scheduler.SLOTS_ONE)
     }
 }
@@ -1722,7 +1722,7 @@ pub fn PreparedApplication.retention_ctx(
     p: PreparedApplication
     ctx: PrepareContext
 ) -> light_cljs.runtime_slice.RetentionReport {
-    provide { light_cljs.program_facts.SerialTasks } {
+    provide { std.tasks.Tasks.Deterministic } {
         p.retention_with_slots(ctx, light_cljs.scheduler.SLOTS_ONE)
     }
 }
@@ -1842,7 +1842,7 @@ pub fn prepare_inc_leaf_program(
     prefix_facts: light_cljs.program_facts.GlobalFactsMask
     ctx: PrepareContext
 ) -> (light_cljs.ir.Program, light_cljs.emitter.Application) {
-    provide { light_cljs.program_facts.SerialTasks } {
+    provide { std.tasks.Tasks.Deterministic } {
         let slots = light_cljs.scheduler.SLOTS_ONE
         let level: light_cljs.opt_level.OptimizationLevel = .Advanced
         let stats = ApplicationStats.empty()
@@ -2095,7 +2095,7 @@ pub fn PreparedApplication.emit_chunks_reported_ctx(
     p: PreparedApplication
     ctx: PrepareContext
 ) -> (light_cljs.chunks.ChunkedOutput, Option<light_cljs.runtime_slice.ChunkedRetention>) {
-    provide { light_cljs.program_facts.SerialTasks } {
+    provide { std.tasks.Tasks.Deterministic } {
         p.emit_chunks_reported_with_slots(ctx, light_cljs.scheduler.SLOTS_ONE)
     }
 }

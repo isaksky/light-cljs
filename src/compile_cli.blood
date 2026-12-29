@@ -1412,7 +1412,7 @@ priv fn run_debug_cmd(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
         CliError { msg } => { eprintln_err("light-cljs: $msg"); return 1 }
     }
     let ctx = light_cljs.application.PrepareContext.for_level(app_opts.optimize, f.size_report)
-    let (code, map_opt, rep_opt) = provide { light_cljs.program_facts.SerialTasks } {
+    let (code, map_opt, rep_opt) = provide { std.tasks.Tasks.Deterministic } {
         let prepared = light_cljs.application.prepare_owned_application_with_slots(move ares.program, app_opts, ctx, light_cljs.scheduler.SLOTS_ONE)
         let sf = [light_cljs.compiler.SourceFileEntry { path: source_name, source }]
         let e_res = try emit_single_output(f, prepared, ctx, false, sf, light_cljs.scheduler.SLOTS_ONE)

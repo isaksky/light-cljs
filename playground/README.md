@@ -114,7 +114,7 @@ module is about 5.5 MB (around 1.7 MB gzipped).
 
 Requirements:
 
-- [Blood](https://github.com/anomalyco/blood) `0.0.22` on `PATH` (or `$BLOOD`).
+- [Blood](https://github.com/anomalyco/blood) `0.0.26` on `PATH` (or `$BLOOD`).
 - Clang with `wasm32` support (`$BLOOD_CC`, auto-discovered from `llvm@22`,
   `llvm`, or `clang`) and `wasm-ld` (`$BLOOD_WASM_LD`, auto-discovered from
   `lld@22`, `lld`, or `wasm-ld`).

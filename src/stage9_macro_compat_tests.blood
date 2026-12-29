@@ -20,7 +20,7 @@ priv fn compile_ns_js(ns_name: str, rel_path: str, src: str, assertions: bool) -
         scope_override: .None
     }
     provide { std.sys.MemFs } {
-        provide { light_cljs.program_facts.SerialTasks } {
+        provide { std.tasks.Tasks.Deterministic } {
             let _ = try std.sys.Fs.make_dir_all(parent)
             let _ = try std.sys.write_text(full, src)
             match try light_cljs.compiler.analyze_module_from_roots(m, [dir], cfg) {

@@ -1,6 +1,6 @@
 # Verifying the Blood compiler
 
-Run these commands from the repository root with Blood 0.0.22 and Node on
+Run these commands from the repository root with Blood 0.0.26 and Node on
 `PATH`. The lockfile pins Blood's `verify` package as a test-only dependency.
 
 ```sh

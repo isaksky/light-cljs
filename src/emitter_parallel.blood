@@ -1653,7 +1653,7 @@ priv fn merge_parallel_constants_head(
                 }
                 for rki in 0..entries[lid].record_kit_sites.len() {
                     let hs = entries[lid].record_kit_sites[rki]
-                    canon_rk.push(RecordKitSite { range: ByteRange { start: hs.range.start + at, end: hs.range.end + at }, expr: hs.expr, prefix: hs.prefix, sole: hs.sole })
+                    canon_rk.push(RecordKitSite { range: ByteRange { start: hs.range.start + at, end: hs.range.end + at }, expr: hs.expr, prefix: hs.prefix.clone(), sole: hs.sole })
                 }
                 canon_decls.push_str(entries[lid].value)
                 canon_decls.push_str(";\n")
@@ -1773,7 +1773,7 @@ priv fn merge_parallel_constants(
                         let sites_c: Vec<RecordKitSite> = Vec.with_capacity(outs[si].record_kit_sites.len())
                         for ri in 0..outs[si].record_kit_sites.len() {
                             let s = outs[si].record_kit_sites[ri]
-                            sites_c.push(RecordKitSite { range: s.range, expr: s.expr, prefix: s.prefix, sole: s.sole })
+                            sites_c.push(RecordKitSite { range: s.range, expr: s.expr, prefix: s.prefix.clone(), sole: s.sole })
                         }
                         splice_record_kits_into(prog, manifest, mut buf, mut raw_copy, outs[si].has_marks, mut ml, sites_c.view_of(), kits, fkw, mut added_rt)
                         (move buf, move raw_copy, move ml, move added_rt, true)
@@ -1795,7 +1795,9 @@ priv fn merge_parallel_constants(
                     if !out_s.record_kit_sites.is_empty() {
                         let sites = std.mem.replace(mut out_s.record_kit_sites, [])
                         let ml: Vec<light_cljs.source_map.Mark> = if out_s.has_marks { std.mem.replace(mut out_s.marks.list, []) } else { [] }
-                        splice_record_kits_into(prog, manifest, mut out_s.output, mut out_s.raw_segments, out_s.has_marks, mut ml, sites.view_of(), kits, fkw, mut merged_rt)
+                        let raw = std.mem.replace(mut out_s.raw_segments, [])
+                        splice_record_kits_into(prog, manifest, mut out_s.output, mut raw, out_s.has_marks, mut ml, sites.view_of(), kits, fkw, mut merged_rt)
+                        out_s.raw_segments = move raw
                         if out_s.has_marks { out_s.marks.list = move ml }
                     }
                 }
@@ -4447,7 +4449,8 @@ priv fn terse_program_slices_with_slots(
             let named: Vec<Option<str>> = Vec.with_capacity(nbind)
             for _ in 0..nbind { named.push(.None) }
             let aliased: Vec<(u64, str)> = []
-            for b in runtime.bindings {
+            for pos in 0..runtime.bindings.len() {
+                let b = runtime.bindings[pos]
                 let bi = rt.binding_index(b)
                 let rw = "rt$$$b"
                 if rt.keeps_name(rt.bindings[bi]) {
@@ -5084,7 +5087,7 @@ pub fn emit_application_parallel(
     app: Application
     opts: EmitOptions
 ) -> (EmittedCode, light_cljs.runtime_slice.EmittedRuntime, Option<light_cljs.source_map.SourceMapping>) {
-    provide { light_cljs.program_facts.SerialTasks } {
+    provide { std.tasks.Tasks.Deterministic } {
         emit_application_parallel_with_slots(prog, manifest, tr, app, opts, light_cljs.scheduler.SLOTS_ONE)
     }
 }

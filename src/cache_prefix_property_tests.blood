@@ -246,7 +246,7 @@ priv fn append_candidate(
 }
 
 test "partial cache admission discards every rejected record and permits a clean retry" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, light_cljs.program_facts.SerialTasks } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.tasks.Tasks.Deterministic } {
         let loader = light_cljs.dependency_manifest.LoaderRecord.empty()
         for name in ["base", "a", "b", "main"] {
             add_source(mut loader, name, [], false)

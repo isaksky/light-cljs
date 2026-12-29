@@ -1176,7 +1176,7 @@ pub fn emit_chunked_with_slots(
     plan_in: light_cljs.chunks.ChunkPlan
     reflective: bool
 ) -> Option<(light_cljs.chunks.ChunkPlan, Vec<EmittedChunk>)> {
-    provide { light_cljs.program_facts.SerialTasks } {
+    provide { std.tasks.Tasks.Deterministic } {
         emit_chunked_in_slots(prog, manifest, tr, app, plan_in, reflective, light_cljs.scheduler.SLOTS_ONE)
     }
 }
@@ -6658,7 +6658,8 @@ priv fn terse_program_slices_fast_cap_with_slots(
             let nbind = rt.bindings.len()
             let named: Vec<Option<str>> = std.Vec.filled(nbind, .None)
             let aliased: Vec<(u64, str)> = []
-            for b in runtime.bindings {
+            for pos in 0..runtime.bindings.len() {
+                let b = runtime.bindings[pos]
                 let bi = rt.binding_index(b)
                 let rw = "rt$$$b"
                 if rt.keeps_name(rt.bindings[bi]) {
@@ -7420,7 +7421,7 @@ priv fn merge_parallel_constants_head_fast(
                 }
                 for rki in 0..entries[lid].record_kit_sites.len() {
                     let hs = entries[lid].record_kit_sites[rki]
-                    canon_rk.push(RecordKitSite { range: ByteRange { start: hs.range.start + at, end: hs.range.end + at }, expr: hs.expr, prefix: hs.prefix, sole: hs.sole })
+                    canon_rk.push(RecordKitSite { range: ByteRange { start: hs.range.start + at, end: hs.range.end + at }, expr: hs.expr, prefix: hs.prefix.clone(), sole: hs.sole })
                 }
                 canon_decls.push_str(entries[lid].value)
                 canon_decls.push_str(";\n")
@@ -8089,7 +8090,7 @@ pub fn emit_inc_leaf_slice(
     let fail_res = IncLeafEmitResult { ok: false, leaf_unkeyed: "" }
     let items: Vec<TopItem> = []
     flatten_top(mini_prog, mini_prog.root, .Return, mut items)
-    let shared = provide { light_cljs.program_facts.SerialTasks } {
+    let shared = provide { std.tasks.Tasks.Deterministic } {
         shared_tables_fast_with_slots(mini_prog, mini_app, true, items.view_of(), light_cljs.scheduler.SLOTS_ONE)
     }
     let setup = Setup {
