@@ -401,3 +401,26 @@ test "watch returns the previous resolution tables on a rejected emission" {
         assert !actions_has_error(s.load_namespace_file("demo.reject", src).view_of())
     }
 }
+
+priv fn first_action_error(actions: [light_cljs.dev_session.Action]) -> Option<str> {
+    for i in 0..actions.len() {
+        if actions[i] is .Error(err) { return .Some(err.message.clone()) }
+    }
+    .None
+}
+
+test "dev session missing namespace hints at JavaScript package string require" {
+    provide { std.sys.Host } {
+        let s_no_prov = light_cljs.dev_session.DevSession.new(light_cljs.dev_session.DevSessionOptions.default_options())
+        let src = light_cljs.source_provider.SourceInput.new("demo/app.cljs", "(ns demo.app (:require [react :as react]))")
+        let acts_no_prov = s_no_prov.load_namespace_file("demo.app", src)
+        let .Some(msg_no_prov) = first_action_error(acts_no_prov.view_of()) else { assert false; return }
+        assert msg_no_prov == "no source provider for react; if react is a JavaScript package, require it as a string: [\"react\" :as ...]"
+
+        let s_mem = light_cljs.dev_session.DevSession.new(light_cljs.dev_session.DevSessionOptions.default_options())
+        s_mem.enable_memory_provider()
+        let acts_mem = s_mem.load_namespace_file("demo.app", src)
+        let .Some(msg_mem) = first_action_error(acts_mem.view_of()) else { assert false; return }
+        assert msg_mem == "missing namespace react; if react is a JavaScript package, require it as a string: [\"react\" :as ...]"
+    }
+}
