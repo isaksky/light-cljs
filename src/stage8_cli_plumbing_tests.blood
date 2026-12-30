@@ -354,7 +354,7 @@ test "stage8 atomic live counters, compiler phase stats, and dev session live co
         let acts = ds.source(light_cljs.source_provider.SourceInput.new("<test>.cljs", "(ns demo.m) (defmacro inc2 [x] `(+ ~x 2)) (inc2 40)"))
         assert !acts.is_empty()
         provide { std.Unsafe } {
-            provide { bbp.host.sys.BbpHostSys } {
+            provide { light_cljs.bbp.host.sys.BbpHostSys } {
                 ds.collect_garbage_if_dirty()
             }
         }

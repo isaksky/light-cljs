@@ -1,0 +1,9 @@
+Package {
+    name: "light_cljs.cli"
+    src: "src"
+    entry: "light_cljs.cli.main"
+    deps: [
+        Dep { name: "light_cljs", source: .Path { path: ".." }, allow_ffi: true }
+    ]
+    ffi: Ffi { symbols: ["blood_bbp_host_watch_configure_allocator"] }
+}

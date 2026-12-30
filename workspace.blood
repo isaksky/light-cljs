@@ -1,7 +1,11 @@
 Workspace {
+    toolchain: "0.0.26"
     members: [
         "."
+        "cli"
         "playground/wasm"
         "scripter/wasm"
+        "katamari/syntax"
+        "katamari/prims"
     ]
 }

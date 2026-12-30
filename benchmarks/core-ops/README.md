@@ -14,8 +14,11 @@ gate (light-cljs-1007)".
 
 ## Commands
 
-From the repository root, with `LIGHT` an immutable copy of a light-cljs release
-binary (`cargo build --locked --release`), named for its commit:
+From the repository root, with `LIGHT` an immutable copy of a light-cljs
+binary (`blood build light_cljs.cli.main -o target/light-cljs`), named for its commit (see also
+[`benchmarks/runtime-micro.bb`](../runtime-micro.bb) for the unified runtime
+micro-benchmark runner covering `core-ops`, `extend-ops`, and
+`persistent-edits`):
 
 ```sh
 # Every operation: build both outputs, run them, print the table and write
@@ -39,7 +42,7 @@ bb benchmarks/core-ops/test.bb
 
 | Option | Meaning |
 | --- | --- |
-| `--light BINARY` | the light-cljs binary; otherwise `LIGHT_CLJS_BINARY`, otherwise `target/release/light-cljs` |
+| `--light BINARY` | the light-cljs binary; otherwise `LIGHT_CLJS_BINARY`, otherwise `target/light-cljs` |
 | `--light-commit SHA` | the commit the binary was built from; read from a `light-cljs-SHA` file name otherwise |
 | `--ops A,B,...` | only these operations; all by default. A name selects that operation, or else every one whose name starts with it and a hyphen: `vec-conj` selects `vec-conj-64`, `assoc-small` both `assoc-small-*` |
 | `--runs N` | Node processes per compiler, alternated (5) |

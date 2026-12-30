@@ -52,15 +52,15 @@ test "jit_arm64 live MAP_JIT sum loop" {
     }
     assert encoded
     provide { std.Unsafe } {
-        provide { bbp.host.sys.BbpHostSys } {
+        provide { light_cljs.bbp.host.sys.BbpHostSys } {
             let pool = bbp.host.jit.SharedCodePool.new()
             let addr = pool.publish_code(code)
             assert addr != 0
             let bank_bytes: u64 = 4096
-            let prot = bbp.host.sys.PROT_READ | bbp.host.sys.PROT_WRITE
-            let flags = bbp.host.sys.MAP_PRIVATE | bbp.host.sys.map_anon_flag()
-            let bank = bbp.host.sys.BbpHostSys.mmap(0, bank_bytes, prot, flags, -1, 0)
-            assert bank != 0 && bank != bbp.host.sys.MAP_FAILED
+            let prot = light_cljs.bbp.host.sys.PROT_READ | light_cljs.bbp.host.sys.PROT_WRITE
+            let flags = light_cljs.bbp.host.sys.MAP_PRIVATE | light_cljs.bbp.host.sys.map_anon_flag()
+            let bank = light_cljs.bbp.host.sys.BbpHostSys.mmap(0, bank_bytes, prot, flags, -1, 0)
+            assert bank != 0 && bank != light_cljs.bbp.host.sys.MAP_FAILED
             let ptr = std.ffi.MutPtr.from_raw<u64>(bank)
             for i in 0..t.regs.len() {
                 ptr.write_at(i, t.regs[i].to_bits())

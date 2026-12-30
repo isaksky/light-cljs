@@ -364,7 +364,7 @@ pub fn extension_bits(ext: light_cljs.namespace_artifact.SourceExtension) -> u8 
     }
 }
 
-pub fn collection_tag(k: light_cljs.parser.CollectionKind) -> u8 {
+pub fn collection_tag(k: katamari.syntax.CollectionKind) -> u8 {
     match k {
         .List => 0
         .Vector => 1

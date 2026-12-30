@@ -682,6 +682,18 @@ pub fn NamespaceKeys.dependency(nk: NamespaceKeys, idx: u64, kinds: u8) -> light
     if (kinds & full) != 0 { nk.implementations[idx] } else { nk.interfaces[idx] }
 }
 
+priv fn NamespaceKeys.hash_implementations(
+    nk: NamespaceKeys
+    rec: light_cljs.dependency_manifest.NamespaceRecord
+    mut fp: FastFp
+) requires !fp.h.is_wiped() {
+    for rq in rec.reqs {
+        if rq.target is .Namespace(t) && t.to_u64() < nk.implementations.len() {
+            fp.digest(nk.implementations[t.to_u64()])
+        }
+    }
+}
+
 pub fn NamespaceKeys.append(
     mut nk: NamespaceKeys,
     rec: light_cljs.dependency_manifest.NamespaceRecord,
@@ -723,6 +735,9 @@ pub fn NamespaceKeys.append(
                 .Some(pref) => {
                     dc.present()
                     dc.digest(declaration_key(rec, key, pref))
+                    // Later macros can dispatch into a method that reads
+                    // an ordinary runtime dependency outside this file.
+                    nk.hash_implementations(rec, mut dc)
                 }
             }
         }
@@ -733,13 +748,7 @@ pub fn NamespaceKeys.append(
     if rec.declarations.is_some() && !rec.reqs.is_empty() {
         let fp = FastFp.new("light-cljs implementation")
         fp.digest(key.digest)
-        for rq in rec.reqs {
-            if rq.target is .Namespace(t) {
-                if t.to_u64() < nk.implementations.len() {
-                    fp.digest(nk.implementations[t.to_u64()])
-                }
-            }
-        }
+        nk.hash_implementations(rec, mut fp)
         implementation = fp.finish()
     }
     nk.implementations.push(implementation)

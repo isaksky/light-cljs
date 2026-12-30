@@ -52,7 +52,7 @@ jobs:
       - name: Build Blood compiler binary
         run: |
           blood pkg fetch
-          blood build -o target/light-cljs
+          blood build light_cljs.cli.main -o target/light-cljs
       - name: Provision pinned reference compiler
         run: clojure -Srepro -Sdeps '{:deps {org.clojure/clojurescript {:mvn/version "1.12.134"}}}' -P
       - name: Fetch exact compiler source

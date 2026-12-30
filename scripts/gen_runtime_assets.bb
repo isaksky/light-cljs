@@ -74,7 +74,7 @@
               (do
                 (println "using `blood run` at repo root")
                 (p/shell {:out :string :err :string :continue true}
-                         "blood" "run" "--" "gen-runtime-assets" src-abs out-abs)))]
+                         "blood" "run" "light_cljs.cli.main" "--" "gen-runtime-assets" src-abs out-abs)))]
     (when-not (zero? (:exit res))
       (binding [*out* *err*]
         (println "gen-runtime-assets failed with exit" (:exit res))

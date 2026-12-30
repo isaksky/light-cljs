@@ -56,7 +56,7 @@ priv fn has_whitespace(s: str) -> bool {
     let sb: [u8] = s
     let i: u64 = 0
     while i < sb.len() {
-        let (cp, len) = light_cljs.tokenizer.decode_utf8(sb, i)
+        let (cp, len) = katamari.tokenizer.decode_utf8(sb, i)
         i += len
         if cp == ' ' || cp == '\t' || cp == '\n' || cp == '\r' || cp == 0x0b || cp == 0x0c || cp == 0x85 || cp == 0xa0 || cp == 0x2028 || cp == 0x2029 {
             return true
@@ -199,7 +199,7 @@ pub fn Module.link(m: Module, mut prog: light_cljs.ir.Program) fails { ModuleErr
             kind: .Global(init_id)
             context: .Value
             source_index
-            span: light_cljs.tokenizer.Span { start: 0, end: 0 }
+            span: katamari.tokenizer.Span { start: 0, end: 0 }
             compile_half: false
         })
         let call_id = light_cljs.ir.ExprId { index: prog.exprs.len() }
@@ -207,7 +207,7 @@ pub fn Module.link(m: Module, mut prog: light_cljs.ir.Program) fails { ModuleErr
             kind: .Call { callee, args: light_cljs.ir.ExprSpan.empty() }
             context: .Discard
             source_index
-            span: light_cljs.tokenizer.Span { start: 0, end: 0 }
+            span: katamari.tokenizer.Span { start: 0, end: 0 }
             compile_half: false
         })
         end.push(call_id)
@@ -224,7 +224,7 @@ pub fn Module.link(m: Module, mut prog: light_cljs.ir.Program) fails { ModuleErr
                 kind: .Global(exp_globals[i])
                 context: .Value
                 source_index
-                span: light_cljs.tokenizer.Span { start: 0, end: 0 }
+                span: katamari.tokenizer.Span { start: 0, end: 0 }
                 compile_half: false
             })
             items.push(gid)
@@ -237,7 +237,7 @@ pub fn Module.link(m: Module, mut prog: light_cljs.ir.Program) fails { ModuleErr
         kind: result_kind
         context: .Return
         source_index
-        span: light_cljs.tokenizer.Span { start: 0, end: 0 }
+        span: katamari.tokenizer.Span { start: 0, end: 0 }
         compile_half: false
     })
     end.push(result_id)

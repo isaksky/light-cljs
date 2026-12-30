@@ -1,0 +1,13 @@
+(ns goog.i18n.uChar)
+
+(defn toCharCode [s]
+  (when (and (string? s) (pos? (.-length s)))
+    (.codePointAt s 0)))
+
+(defn fromCharCode [cp]
+  (when (some? cp)
+    (js/String.fromCodePoint cp)))
+
+(defn getCodePointAround [s idx]
+  (when (and (string? s) (>= idx 0) (< idx (.-length s)))
+    (.codePointAt s idx)))

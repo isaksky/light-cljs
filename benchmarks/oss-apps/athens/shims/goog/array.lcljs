@@ -1,0 +1,16 @@
+(ns goog.array)
+
+(defn isEmpty [arr] (zero? (alength arr)))
+(defn removeAt [arr i] (.splice arr i 1))
+(defn insertArrayAt [arr el i]
+  (apply (.-splice arr) arr i 0 (js/Array.from el))
+  arr)
+(defn shuffle [a]
+  (loop [i (dec (alength a))]
+    (when (pos? i)
+      (let [j (js/Math.floor (* (js/Math.random) (inc i)))
+            tmp (aget a i)]
+        (aset a i (aget a j))
+        (aset a j tmp)
+        (recur (dec i)))))
+  a)

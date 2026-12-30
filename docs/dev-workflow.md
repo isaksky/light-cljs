@@ -747,7 +747,7 @@ of examples/dev, then the script of a heap-less `require` of an edited
 As built (light-cljs-348): a form's analysis, unit and registration cost
 what the form adds, not what the session retains, so loading a program
 form by form grows linearly with it
-([benchmarks](../benchmarks/compiler-cache.md#session-load-light-cljs-348-october-18-2026)).
+([benchmarks](https://github.com/isaksky/light-cljs/blob/7a729fefb1f609020e36c598264a8da059a60ed2/benchmarks/compiler-cache.md#session-load-light-cljs-348-october-18-2026)).
 The form is analyzed against the retained program without copying it (its
 tables are frozen and shared), and the retained program grows by what the
 form's new or changed metadata reaches

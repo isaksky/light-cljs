@@ -6,23 +6,27 @@ Unified Babashka benchmark suite for closing the remaining gaps between `light-c
 
 ```sh
 # 1. Build a release binary (or point --light at an immutable binary)
-cargo build --locked --release
+blood build light_cljs.cli.main -o target/light-cljs
 
 # 2. First run: builds & caches the shadow-cljs baseline, runs full head-to-head (~6–7 min)
-bb benchmarks/gap-bench/run.bb --fresh-shadow --light target/release/light-cljs
+bb benchmarks/gap-bench/run.bb --fresh-shadow --light target/light-cljs
 
 # 3. Fast iteration loop: reuses cached shadow compiles/watch/size while STILL running
 #    live alternated runtime benchmarks against saved shadow JS artifacts (~2.5–3 min)
-bb benchmarks/gap-bench/run.bb --light target/release/light-cljs \
+bb benchmarks/gap-bench/run.bb --light target/light-cljs \
   --baseline benchmarks/gap-bench/out/gap-bench-PREV_SHA.edn
 
 # 4. Run a single slice for tight inner-loop work (10s–85s)
-bb benchmarks/gap-bench/run.bb --only compile --light target/release/light-cljs
-bb benchmarks/gap-bench/run.bb --only watch   --light target/release/light-cljs
-bb benchmarks/gap-bench/run.bb --only size    --light target/release/light-cljs
-bb benchmarks/gap-bench/run.bb --only runtime --light target/release/light-cljs
+bb benchmarks/gap-bench/run.bb --only compile --light target/light-cljs
+bb benchmarks/gap-bench/run.bb --only watch   --light target/light-cljs
+bb benchmarks/gap-bench/run.bb --only size    --light target/light-cljs
+bb benchmarks/gap-bench/run.bb --only runtime --light target/light-cljs
 
-# 5. Run unit tests for parsers, math, scorecard & gap ranking
+# 5. For standalone runtime micro-benchmarks (core-ops, extend-ops, persistent-edits)
+#    with paired gating, use benchmarks/runtime-micro.bb:
+bb benchmarks/runtime-micro.bb quick --reuse-shadow
+
+# 6. Run unit tests for parsers, math, scorecard & gap ranking
 bb benchmarks/gap-bench/test.bb
 ```
 
@@ -54,8 +58,9 @@ bb benchmarks/gap-bench/test.bb
    - **`re-frame-200k` startup probe** ([`startup-probe.mjs`](startup-probe.mjs)): V8 parse/compile, runtime units init, top-level defs, module load total, first iteration, total, oracle checksum.
    - **`re-frame-200k` Node throughput & peak RSS**: 1 and 6 iterations (first output, wall, steady-state ms/iter, CPU, peak RSS, oracle checksums).
    - **TodoMVC in headless Chromium**: 9/9 behavior checks + 0 console errors ([`re-frame-browser.mjs`](../re-frame-browser.mjs)) and 1,000-todo load/add/toggleAll/edit/clearCompleted + CDP script ms & JS heap ([`re-frame-runtime.mjs`](../re-frame-runtime.mjs)).
-   - **`core-ops` (76 microbenchmarks)** ([`benchmarks/core-ops/`](../core-ops/)): all 76 checksums verified, geometric mean, median, parity count (≤1.05×), per-group breakdown, top slower ops.
+   - **`core-ops` (80 microbenchmarks)** ([`benchmarks/core-ops/`](../core-ops/)): all 80 checksums verified, geometric mean, median, parity count (≤1.05×), per-group breakdown, top slower ops.
    - **`extend-ops` (16 `extend-type`-active microbenchmarks)** ([`extend-ops/`](extend-ops/)): companion to `core-ops` with `extend-type` active on `Atom`, `js/RegExp`, and `default` to cover real-app protocol dispatch paths.
+   - *(Note: [`benchmarks/runtime-micro.bb`](../runtime-micro.bb) provides the unified standalone runner and `--gate` driver for `core-ops`, `extend-ops`, and `persistent-edits`.)*
 
 ## Worktree isolation & shadow baseline
 
@@ -89,7 +94,7 @@ protocol tables.
 
 The unreserved host was a virtual Apple M3 Ultra with 24 CPUs and 32 GiB,
 macOS 15.7.3, Node 26.12.1, bb 1.13.230, OpenJDK 25.0.2 and shadow-cljs
-3.5.3. Build each revision with `cargo build --locked --release`, saving
+3.5.3. Build each revision with `blood build -o target/light-cljs`, saving
 the binaries as `$BASE` and `$NEW`. Use the same re-frame libraries for both.
 
 ```sh
@@ -145,7 +150,7 @@ even though the exact margin varies. The candidate still took 7.3% longer
 per steady iteration than shadow. Module load and RSS changes are within
 the observed variation.
 
-A separate Node check loaded each revision's `src/js_runtime.js`, counted
+A separate Node check loaded each revision's `runtime/js_runtime.js`, counted
 `Array.prototype.slice` calls and result lengths during 4,096 single-item
 queue pushes followed by 4,096 peeks and pops, and verified FIFO order and
 the version saved at 2,048 items. Master made 12,288 slices containing

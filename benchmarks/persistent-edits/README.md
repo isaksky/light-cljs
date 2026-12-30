@@ -39,18 +39,21 @@ cannot expose a pooled ancestor to a later iteration.
 
 ```sh
 # Build release binary first
-cargo build --locked --release --bin light-cljs
+blood build light_cljs.cli.main -o target/light-cljs
 
 # Full head-to-head run (light-cljs vs shadow-cljs + separate instrumentation)
-bb benchmarks/persistent-edits/run.bb --light target/release/light-cljs
+bb benchmarks/persistent-edits/run.bb --light target/light-cljs
 
 # Compare a branch binary against the recorded baseline
-bb benchmarks/persistent-edits/run.bb --light target/release/light-cljs \
+bb benchmarks/persistent-edits/run.bb --light target/light-cljs \
   --baseline benchmarks/persistent-edits/baseline.edn
 
 # Quick subset check (light-only, scaled iterations)
-bb benchmarks/persistent-edits/run.bb --light target/release/light-cljs \
+bb benchmarks/persistent-edits/run.bb --light target/light-cljs \
   --cases amap-assoc-3,hamt-assoc-8 --runs 3 --rounds 3 --scale 0.25 --skip-shadow
+
+# Unified runtime micro-benchmark entrypoint (core-ops, extend-ops, persistent-edits)
+bb benchmarks/runtime-micro.bb full --suite persistent-edits --instrument
 
 # Runner unit tests (no builds)
 bb benchmarks/persistent-edits/test.bb
@@ -75,7 +78,7 @@ bb benchmarks/persistent-edits/test.bb
 On December 16, 2026, we compared release builds of `323eb2ad1` and
 `486100ac1` on a virtual Apple M3 Ultra with 24 CPUs and 32 GiB of RAM,
 macOS 15.7.3, Node 26.12.1 and shadow-cljs 3.5.3. Both compilers used
-the same 46-case source. Build each with `cargo build --locked --release`,
+the same 46-case source. Build each with `blood build -o target/light-cljs`,
 save the binaries as `$BASE` and `$NEW`, then run from the newer checkout.
 
 ```sh
@@ -177,13 +180,13 @@ were smaller than the respective interquartile ranges.
 
 On an Apple M3 Ultra VM (24 CPUs, 32 GiB, macOS 15.7.3), Node 26.12.1
 (V8 14.6), compare `671a18633` with `11f10676f`. Build each with
-`cargo build --locked --release --bin light-cljs`. Run the following
+`blood build -o target/light-cljs`. Run the following
 on both revisions. Run shadow-cljs 3.5.3 alongside the base and use
 `--skip-shadow` on the candidate. Limit Java to three CPUs with
 `JAVA_TOOL_OPTIONS=-XX:ActiveProcessorCount=3`.
 
 ```sh
-bb benchmarks/persistent-edits/run.bb --light target/release/light-cljs \
+bb benchmarks/persistent-edits/run.bb --light target/light-cljs \
   --cases hamt-assoc --runs 5 --rounds 5 --startup-runs 9
 ```
 
@@ -214,7 +217,7 @@ corresponding single-pair chains went from 257 to 249 and 574 to 569 ns.
 The mixed edit chain went from 273 to 275 ns. All checksums agreed.
 
 For a separate full-runtime probe, evaluate each revision's
-`src/js_runtime.js` in Node. Build maps with 12, 64, 1,024 and 4,096
+`runtime/js_runtime.js` in Node. Build maps with 12, 64, 1,024 and 4,096
 keyword keys starting at `:k0`. Use fixed-arity calls on the same input,
 varying integer values. Update the first keys, insert absent keys, or
 choose keys sharing the low five hash bits of `:k0`. Use a fresh Node
@@ -292,7 +295,7 @@ was added.
 
 On December 16, 2026, we compared `f3d5e437b` with `470591d50` on an
 Apple M3 Ultra (Virtual), macOS 15.7.3, Node 26.12.1. Build with
-`cargo build --locked --release`. Both revisions ran the same expanded
+`blood build -o target/light-cljs`. Both revisions ran the same expanded
 fixture. The runtime assumes standard JavaScript built-ins and checks
 for overrides on application objects, including the method's own
 `.call`. It no longer examines the source text of built-ins at startup.
@@ -300,7 +303,7 @@ for overrides on application objects, including the method's own
 ### Where batching pays
 
 To find the crossover, temporarily lower the guard to two items in
-`src/js_runtime.js`. Evaluate each runtime in Node without the three
+`runtime/js_runtime.js`. Evaluate each runtime in Node without the three
 `hostExt.p0 = hostExt.p1 = -1` initializers, as in the sliced test.
 Use fixed-arity calls on four rotating vectors, append consecutive
 integers starting at the loop index and sum the result counts and last
@@ -395,7 +398,7 @@ times were 443, 25 and 285 ms (IQR 0.3, 1.1 and 3.5 ms), changes of
 
 On December 16, 2026 we compared `445cb6878` and `420a03c73` on a
 virtual Apple M3 Ultra (24 CPUs, 32 GiB), macOS 15.7.3, Node 26.12.1.
-Build both with `cargo build --locked --release`. In a temporary copy
+Build both with `blood build -o target/light-cljs`. In a temporary copy
 of this fixture, define `(def active-meta (with-meta [] js/undefined))`
 and read its count in `main` before running the benchmarks. This enables
 metadata dispatch without changing the vectors in the loop. Use `[]`
@@ -470,14 +473,14 @@ its revision's bundle byte for byte.
 found no systematic regression. At 8,192, cold, warm and incremental
 wall times were 439, 26 and 288 ms (IQR 3.1, 0.2 and 3.4 ms), changes
 of −1.1%, −3.3% and +0.1%. Peak RSS changed by at most 0.3% there.
-No compiler pass changed. The 14 `cargo test --locked --lib edit_analysis_work`
+No compiler pass changed. The 14 `blood test --all-reaching`
 tests passed, including doubled inputs with late failures.
 
 ## Binary vector dispatch (light-cljs-1294)
 
 On December 16, 2026 we compared `c72e348b3` and `2a6371c8e` on the
 same virtual M3 Ultra (24 CPUs, 32 GiB, macOS 15.7.3, Node 26.12.1).
-Build with `cargo build --locked --release` and repeat the
+Build with `blood build -o target/light-cljs` and repeat the
 [HAMT size comparison](#size-and-build-time). Both generated projects
 returned the expected checksums, 183853 and 484264. Penpot and the
 no-edits canary were byte-identical across revisions.
@@ -530,7 +533,7 @@ All 14 work-count tests passed, including doubled rejected inputs.
 Compare `9e638e032` with the insertion fix (rebased as `8565427df`)
 on the same virtual Apple M3 Ultra
 (24 CPUs, 32 GiB, macOS 15.7.3, Node 26.12.1, V8 14.6, babashka 1.13.230).
-Build each with `cargo build --locked --release --bin light-cljs -j 8`.
+Build each with `blood build -o target/light-cljs`.
 Save the binaries as `$BASE` and `$NEW` and use the newer 57-case fixture
 for both runs.
 
@@ -705,7 +708,7 @@ The first comparison used `79b7919d9` and `e27a1c084` on a virtual Apple M3 Ultr
 (24 CPUs, 32 GiB, macOS 15.7.3, Node 26.12.1, V8 14.6, babashka 1.13.230).
 The [first-miss follow-up](#short-runs-starting-with-a-miss) below
 measures the final cutoff and the cost of the changed dispatch.
-Build each with `cargo build --locked --release`, save the binaries as
+Build each with `blood build -o target/light-cljs`, save the binaries as
 `$BASE` and `$NEW`, and run both against the newer 68-case fixture.
 
 ```sh
@@ -903,7 +906,7 @@ the increases total 7,203 gzip bytes (0.22%) and 6,031 Brotli bytes
 
 On December 20, 2026 we compared `d789746bc` with `a544ed4fd` on a virtual
 Apple M3 Ultra (24 CPUs, 32 GiB, macOS 15.7.3, Rust 1.99.1, Node 26.12.1,
-shadow-cljs 3.5.3). Build with `cargo build --locked --release` and save the
+shadow-cljs 3.5.3). Build with `blood build -o target/light-cljs` and save the
 binaries as `$BASE` and `$NEW`. For the final compile measurements use
 `6537f99d6` for `$NEW`. Its earlier rejection of ineligible candidates
 kept the timing bundle byte-identical.

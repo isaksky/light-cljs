@@ -10,6 +10,9 @@ shadow-cljs with Closure Compiler's advanced optimizations, its default.
 
 ## Commands
 
+The TodoMVC commands below use the [historical re-frame runner](https://github.com/isaksky/light-cljs/blob/7a729fefb1f609020e36c598264a8da059a60ed2/benchmarks/re-frame.bb)
+from the revision used before the benchmark cleanup.
+
 ```sh
 # Generated projects: build both outputs (or let compare.bb build them), then run them.
 "$LIGHT" release bench                       # in the project directory

@@ -423,3 +423,273 @@ test "stage12 parallel batch cache install and 1-file edit match cold build byte
         }
     }
 }
+
+test "cold speculative analysis validates unused refers in source order" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let files: Vec<(str, str)> = [("chk/defs.cljs", "(ns chk.defs) (defmacro noop [] nil) (def ok 42)")]
+        let reqs = std.bytes.Bytes.new()
+        for i in 0..12 {
+            let referred = if i == 5 { "first-missing" } else if i == 7 { "later-missing" } else { "ok" }
+            files.push(("chk/u$i.cljs", "(ns chk.u$i (:require [chk.defs :refer [$referred]])) (def val-$i $i)"))
+            reqs.push_str("[chk.u$i] ")
+        }
+        files.push(("chk/start.cljs", "(ns chk.start (:require ${reqs.to_str() ?? ""}))"))
+        let .Err(one) = compile_mem("chk.start", files.view_of(), 1, false) else { assert false; return }
+        let .Err(eight) = compile_mem("chk.start", files.view_of(), 8, false) else { assert false; return }
+        assert one.contains("first-missing")
+        assert one == eight
+    }
+}
+
+test "cold worker replays lazy macro helpers, defmethods and the caller environment" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let files: Vec<(str, str)> = [
+            ("chk/defs.cljs", "(ns chk.defs) (def marker 42)"),
+            ("chk/helper.cljs", r#"(ns chk.helper)
+                (defn reflected [s] (if (find-ns s) "seen" "absent"))
+                (defn unused [] (ns-publics 'chk.helper))"#),
+            ("chk/mac.cljs", r#"(ns chk.mac (:require [chk.helper :as h]))
+                (defmacro decorate [v] (list 'str "method-" v))
+                (defmulti render identity)
+                (defmethod render :a [_] (decorate "a"))
+                (defmethod render :b [_] (decorate "b"))
+                (defmacro both [] (str (render :a) "|" (render :b)))
+                (defmacro inspect [s] (h/reflected s))
+                (defmacro context []
+                  (str (:name (:ns &env)) "|" (count (:locals &env))
+                       "|" (:name (get (:locals &env) 'y)) "|" (count &env)))"#)
+        ]
+        let reqs = std.bytes.Bytes.new()
+        let body = std.bytes.Bytes.new()
+        for i in 0..12 {
+            files.push(("chk/u$i.cljs", "(ns chk.u$i (:require [chk.defs :refer [marker]] [chk.mac :as m]))\n(defn f [a b c d e f g h y] [(m/both) (m/inspect chk.defs) (m/context) (let [y 1] (m/context))])\n"))
+            reqs.push_str("[chk.u$i :as u$i] ")
+            body.push_str("(u$i/f 1 2 3 4 5 6 7 8 9) ")
+        }
+        files.push(("chk/start.cljs", "(ns chk.start (:require ${reqs.to_str() ?? ""}))\n(js/console.log [${body.to_str() ?? ""}])"))
+        let .Ok((_, one)) = compile_mem("chk.start", files.view_of(), 1, false) else { assert false; return }
+        let .Ok((_, eight)) = compile_mem("chk.start", files.view_of(), 8, false) else { assert false; return }
+        assert one.contains("method-a|method-b")
+        assert one.contains("seen")
+        assert one.contains("chk.u0|9|y|9")
+        assert one == eight
+    }
+}
+
+test "cold workers keep shadowed locals and large record field lookups" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let files: Vec<(str, str)> = [
+            ("wide/mac.cljs", r#"(ns wide.mac)
+                (defrecord Row [a b c d e f g h i j k l m n o p q r])
+                (defmacro inspect []
+                  (let [ls (:locals &env)
+                        row (->Row 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18)]
+                    (str (count ls) "|" (:name (get ls 'x0)) "|" (:name (get ls 'x47))
+                         "|" (:r row) "|" (get row :q :missing) "|" (:x row :absent))))"#)
+        ]
+        let bindings = std.bytes.Bytes.new()
+        for k in 0..48 { bindings.push_str("x$k $k ") }
+        let b = bindings.to_str() ?? ""
+        let reqs = std.bytes.Bytes.new()
+        let calls = std.bytes.Bytes.new()
+        for i in 0..8 {
+            files.push(("wide/u$i.cljs", "(ns wide.u$i (:require [wide.mac :as m]))\n(defn f [] (let [$b] (let [x0 99] (m/inspect))))"))
+            reqs.push_str("[wide.u$i :as u$i] ")
+            calls.push_str("(u$i/f) ")
+        }
+        files.push(("wide/main.cljs", "(ns wide.main (:require ${reqs.to_str() ?? ""}))\n(js/console.log [${calls.to_str() ?? ""}])"))
+        let .Ok((_, one)) = compile_mem("wide.main", files.view_of(), 1, false) else { assert false; return }
+        assert one.contains("48|x0|x47|18|17|:absent")
+        for j in [8u64, 12u64] {
+            let .Ok((_, out)) = compile_mem("wide.main", files.view_of(), j, false) else { assert false; return }
+            assert out == one
+        }
+    }
+}
+
+test "worker collection pipelines preserve entries, order, metadata, and nil" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let files: Vec<(str, str)> = [
+            ("pipes/mac.cljs", r#"(ns pipes.mac)
+                (defn build [xs]
+                  (let [kvs (into {} (filter (fn [x] (and (map-entry? x) (key x)))) xs)
+                        names (apply str (interpose "|" (map name (map key kvs))))
+                        vals* (vec (vals kvs))
+                        ys (into [] (filter some?) vals*)
+                        zs (vary-meta (apply list :v ys) assoc :ok true)
+                        parts (into [] (comp (mapcat :n)) [{:n [1 2]} {:n [3]}])]
+                    (str names "/" (pr-str vals*) "/" (pr-str ys)
+                         "/" (pr-str zs) "/" (:ok (meta zs)) "/" (pr-str parts))))
+                (defmacro probe [] (build {:x nil :y false :z 3}))"#)
+        ]
+        let reqs = std.bytes.Bytes.new()
+        let calls = std.bytes.Bytes.new()
+        for i in 0..12 {
+            files.push(("pipes/u$i.cljs", "(ns pipes.u$i (:require [pipes.mac :as m])) (defn f [] (m/probe))"))
+            reqs.push_str("[pipes.u$i :as u$i] ")
+            calls.push_str("(u$i/f) ")
+        }
+        files.push(("pipes/main.cljs", "(ns pipes.main (:require ${reqs.to_str() ?? ""})) (js/console.log [${calls.to_str() ?? ""}])"))
+        let .Ok((_, one)) = compile_mem("pipes.main", files.view_of(), 1, false) else { assert false; return }
+        assert one.contains("x|y|z/[nil false 3]/[false 3]/(:v false 3)/true/[1 2 3]")
+        for j in [8u64, 12u64] {
+            let .Ok((_, out)) = compile_mem("pipes.main", files.view_of(), j, false) else { assert false; return }
+            assert out == one
+        }
+    }
+}
+
+test "worker retry after temporary core replacement uses the ordinary macro implementation" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let files: Vec<(str, str)> = [
+            ("redefs/mac.cljs", r#"(ns redefs.mac)
+                (defn swap-it []
+                  (let [r (with-redefs [cljs.core/vec (fn [_] [:changed])
+                                        cljs.core/inc (fn [x] (+ x 5))]
+                            [(vec (array 1 2 3)) (inc 1)])]
+                    (str (pr-str r) "/" (pr-str (vec (array 2 4))) "/" (inc 1))))
+                (defmacro values [] (swap-it))"#)
+        ]
+        let reqs = std.bytes.Bytes.new()
+        let calls = std.bytes.Bytes.new()
+        for i in 0..8 {
+            files.push(("redefs/u$i.cljs", "(ns redefs.u$i (:require [redefs.mac :as m])) (defn f [] (m/values))"))
+            reqs.push_str("[redefs.u$i :as u$i] ")
+            calls.push_str("(u$i/f) ")
+        }
+        files.push(("redefs/main.cljs", "(ns redefs.main (:require ${reqs.to_str() ?? ""})) (js/console.log [${calls.to_str() ?? ""}])"))
+        let .Ok((_, one)) = compile_mem("redefs.main", files.view_of(), 1, false) else { assert false; return }
+        assert one.contains("[[:changed] 6]/[2 4]/2")
+        let .Ok((_, out)) = compile_mem("redefs.main", files.view_of(), 8, false) else { assert false; return }
+        assert out == one
+    }
+}
+
+test "cold macro expansion preserves syntax quote, sequence types and destructuring" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let files: Vec<(str, str)> = [
+            ("quoted/mac.cljs", r#"(ns quoted.mac)
+                (defmacro probe [a b & xs]
+                  (let [m {:k 3 :a 4 :b false :c nil :d 7 :e 9 :f 8 :g 2 :h 6 :z 3 :i 0}
+                        t `(~a ~b :rest)
+                        q `(:x :y ~@[a b] :z)
+                        v `[:x ~a ~b :z]
+                        xy (into {} (map (partial (fn [s [k x]] [k (if x (+ s x) :none)]) 10)) m)
+                        z (with-meta (list 1 2 3) {:line "loc"})
+                        ss (seq "😀")]
+                    (str (pr-str [t q v (seq? t) (list? t) (realized? (rest t))
+                                  (list? (next (next t))) (seq? (rest q))
+                                  (nth z 0) (nth z 2 :oops) (nth z 3 :oops)
+                                  (count ss) (= (first ss) (first "😀")) (vec (drop 2 ss))])
+                         "|" (pr-str (vec (vals xy))) "|" (apply str (interpose "," (map name (map key xy))))
+                         "|" (pr-str (mapv (fn [x] (if (= x 1) :yes :no)) (subvec [3 0 1 2] 1 3)))
+                         "|" (pr-str (into [] (filter some?) xs)))))"#)
+        ]
+        let reqs = std.bytes.Bytes.new()
+        let calls = std.bytes.Bytes.new()
+        for i in 0..15 {
+            files.push(("quoted/u$i.cljs", "(ns quoted.u$i (:require [quoted.mac :as m])) (defn f [] (m/probe 9 12 1 false nil 4))"))
+            reqs.push_str("[quoted.u$i :as u$i] ")
+            calls.push_str("(u$i/f) ")
+        }
+        files.push(("quoted/main.cljs", "(ns quoted.main (:require ${reqs.to_str() ?? ""})) (js/console.log [${calls.to_str() ?? ""}])"))
+        let .Ok((_, one)) = compile_mem("quoted.main", files.view_of(), 1, false) else { assert false; return }
+        assert one.contains("[(9 12 :rest) (:x :y 9 12 :z) [:x 9 12 :z] true false false true true 1 3 :oops 2 true []]")
+        assert one.contains("|[:no :yes]|[1 false 4]")
+        for jobs in [8u64, 12u64] {
+            let .Ok((compiled, out)) = compile_mem("quoted.main", files.view_of(), jobs, false) else { assert false; return }
+            assert compiled.stats.deferred_units.pooled > 0
+            assert out == one
+        }
+    }
+}
+
+test "early providers see the canonical namespace prefix even through a lazy helper" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        for test_expr in ["(find-ns 'a.prior)", "(look)", "(try (look) (catch :default _ nil))"] {
+            let files: Vec<(str, str)> = [
+                ("a/prior.cljs", "(ns a.prior) (def z 10)"),
+                ("a/mk.cljs", "(ns a.mk) (defn look [] (find-ns 'a.prior)) (defmacro build [] (if $test_expr \"prior-seen\" \"prior-absent\")) (def x (build))"),
+                ("a/main.cljs", "(ns a.main (:require [a.prior] [a.mk :as m])) (js/console.log m/x)")
+            ]
+            let .Ok((_, one)) = compile_mem("a.main", files.view_of(), 1, false) else { assert false; return }
+            assert one.contains("prior-seen")
+            for jobs in [8u64, 12u64] {
+                let .Ok((_, out)) = compile_mem("a.main", files.view_of(), jobs, false) else { assert false; return }
+                assert out == one
+            }
+        }
+    }
+}
+
+test "parallel rta preserves record instantiation after benign instanceof read" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let defs = std.bytes.Bytes.new()
+        let calls = std.bytes.Bytes.new()
+        // Exceed the 8192-expr and 128-item parallel wave thresholds in rta.blood.
+        for i in 0..220 {
+            defs.push_str("(defn pad-$i [x] (+ x $i (+ x 1) (+ x 2) (+ x 3) (+ x 4) (+ x 5) (+ x 6) (+ x 7) (+ x 8)))\n")
+            calls.push_str("(pad-$i $i) ")
+        }
+        let defs_s = defs.to_str() ?? ""
+        let calls_s = calls.to_str() ?? ""
+        let files: Vec<(str, str)> = [
+            ("rtabug/core.cljs", """
+                (ns rtabug.core)
+                (defprotocol ITag (-tag [this]))
+                (defrecord Boxed [v] ITag (-tag [_] (str "boxed:" v)))
+                (defn check-first [x] (instance? Boxed x))
+                $defs_s
+                (defn make-later [v] (Boxed. v))
+                (js/console.log [(check-first nil) (-tag (make-later 7)) $calls_s])
+            """)
+        ]
+        let .Ok((_, one)) = compile_mem("rtabug.core", files.view_of(), 1, false) else { assert false; return }
+        let .Ok((_, eight)) = compile_mem("rtabug.core", files.view_of(), 8, false) else { assert false; return }
+        assert one.contains("boxed:")
+        assert eight == one
+    }
+}
+
+test "parallel workers respect metadata, constants and macros of referred Vars" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        // Each use must invalidate the speculative worker on its own.
+        for expr in ["(:tagged (meta #'x))", "(:tagged (meta (resolve 'x)))", "(case i answer :yes :no)", "(greeting)"] {
+            let files: Vec<(str, str)> = [
+                ("app/mac.cljs", "(ns app.mac) (defmacro defgreeting [] '(defmacro greeting [] \"expanded\"))"),
+                ("app/data.cljs", """
+                    (ns app.data (:require [app.mac :as m]))
+                    (def ^{:tagged "hello"} x 24)
+                    (def ^:const answer 42)
+                    (defn greeting [] "runtime")
+                    (m/defgreeting)
+                """),
+                ("app/use.cljs", "(ns app.use (:require [app.data :refer [x answer greeting]])) (defn f [i] $expr)"),
+                ("app/main.cljs", "(ns app.main (:require [app.use :as u])) (js/console.log (u/f 42))")
+            ]
+            let .Ok((_, one)) = compile_mem("app.main", files.view_of(), 1, false) else { assert false; return }
+            let .Ok((_, eight)) = compile_mem("app.main", files.view_of(), 8, false) else { assert false; return }
+            assert eight == one
+        }
+    }
+}
+
+test "parallel workers invalidate dotted namespace lookups when target publishes earlier" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let files: Vec<(str, str)> = [
+            ("dotns/prior.cljs", "(ns dotns.prior) (defmacro noop [] nil) (defrecord Failure [msg])"),
+            ("dotns/mid.cljs", "(ns dotns.mid (:require [dotns.prior])) (def x 1)")
+        ]
+        let reqs = std.bytes.Bytes.new()
+        let calls = std.bytes.Bytes.new()
+        for i in 0..10 {
+            files.push(("dotns/u$i.cljs", "(ns dotns.u$i (:require [dotns.mid])) (defn fail? [v] (instance? dotns.prior.Failure v))"))
+            reqs.push_str("[dotns.u$i :as u$i] ")
+            calls.push_str("(u$i/fail? (dotns.prior/->Failure \"e$i\")) ")
+        }
+        files.push(("dotns/main.cljs", "(ns dotns.main (:require [dotns.prior] ${reqs.to_str() ?? ""})) (js/console.log [${calls.to_str() ?? ""}])"))
+        let .Ok((_, one)) = compile_mem("dotns.main", files.view_of(), 1, false) else { assert false; return }
+        let .Ok((_, eight)) = compile_mem("dotns.main", files.view_of(), 8, false) else { assert false; return }
+        assert eight == one
+    }
+}

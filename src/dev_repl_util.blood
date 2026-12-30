@@ -209,7 +209,7 @@ priv fn map_unit(unit: SentUnit, line: u32, column: u32) -> Option<str> {
         } else { unit.start }
         .None => unit.start
     }
-    let idx = light_cljs.parser.LineIndex.new(unit.text)
+    let idx = katamari.syntax.LineIndex.new(unit.text)
     let .Some((l, c)) = idx.line_column(byte) else { return .None }
     .Some("${unit.file}:$l:$c")
 }

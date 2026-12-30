@@ -50,6 +50,7 @@ pub struct Implementors {
 pub struct ProgramFacts {
     replaced_bits: Vec<bool>
     core_protocols: bool
+    non_global_extension: bool = false
     core_slots_by_name: bool
     core_method_write_expr: Option<light_cljs.ir.ExprId>
     protocol_members_named_flag: bool
@@ -2291,7 +2292,10 @@ priv fn build_facts_with_emitted_with_slots_scratch(
         top_positions[top[pos].index] = pos.to_u32()
     }
 
-    let core_protocols = for ei in 0..extended.len() {
+    let non_global_extension = for e in extended.view_of() {
+        if !(prog.exprs[e.index].kind is .Global(_)) { break true }
+    } else { false }
+    let core_protocols = !non_global_extension && for ei in 0..extended.len() {
         let target = extended[ei]
         let ok = match prog.exprs[target.index].kind {
             .Global(g) => match globals[g.index] {
@@ -2338,6 +2342,7 @@ priv fn build_facts_with_emitted_with_slots_scratch(
     ProgramFacts {
         replaced_bits: replaced,
         core_protocols,
+        non_global_extension,
         core_slots_by_name,
         core_method_write_expr: core_method_write,
         protocol_members_named_flag: protocol_members_named,
@@ -2635,6 +2640,13 @@ pub fn ProgramFacts.replaced_names(f: ProgramFacts) -> Vec<str> {
 }
 
 pub fn ProgramFacts.core_protocols_intact(f: ProgramFacts) -> bool { f.core_protocols }
+
+// Once the definition tables have been discarded, the only light fact
+// that removing a definition can restore is protocol integrity. An
+// extension on a non-global target rules that out independently of liveness.
+pub fn ProgramFacts.needs_retention_refresh(f: ProgramFacts) -> bool {
+    !f.core_protocols && !f.non_global_extension
+}
 pub fn ProgramFacts.core_slots_runtime_only(f: ProgramFacts) -> bool { f.core_protocols && !f.core_slots_by_name }
 
 pub fn ProgramFacts.core_predicate_mask_only(f: ProgramFacts, protocol: light_cljs.core_fn_id.CoreFnId) -> bool {

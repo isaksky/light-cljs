@@ -4,7 +4,7 @@ namespace light_cljs.host_evaluator
 // descriptor bridge matching `playground/macro-host.js`, `scripter/macro-host.js`,
 // and macOS `JavaScriptCore.framework` (`jsc_host.blood`).
 //
-// Zero dependency on the embedded BBP VM: uses only pure `bbp.rt.fmt`,
+// Zero dependency on the embedded BBP VM: uses only pure `katamari.fmt`,
 // `bbp.rt.parse_flt`, and `bbp.rt.math` helpers so `wasm32-unknown-unknown`
 // builds prune the entire BBP engine cleanly.
 
@@ -483,7 +483,7 @@ pub fn write_json_f64(mut out: std.bytes.Bytes, x: f64) {
         out.push_str("{\"$$n\":\"-0\"}")
         return
     }
-    bbp.rt.fmt.fmt_f64(mut out, x)
+    katamari.fmt.fmt_f64(mut out, x)
 }
 
 pub fn write_datum_desc_json(

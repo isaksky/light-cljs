@@ -55,7 +55,7 @@ test "stage7x arm64 and x64 encoders emit valid code" {
 
 test "stage7x live method jit recursive and mixed deopt" {
     provide { std.Unsafe } {
-        provide { bbp.host.sys.BbpHostSys } {
+        provide { light_cljs.bbp.host.sys.BbpHostSys } {
             let mc = bbp.vm.jit_method_rt.MethodCache.new()
             let (_h1, r1) = bbp.vm.jit_method_rt.eval_js_method_jit(
                 "function fib(n) { return n < 2 ? n : fib(n - 1) + fib(n - 2); } fib(21);",
@@ -109,7 +109,7 @@ test "stage7x live method jit recursive and mixed deopt" {
 
 test "stage7x session vm and gc coherence" {
     provide { std.Unsafe } {
-        provide { bbp.host.sys.BbpHostSys } {
+        provide { light_cljs.bbp.host.sys.BbpHostSys } {
             let mc = bbp.vm.jit_method_rt.MethodCache.new()
             let s = bbp.vm.eval_core.SessionVm.new()
             let r1 = bbp.vm.jit_method_rt.eval_script_method_jit(
@@ -134,7 +134,7 @@ test "stage7x session vm and gc coherence" {
 
 test "stage7x 70k calls on constructor, 7-arg, and cached fn without infinite yield" {
     provide { std.Unsafe } {
-        provide { bbp.host.sys.BbpHostSys } {
+        provide { light_cljs.bbp.host.sys.BbpHostSys } {
             let mc = bbp.vm.jit_method_rt.MethodCache.new()
             let s = bbp.vm.eval_core.SessionVm.new()
 
@@ -210,7 +210,7 @@ test "stage7x 70k calls on constructor, 7-arg, and cached fn without infinite yi
 
 test "stage7x bounded deopt backoff and disabled-callee bailout" {
     provide { std.Unsafe } {
-        provide { bbp.host.sys.BbpHostSys } {
+        provide { light_cljs.bbp.host.sys.BbpHostSys } {
             let mc = bbp.vm.jit_method_rt.MethodCache.new()
 
             // Calling an ineligible callee must immediately disable caller on want>0 bailout.
@@ -243,7 +243,7 @@ test "stage7x bounded deopt backoff and disabled-callee bailout" {
 
 test "stage7x snapshot-cleared code_sig aliasing and per-fid fingerprint" {
     provide { std.Unsafe } {
-        provide { bbp.host.sys.BbpHostSys } {
+        provide { light_cljs.bbp.host.sys.BbpHostSys } {
             let mc = bbp.vm.jit_method_rt.MethodCache.new()
 
             // Two different scripts with identical functions[0].count/locals and cleared source_bytes.
@@ -301,7 +301,7 @@ test "stage7x snapshot-cleared code_sig aliasing and per-fid fingerprint" {
 
 test "stage7x incremental sync across allocations, captures, globals, and gc" {
     provide { std.Unsafe } {
-        provide { bbp.host.sys.BbpHostSys } {
+        provide { light_cljs.bbp.host.sys.BbpHostSys } {
             let mc = bbp.vm.jit_method_rt.MethodCache.new()
             let s = bbp.vm.eval_core.SessionVm.new()
             let r0 = bbp.vm.jit_method_rt.eval_script_method_jit(
@@ -382,7 +382,7 @@ priv fn contains_bytes(hay: [u8], needle: [u8]) -> bool {
 
 test "stage7x arm64 cold slow paths, nan canon, self-recursion, and x64 fixes" {
     provide { std.Unsafe } {
-        provide { bbp.host.sys.BbpHostSys } {
+        provide { light_cljs.bbp.host.sys.BbpHostSys } {
             let mc = bbp.vm.jit_method_rt.MethodCache.new()
             // Exercise out-of-line truthy, ===, ==, typeof, NaN canon, and direct self-recursion.
             let (h1, r1) = bbp.vm.jit_method_rt.eval_js_method_jit(

@@ -1,7 +1,10 @@
 Package {
     name: "light_cljs"
     src: "src"
-    entry: "light_cljs.cli.main"
+    deps: [
+        Dep { name: "katamari.syntax", caps: [] }
+        Dep { name: "katamari.prims", caps: [] }
+    ]
     ffi: Ffi {
         symbols: [
             "mmap"

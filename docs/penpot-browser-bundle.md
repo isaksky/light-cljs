@@ -3,7 +3,7 @@
 Status: not started. This page records the scope of light-cljs-309, which the
 user closed on October 18, 2026 without doing the work, so that whoever picks
 it up starts from here. The Penpot performance investigation
-([benchmarks/penpot-investigation.md](../benchmarks/penpot-investigation.md))
+([benchmarks/penpot-investigation.md](https://github.com/isaksky/light-cljs/blob/7a729fefb1f609020e36c598264a8da059a60ed2/benchmarks/penpot-investigation.md))
 verifies that the port compiles, that outputs are byte-identical across
 compiler changes and that they pass ESM syntax checks. Nobody has bundled the
 application or run it.
@@ -26,7 +26,7 @@ each defect found filed as a pellet rather than fixed in the same change.
   every mode: `compile --entry ... --esm` at `none` and `advanced`, `--warnings`,
   `compile --entry ... --out-dir` and `watch --entry ...` with and without
   `--cache-dir`, since light-cljs-360, light-cljs-361 and light-cljs-364
-  ([benchmarks/compiler-cache.md](../benchmarks/compiler-cache.md)). The build
+  ([benchmarks/compiler-cache.md](https://github.com/isaksky/light-cljs/blob/7a729fefb1f609020e36c598264a8da059a60ed2/benchmarks/compiler-cache.md)). The build
   covers 922 namespaces, the lazy module entries included.
 - `bb benchmarks/penpot.bb OUT main-none` (or `bb port.bb build` inside the
   port) writes one ES module. JavaScript packages stay bare imports that a

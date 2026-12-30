@@ -45,7 +45,7 @@ test "stage7w pure numeric loop matches interpreter across math, branches, table
 test "stage7w live MAP_JIT integer, float widening, deopt, ViewRead, and GC safety" {
     if !std.os.macos() && !std.os.linux() { return }
     provide { std.Unsafe } {
-        provide { bbp.host.sys.BbpHostSys } {
+        provide { light_cljs.bbp.host.sys.BbpHostSys } {
             let jc = bbp.vm.numeric_jit.JitCache.new()
 
             // 1. Hot integer loop (`vm-loop-sum`) compiles & executes on ARM64 MAP_JIT.

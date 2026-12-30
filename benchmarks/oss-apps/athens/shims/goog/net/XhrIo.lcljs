@@ -1,0 +1,4 @@
+(ns goog.net.XhrIo)
+
+(defn send [& _]
+  (throw (js/Error. "goog.net.XhrIo shim: not implemented in static build smoke")))

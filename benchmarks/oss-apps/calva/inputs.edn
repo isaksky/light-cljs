@@ -1,0 +1,130 @@
+;; Pinned Calva benchmark inputs.
+;; All archives are fetched only with `--fetch` and verified by SHA-256 before extraction.
+{:calva
+ {:repo "BetterThanTomorrow/calva"
+  :commit "7f76c2358527cd30afc1516f4d8ad155e4b38da3"
+  :url "https://codeload.github.com/BetterThanTomorrow/calva/tar.gz/7f76c2358527cd30afc1516f4d8ad155e4b38da3"
+  :filename "calva-7f76c2358527cd30afc1516f4d8ad155e4b38da3.tar.gz"
+  :sha256 "f50495ff386d298980b1d7b3515fcb8c5a42cfb55a0c99a5d1fdfd4a9d5e04b5"}
+
+ ;; Immutable timestamped snapshot instead of floating 0.2.23-SNAPSHOT.
+ :dartclojure
+ {:coord org.clojars.liverm0r/dartclojure
+  :version "0.2.23-20230930.231403-1"
+  :url "https://repo.clojars.org/org/clojars/liverm0r/dartclojure/0.2.23-SNAPSHOT/dartclojure-0.2.23-20230930.231403-1.jar"
+  :filename "dartclojure-0.2.23-20230930.231403-1.jar"
+  :sha256 "c222658518fd62be52c4c9d34e05082b486851aad626c99a77b38b1d80c573fd"}
+
+ :shadow-cljs-version "3.5.15"
+
+ ;; Exact pinned runtime npm dependencies required by :calva-lib and :test in Node
+ ;; (versions match upstream package-lock.json at commit 7f76c2358527cd30afc1516f4d8ad155e4b38da3).
+ :npm
+ {"@codemirror/autocomplete" "6.20.4"
+  "@codemirror/commands" "6.11.1"
+  "@codemirror/language" "6.13.1"
+  "@codemirror/search" "6.7.2"
+  "@codemirror/state" "6.7.6"
+  "@codemirror/view" "6.43.15"
+  "acorn" "8.15.0"
+  "jsonc-parser" "3.3.1"
+  "parinfer" "3.12.0"
+  "posthtml-parser" "0.13.2"
+  "strip-ansi" "7.2.0"
+  "vscode-oniguruma" "2.0.1"
+  "vscode-textmate" "9.3.2"}
+
+ ;; Source JARs extracted for light-cljs (JVM-only deps such as tools.cli,
+ ;; diffutils, text-diff, sci.impl.reflector, sci.impl.types, and
+ ;; resources-optimizer-maven-plugin are omitted on light-cljs because no
+ ;; reachable ClojureScript namespace references them).
+ :libraries
+ {rewrite-clj/rewrite-clj
+  {:version "1.3.59"
+   :url "https://repo.clojars.org/rewrite-clj/rewrite-clj/1.3.59/rewrite-clj-1.3.59.jar"
+   :filename "rewrite-clj-1.3.59.jar"
+   :sha256 "185e6a02e8c016189717177adc3973079f7faf6fa1d3175f47e70d21d99721c6"}
+  org.clojure/tools.reader
+  {:version "1.6.0"
+   :url "https://repo.maven.apache.org/maven2/org/clojure/tools.reader/1.6.0/tools.reader-1.6.0.jar"
+   :filename "tools.reader-1.6.0.jar"
+   :sha256 "036dc155f3b62548df3da934791aa9d8ec36572a9c664ce2cc7f6551856436be"}
+  zprint/zprint
+  {:version "1.2.9"
+   :url "https://repo.clojars.org/zprint/zprint/1.2.9/zprint-1.2.9.jar"
+   :filename "zprint-1.2.9.jar"
+   :sha256 "d6d3b1c7a1cbdb787f564105192e8871971a37a0068787f24e8a2548df423da0"}
+  org.babashka/sci
+  {:version "0.8.40"
+   :url "https://repo.clojars.org/org/babashka/sci/0.8.40/sci-0.8.40.jar"
+   :filename "sci-0.8.40.jar"
+   :sha256 "22208b5a60c5fbca66250a78b41cad0882250f0ade9166c6b015c2358f72407e"}
+  borkdude/edamame
+  {:version "1.3.22"
+   :url "https://repo.clojars.org/borkdude/edamame/1.3.22/edamame-1.3.22.jar"
+   :filename "edamame-1.3.22.jar"
+   :sha256 "85b538dd34b34e8564ecc0258c5364f0d85fbaeaab71788645e8e8a7ea400e01"}
+  dev.weavejester/cljfmt
+  {:version "0.16.4"
+   :url "https://repo.clojars.org/dev/weavejester/cljfmt/0.16.4/cljfmt-0.16.4.jar"
+   :filename "cljfmt-0.16.4.jar"
+   :sha256 "8f6876a1c0219f0c51c8f6fd3428b93add7de6b2a4539804599e31440708346b"}
+  better-cond/better-cond
+  {:version "2.1.4"
+   :url "https://repo.clojars.org/better-cond/better-cond/2.1.4/better-cond-2.1.4.jar"
+   :filename "better-cond-2.1.4.jar"
+   :sha256 "ede715eda6471064bee7c1f11222590ecf2a0504ff45870389e96813a27881e4"}
+  instaparse/instaparse
+  {:version "1.4.12"
+   :url "https://repo.clojars.org/instaparse/instaparse/1.4.12/instaparse-1.4.12.jar"
+   :filename "instaparse-1.4.12.jar"
+   :sha256 "139f78bff278f1b2d9804d785911d23451e5bcb042580ecadec4400ceb55decd"}
+  vvvvalvalval/supdate
+  {:version "0.2.3"
+   :url "https://repo.clojars.org/vvvvalvalval/supdate/0.2.3/supdate-0.2.3.jar"
+   :filename "supdate-0.2.3.jar"
+   :sha256 "3d198b210003da402c226ad1276f3ba557d07b730774731d0489c94c73b30921"}
+  camel-snake-kebab/camel-snake-kebab
+  {:version "0.4.3"
+   :url "https://repo.clojars.org/camel-snake-kebab/camel-snake-kebab/0.4.3/camel-snake-kebab-0.4.3.jar"
+   :filename "camel-snake-kebab-0.4.3.jar"
+   :sha256 "8191f335776310d7857a40ad33254be66adb363806b18136d8843196923ac2c8"}
+  no.cjohansen/replicant
+  {:version "2026.07.1"
+   :url "https://repo.clojars.org/no/cjohansen/replicant/2026.07.1/replicant-2026.07.1.jar"
+   :filename "replicant-2026.07.1.jar"
+   :sha256 "a9cfc19460d0c8dc8fdefde7ebaf5c4ac35cbee71f2e0007d7833c39c6a0c14c"}
+  com.lambdaisland/garden
+  {:version "1.10.609"
+   :url "https://repo.clojars.org/com/lambdaisland/garden/1.10.609/garden-1.10.609.jar"
+   :filename "garden-1.10.609.jar"
+   :sha256 "dfacb68a3f0458e7d69e4530b30b87076eaa1d3281f2dcb00356b30032643537"}
+  tortue/spy
+  {:version "2.15.0"
+   :url "https://repo.clojars.org/tortue/spy/2.15.0/spy-2.15.0.jar"
+   :filename "spy-2.15.0.jar"
+   :sha256 "0050e33c5290113863c1fb34a4a2f2d6ec792c5bc19554c0954787dc6376fbbe"}
+  nubank/matcher-combinators
+  {:version "3.9.1"
+   :url "https://repo.clojars.org/nubank/matcher-combinators/3.9.1/matcher-combinators-3.9.1.jar"
+   :filename "matcher-combinators-3.9.1.jar"
+   :sha256 "cf243a755a2d8befc7f85efcf76b3d43dd26d6680ceba3a1ad9d205d217e4ce6"}
+  org.clojure/math.combinatorics
+  {:version "0.2.0"
+   :url "https://repo.maven.apache.org/maven2/org/clojure/math.combinatorics/0.2.0/math.combinatorics-0.2.0.jar"
+   :filename "math.combinatorics-0.2.0.jar"
+   :sha256 "b08cc7de915e48afd5da6194b98817c47aa50af6774721ccbfb94a9f4bd66d63"}
+  no.cjohansen/lookup
+  {:version "2026.07.1"
+   :url "https://repo.clojars.org/no/cjohansen/lookup/2026.07.1/lookup-2026.07.1.jar"
+   :filename "lookup-2026.07.1.jar"
+   :sha256 "02c89785f1abf6b859203b30286e6c675dac94b4d5dc81c55e950a705a77e45a"}}
+
+ ;; Used only to extract cljs.spec.alpha, cljs.spec.gen.alpha, and
+ ;; cljs.tagged-literals (needed by zprint.spec and edamame on light-cljs).
+ :clojurescript
+ {:coord org.clojure/clojurescript
+  :version "1.12.145"
+  :url "https://repo.maven.apache.org/maven2/org/clojure/clojurescript/1.12.145/clojurescript-1.12.145.jar"
+  :filename "clojurescript-1.12.145.jar"
+  :sha256 "cc8795a3f7a0238d4a7b69413b969cb12ed8ccb7a9991e9e06d107743f8d55e7"}}

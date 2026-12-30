@@ -662,7 +662,7 @@
                               (cell :prepare-ms) (cell :peak-rss-mb))))))
     (.append sb "\n## Reproduction\n\n")
     (.append sb "```sh\n")
-    (.append sb "cargo build --locked --release --bin light-cljs\n")
+    (.append sb "blood build light_cljs.cli.main -o target/light-cljs\n")
     (.append sb (format "bb benchmarks/edit-analysis/run.bb --sizes %s --runs %d --out benchmarks/edit-analysis/baseline\n"
                         (str/join "," (get-in env [:options :sizes]))
                         (get-in env [:options :runs])))
@@ -670,8 +670,8 @@
     (.append sb "bb benchmarks/edit-analysis/run.bb --compare benchmarks/edit-analysis/baseline.edn --out /tmp/edit-analysis-cand\n")
     (.append sb "# Interleaved A/B comparison on the same host (eliminates load/thermal drift):\n")
     (.append sb "bb benchmarks/edit-analysis/run.bb --baseline-bin /path/to/light-cljs-base --light target/light-cljs --out /tmp/edit-analysis-ab\n")
-    (.append sb "# Deterministic zero-noise work-accounting guards (unit tests):\n")
-    (.append sb "cargo test --locked --lib edit_analysis_work\n")
+    (.append sb "# Deterministic compiler tests (including edit_analysis):\n")
+    (.append sb "blood test --all-reaching\n")
     (.append sb "```\n")
     (str sb)))
 
@@ -730,7 +730,7 @@
               (validate-baseline-coverage! data expected-keys)
               data))]
       (when-not (fs/exists? binary)
-        (throw (ex-info (str "Binary not found: " binary " (run `cargo build --locked --release --bin light-cljs`)")
+        (throw (ex-info (str "Binary not found: " binary " (run `blood build light_cljs.cli.main -o target/light-cljs`)")
                         {:binary (str binary)})))
       (when (and baseline-bin (not (fs/exists? baseline-bin)))
         (throw (ex-info (str "Baseline binary not found: " baseline-bin) {:baseline-bin (str baseline-bin)})))

@@ -194,7 +194,7 @@ test "stage7z ReplSession cached boot, option isolation, and GC rebind" {
 test "stage8 BBPS v2 decode_lazy fork and run_script_jit" {
     provide { std.sys.Host } {
         provide { std.Unsafe } {
-            provide { bbp.host.sys.BbpHostSys } {
+            provide { light_cljs.bbp.host.sys.BbpHostSys } {
                 // 1. decode_lazy + fork preserves cold_ins_bytes and evaluates identically to eager.
                 let boot_js = "function add(a, b) { return a + b; } function unused(x) { return x * 99; } globalThis.add = add; 'ok';"
                 let c0 = bbp.vm.snapshot.SnapControl.default()

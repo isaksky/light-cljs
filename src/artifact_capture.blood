@@ -394,7 +394,7 @@ priv fn global_flags(g: light_cljs.ir.GlobalBinding) -> light_cljs.namespace_art
     }
 }
 
-priv fn to_bytes(sp: light_cljs.tokenizer.Span) -> light_cljs.namespace_artifact.Bytes {
+priv fn to_bytes(sp: katamari.tokenizer.Span) -> light_cljs.namespace_artifact.Bytes {
     light_cljs.namespace_artifact.Bytes {
         start: sp.start.to_u32()
         end: sp.end.to_u32()
@@ -2380,12 +2380,12 @@ priv fn run_tracked_capture_parity_case() -> Result<(), str> {
     let root_t = light_cljs.ir.ExprId { index: na_trk.program.exprs.len() }
     na_full.program.exprs.push(light_cljs.ir.Expr {
         kind: .Global(light_cljs.ir.GlobalId { index: 0 })
-        span: light_cljs.tokenizer.Span { start: 0, end: 1 }
+        span: katamari.tokenizer.Span { start: 0, end: 1 }
         context: .Return, source_index: 3, compile_half: false
     })
     na_trk.program.exprs.push(light_cljs.ir.Expr {
         kind: .Global(light_cljs.ir.GlobalId { index: 0 })
-        span: light_cljs.tokenizer.Span { start: 0, end: 1 }
+        span: katamari.tokenizer.Span { start: 0, end: 1 }
         context: .Return, source_index: 3, compile_half: false
     })
     let (_, ci_pf) = mk_cap_pair("app.patch", "src/app/patch.cljs", "(ns app.patch)\n", 3, false, [])?

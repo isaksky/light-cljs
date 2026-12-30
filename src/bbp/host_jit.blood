@@ -20,11 +20,11 @@ pub fn checked_align_up(n: u64, align: u64) -> Option<u64> {
     .Some(n + add)
 }
 
-pub fn page_size() -> i64 needs { bbp.host.sys.BbpHostSys } {
-    bbp.host.sys.BbpHostSys.sysconf(bbp.host.sys.sc_pagesize())
+pub fn page_size() -> i64 needs { light_cljs.bbp.host.sys.BbpHostSys } {
+    light_cljs.bbp.host.sys.BbpHostSys.sysconf(light_cljs.bbp.host.sys.sc_pagesize())
 }
 
-priv fn host_page_size() -> u64 needs { bbp.host.sys.BbpHostSys } {
+priv fn host_page_size() -> u64 needs { light_cljs.bbp.host.sys.BbpHostSys } {
     let raw = page_size()
     if raw >= 4096 { raw.to_u64() } else { 4096 }
 }
@@ -51,21 +51,21 @@ pub fn supports_shared_chunks() -> bool {
     std.os.macos() && is_arm64()
 }
 
-pub fn alloc_chunk(size: i64) -> u64 needs { bbp.host.sys.BbpHostSys } {
+pub fn alloc_chunk(size: i64) -> u64 needs { light_cljs.bbp.host.sys.BbpHostSys } {
     if size <= 0 {
         0
     } else {
-        bbp.host.sys.BbpHostSys.jit_alloc(size.to_u64())
+        light_cljs.bbp.host.sys.BbpHostSys.jit_alloc(size.to_u64())
     }
 }
 
-pub fn write_chunk(chunk: u64, offset: i64, bytes: [u8]) -> bool needs { bbp.host.sys.BbpHostSys } {
-    chunk != 0 && offset >= 0 && !bytes.is_empty() && bbp.host.sys.BbpHostSys.jit_write(chunk, offset, bytes) != 0
+pub fn write_chunk(chunk: u64, offset: i64, bytes: [u8]) -> bool needs { light_cljs.bbp.host.sys.BbpHostSys } {
+    chunk != 0 && offset >= 0 && !bytes.is_empty() && light_cljs.bbp.host.sys.BbpHostSys.jit_write(chunk, offset, bytes) != 0
 }
 
 /// Publish a W^X page: on macOS ARM64 uses MAP_JIT + memcpy (Hardened Runtime safe);
 /// on other hosts mmaps RW, copies bytes, flips mprotect RX once, and invalidates icache.
-pub fn publish(bytes: [u8], cap: i64) -> u64 needs { bbp.host.sys.BbpHostSys, std.Unsafe } {
+pub fn publish(bytes: [u8], cap: i64) -> u64 needs { light_cljs.bbp.host.sys.BbpHostSys, std.Unsafe } {
     let sz = bytes.len().to_i64()
     if sz <= 0 || cap <= 0 || sz > cap {
         return 0
@@ -80,33 +80,33 @@ pub fn publish(bytes: [u8], cap: i64) -> u64 needs { bbp.host.sys.BbpHostSys, st
         }
         return 0
     }
-    let prot_rw = bbp.host.sys.PROT_READ | bbp.host.sys.PROT_WRITE
-    let flags = bbp.host.sys.MAP_PRIVATE | bbp.host.sys.map_anon_flag()
-    let page = bbp.host.sys.BbpHostSys.mmap(0, cap.to_u64(), prot_rw, flags, -1, 0)
-    if page == 0 || page == bbp.host.sys.MAP_FAILED {
+    let prot_rw = light_cljs.bbp.host.sys.PROT_READ | light_cljs.bbp.host.sys.PROT_WRITE
+    let flags = light_cljs.bbp.host.sys.MAP_PRIVATE | light_cljs.bbp.host.sys.map_anon_flag()
+    let page = light_cljs.bbp.host.sys.BbpHostSys.mmap(0, cap.to_u64(), prot_rw, flags, -1, 0)
+    if page == 0 || page == light_cljs.bbp.host.sys.MAP_FAILED {
         return 0
     }
     let dst: std.ffi.MutPtr<u8> = std.ffi.MutPtr.from_raw<u8>(page)
     for i in 0..bytes.len() {
         dst.write_at(i, bytes[i])
     }
-    let prot_rx = bbp.host.sys.PROT_READ | bbp.host.sys.PROT_EXEC
-    if bbp.host.sys.BbpHostSys.mprotect(page, cap.to_u64(), prot_rx) != 0 {
-        let _ = bbp.host.sys.BbpHostSys.munmap(page, cap.to_u64())
+    let prot_rx = light_cljs.bbp.host.sys.PROT_READ | light_cljs.bbp.host.sys.PROT_EXEC
+    if light_cljs.bbp.host.sys.BbpHostSys.mprotect(page, cap.to_u64(), prot_rx) != 0 {
+        let _ = light_cljs.bbp.host.sys.BbpHostSys.munmap(page, cap.to_u64())
         return 0
     }
-    bbp.host.sys.BbpHostSys.icache_invalidate(page, bytes.len())
+    light_cljs.bbp.host.sys.BbpHostSys.icache_invalidate(page, bytes.len())
     page
 }
 
-pub fn drop_page(addr: u64, size: i64) needs { bbp.host.sys.BbpHostSys } {
+pub fn drop_page(addr: u64, size: i64) needs { light_cljs.bbp.host.sys.BbpHostSys } {
     if addr != 0 && size > 0 {
-        let _ = bbp.host.sys.BbpHostSys.munmap(addr, size.to_u64())
+        let _ = light_cljs.bbp.host.sys.BbpHostSys.munmap(addr, size.to_u64())
     }
 }
 
-pub fn thread_stack_limit() -> u64 needs { bbp.host.sys.BbpHostSys } {
-    bbp.host.sys.BbpHostSys.thread_stack_limit(STACK_HEADROOM)
+pub fn thread_stack_limit() -> u64 needs { light_cljs.bbp.host.sys.BbpHostSys } {
+    light_cljs.bbp.host.sys.BbpHostSys.thread_stack_limit(STACK_HEADROOM)
 }
 
 @derive(Copy, Eq, Show)
@@ -145,7 +145,7 @@ pub fn SharedCodePool.new() -> SharedCodePool {
     SharedCodePool.with_budget(SHARED_CODE_BUDGET)
 }
 
-pub fn SharedCodePool.publish_code(mut pool: SharedCodePool, bytes: [u8]) -> u64 needs { bbp.host.sys.BbpHostSys, std.Unsafe } {
+pub fn SharedCodePool.publish_code(mut pool: SharedCodePool, bytes: [u8]) -> u64 needs { light_cljs.bbp.host.sys.BbpHostSys, std.Unsafe } {
     let len = bytes.len()
     if len == 0 {
         return 0
@@ -235,7 +235,7 @@ pub fn SharedCodePool.publish_code(mut pool: SharedCodePool, bytes: [u8]) -> u64
 
 /// Publish lifetime-pinned executable code (e.g. trampoline / SP probe) into a
 /// dedicated mapping that is never retired or reclaimed until `destroy()`.
-pub fn SharedCodePool.publish_pinned_code(mut pool: SharedCodePool, bytes: [u8]) -> u64 needs { bbp.host.sys.BbpHostSys, std.Unsafe } {
+pub fn SharedCodePool.publish_pinned_code(mut pool: SharedCodePool, bytes: [u8]) -> u64 needs { light_cljs.bbp.host.sys.BbpHostSys, std.Unsafe } {
     let len = bytes.len()
     if len == 0 {
         return 0
@@ -280,7 +280,7 @@ pub fn SharedCodePool.retire_all_active(mut pool: SharedCodePool, epoch: u64) ->
 }
 
 /// Unmap all chunks retired at or before `safe_epoch` (`safe_epoch > 0`).
-pub fn SharedCodePool.reclaim_before_epoch(mut pool: SharedCodePool, safe_epoch: u64) -> u64 needs { bbp.host.sys.BbpHostSys } {
+pub fn SharedCodePool.reclaim_before_epoch(mut pool: SharedCodePool, safe_epoch: u64) -> u64 needs { light_cljs.bbp.host.sys.BbpHostSys } {
     if safe_epoch == 0 || pool.retired_chunks == 0 {
         return 0
     }
@@ -305,7 +305,7 @@ pub fn SharedCodePool.reclaim_before_epoch(mut pool: SharedCodePool, safe_epoch:
     reclaimed
 }
 
-pub fn SharedCodePool.destroy(mut pool: SharedCodePool) needs { bbp.host.sys.BbpHostSys } {
+pub fn SharedCodePool.destroy(mut pool: SharedCodePool) needs { light_cljs.bbp.host.sys.BbpHostSys } {
     for i in 0..pool.chunks.len() {
         let ch = pool.chunks[i]
         drop_page(ch.addr, ch.size.to_i64())
@@ -322,18 +322,18 @@ pub fn SharedCodePool.destroy(mut pool: SharedCodePool) needs { bbp.host.sys.Bbp
     pool.retired_chunks = 0
 }
 
-pub fn call_ii_i(addr: u64, a: i64, b: i64) -> i64 needs { bbp.host.sys.BbpHostSys } {
-    bbp.host.sys.BbpHostSys.call_ii_i(addr, a, b)
+pub fn call_ii_i(addr: u64, a: i64, b: i64) -> i64 needs { light_cljs.bbp.host.sys.BbpHostSys } {
+    light_cljs.bbp.host.sys.BbpHostSys.call_ii_i(addr, a, b)
 }
 
-pub fn call_i_i(addr: u64, a: i64) -> i64 needs { bbp.host.sys.BbpHostSys } {
-    bbp.host.sys.BbpHostSys.call_i_i(addr, a)
+pub fn call_i_i(addr: u64, a: i64) -> i64 needs { light_cljs.bbp.host.sys.BbpHostSys } {
+    light_cljs.bbp.host.sys.BbpHostSys.call_i_i(addr, a)
 }
 
-pub fn enter_f64_loop(addr: u64, data: u64, limit: i64) -> i64 needs { bbp.host.sys.BbpHostSys } {
-    bbp.host.sys.BbpHostSys.call_enter(addr, data, limit)
+pub fn enter_f64_loop(addr: u64, data: u64, limit: i64) -> i64 needs { light_cljs.bbp.host.sys.BbpHostSys } {
+    light_cljs.bbp.host.sys.BbpHostSys.call_enter(addr, data, limit)
 }
 
-pub fn call_jit(addr: u64, bank: u64, nodes: u64, values: u64, constants: u64, node_count: i64, value_count: i64) -> i64 needs { bbp.host.sys.BbpHostSys } {
-    bbp.host.sys.BbpHostSys.call_jit(addr, bank, nodes, values, constants, node_count, value_count)
+pub fn call_jit(addr: u64, bank: u64, nodes: u64, values: u64, constants: u64, node_count: i64, value_count: i64) -> i64 needs { light_cljs.bbp.host.sys.BbpHostSys } {
+    light_cljs.bbp.host.sys.BbpHostSys.call_jit(addr, bank, nodes, values, constants, node_count, value_count)
 }

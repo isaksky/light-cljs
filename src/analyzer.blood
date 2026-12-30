@@ -141,7 +141,7 @@ priv fn an_drain_deferred_gs(mut a: Analyzer, needs_gs: bool) needs { Resolution
     let prev_du = a.deferred_unit
     let prev_top = a.top_level
     let prev_ch = a.compile_half
-    let orig_nodes_empty = a.nodes.is_empty()
+    let orig_nodes_empty = a.syntax.nodes.is_empty()
     let can_clear_ast = !prev_du && orig_nodes_empty
     let keep_gen: Option<u64> = if has_any_tf { .Some(base_gen_forms) } else { .None }
     let prev_def = std.mem.replace(mut a.definition_name, .None)
@@ -252,7 +252,7 @@ priv fn an_drain_deferred_gs(mut a: Analyzer, needs_gs: bool) needs { Resolution
         let reg_u0 = a.macro_host.registration_version
         let res = try {
             let nid = an_import_unit_form(mut a, move u_form)?
-            let full_span = light_cljs.tokenizer.Span { start: 0, end: a.source.len() }
+            let full_span = katamari.tokenizer.Span { start: 0, end: a.source.len() }
             let body_root = an_body(mut a, [nid], full_span, .Return)?
             if u_test_form is .Some(tf) {
                 let tn = an_import_form_at(mut a, tf.form_idx, tf.root)?
@@ -352,7 +352,7 @@ priv fn an_drain_deferred_gs(mut a: Analyzer, needs_gs: bool) needs { Resolution
 priv fn run_single_analysis(
     name: Option<str>,
     source: str,
-    syntax: light_cljs.parser.SyntaxTree,
+    syntax: katamari.syntax.SyntaxTree,
     options: light_cljs.ir.AnalysisOptions,
     scope: Option<u64>,
     assertions_enabled: bool
@@ -364,7 +364,7 @@ priv fn run_single_analysis(
 priv fn run_single_analysis_core(
     name: Option<str>,
     source: str,
-    syntax: light_cljs.parser.SyntaxTree,
+    syntax: katamari.syntax.SyntaxTree,
     options: light_cljs.ir.AnalysisOptions,
     scope: Option<u64>,
     assertions_enabled: bool,
@@ -376,7 +376,7 @@ priv fn run_single_analysis_core(
     let cb = std.mem.replace(mut core_bindings, light_cljs.compiler_reader.CoreBindings.empty())
     let a = new_analyzer(
         source,
-        move prepared.nodes,
+        move prepared.tree,
         move prepared.discards,
         "cljs.user",
         [],
@@ -394,7 +394,8 @@ priv fn run_single_analysis_core(
     provide { ResolutionBase.Empty, light_cljs.build_services.ResourceIo.Absent, light_cljs.host_evaluator.ScriptHost.None } {
         register_namespace_context(mut a)
         let root_res: Result<light_cljs.ir.ExprId, light_cljs.ir.AnalysisError> = try {
-            let root = an_body(mut a, prepared.roots, light_cljs.tokenizer.Span { start: 0, end: source.len() }, .Return)?
+            let roots = std.mem.take(mut a.syntax.roots)
+            let root = an_body(mut a, roots, katamari.tokenizer.Span { start: 0, end: source.len() }, .Return)?
             an_read_discards_before(mut a, source.len())?
             match try an_drain_deferred(mut a) {
                 .Ok(_) => ()
@@ -412,7 +413,7 @@ priv fn run_single_analysis_core(
 
 pub fn analyze_with_warnings_core(
     source: str,
-    syntax: light_cljs.parser.SyntaxTree,
+    syntax: katamari.syntax.SyntaxTree,
     options: light_cljs.ir.AnalysisOptions,
     scope: Option<u64>,
     assertions_enabled: bool,
@@ -423,14 +424,14 @@ pub fn analyze_with_warnings_core(
 
 pub fn analyze(
     source: str,
-    syntax: light_cljs.parser.SyntaxTree
+    syntax: katamari.syntax.SyntaxTree
 ) -> light_cljs.ir.Program fails { light_cljs.ir.AnalysisError } {
     run_single_analysis(.None, source, syntax, default_options(), .None, true)?.program
 }
 
 pub fn analyze_with_warnings(
     source: str,
-    syntax: light_cljs.parser.SyntaxTree,
+    syntax: katamari.syntax.SyntaxTree,
     options: light_cljs.ir.AnalysisOptions,
     scope: Option<u64>,
     assertions_enabled: bool
@@ -441,7 +442,7 @@ pub fn analyze_with_warnings(
 pub fn analyze_named_with_warnings(
     name: str,
     source: str,
-    syntax: light_cljs.parser.SyntaxTree,
+    syntax: katamari.syntax.SyntaxTree,
     options: light_cljs.ir.AnalysisOptions,
     scope: Option<u64>,
     assertions_enabled: bool
@@ -461,7 +462,7 @@ pub fn analyze_compiler_form(
     let core_bindings = light_cljs.compiler_reader.CoreBindings.new()
     let a = new_analyzer(
         source_text,
-        [],
+        katamari.syntax.SyntaxTree.new(),
         [],
         "cljs.user",
         [],
@@ -478,7 +479,7 @@ pub fn analyze_compiler_form(
     provide { ResolutionBase.Empty, light_cljs.build_services.ResourceIo.Absent, light_cljs.host_evaluator.ScriptHost.None } {
         let nid = an_import_form(mut a, move form)?
         register_namespace_context(mut a)
-        let root = an_body(mut a, [nid], light_cljs.tokenizer.Span { start: 0, end: source_text.len() }, .Return)?
+        let root = an_body(mut a, [nid], katamari.tokenizer.Span { start: 0, end: source_text.len() }, .Return)?
         a.program.root = root
     }
     an_collect_expression_warnings(mut a)
@@ -817,7 +818,7 @@ priv fn apply_entry_value_at(mut prog: light_cljs.ir.Program, entry: u64, entry_
         let nil_id = light_cljs.ir.ExprId { index: prog.exprs.len() }
         prog.exprs.push(light_cljs.ir.Expr {
             kind: .Nil,
-            span: light_cljs.tokenizer.Span { start: 0, end: 0 },
+            span: katamari.tokenizer.Span { start: 0, end: 0 },
             context: .Return,
             source_index: entry,
             compile_half: false
@@ -874,10 +875,17 @@ priv fn apply_entry_value_at(mut prog: light_cljs.ir.Program, entry: u64, entry_
     ret
 }
 
-priv fn skip_ns_header_roots(nodes: [light_cljs.parser.Node], source: str, roots: [light_cljs.parser.NodeId]) -> Vec<light_cljs.parser.NodeId> {
+priv fn skip_ns_header_roots(tree: katamari.syntax.SyntaxTree, source: str) -> Vec<katamari.syntax.NodeId> {
+    let roots = tree.roots.view_of()
+    let nodes = tree.nodes.view_of()
     let start_idx: u64 = if roots.len() > 0 {
-        match nodes[roots[0].index].kind {
-            .Collection { kind: .List, children } => {
+        let first_root = roots[0]
+        while nodes[first_root.index].kind is .Metadata { target, .. } {
+            first_root = target
+        }
+        match nodes[first_root.index].kind {
+            .Collection { kind: .List, children: range } => {
+                let children = tree.child_slice(range)
                 if children.len() > 0 {
                     let sp = nodes[children[0].index].span
                     let head: view str = source[sp.start..sp.end]
@@ -887,7 +895,7 @@ priv fn skip_ns_header_roots(nodes: [light_cljs.parser.Node], source: str, roots
             _ => 0
         }
     } else { 0 }
-    let out: Vec<light_cljs.parser.NodeId> = Vec.with_capacity(roots.len() - start_idx)
+    let out: Vec<katamari.syntax.NodeId> = Vec.with_capacity(roots.len() - start_idx)
     for k in start_idx..roots.len() { out.push(roots[k]) }
     out
 }
@@ -898,13 +906,14 @@ priv fn md_is_deferred_def(op: str) -> bool {
         || op == "extend-type" || op == "extend-protocol" || op == "defmulti" || op == "defmethod"
 }
 
-priv fn md_meta_has_macro(source: str, syntax: light_cljs.parser.SyntaxTree, node: light_cljs.parser.NodeId) -> bool {
+priv fn md_meta_has_macro(source: str, syntax: katamari.syntax.SyntaxTree, node: katamari.syntax.NodeId) -> bool {
     match syntax.nodes[node.index].kind {
         .Keyword { .. } => {
             let sp = syntax.nodes[node.index].span
             sp.end <= source.len() && source[sp.start..sp.end] == ":macro"
         }
-        .Collection { kind: .Map, children } => {
+        .Collection { kind: .Map, children: range } => {
+            let children = syntax.child_slice(range)
             let pc = children.len() / 2
             for pi in 0..pc {
                 let sp = syntax.nodes[children[pi * 2].index].span
@@ -951,12 +960,12 @@ priv fn md_subtree_needs_drain(
     aliases: [AliasPair]
     refers: [ReferEntry]
     source: str
-    syntax: light_cljs.parser.SyntaxTree
+    syntax: katamari.syntax.SyntaxTree
     known_macros: Set<str>
-    root: light_cljs.parser.NodeId
+    root: katamari.syntax.NodeId
 ) -> bool {
     let has_known = !known_macros.is_empty()
-    let stack: Vec<light_cljs.parser.NodeId> = [root]
+    let stack: Vec<katamari.syntax.NodeId> = [root]
     while !stack.is_empty() {
         let cur = stack.pop() catch { std.NotFound { .. } => break }
         match syntax.nodes[cur.index].kind {
@@ -976,7 +985,8 @@ priv fn md_subtree_needs_drain(
                 stack.push(metadata)
                 stack.push(target)
             }
-            .Collection { kind: .List, children } => {
+            .Collection { kind: .List, children: range } => {
+                let children = syntax.child_slice(range)
                 if !children.is_empty() {
                     let head = children[0]
                     while syntax.nodes[head.index].kind is .Metadata { target, .. } {
@@ -1000,7 +1010,8 @@ priv fn md_subtree_needs_drain(
                 }
                 for ci in 0..children.len() { stack.push(children[ci]) }
             }
-            .Collection { children, .. } => {
+            .Collection { children: range, .. } => {
+                let children = syntax.child_slice(range)
                 for ci in 0..children.len() { stack.push(children[ci]) }
             }
             .Prefix { kind: .Quote, .. } => ()
@@ -1019,9 +1030,9 @@ priv fn md_form_needs_drain(
     aliases: [AliasPair]
     refers: [ReferEntry]
     source: str
-    syntax: light_cljs.parser.SyntaxTree
+    syntax: katamari.syntax.SyntaxTree
     known_macros: Set<str>
-    node_in: light_cljs.parser.NodeId
+    node_in: katamari.syntax.NodeId
 ) -> bool {
     let node = node_in
     while syntax.nodes[node.index].kind is .Metadata { metadata, target } {
@@ -1032,7 +1043,8 @@ priv fn md_form_needs_drain(
         node = target
     }
     match syntax.nodes[node.index].kind {
-        .Collection { kind: .List, children } => {
+        .Collection { kind: .List, children: range } => {
+            let children = syntax.child_slice(range)
             if children.is_empty() { return false }
             let head = children[0]
             while syntax.nodes[head.index].kind is .Metadata { metadata, target } {
@@ -1095,7 +1107,8 @@ priv fn md_form_needs_drain(
             md_subtree_needs_drain(ns_name, aliases, refers, source, syntax, known_macros, node)
         }
         .Conditional { branches, .. } => {
-            if syntax.nodes[branches.index].kind is .Collection { children, .. } {
+            if syntax.nodes[branches.index].kind is .Collection { children: range, .. } {
+                let children = syntax.child_slice(range)
                 let pc = children.len() / 2
                 for pi in 0..pc {
                     if md_form_needs_drain(ns_name, aliases, refers, source, syntax, known_macros, children[pi * 2 + 1]) {
@@ -1116,7 +1129,7 @@ priv fn tree_needs_macro_drain(
     aliases: [AliasPair]
     refers: [ReferEntry]
     source: str
-    syntax: light_cljs.parser.SyntaxTree
+    syntax: katamari.syntax.SyntaxTree
     known_macros: Set<str>
 ) -> bool {
     for ri in 0..syntax.roots.len() {
@@ -1456,7 +1469,7 @@ priv fn delta_op_needs_global_classify(op: light_cljs.macro_host.MacroDeltaOp) -
     match op {
         .EvalUnit { unit_js, .. } => unit_needs_global_classify(unit_js)
         .RegisterMacro { unit_js, .. } => unit_needs_global_classify(unit_js)
-        .DefineLazy { unit_js, .. } => unit_needs_global_classify(unit_js)
+        .DefineLazy { unit_js, .. } => unit_js.contains("lightCljsBuild") || unit_js.contains("classify")
         .AddTrigger { unit_js, .. } => unit_needs_global_classify(unit_js)
         .AddNsSideEffect { unit_js, .. } => unit_needs_global_classify(unit_js)
         _ => false
@@ -1742,12 +1755,14 @@ pub fn NamespaceAnalysis.queued_ir_add(mut na: NamespaceAnalysis, bytes: u64, un
     if bytes == 0 && units == 0 { return }
     na.queued_ir_cur_bytes += bytes
     na.queued_ir_cur_units += units
-    if na.queued_ir_cur_bytes > na.queued_ir_peak_bytes {
-        na.queued_ir_peak_bytes = na.queued_ir_cur_bytes
-    }
-    if na.queued_ir_cur_units > na.queued_ir_peak_units {
-        na.queued_ir_peak_units = na.queued_ir_cur_units
-    }
+    na.observe_ready_ir(0, 0)
+}
+
+pub fn NamespaceAnalysis.observe_ready_ir(mut na: NamespaceAnalysis, bytes: u64, units: u64) {
+    let b = na.queued_ir_cur_bytes + bytes
+    let u = na.queued_ir_cur_units + units
+    if b > na.queued_ir_peak_bytes { na.queued_ir_peak_bytes = b }
+    if u > na.queued_ir_peak_units { na.queued_ir_peak_units = u }
 }
 
 pub fn NamespaceAnalysis.queued_ir_sub(mut na: NamespaceAnalysis, bytes: u64, units: u64) {
@@ -1961,19 +1976,7 @@ pub fn NamespaceAnalysis.clone_delta_tail_since(
     na: NamespaceAnalysis
     from_len: u64
 ) -> Vec<light_cljs.macro_host.MacroDeltaOp> {
-    let dl = na.macro_host.delta_len()
-    if dl <= from_len { return [] }
-    let all = na.macro_host.clone_delta_log()
-    if from_len == 0 { return move all }
-    let out: Vec<light_cljs.macro_host.MacroDeltaOp> = Vec.with_capacity(all.len() - from_len)
-    let i: u64 = 0
-    std.Vec.drain_with(move all) { move op =>
-        if i >= from_len {
-            out.push(move op)
-        }
-        i += 1
-    }
-    move out
+    na.macro_host.clone_delta_since(from_len)
 }
 
 pub fn NamespaceAnalysis.capture_engine_snapshot_light_io(
@@ -2226,13 +2229,14 @@ pub fn NamespaceAnalysis.has_pending_two_file_or_classify(na: NamespaceAnalysis)
 
 priv fn form_has_defmacro(
     source: str
-    syntax: light_cljs.parser.SyntaxTree
-    node: light_cljs.parser.NodeId
+    syntax: katamari.syntax.SyntaxTree
+    node: katamari.syntax.NodeId
 ) -> bool {
     if node.index >= syntax.nodes.len() { return false }
     match syntax.nodes[node.index].kind {
         .Metadata { target, .. } => form_has_defmacro(source, syntax, target)
-        .Collection { kind: .List, children } => {
+        .Collection { kind: .List, children: range } => {
+            let children = syntax.child_slice(range)
             if children.is_empty() { return false }
             let head = children[0]
             while syntax.nodes[head.index].kind is .Metadata { target, .. } {
@@ -2260,7 +2264,8 @@ priv fn form_has_defmacro(
             false
         }
         .Conditional { branches, .. } => {
-            if syntax.nodes[branches.index].kind is .Collection { children, .. } {
+            if syntax.nodes[branches.index].kind is .Collection { children: range, .. } {
+                let children = syntax.child_slice(range)
                 let pc = children.len() / 2
                 for pi in 0..pc {
                     if form_has_defmacro(source, syntax, children[pi * 2 + 1]) { return true }
@@ -2272,7 +2277,7 @@ priv fn form_has_defmacro(
     }
 }
 
-priv fn tree_has_defmacro(source: str, syntax: light_cljs.parser.SyntaxTree) -> bool {
+priv fn tree_has_defmacro(source: str, syntax: katamari.syntax.SyntaxTree) -> bool {
     for ri in 0..syntax.roots.len() {
         if form_has_defmacro(source, syntax, syntax.roots[ri]) { return true }
     }
@@ -2300,7 +2305,7 @@ pub fn NamespaceAnalysis.tree_needs_macro_drain(
     na: NamespaceAnalysis
     name: str
     source: str
-    syntax: light_cljs.parser.SyntaxTree
+    syntax: katamari.syntax.SyntaxTree
     compile_half: Option<CompileHalfInput>
     aliases: [AliasPair]
     refers: [ReferEntry]
@@ -2318,10 +2323,10 @@ pub fn NamespaceAnalysis.tree_needs_macro_drain_raw(
     na: NamespaceAnalysis
     name: str
     source: str
-    syntax: light_cljs.parser.SyntaxTree
+    syntax: katamari.syntax.SyntaxTree
     ch_has: bool
     ch_source: str
-    ch_syntax: light_cljs.parser.SyntaxTree
+    ch_syntax: katamari.syntax.SyntaxTree
     aliases: [AliasPair]
     refers: [ReferEntry]
 ) -> bool {
@@ -2382,10 +2387,7 @@ pub fn NamespaceAnalysis.analyze_one_io(
         .Some(c) => .Some(CompileHalfInput {
             path: c.path.clone()
             source: c.source.clone()
-            syntax: light_cljs.parser.SyntaxTree {
-                nodes: clone_nodes(c.syntax.nodes)
-                roots: clone_node_ids(c.syntax.roots)
-            }
+            syntax: c.syntax.clone()
         })
         .None => .None
     }
@@ -2398,10 +2400,7 @@ pub fn NamespaceAnalysis.analyze_one_io(
     let owned_inp = NamespaceInput {
         name: inp.name.clone()
         source: inp.source.clone()
-        syntax: light_cljs.parser.SyntaxTree {
-            nodes: clone_nodes(inp.syntax.nodes)
-            roots: clone_node_ids(inp.syntax.roots)
-        }
+        syntax: inp.syntax.clone()
         aliases: move aliases_c
         r#requires: move reqs_c
         source_index: inp.source_index
@@ -2494,7 +2493,7 @@ priv fn NamespaceAnalysis.analyze_one_owned_io_inner(
     let default_err_sp = if inp.syntax.roots.len() > 0 {
         inp.syntax.nodes[inp.syntax.roots[0].index].span
     } else {
-        light_cljs.tokenizer.Span { start: 0, end: inp.source.len() }
+        katamari.tokenizer.Span { start: 0, end: inp.source.len() }
     }
 
     for ri in 0..inp.resolution.refers.len() {
@@ -2511,7 +2510,7 @@ priv fn NamespaceAnalysis.analyze_one_owned_io_inner(
             }
         }
         if !ok {
-            let (err_half, err_sp): (SourceHalf, light_cljs.tokenizer.Span) = if ri < inp.resolution.refer_origins.len() {
+            let (err_half, err_sp): (SourceHalf, katamari.tokenizer.Span) = if ri < inp.resolution.refer_origins.len() {
                 (inp.resolution.refer_origins[ri].half, inp.resolution.refer_origins[ri].span)
             } else {
                 (.Runtime, default_err_sp)
@@ -2563,26 +2562,16 @@ priv fn NamespaceAnalysis.analyze_one_owned_io_inner(
 
     let rt_prepared = compiler_syntax_owned(inp.source, move inp.syntax)
     if inp.resolution.reader_conditionals {
-        let sel_tree = light_cljs.parser.SyntaxTree {
-            nodes: move rt_prepared.nodes,
-            roots: move rt_prepared.roots
-        }
-        let sel_discards = move rt_prepared.discards
-        match try light_cljs.compiler_reader.select_cljs(inp.source, mut sel_tree, mut sel_discards) {
+        match try light_cljs.compiler_reader.select_cljs(inp.source, mut rt_prepared.tree, mut rt_prepared.discards) {
             .Ok(_) => ()
             .Err(e) => fail LocatedAnalysisError {
                 source_index: inp.source_index,
                 half: .Runtime,
                 error: light_cljs.ir.AnalysisError {
                     kind: .MacroExpansion(e.message),
-                    span: light_cljs.tokenizer.Span { start: e.span.start, end: e.span.end }
+                    span: katamari.tokenizer.Span { start: e.span.start, end: e.span.end }
                 }
             }
-        }
-        rt_prepared = CompilerSyntaxOut {
-            nodes: move sel_tree.nodes,
-            roots: move sel_tree.roots,
-            discards: move sel_discards
         }
     }
 
@@ -2601,12 +2590,7 @@ priv fn NamespaceAnalysis.analyze_one_owned_io_inner(
     let a_opt: Option<Analyzer> = match inp.compile_half {
         .Some(cljc) => {
             let cljc_prep = compiler_syntax_owned(cljc.source, move cljc.syntax)
-            let cljc_sel = light_cljs.parser.SyntaxTree {
-                nodes: move cljc_prep.nodes,
-                roots: move cljc_prep.roots
-            }
-            let cljc_sel_discards = move cljc_prep.discards
-            match try light_cljs.compiler_reader.select_cljs(cljc.source, mut cljc_sel, mut cljc_sel_discards) {
+            match try light_cljs.compiler_reader.select_cljs(cljc.source, mut cljc_prep.tree, mut cljc_prep.discards) {
                 .Ok(_) => ()
                 .Err(e) => {
                     na.program = move program
@@ -2618,15 +2602,10 @@ priv fn NamespaceAnalysis.analyze_one_owned_io_inner(
                         half: .CompileTime,
                         error: light_cljs.ir.AnalysisError {
                             kind: .MacroExpansion(e.message),
-                            span: light_cljs.tokenizer.Span { start: e.span.start, end: e.span.end }
+                            span: katamari.tokenizer.Span { start: e.span.start, end: e.span.end }
                         }
                     }
                 }
-            }
-            cljc_prep = CompilerSyntaxOut {
-                nodes: move cljc_sel.nodes,
-                roots: move cljc_sel.roots,
-                discards: move cljc_sel_discards
             }
             let rt_source_name = res_c.source_name.clone()
             let rt_rc = res_c.reader_conditionals
@@ -2635,7 +2614,7 @@ priv fn NamespaceAnalysis.analyze_one_owned_io_inner(
             res_c.reader_conditionals = true
             let a = new_analyzer(
                 cljc.source,
-                move cljc_prep.nodes,
+                move cljc_prep.tree,
                 move cljc_prep.discards,
                 inp.name,
                 move aliases_c,
@@ -2676,11 +2655,11 @@ priv fn NamespaceAnalysis.analyze_one_owned_io_inner(
             a.two_file_runtime_path = move rt_path
             provide { ResolutionBase.Empty } {
                 register_namespace_context(mut a)
-                let cljc_body_roots = skip_ns_header_roots(a.nodes.view_of(), cljc.source, cljc_prep.roots.view_of())
-                let rt_body_roots = skip_ns_header_roots(rt_prepared.nodes.view_of(), inp.source, rt_prepared.roots.view_of())
+                let cljc_body_roots = skip_ns_header_roots(a.syntax, cljc.source)
+                let rt_body_roots = skip_ns_header_roots(rt_prepared.tree, inp.source)
                 let cljc_ctx: light_cljs.ir.ExprContext = if rt_body_roots.len() > 0 { .Discard } else { ctx }
                 let cljc_res = try {
-                    let cr = an_body(mut a, cljc_body_roots, light_cljs.tokenizer.Span { start: 0, end: cljc.source.len() }, cljc_ctx)?
+                    let cr = an_body(mut a, cljc_body_roots, katamari.tokenizer.Span { start: 0, end: cljc.source.len() }, cljc_ctx)?
                     an_read_discards_before(mut a, cljc.source.len())?
                     cr
                 }
@@ -2689,11 +2668,11 @@ priv fn NamespaceAnalysis.analyze_one_owned_io_inner(
                         err_out = .Some(LocatedAnalysisError { source_index: inp.source_index, half: .CompileTime, error: e })
                     }
                     .Ok(cljc_root) => {
-                        let has_cljc_forms = cljc_prep.roots.len() > 1
+                        let has_cljc_forms = a.syntax.roots.len() > 1
                         a.two_file_in_runtime = true
                         a.compile_half = false
                         a.source = inp.source.clone()
-                        a.nodes = move rt_prepared.nodes
+                        a.syntax = move rt_prepared.tree
                         a.discards = move rt_prepared.discards
                         a.next_discard = 0
                         a.generated = []
@@ -2706,7 +2685,7 @@ priv fn NamespaceAnalysis.analyze_one_owned_io_inner(
                         a.resolution.reader_conditionals = rt_rc
                         if rt_body_roots.len() > 0 {
                             let rt_res = try {
-                                let rr = an_body(mut a, rt_body_roots, light_cljs.tokenizer.Span { start: 0, end: inp.source.len() }, ctx)?
+                                let rr = an_body(mut a, rt_body_roots, katamari.tokenizer.Span { start: 0, end: inp.source.len() }, ctx)?
                                 an_read_discards_before(mut a, inp.source.len())?
                                 rr
                             }
@@ -2717,7 +2696,7 @@ priv fn NamespaceAnalysis.analyze_one_owned_io_inner(
                                 .Ok(rt_root) => {
                                     ns_root = if has_cljc_forms {
                                         let do_sp = an_push_expr2(mut a, cljc_root, rt_root)
-                                        an_push(mut a, .Do(do_sp), light_cljs.tokenizer.Span { start: 0, end: inp.source.len() }, ctx)
+                                        an_push(mut a, .Do(do_sp), katamari.tokenizer.Span { start: 0, end: inp.source.len() }, ctx)
                                     } else {
                                         rt_root
                                     }
@@ -2742,7 +2721,7 @@ priv fn NamespaceAnalysis.analyze_one_owned_io_inner(
         .None => {
             let a = new_analyzer(
                 inp.source,
-                move rt_prepared.nodes,
+                move rt_prepared.tree,
                 move rt_prepared.discards,
                 inp.name,
                 move aliases_c,
@@ -2777,9 +2756,9 @@ priv fn NamespaceAnalysis.analyze_one_owned_io_inner(
             a.in_namespace_analysis = true
             provide { ResolutionBase.Empty } {
                 register_namespace_context(mut a)
-                let body_roots = skip_ns_header_roots(a.nodes.view_of(), inp.source, rt_prepared.roots.view_of())
+                let body_roots = skip_ns_header_roots(a.syntax, inp.source)
                 let body_res = try {
-                    let r = an_body(mut a, body_roots, light_cljs.tokenizer.Span { start: 0, end: inp.source.len() }, ctx)?
+                    let r = an_body(mut a, body_roots, katamari.tokenizer.Span { start: 0, end: inp.source.len() }, ctx)?
                     an_read_discards_before(mut a, inp.source.len())?
                     r
                 }
@@ -4143,7 +4122,7 @@ pub fn NamespaceAnalysis.finish_and_extract_drops(
         let roots_sp = na.program.push_expr_slice(na.roots.view_of())
         na.program.exprs.push(light_cljs.ir.Expr {
             kind: .Do(roots_sp),
-            span: light_cljs.tokenizer.Span { start: 0, end: 0 },
+            span: katamari.tokenizer.Span { start: 0, end: 0 },
             context: .Return,
             source_index: 0,
             compile_half: false
@@ -4216,16 +4195,13 @@ pub fn analyze_namespaces(
             active_snapshot_watermark = 0
         }
         let prepared = if inp.resolution.reader_conditionals {
-            let sel_tree = light_cljs.parser.SyntaxTree {
-                nodes: clone_nodes(inp.syntax.nodes),
-                roots: clone_node_ids(inp.syntax.roots)
-            }
-            let sel_discards: Vec<light_cljs.parser.NodeId> = []
+            let sel_tree = inp.syntax.clone()
+            let sel_discards: Vec<katamari.syntax.NodeId> = []
             match try light_cljs.compiler_reader.select_cljs(inp.source, mut sel_tree, mut sel_discards) {
                 .Ok(_) => ()
                 .Err(e) => fail light_cljs.ir.AnalysisError {
                     kind: .MacroExpansion(e.message),
-                    span: light_cljs.tokenizer.Span { start: e.span.start, end: e.span.end }
+                    span: katamari.tokenizer.Span { start: e.span.start, end: e.span.end }
                 }
             }
             compiler_syntax(inp.source, sel_tree)
@@ -4245,10 +4221,10 @@ pub fn analyze_namespaces(
         let reqs_c: Vec<str> = Vec.with_capacity(inp.r#requires.len())
         for ri in 0..inp.r#requires.len() { reqs_c.push(inp.r#requires[ri].clone()) }
         let res_c = inp.resolution.duplicate()
-        let err_sp = if prepared.roots.len() > 0 {
-            prepared.nodes[prepared.roots[0].index].span
+        let err_sp = if prepared.tree.roots.len() > 0 {
+            prepared.tree.nodes[prepared.tree.roots[0].index].span
         } else {
-            light_cljs.tokenizer.Span { start: 0, end: inp.source.len() }
+            katamari.tokenizer.Span { start: 0, end: inp.source.len() }
         }
         // Validate :refer entries before body analysis
         for ri in 0..res_c.refers.len() {
@@ -4288,7 +4264,7 @@ pub fn analyze_namespaces(
         let ns_scope: Option<u64> = scope
         let a = new_analyzer(
             inp.source,
-            move prepared.nodes,
+            move prepared.tree,
             move prepared.discards,
             inp.name,
             move aliases_c,
@@ -4303,16 +4279,21 @@ pub fn analyze_namespaces(
             ns_scope
         )
         // Skip leading (ns ...) form when present
-        let start_idx: u64 = if prepared.roots.len() > 0 {
-            match a.nodes[prepared.roots[0].index].kind {
-                .Collection { kind: .List, children } => {
+        let start_idx: u64 = if a.syntax.roots.len() > 0 {
+            let first_root = a.syntax.roots[0]
+            while a.syntax.nodes[first_root.index].kind is .Metadata { target, .. } {
+                first_root = target
+            }
+            match a.syntax.nodes[first_root.index].kind {
+                .Collection { kind: .List, children: range } => {
+                    let children = a.syntax.child_slice(range)
                     if children.len() > 0 && an_spelling(a, children[0]) == "ns" { 1 } else { 0 }
                 }
                 _ => 0
             }
         } else { 0 }
-        let body_roots: Vec<light_cljs.parser.NodeId> = Vec.with_capacity(prepared.roots.len() - start_idx)
-        for k in start_idx..prepared.roots.len() { body_roots.push(prepared.roots[k]) }
+        let body_roots: Vec<katamari.syntax.NodeId> = Vec.with_capacity(a.syntax.roots.len() - start_idx)
+        for k in start_idx..a.syntax.roots.len() { body_roots.push(a.syntax.roots[k]) }
         let ctx: light_cljs.ir.ExprContext = if ii + 1 == inputs.len() { .Return } else { .Discard }
         register_namespace_context(mut a)
         a.macro_host = std.mem.replace(mut macro_host, light_cljs.macro_host.MacroHost.new())
@@ -4326,7 +4307,7 @@ pub fn analyze_namespaces(
         a.js_globals_index = std.mem.replace(mut js_globals_index, Map.new())
         a.js_globals_indexed = js_globals_indexed
         a.in_namespace_analysis = true
-        let ns_root = an_body(mut a, body_roots, light_cljs.tokenizer.Span { start: 0, end: inp.source.len() }, ctx)?
+        let ns_root = an_body(mut a, body_roots, katamari.tokenizer.Span { start: 0, end: inp.source.len() }, ctx)?
         an_read_discards_before(mut a, inp.source.len())?
         a.program.namespace_entries.insert(ns_root, inp.name.clone())
         let range = ExprRange { start: a.first_expr, end: a.program.exprs.len() }
@@ -4403,7 +4384,7 @@ pub fn analyze_namespaces(
         let roots_sp = program.push_expr_slice(root_exprs.view_of())
         program.exprs.push(light_cljs.ir.Expr {
             kind: .Do(roots_sp),
-            span: light_cljs.tokenizer.Span { start: 0, end: 0 },
+            span: katamari.tokenizer.Span { start: 0, end: 0 },
             context: .Return,
             source_index: 0,
             compile_half: false
@@ -4556,7 +4537,7 @@ pub fn analyze_interactive_step(
     mut state: InteractiveState
     name: str
     source: str
-    syntax: light_cljs.parser.SyntaxTree
+    syntax: katamari.syntax.SyntaxTree
     ns: str
     aliases: [AliasPair]
     r#requires: [str]
@@ -4594,7 +4575,7 @@ priv fn restore_global_flags(mut g: light_cljs.ir.GlobalBinding, b: u8) {
 
 priv fn form_may_mutate_types(
     source: str
-    syntax: light_cljs.parser.SyntaxTree
+    syntax: katamari.syntax.SyntaxTree
     has_macros: bool
 ) -> bool {
     if has_macros { return true }
@@ -4621,7 +4602,7 @@ pub fn analyze_interactive_step_io(
     mut state: InteractiveState
     name: str
     source: str
-    syntax: light_cljs.parser.SyntaxTree
+    syntax: katamari.syntax.SyntaxTree
     ns: str
     aliases: [AliasPair]
     r#requires: [str]
@@ -4639,7 +4620,7 @@ pub fn analyze_interactive_step_sh(
     mut state: InteractiveState
     name: str
     source: str
-    syntax: light_cljs.parser.SyntaxTree
+    syntax: katamari.syntax.SyntaxTree
     ns: str
     aliases: [AliasPair]
     r#requires: [str]
@@ -4655,7 +4636,7 @@ pub fn analyze_for_emit_io(
     mut state: InteractiveState
     name: str
     source: str
-    syntax: light_cljs.parser.SyntaxTree
+    syntax: katamari.syntax.SyntaxTree
     ns: str
     aliases: [AliasPair]
     r#requires: [str]
@@ -4677,7 +4658,7 @@ pub fn analyze_for_emit_sh(
     mut state: InteractiveState
     name: str
     source: str
-    syntax: light_cljs.parser.SyntaxTree
+    syntax: katamari.syntax.SyntaxTree
     ns: str
     aliases: [AliasPair]
     r#requires: [str]
@@ -4729,7 +4710,7 @@ pub fn analyze_for_emit_sh(
     let next_scope = state.scope_counter + 1
     let a = new_analyzer(
         source,
-        move prepared.nodes,
+        move prepared.tree,
         move prepared.discards,
         ns,
         move alias_vec,
@@ -4773,7 +4754,8 @@ pub fn analyze_for_emit_sh(
     let root_res: Result<light_cljs.ir.ExprId, light_cljs.ir.AnalysisError> = provide { ResolutionBase.Empty } {
         register_namespace_context(mut a)
         try {
-            let root = an_body(mut a, prepared.roots, light_cljs.tokenizer.Span { start: 0, end: source.len() }, .Return)?
+            let roots = std.mem.take(mut a.syntax.roots)
+            let root = an_body(mut a, roots, katamari.tokenizer.Span { start: 0, end: source.len() }, .Return)?
             an_read_discards_before(mut a, source.len())?
             match try an_drain_deferred(mut a) {
                 .Ok(_) => ()

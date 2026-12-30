@@ -45,8 +45,9 @@
     :expected collection-program-expected}
    {:label "shared-namespaces" :root "tests/fixtures/namespaces/shared" :entry "shared.main"
     :expected "leaf\nlogic\nmain\n7 7 9 13 13 6 8 9\n5 7 3 42 42 42 20 23 23 23 23\ntrue true true true new/ :shared.portable/key namespace doc 5\n"
-    :two-file-duplicate-file "shared/choice.cljc"
-    :two-file-duplicate-error "shared.choice/value is defined in both halves"
+    :two-file-duplicate {:file "shared/choice.cljc"
+                         :form "(def value #?(:clj 30 :cljs 40))"
+                         :error "shared.choice/value is defined in both halves"}
     :known-blood-output "leaf\nlogic\nmain\n7 7 9 13 13 6 8 9\n5 7 3 42 42 42 20 23 23 23 23\ntrue true true true / :shared.portable/key null 5\n"
     :known-blood-gap-reason "Blood macro &env :ns does not yet populate namespace symbol metadata or :doc (set_namespace_symbol)"}
    {:label "overload-namespaces" :root "tests/fixtures/namespaces/functions" :entry "functions.main"
@@ -509,37 +510,38 @@
                 (when (not= n0 n1)
                   (fail! (str "UPSTREAM DISCREPANCY for " (:id c) ": release=" l0 " checkout=" l1)))))))))))
 
+(defn check-two-file-duplicate! [bin root prog opts artifacts-dir]
+  (when-let [{:keys [file form error]} (:two-file-duplicate prog)]
+    ;; The original .cljc and .cljs each define a different name. Introduce
+    ;; the collision only in the copy used for the negative check.
+    (let [src (io/file (str artifacts-dir) (str "ns-dup-" (:label prog)))]
+      (fs/copy-tree root src)
+      (spit (io/file src file) (str "\n" form "\n") :append true)
+      (let [cmd [bin "compile" "--no-cache" "--optimize" (:optimize opts)
+                 "--entry" (:entry prog) "--source-paths" (.getPath src)]
+            result (run-proc-bounded! cmd {:timeout-sec (:timeout opts)
+                                           :label (str "ns-blood-dup-" (:label prog))
+                                           :artifacts-dir artifacts-dir
+                                           :allow-fail? true})]
+        (when (zero? (:exit result))
+          (fail! (str "Expected two-file duplicate error for " (:label prog) " (" file ")")))
+        (when-not (str/includes? (:err result) error)
+          (fail! (str "Unexpected error for two-file duplicate in " (:label prog)
+                      "\n  expected substring: " error "\n  actual stderr: " (:err result))))))))
+
 (defn run-namespace-programs [refs opts artifacts-dir]
   (let [bin (str (fs/absolutize (:bin opts)))]
     (doseq [prog namespace-programs]
       (let [root (str (fs/absolutize (:root prog)))
             is-exported? (some? (:exported prog))
-            compile-root (if-let [dup-file (:two-file-duplicate-file prog)]
-                           (let [dup-err (:two-file-duplicate-error prog)
-                                 dup-cmd [bin "compile" "--no-cache" "--optimize" (:optimize opts)
-                                          "--entry" (:entry prog) "--source-paths" root]
-                                 dup-res (run-proc-bounded! dup-cmd {:timeout-sec (:timeout opts)
-                                                                     :label (str "ns-blood-dup-" (:label prog))
-                                                                     :artifacts-dir artifacts-dir
-                                                                     :allow-fail? true})]
-                             (when (zero? (:exit dup-res))
-                               (fail! (str "Expected two-file duplicate error for " (:label prog) " (" dup-file ")")))
-                             (when-not (str/includes? (:err dup-res) dup-err)
-                               (fail! (str "Unexpected error for two-file duplicate in " (:label prog)
-                                           "\n  expected substring: " dup-err
-                                           "\n  actual stderr: " (:err dup-res))))
-                             (let [tmp-src (io/file (str artifacts-dir) (str "ns-src-" (:label prog)))]
-                               (fs/copy-tree root tmp-src {:replace-existing true})
-                               (fs/delete (fs/path tmp-src dup-file))
-                               (.getPath tmp-src)))
-                           root)
+            _ (check-two-file-duplicate! bin root prog opts artifacts-dir)
             cmd (if is-exported?
                   [bin "compile" "--no-cache" "--optimize" (:optimize opts)
                    "--entry" (:entry prog) "--esm"
                    "--export" (str "default=" (:entry prog) "/" (:exported prog))
-                   "--source-paths" compile-root]
+                   "--source-paths" root]
                   [bin "compile" "--no-cache" "--optimize" (:optimize opts)
-                   "--entry" (:entry prog) "--source-paths" compile-root])
+                   "--entry" (:entry prog) "--source-paths" root])
             comp-res (run-proc-bounded! cmd {:timeout-sec (:timeout opts)
                                              :label (str "ns-blood-" (:label prog))
                                              :artifacts-dir artifacts-dir})

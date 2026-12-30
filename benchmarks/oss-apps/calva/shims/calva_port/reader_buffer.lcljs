@@ -1,0 +1,16 @@
+(ns calva-port.reader-buffer)
+
+;; Match goog.string.StringBuffer's mutable field and shared methods.
+(deftype ReaderBuffer [^:mutable text]
+  Object
+  (append [this ch]
+    (set! text (str text (js/String ch)))
+    this)
+  (toString [_] text)
+  (getLength [_] (.-length text))
+  (clear [_] (set! text ""))
+  (set [_ s] (set! text (js/String s))))
+
+(defn buffer
+  ([] (ReaderBuffer. ""))
+  ([init] (ReaderBuffer. (if (nil? init) "" (js/String init)))))

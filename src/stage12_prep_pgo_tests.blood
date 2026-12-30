@@ -4,7 +4,7 @@ namespace light_cljs.stage12_prep_pgo_tests
 // inline `:or` map destructuring and `for` closure captures), PagedBitSet,
 // parallel optimizer/emitter consistency, and frontend UTF-16/HAMT/hash paths.
 
-priv fn analyze_src(src: str) -> light_cljs.ir.Program fails { light_cljs.parser.ParseError, light_cljs.ir.AnalysisError } {
+priv fn analyze_src(src: str) -> light_cljs.ir.Program fails { katamari.syntax.ParseError, light_cljs.ir.AnalysisError } {
     let tree = light_cljs.parser.parse(src)?
     light_cljs.analyzer.analyze(src, tree)?
 }
@@ -20,7 +20,7 @@ priv fn analyze_src_err(src: str) -> str {
     }
 }
 
-priv fn emit_js(src: str) -> str fails { light_cljs.parser.ParseError, light_cljs.ir.AnalysisError } {
+priv fn emit_js(src: str) -> str fails { katamari.syntax.ParseError, light_cljs.ir.AnalysisError } {
     let prog = analyze_src(src)?
     let ctx = light_cljs.application.PrepareContext.for_level(.Prepare, false)
     let app = light_cljs.application.prepare_owned_application_ctx(move prog, light_cljs.application.ApplicationOptions.new(.None), ctx)

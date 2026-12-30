@@ -1,0 +1,359 @@
+namespace katamari.syntax_tests
+
+priv fn features() -> katamari.syntax.Features {
+    .Pair { first: "lcljs", second: "cljs" }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn selects_fixed(raw: [u8]) -> bool {
+    features().selects(raw)
+}
+
+test "reader features select the first branch before validating nested conditionals" {
+    assert selects_fixed(b":lcljs") && selects_fixed(b":cljs") && selects_fixed(b":default")
+    assert !selects_fixed(b":ns/cljs") && !selects_fixed(b":clj")
+    let jolt = katamari.syntax.Features.Pair { first: "jolt", second: "clj" }
+    let src = "#?(:cljs #?(:else 1) :clj 2 :none 3)"
+    check_tree(src, katamari.syntax.parse(src, jolt.clone())?)
+    assert_parse_error(src, .ReservedConditionalFeature(.Else))
+    let other = "#?(:clj #?(:none 1) :cljs 2 :else 3)"
+    check_tree(other, katamari.syntax.parse(other, features())?)
+    let err = try katamari.syntax.parse(other, jolt)
+    assert err is .Err(e) && e.kind == .ReservedConditionalFeature(.NoneFeature)
+
+    let custom = katamari.syntax.Features.Custom(["app/fast", ":other"])
+    let named = "#?(:fast #?(:else 1) :app/fast 2 :other #?(:none 3))"
+    check_tree(named, katamari.syntax.parse(named, custom)?)
+    let empty = "#?(:jolt #?(:none 1) :default 2 :else 3)"
+    check_tree(empty, katamari.syntax.parse(empty, .Custom([]))?)
+}
+
+test "nested discards and symbolic values preserve only retained arena data" {
+    let bytes: [u8] = r#"[a #_["x\n"] ## #_["y\t"] Inf "z\uDFFF"] #_["q\n"] [("a\t") "b\x"]"#
+    let parser = katamari.syntax.Parser.new(features())
+    let .Some(root) = parser.read_form(bytes)? else { assert false; return }
+    let .Collection { children, .. } = parser.tree.nodes[root.index].kind else { assert false; return }
+    let ids = parser.tree.child_slice(children)
+    assert parser.tree.children.len() == 3 && ids.len() == 3
+    assert parser.tree.nodes[ids[0].index].kind is .Symbol
+    assert parser.tree.nodes[ids[1].index].kind is .SymbolicValue(.Infinity)
+    assert parser.tree.strings == ['z', 0xdfff]
+
+    let p = katamari.syntax.Parser.new(features()).retaining_discards()
+    assert p.read_form(bytes)?.is_some()
+    assert p.discarded.len() == 2 && p.tree.children.len() == 5
+    assert p.tree.strings == ['x', '\n', 'y', '\t', 'z', 0xdfff]
+    let before = p.tree.clone()
+    let err = try p.read_form(bytes)
+    assert err is .Err(e) && e.kind == .InvalidEscape
+    assert p.tree == before && p.discarded.len() == 2
+    assert p.read_form(bytes)?.is_none()
+}
+
+test "offset parser rolls back retained discards and nodes on a conditional error" {
+    let bytes: [u8] = "λ #_x 1 #_y #?(:cljs #?(:else 2)) 3"
+    let p = katamari.syntax.Parser.at_offset(3, features()).retaining_discards()
+    let .Some(id) = p.read_form(bytes)? else { assert false; return }
+    assert p.tree.nodes[id.index].span == katamari.tokenizer.Span { start: 7, end: 8 }
+    assert p.position() == 8 && p.discarded.len() == 1
+    let mark = p.tree.nodes.len()
+    let err = try p.read_form(bytes)
+    assert err is .Err(e) && e.kind == .ReservedConditionalFeature(.Else)
+    assert p.tree.nodes.len() == mark && p.discarded.len() == 1
+    assert p.read_form(bytes)?.is_none()
+}
+
+priv fn check_tokens(source: str, expected: Vec<(katamari.tokenizer.TokenKind, str)>) {
+    let tokens = katamari.tokenizer.tokenize(source)
+    assert tokens.len() == expected.len()
+    let bytes: [u8] = source
+    for i in 0..tokens.len() {
+        let tok = tokens[i]
+        let (exp_kind, exp_text) = expected[i]
+        assert tok.kind == exp_kind
+        let exp_bytes: [u8] = exp_text
+        assert katamari.literals.bytes_eq(bytes, tok.span.start, tok.span.end, exp_bytes)
+    }
+}
+
+priv fn parse_root_kind(source: str) -> katamari.syntax.NodeKind fails { katamari.syntax.ParseError } {
+    let tree = katamari.syntax.parse(source, features())?
+    assert tree.roots.len() == 1
+    let root = tree.roots[0]
+    tree.nodes[root.index].kind
+}
+
+priv fn assert_parse_error(source: str, expected: katamari.syntax.ErrorKind) {
+    let res = try katamari.syntax.parse(source, features())
+    assert res is .Err(err) && err.kind == expected
+}
+
+priv fn check_tree(source: str, tree: katamari.syntax.SyntaxTree) {
+    let n = source.len()
+    for i in 0..tree.nodes.len() {
+        let sp = tree.nodes[i].span
+        assert sp.start < sp.end
+        assert sp.end <= n
+        assert source.is_char_boundary(sp.start)
+        assert source.is_char_boundary(sp.end)
+        match tree.nodes[i].kind {
+            .Collection { children, .. } => {
+                for cid in tree.child_slice(children) {
+                    assert cid.index < i
+                    let csp = tree.nodes[cid.index].span
+                    assert sp.start <= csp.start && csp.end <= sp.end
+                }
+            }
+            .Prefix { form, .. } => {
+                assert form.index < i
+                let csp = tree.nodes[form.index].span
+                assert sp.start <= csp.start && csp.end <= sp.end
+            }
+            .Metadata { metadata, target } => {
+                assert metadata.index < i && target.index < i
+            }
+            .Tagged { tag, form } => {
+                assert tag.index < i && form.index < i
+            }
+            .ReadEval { form } => {
+                assert form.index < i
+            }
+            .Conditional { branches, .. } => {
+                assert branches.index < i
+            }
+            .NamespacedMap { map, .. } => {
+                assert map.index < i
+            }
+            .Argument { index: .Some(id), .. } => {
+                assert id.index < i
+            }
+            _ => ()
+        }
+    }
+    for r in tree.roots {
+        assert r.index < tree.nodes.len()
+    }
+}
+
+test "tokenizer basic example and utf8 byte spans" {
+    check_tokens("(+ 1 2)", [
+        (.OpenParen, "(")
+        (.Atom, "+")
+        (.Atom, "1")
+        (.Atom, "2")
+        (.CloseParen, ")")
+    ])
+    let toks = katamari.tokenizer.tokenize("(café,λ)🦀")
+    assert toks.len() == 5
+    assert toks[1].span == katamari.tokenizer.Span { start: 1, end: 6 }
+    assert toks[2].span == katamari.tokenizer.Span { start: 7, end: 9 }
+    assert toks[4].span == katamari.tokenizer.Span { start: 10, end: 14 }
+}
+
+test "tokenizer empty, whitespace, and fused eof" {
+    let sources: Vec<str> = ["", " \t\n\r\x0b\x0c ", ",,,", " ,\t,\n,\r,\x0b,\x0c,"]
+    for s in sources {
+        assert katamari.tokenizer.tokenize(s).is_empty()
+    }
+    let fused_sources: Vec<str> = ["", " ", "a", "λ", "()", "a ,\n"]
+    for s in fused_sources {
+        let bytes: [u8] = s
+        let t = katamari.tokenizer.Tokenizer.new()
+        while t.next(bytes).is_some() {}
+        for _ in 0..8 {
+            assert t.next(bytes).is_none()
+        }
+    }
+}
+
+test "tokenizer number terminators and dispatch prefixes" {
+    check_tokens("1:kw 2'x -3#tag +4% 5@x 6^x 7`x 8~x foo#'bar:kw%", [
+        (.Atom, "1")
+        (.Atom, ":kw")
+        (.Atom, "2")
+        (.Quote, "'")
+        (.Atom, "x")
+        (.Atom, "-3")
+        (.Dispatch, "#")
+        (.Atom, "tag")
+        (.Atom, "+4")
+        (.Atom, "%")
+        (.Atom, "5")
+        (.Deref, "@")
+        (.Atom, "x")
+        (.Atom, "6")
+        (.Metadata, "^")
+        (.Atom, "x")
+        (.Atom, "7")
+        (.SyntaxQuote, "`")
+        (.Atom, "x")
+        (.Atom, "8")
+        (.Unquote, "~")
+        (.Atom, "x")
+        (.Atom, "foo#'bar:kw%")
+    ])
+    check_tokens("#_#_(x)y #?(:cljs a) #?@(:cljs [b]) #=(+ 1 2)", [
+        (.Discard, "#_")
+        (.Discard, "#_")
+        (.OpenParen, "(")
+        (.Atom, "x")
+        (.CloseParen, ")")
+        (.Atom, "y")
+        (.ReaderConditional, "#?")
+        (.OpenParen, "(")
+        (.Atom, ":cljs")
+        (.Atom, "a")
+        (.CloseParen, ")")
+        (.ReaderConditionalSplicing, "#?@")
+        (.OpenParen, "(")
+        (.Atom, ":cljs")
+        (.OpenBracket, "[")
+        (.Atom, "b")
+        (.CloseBracket, "]")
+        (.CloseParen, ")")
+        (.ReadEval, "#=")
+        (.OpenParen, "(")
+        (.Atom, "+")
+        (.Atom, "1")
+        (.Atom, "2")
+        (.CloseParen, ")")
+    ])
+}
+
+test "tokenizer unicode whitespace exceptions and lexical errors" {
+    let ws: Vec<str> = [
+        "\u{1680}", "\u{2000}", "\u{2006}", "\u{2008}", "\u{200a}",
+        "\u{2028}", "\u{2029}", "\u{205f}", "\u{3000}"
+    ]
+    for sep in ws {
+        assert katamari.tokenizer.tokenize(sep).is_empty()
+        check_tokens("λ${sep}café", [(.Atom, "λ"), (.Atom, "café")])
+    }
+    let non_ws: Vec<str> = ["\u{85}", "\u{a0}", "\u{180e}", "\u{2007}", "\u{202f}", "\u{200b}", "\u{feff}"]
+    for sep in non_ws {
+        let s = "λ${sep}café"
+        check_tokens(s, [(.Atom, s.clone())])
+    }
+    check_tokens("\"λ", [(.ErrUnterminatedString, "\"λ")])
+    check_tokens("#\"λ", [(.ErrUnterminatedRegex, "#\"λ")])
+    check_tokens("\\", [(.ErrMissingCharacter, "\\")])
+    check_tokens("#", [(.ErrMissingDispatch, "#")])
+    check_tokens("#<x>", [(.ErrUnreadableForm, "#<"), (.Atom, "x>")])
+}
+
+test "parser incremental top-level forms and rollback on error" {
+    let source = "(+ 1 2) café"
+    let bytes: [u8] = source
+    let p = katamari.syntax.Parser.new(features())
+    let .Some(first) = p.read_form(bytes)? else { assert false; return }
+    assert first.index == 3
+    assert p.tree.nodes.len() == 4
+    assert p.tree.nodes[first.index].span == katamari.tokenizer.Span { start: 0, end: 7 }
+    assert p.tree.nodes[0].kind is .Symbol
+    assert p.tree.nodes[1].kind is .Number(.Integer)
+    let .Some(second) = p.read_form(bytes)? else { assert false; return }
+    assert p.tree.nodes[second.index].span == katamari.tokenizer.Span { start: 8, end: 13 }
+    assert p.read_form(bytes)?.is_none()
+    assert p.read_form(bytes)?.is_none()
+
+    let bad = "x [)"
+    let bad_bytes: [u8] = bad
+    let p2 = katamari.syntax.Parser.new(features())
+    let .Some(_) = p2.read_form(bad_bytes)? else { assert false; return }
+    let r = try p2.read_form(bad_bytes)
+    assert r is .Err(_)
+    assert p2.tree.nodes.len() == 1
+    assert p2.read_form(bad_bytes)?.is_none()
+}
+
+test "parser symbols, keywords, numbers, strings, and characters" {
+    let syms: Vec<str> = ["+", "-", "/", "ns//", "foo'", "foo#", "x:kw", "%1:kw", "café", "λ", "𐐀", "nilx"]
+    for s in syms {
+        assert parse_root_kind(s)? is .Symbol
+    }
+    assert parse_root_kind("nil")? is .Nil
+    assert parse_root_kind("true")? is .Boolean(true)
+    assert parse_root_kind("false")? is .Boolean(false)
+    assert parse_root_kind(":ns/name")? is .Keyword { auto_resolve: false }
+    assert parse_root_kind("::alias/name")? is .Keyword { auto_resolve: true }
+
+    let ints: Vec<str> = ["0", "-0", "+42", "077", "0xff", "0XFE", "2r101", "36rN", "36r10N"]
+    for v in ints {
+        assert parse_root_kind(v)? is .Number(.Integer)
+    }
+    assert parse_root_kind("42N")? is .Number(.BigInteger)
+    assert parse_root_kind("1.25M")? is .Number(.Decimal)
+    assert parse_root_kind("1.0")? is .Number(.Float)
+    assert parse_root_kind("1/2")? is .Number(.Ratio)
+
+    let bad_nums: Vec<str> = ["1x", "09", "09N", "0x", "0xG", "1e", "2e+", "1.2.3", "2r102", "2r10N", "1r0", "37r0", "1/0", "1/000", "1/-2", "١", "1Nf"]
+    for v in bad_nums {
+        assert_parse_error(v, .InvalidNumber)
+    }
+    let bad_syms: Vec<str> = ["a/", "/a", "a/b/c", "a/1", "a:"]
+    for v in bad_syms {
+        assert_parse_error(v, .InvalidSymbol)
+    }
+    let bad_kws: Vec<str> = [":", "::", ":::x", ":a:", ":a/", ":a/1"]
+    for v in bad_kws {
+        assert_parse_error(v, .InvalidKeyword)
+    }
+
+    // String UTF-16 decoding including unpaired surrogates
+    let surr = r#""\uD800\uDC00\uDFFF""#
+    let tree = katamari.syntax.parse(surr, features())?
+    let surr_kind = tree.nodes[tree.roots[0].index].kind
+    let .String(sv) = surr_kind else { assert false; return }
+    let u16s = sv.to_utf16(surr, tree.strings)
+    assert u16s.len() == 3
+    assert u16s[0] == 0xd800 && u16s[1] == 0xdc00 && u16s[2] == 0xdfff
+
+    // Characters
+    assert parse_root_kind(r"\λ")? is .Character(0x03bb)
+    assert parse_root_kind(r"\space")? is .Character(32)
+    assert parse_root_kind(r"\o141")? is .Character(97)
+    assert parse_root_kind(r"\u03bb")? is .Character(0x03bb)
+    assert parse_root_kind(r"\uＦＦ４１")? is .Character(0xff41)
+    assert_parse_error(r"\uD800", .InvalidCharacter)
+    assert_parse_error(r"\😀", .InvalidCharacter)
+}
+
+test "parser conditionals, anonymous fn arguments, discards, and line index" {
+    let fn_src = "#(% %1 %&rest %1:kw)"
+    let fn_tree = katamari.syntax.parse(fn_src, features())?
+    check_tree(fn_src, fn_tree)
+    let .Collection { children, .. } = fn_tree.nodes[fn_tree.roots[0].index].kind else { assert false; return }
+    assert fn_tree.child_slice(children).len() == 6
+
+    assert_parse_error("#(#())", .NestedAnonymousFunction)
+    assert_parse_error("#(%foo)", .InvalidArgument)
+    assert_parse_error("#(%1.2)", .InvalidArgument)
+
+    // Conditionals skip feature validation after selected branch
+    let ok_conds: Vec<str> = [
+        "(ns a.core)\n(def x #?(:clj 1 :cljs 2 :jank (cpp/== 1 2) :else false))"
+        "#?(:lcljs 1 :else 2 :none 3)"
+        "#?(:default 1 :else 2)"
+        "#?(:clj #?(:jank 1 :else 2) :cljs 3)"
+        "[#?@(:clj [1] :cljs [2 3] :else [false])]"
+    ]
+    for s in ok_conds {
+        let t = katamari.syntax.parse(s, features())?
+        check_tree(s, t)
+    }
+    assert_parse_error("#?(:clj 1 :else 2)", .ReservedConditionalFeature(.Else))
+    assert_parse_error("#?(:clj 1 :none 2)", .ReservedConditionalFeature(.NoneFeature))
+    assert_parse_error("#?(:cljs 1 :else)", .InvalidConditional)
+    assert_parse_error("{:a}", .OddMap)
+
+    // LineIndex
+    let li_src = "λ\r\nx\r\x0cy\rz\n"
+    let idx = katamari.syntax.LineIndex.new(li_src)
+    assert idx.line_column(0) == .Some((1, 1))
+    assert idx.line_column(2) == .Some((1, 3))
+    assert idx.line_column(4) == .Some((2, 1))
+    assert idx.line_column(7) == .Some((3, 1))
+    assert idx.line_column(9) == .Some((4, 1))
+    assert idx.line_column(11) == .Some((5, 1))
+    assert idx.line_column(li_src.len() + 1).is_none()
+}

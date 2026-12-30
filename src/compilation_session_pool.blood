@@ -279,6 +279,7 @@ pub fn EngineWorkerSlot.fork_from_chunked_with_base_locked_io(
     }
     let need_boot = slot.host.is_none()
         || !slot.delta_mode
+        || (meta.uses_classify && !slot.uses_classify)
         || (slot.applied_deltas > total_deltas && (meta.uses_classify || meta.has_macro_redef))
     if need_boot && meta.bbps_image.is_empty() && base_bbps.is_empty() {
         return false
@@ -337,7 +338,7 @@ pub fn EngineWorkerSlot.fork_from_chunked_with_base_locked_io(
                     let lo = if slot.applied_deltas > off { slot.applied_deltas - off } else { 0 }
                     let hi = if total_deltas < c_end { total_deltas - off } else { c_len }
                     if lo < hi {
-                        if host.apply_delta_slice_io(ops[lo..hi]) is .Err(_) {
+                        if host.apply_worker_deltas(ops[lo..hi], meta.uses_classify) is .Err(_) {
                             chunk_err = true
                         }
                     }
@@ -377,6 +378,7 @@ pub fn EngineWorkerSlot.fork_from_chunked_with_base_io(
     }
     let need_boot = slot.host.is_none()
         || !slot.delta_mode
+        || (meta.uses_classify && !slot.uses_classify)
         || (slot.applied_deltas > total_deltas && (meta.uses_classify || meta.has_macro_redef))
     if need_boot && meta.bbps_image.is_empty() && base_bbps.is_empty() {
         return false
@@ -433,7 +435,7 @@ pub fn EngineWorkerSlot.fork_from_chunked_with_base_io(
                     let lo = if slot.applied_deltas > off { slot.applied_deltas - off } else { 0 }
                     let hi = if total_deltas < c_end { total_deltas - off } else { c_len }
                     if lo < hi {
-                        if host.apply_delta_slice_io(ops[lo..hi]) is .Err(_) {
+                        if host.apply_worker_deltas(ops[lo..hi], meta.uses_classify) is .Err(_) {
                             chunk_err = true
                         }
                     }
@@ -468,6 +470,7 @@ pub fn EngineWorkerSlot.fork_from_snapshot_with_base_io(mut slot: EngineWorkerSl
     if snap.use_delta_mode {
         let need_boot = slot.host.is_none()
             || !slot.delta_mode
+            || (snap.uses_classify && !slot.uses_classify)
             || (slot.applied_deltas > snap.delta_ops.len() && (snap.uses_classify || snap.has_macro_redef))
         if need_boot && snap.bbps_image.is_empty() && base_bbps.is_empty() {
             return false
@@ -513,7 +516,7 @@ pub fn EngineWorkerSlot.fork_from_snapshot_with_base_io(mut slot: EngineWorkerSl
             host.register_compiler_default_data_reader_unit(du)
         }
         if slot.applied_deltas < snap.delta_ops.len() {
-            if host.apply_delta_slice_io(snap.delta_ops[slot.applied_deltas..snap.delta_ops.len()]) is .Err(_) {
+            if host.apply_worker_deltas(snap.delta_ops[slot.applied_deltas..snap.delta_ops.len()], snap.uses_classify) is .Err(_) {
                 slot.retire()
                 return false
             }
@@ -1617,6 +1620,7 @@ pub struct PoolWakeState {
     pub idle_eng: u64
     pub idle_plain: u64
     pub admitted_eng: u64
+    pub winding_down: bool = false
     pub closed: bool
 }
 
@@ -1656,6 +1660,76 @@ pub fn run_pool_worker_split_io_tracked_with_base(
 pub struct PoolWorkerFlags {
     pub has_plain_workers: bool
     pub eager_preboot: bool
+}
+
+pub fn execute_work_on_slot(
+    move tl_item: light_cljs.parallel_top_level.TopLevelWorkItem
+    move cb: light_cljs.compiler_reader.CoreBindings
+    mut ws: light_cljs.analyzer.WorkerScratch
+    mut eng_slot: EngineWorkerSlot
+    base_bbps: std.sync.Shared<Vec<u8>>
+    boot_lock: view std.sync.Shared<std.sync.Mutex<u8>>
+    live: std.sync.Shared<light_cljs.compile_stats.AtomicLiveCounters>
+    done_ch: std.sync.Channel<PoolOutcome>
+    mut pending_startup_ns: u64
+    mut pending_inits: u64
+) -> light_cljs.compiler_reader.CoreBindings needs { light_cljs.build_services.ResourceIo } {
+    let t0 = std.perf.now_ns()
+    if !tl_item.needs_engine {
+        let (msg, cb2) = light_cljs.parallel_top_level.execute_plain_top_level_work_with_scratch(move tl_item, move cb, mut ws)
+        let _ = done_ch.send(.TopLevelTimed(move msg, std.perf.now_ns() - t0, 0, 0))
+        return move cb2
+    }
+    let startup_ns = pending_startup_ns
+    let inits = pending_inits
+    pending_startup_ns = 0
+    pending_inits = 0
+    let ready = eng_slot.can_run_engine()
+        && ((eng_slot.delta_mode && !eng_slot.uses_classify && !eng_slot.has_macro_redef && eng_slot.applied_deltas >= tl_item.eng_cursor)
+            || (eng_slot.macro_version == tl_item.snap_macro_version && eng_slot.prefix_cursor == tl_item.eng_cursor))
+    if !ready {
+        let had_host = eng_slot.host.is_some()
+        let ts0 = std.perf.now_ns()
+        let forked = try_fork_with_shared_bbps_locked_io(tl_item.engine_snap, mut eng_slot, base_bbps, boot_lock)
+        if !forked {
+            if had_host && eng_slot.host.is_none() {
+                std.sync.Shared.with(live) { c => c.sub_engines(1); c.sub_handles(5) }
+            }
+            let src_idx = tl_item.source_index
+            tl_item.release()
+            let _ = done_ch.send(.TopLevelTimed(light_cljs.parallel_top_level.TopLevelResultMsg {
+                source_index: src_idx
+                outcome: .NeedsEngine
+            }, std.perf.now_ns() - t0, startup_ns, inits))
+            return move cb
+        }
+        if !had_host && eng_slot.host.is_some() {
+            startup_ns += std.perf.now_ns() - ts0
+            inits += 1
+            std.sync.Shared.with(live) { c => c.add_engines(1); c.add_handles(5) }
+        }
+    }
+    let .Some(mh) = std.mem.replace(mut eng_slot.host, .None) else {
+        let src_idx = tl_item.source_index
+        tl_item.release()
+        let _ = done_ch.send(.TopLevelTimed(light_cljs.parallel_top_level.TopLevelResultMsg {
+            source_index: src_idx
+            outcome: .NeedsEngine
+        }, std.perf.now_ns() - t0, startup_ns, inits))
+        return move cb
+    }
+    let (msg, cb2, mh_back, poison) = light_cljs.parallel_top_level.execute_engine_top_level_work_io_with_scratch(
+        move tl_item, move cb, move mh, mut ws
+    )
+    cb = move cb2
+    if poison {
+        std.sync.Shared.with(live) { c => c.sub_engines(1); c.sub_handles(5) }
+        eng_slot.retire()
+    } else {
+        eng_slot.host = .Some(move mh_back)
+    }
+    let _ = done_ch.send(.TopLevelTimed(move msg, std.perf.now_ns() - t0, startup_ns, inits))
+    move cb
 }
 
 pub fn run_pool_worker_split_io_tracked_with_base_preboot(
@@ -1754,57 +1828,9 @@ pub fn run_pool_worker_split_io_tracked_with_base_preboot(
             let _ = done_ch.send(.DeferredUnitBatch(move bres))
             continue
         }
-        if can_eng && tl_eng_ch.try_recv() is .Ok(tl_item) {
-            let t0 = std.perf.now_ns()
-            let startup_ns = pending_startup_ns
-            let inits = pending_inits
-            pending_startup_ns = 0
-            pending_inits = 0
-            let ready = eng_slot.can_run_engine()
-                && ((eng_slot.delta_mode && !eng_slot.uses_classify && !eng_slot.has_macro_redef && eng_slot.applied_deltas >= tl_item.eng_cursor)
-                    || (eng_slot.macro_version == tl_item.snap_macro_version && eng_slot.prefix_cursor == tl_item.eng_cursor))
-            if !ready {
-                let had_host = eng_slot.host.is_some()
-                let ts0 = std.perf.now_ns()
-                let forked = try_fork_with_shared_bbps_locked_io(tl_item.engine_snap, mut eng_slot, base_bbps, boot_lock)
-                if !forked {
-                    if had_host && eng_slot.host.is_none() {
-                        std.sync.Shared.with(live) { c => c.sub_engines(1); c.sub_handles(5) }
-                    }
-                    let src_idx = tl_item.source_index
-                    tl_item.release()
-                    let _ = done_ch.send(.TopLevelTimed(light_cljs.parallel_top_level.TopLevelResultMsg {
-                        source_index: src_idx
-                        outcome: .NeedsEngine
-                    }, std.perf.now_ns() - t0, startup_ns, inits))
-                    continue
-                }
-                if !had_host && eng_slot.host.is_some() {
-                    startup_ns += std.perf.now_ns() - ts0
-                    inits += 1
-                    std.sync.Shared.with(live) { c => c.add_engines(1); c.add_handles(5) }
-                }
-            }
-            let .Some(mh) = std.mem.replace(mut eng_slot.host, .None) else {
-                let src_idx = tl_item.source_index
-                tl_item.release()
-                let _ = done_ch.send(.TopLevelTimed(light_cljs.parallel_top_level.TopLevelResultMsg {
-                    source_index: src_idx
-                    outcome: .NeedsEngine
-                }, std.perf.now_ns() - t0, startup_ns, inits))
-                continue
-            }
-            let (msg, cb2, mh_back, poison) = light_cljs.parallel_top_level.execute_engine_top_level_work_io_with_scratch(
-                move tl_item, move cb, move mh, mut ws
-            )
-            cb = move cb2
-            if poison {
-                std.sync.Shared.with(live) { c => c.sub_engines(1); c.sub_handles(5) }
-                eng_slot.retire()
-            } else {
-                eng_slot.host = .Some(move mh_back)
-            }
-            let _ = done_ch.send(.TopLevelTimed(move msg, std.perf.now_ns() - t0, startup_ns, inits))
+        if can_eng && (eng_first || tl_plain_ch.len() == 0) && tl_eng_ch.try_recv() is .Ok(tl_item) {
+            cb = execute_work_on_slot(move tl_item, move cb, mut ws, mut eng_slot, base_bbps,
+                boot_lock, live, done_ch, mut pending_startup_ns, mut pending_inits)
             continue
         }
         if !eng_first && du_mfree_ch.try_recv() is .Ok(batch) {
@@ -1816,10 +1842,8 @@ pub fn run_pool_worker_split_io_tracked_with_base_preboot(
             continue
         }
         if !eng_first && tl_plain_ch.try_recv() is .Ok(tl_item) {
-            let t0 = std.perf.now_ns()
-            let (msg, cb2) = light_cljs.parallel_top_level.execute_plain_top_level_work_with_scratch(move tl_item, move cb, mut ws)
-            cb = move cb2
-            let _ = done_ch.send(.TopLevelTimed(move msg, std.perf.now_ns() - t0, 0, 0))
+            cb = execute_work_on_slot(move tl_item, move cb, mut ws, mut eng_slot, base_bbps,
+                boot_lock, live, done_ch, mut pending_startup_ns, mut pending_inits)
             continue
         }
         if eng_first && du_mfree_ch.try_recv() is .Ok(batch) {
@@ -1869,6 +1893,7 @@ pub fn run_pool_worker_split_io_tracked_with_base_preboot(
         if woke_early { continue }
         let should_break = false
         let parked = false
+        let release_idle = false
         std.sync.Shared.with_mutex(wake_state) { st =>
             // Admission and registration as a sleeper must be atomic.
             if !can_eng && eligible_eng && slot_id < st.admitted_eng {
@@ -1882,11 +1907,13 @@ pub fn run_pool_worker_split_io_tracked_with_base_preboot(
             } else if st.closed {
                 should_break = true
             } else {
+                release_idle = st.winding_down && can_eng && st.idle_eng >= 2
                 if can_eng { st.idle_eng += 1 } else { st.idle_plain += 1 }
                 parked = true
             }
         }
         if should_break { break }
+        if release_idle { eng_slot.retire_tracked(live) }
         if parked {
             if can_eng {
                 let _ = eng_wake.recv() catch { std.sync.ChannelClosed { .. } => break }

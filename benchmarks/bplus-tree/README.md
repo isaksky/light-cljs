@@ -73,7 +73,7 @@ or redistributing siblings on underflow. The forward cursor shares an
 immutable path to the next sibling. The small size fits exactly one leaf.
 
 [collections.mjs](collections.mjs) evaluates the checkout's
-[js_runtime.js](../../src/js_runtime.js) with additional exports in memory.
+[js_runtime.js](../../runtime/js_runtime.js) with additional exports in memory.
 Both use the runtime's default comparator. Lookup and edits call tree
 functions directly, including the runtime set's actual conj slot and
 disjoin function. The runtime set wraps a tree map and still dispatches

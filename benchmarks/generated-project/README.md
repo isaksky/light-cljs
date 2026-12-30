@@ -96,8 +96,8 @@ optimization, and execution; the generator itself makes no timing comparison.
 and load-gated, as a clean build, a rebuild with nothing changed and a rebuild
 after a one-file edit, checks a generated project's outputs against the oracle
 and the waste checker, and writes `compare-result.edn` and `compare-result.md`
-into the project ([how to run it](../README.md#the-shadow-cljs-head-to-head),
-[results](../generated-shadow-vs-light.md)):
+into the project ([how to run it](https://github.com/isaksky/light-cljs/blob/7a729fefb1f609020e36c598264a8da059a60ed2/benchmarks/README.md#the-shadow-cljs-head-to-head),
+[results](https://github.com/isaksky/light-cljs/blob/7a729fefb1f609020e36c598264a8da059a60ed2/benchmarks/generated-shadow-vs-light.md)):
 
 ```sh
 bb benchmarks/generated-project/compare.bb /tmp/cljs-200k --light "$LIGHT" --leaf src/workload/babomhol.cljs --warm-jvm 4
@@ -105,7 +105,7 @@ bb benchmarks/generated-project/compare.bb /tmp/cljs-200k --light "$LIGHT" --lea
 
 With `--shadow-heaps 1g,2g,...` it instead sweeps shadow-cljs's maximum heap over
 clean builds and reports its smallest adequate heap
-([how](../README.md#the-shadow-cljs-head-to-head)).
+([how](https://github.com/isaksky/light-cljs/blob/7a729fefb1f609020e36c598264a8da059a60ed2/benchmarks/README.md#the-shadow-cljs-head-to-head)).
 
 ## Workload Hunt Codes (`--code` / `--preset`)
 

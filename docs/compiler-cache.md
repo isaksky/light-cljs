@@ -83,8 +83,8 @@ test that contradicts one is recorded under a new "Open questions" section.
   hand-written JSON, bencode and HTTP already in this crate.
 - **Rollout gates**, measured on Penpot `app.main --optimize none` on a quiet
   machine, alternating with cache-off runs at the same commit
-  ([benchmarks/penpot.bb](../benchmarks/penpot.bb)); numbers go in
-  [benchmarks/compiler-cache.md](../benchmarks/compiler-cache.md):
+  ([benchmarks/penpot.bb](https://github.com/isaksky/light-cljs/blob/7a729fefb1f609020e36c598264a8da059a60ed2/benchmarks/penpot.bb)); numbers go in
+  [benchmarks/compiler-cache.md](https://github.com/isaksky/light-cljs/blob/7a729fefb1f609020e36c598264a8da059a60ed2/benchmarks/compiler-cache.md):
   - Every change: without `--cache-dir`, the cold build stays within +3% wall
     time and +5% peak RSS of its parent commit (21.97 s and 0.948 GB when this
     was decided).
@@ -114,8 +114,8 @@ Parsing took little time. Macro execution and form transport accounted for
 much of the work. The cache must skip that work on a hit, not
 re-execute macros merely to establish whether their results can be reused.
 These are cold-build measurements, not predictions of warm performance. See the
-[benchmark report](../benchmarks/penpot-investigation.md) and
-[cold-build driver](../benchmarks/penpot.bb).
+[benchmark report](https://github.com/isaksky/light-cljs/blob/7a729fefb1f609020e36c598264a8da059a60ed2/benchmarks/penpot-investigation.md) and
+[cold-build driver](https://github.com/isaksky/light-cljs/blob/7a729fefb1f609020e36c598264a8da059a60ed2/benchmarks/penpot.bb).
 
 Initial scope is namespace artifacts for native entry compilation. Development
 session reuse follows separately. Excluded are general effect tracking, automatic
@@ -687,6 +687,17 @@ changed" or "earlier namespaces changed". The components:
   registrations) and the manifest stores it, so a lookup computes the
   chain from installed namespaces without decoding them.
 
+For a plain `(def name value)` whose value is a closed map, vector or set,
+the declaration signature keeps the name and collection kind. Editing a
+nested string then changes the defining namespace's implementation key
+without invalidating unrelated source macro users. The entire initializer
+must be literal data. Metadata, symbols, lists, reader forms and automatically
+resolved keywords keep the full form. Macro providers, global patches and
+two-file namespaces retain their full source. A method called during macro
+expansion can read data from its own file or from a required namespace.
+The declaration chain therefore includes both the local data the method
+uses and the implementation keys of the bundle's dependencies.
+
 `cache_key::emission_key` is separate: the front-end key, the compiler, and
 every `ApplicationOptions` field (`--optimize`, defines, exports,
 `--pseudo-names`, `--runtime-key`, the inlining and folding switches), the output layout
@@ -748,7 +759,7 @@ recently written or used outputs; a read refreshes the file's modification
 time. Outputs do not count toward the 1 GiB artifact cap: at 800k lines one
 is 16 MB. An output over 1 GiB (`MAX_OUTPUT_BYTES`, the artifact decode limit) is neither stored nor read; a larger file in its place is a miss before it is read. On the generated projects this makes a warm build with no edit
 cost only lookups, decoding and installs, which grow linearly
-([benchmarks/compiler-cache.md](../benchmarks/compiler-cache.md)).
+([benchmarks/compiler-cache.md](https://github.com/isaksky/light-cljs/blob/7a729fefb1f609020e36c598264a8da059a60ed2/benchmarks/compiler-cache.md)).
 
 `cache_key::revalidate` re-reads a namespace's inputs after it compiles: it
 repeats every lookup of its resolution through the source provider and
@@ -763,7 +774,7 @@ keys every namespace and re-validates it. `--stats` reports
 `cache.keys.namespaces`, `cache.keys.source-bytes`, `cache.keys.changed`,
 `cache.keys-ms` and `cache.revalidate-ms`, and `encode` encodes each
 artifact with its real keys. Penpot's numbers are in
-[benchmarks/compiler-cache.md](../benchmarks/compiler-cache.md).
+[benchmarks/compiler-cache.md](https://github.com/isaksky/light-cljs/blob/7a729fefb1f609020e36c598264a8da059a60ed2/benchmarks/compiler-cache.md).
 
 ### Open questions
 
@@ -857,7 +868,7 @@ artifact with its real keys. Penpot's numbers are in
 
 #### A narrower view for source-macro users (proposal, light-cljs-1000)
 
-*Measured* ([benchmarks/generated-shadow-vs-light.md](../benchmarks/generated-shadow-vs-light.md),
+*Measured* ([benchmarks/generated-shadow-vs-light.md](https://github.com/isaksky/light-cljs/blob/7a729fefb1f609020e36c598264a8da059a60ed2/benchmarks/generated-shadow-vs-light.md),
 "Why a one-file edit rebuilds slower than a clean build"): on the generated
 400k projects an unused `defn` appended to a leaf worker recompiles 587 of
 1,134 namespaces (plain) and 2,127 of 6,092 (re-frame shape), 504 and 1,550
@@ -942,8 +953,8 @@ with `*ns*` bound to a namespace sees its reader context and which Vars
 shadow core names or refers, so those are in every namespace's interface.
 The same leaf edit as above now recompiles 3 and 4 namespaces at 400k, in
 6.4 s and 8.5 s, and Penpot's leaf edit 2 instead of 153
-([benchmarks/generated-shadow-vs-light.md](../benchmarks/generated-shadow-vs-light.md),
-[benchmarks/compiler-cache.md](../benchmarks/compiler-cache.md)).
+([benchmarks/generated-shadow-vs-light.md](https://github.com/isaksky/light-cljs/blob/7a729fefb1f609020e36c598264a8da059a60ed2/benchmarks/generated-shadow-vs-light.md),
+[benchmarks/compiler-cache.md](https://github.com/isaksky/light-cljs/blob/7a729fefb1f609020e36c598264a8da059a60ed2/benchmarks/compiler-cache.md)).
 
 ## Binary artifacts
 
@@ -1256,7 +1267,7 @@ recomputed with `artifact_codec::seal`) must decode to a valid artifact or
 fail with an error, never a panic. The unit tests cover every expression
 and datum kind, a string index outside the table, invalid UTF-16 in Rust
 text, every limit and cancellation. Penpot's sizes and times are in
-[benchmarks/compiler-cache.md](../benchmarks/compiler-cache.md): the
+[benchmarks/compiler-cache.md](https://github.com/isaksky/light-cljs/blob/7a729fefb1f609020e36c598264a8da059a60ed2/benchmarks/compiler-cache.md): the
 artifacts are 8.3 times the source, mostly because the prepared
 compile-time JavaScript of the deferred units is stored as UTF-16.
 
@@ -1709,7 +1720,7 @@ The following startup measurements and rollout notes describe earlier
 implementations. QuickJS was removed from light-cljs.
 
 *As built (light-cljs-326):* measured, and the startup path is kept
-([benchmarks/compiler-cache.md](../benchmarks/compiler-cache.md), "Watch
+([benchmarks/compiler-cache.md](https://github.com/isaksky/light-cljs/blob/7a729fefb1f609020e36c598264a8da059a60ed2/benchmarks/compiler-cache.md), "Watch
 startup"; `bb benchmarks/watch_startup.bb`). Penpot does not start under
 `watch`, which takes no `--macro-*` flags (light-cljs-349), so the large
 fixture is a generated 301-namespace program at the watch's 1,024-expansion
@@ -1777,7 +1788,7 @@ artifact describes, so a restart analyzes what changed since the cache was
 last filled. Deleting the cache directory never affects a live session; a
 fresh uncached start is a restart without `--cache-dir` (since light-cljs-328,
 with `--no-cache`). Numbers are in
-[benchmarks/compiler-cache.md](../benchmarks/compiler-cache.md), "Watch
+[benchmarks/compiler-cache.md](https://github.com/isaksky/light-cljs/blob/7a729fefb1f609020e36c598264a8da059a60ed2/benchmarks/compiler-cache.md), "Watch
 startup from the cache".
 
 *As built (light-cljs-349):* `watch` takes the `--macro-*` limit flags of
@@ -1796,7 +1807,7 @@ unprovided `goog.*` require as a missing namespace where `compile` takes
 it as a host namespace (`goog.string.format`, light-cljs-361). With both
 worked around in an uncommitted overlay, `watch --cache-dir` starts on
 Penpot: numbers in
-[benchmarks/compiler-cache.md](../benchmarks/compiler-cache.md), "Macro
+[benchmarks/compiler-cache.md](https://github.com/isaksky/light-cljs/blob/7a729fefb1f609020e36c598264a8da059a60ed2/benchmarks/compiler-cache.md), "Macro
 limits under watch".
 
 ## Implementation sequence
@@ -1827,7 +1838,7 @@ limits under watch".
    the table, and so does the exclusive-stage trace of light-cljs-331
    (`trace.*`, [compiler-concurrency.md](compiler-concurrency.md)). Without `--stats` no clock is read: the counts come from the
    counters `MacroHost` already keeps. Penpot's baseline is in
-   [benchmarks/compiler-cache.md](../benchmarks/compiler-cache.md).
+   [benchmarks/compiler-cache.md](https://github.com/isaksky/light-cljs/blob/7a729fefb1f609020e36c598264a8da059a60ed2/benchmarks/compiler-cache.md).
 
    *As built (light-cljs-311):* the conservative dependency graph is the
    `DependencyManifest` described under "Conservative keys and invalidation".
@@ -1852,7 +1863,7 @@ limits under watch".
    the report adds `cache.capture.namespaces`, `cache.capture.skipped`,
    `cache.capture.bytes` (an estimate) and `cache.capture-ms`, which is not
    counted in `time.analysis-ms`. Penpot's numbers are in
-   [benchmarks/compiler-cache.md](../benchmarks/compiler-cache.md).
+   [benchmarks/compiler-cache.md](https://github.com/isaksky/light-cljs/blob/7a729fefb1f609020e36c598264a8da059a60ed2/benchmarks/compiler-cache.md).
 
    *As built (light-cljs-316), the install half:*
    `light_cljs::compiler::analyze_namespace_entry_recorded` (and
@@ -1984,7 +1995,7 @@ limits under watch".
    metadata flags added over existing artifacts, corrupted and truncated
    artifacts (misses, then republished) and concurrent builds on one
    directory. Penpot's numbers are in
-   [benchmarks/compiler-cache.md](../benchmarks/compiler-cache.md).
+   [benchmarks/compiler-cache.md](https://github.com/isaksky/light-cljs/blob/7a729fefb1f609020e36c598264a8da059a60ed2/benchmarks/compiler-cache.md).
 4. **Integrate development startup and invalidation.** Reuse dependency manifests,
    preserve retained session semantics, apply always-compile policy before the
    memory fast path, and test subsequent edits. Address duplicate startup work
@@ -2019,7 +2030,7 @@ limits under watch".
    those edges count in the same step; one that adds namespaces or changes a
    `^:dev/always` mark evaluates the always-compile set again. `watch`
    accepts `--cache-blocker NS` for the evaluator's settings. Runtime-only requirers are not
-   recompiled. Measured in [benchmarks/compiler-cache.md](../benchmarks/compiler-cache.md),
+   recompiled. Measured in [benchmarks/compiler-cache.md](https://github.com/isaksky/light-cljs/blob/7a729fefb1f609020e36c598264a8da059a60ed2/benchmarks/compiler-cache.md),
    "Watch invalidation".
 
    *As built (light-cljs-327), the session half:* `watch --cache-dir DIR`
@@ -2174,9 +2185,9 @@ baseline and candidate runs on a quiet machine. Preserve reasonable cold-build
 and memory costs while measuring the actual warm-build savings.
 
 *As built (light-cljs-328), the Penpot benchmark and the default:*
-[benchmarks/penpot_cache.bb](../benchmarks/penpot_cache.bb) runs the
+[benchmarks/penpot_cache.bb](https://github.com/isaksky/light-cljs/blob/7a729fefb1f609020e36c598264a8da059a60ed2/benchmarks/penpot_cache.bb) runs the
 scenarios above on Penpot `app.main`, and
-[benchmarks/compiler-cache.md](../benchmarks/compiler-cache.md), "Penpot
+[benchmarks/compiler-cache.md](https://github.com/isaksky/light-cljs/blob/7a729fefb1f609020e36c598264a8da059a60ed2/benchmarks/compiler-cache.md), "Penpot
 benchmark and the default flip", has every run. Means of three rounds on
 master `c3f33ad`, quiet machine:
 

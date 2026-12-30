@@ -69,7 +69,7 @@ priv fn make_synthetic_source(form_count: u64) -> str {
     std.bytes.Bytes.into_str(move out) ?? ""
 }
 
-priv fn parse_and_analyze(src: str) -> light_cljs.ir.Program fails { light_cljs.parser.ParseError, light_cljs.ir.AnalysisError } {
+priv fn parse_and_analyze(src: str) -> light_cljs.ir.Program fails { katamari.syntax.ParseError, light_cljs.ir.AnalysisError } {
     let tree = light_cljs.parser.parse(src)?
     light_cljs.analyzer.analyze(src, tree)?
 }

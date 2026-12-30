@@ -1570,7 +1570,7 @@ priv fn build_group_plan(
 
 @derive(Copy)
 priv struct BuilderMeta {
-    span: light_cljs.tokenizer.Span
+    span: katamari.tokenizer.Span
     source_index: u64
     compile_half: bool
 }

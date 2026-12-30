@@ -82,7 +82,7 @@ pub fn is_digit(c: u8) -> bool {
 
 pub fn shortest(x: f64, mut digits: Vec<u8>) -> i64 {
     let tb = std.bytes.Bytes.new()
-    bbp.rt.fmt.fmt_f64(mut tb, x)
+    katamari.fmt.fmt_f64(mut tb, x)
     let t: [u8] = tb.view_of()
     let all: Vec<u8> = []
     let point: i64 = -1

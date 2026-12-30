@@ -1,0 +1,7 @@
+(ns goog.crypt.base64)
+
+(defn encodeString [s & _]
+  (js/btoa s))
+
+(defn decodeString [s & _]
+  (js/atob s))

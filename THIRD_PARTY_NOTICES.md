@@ -95,6 +95,9 @@ Parts of the embedded BBP runtime in `src/bbp/` were ported from
 [Goose](https://github.com/aardappel/goose/tree/5c0acb398f50f6c10e6665bc02cfdd543540c493)
 under the [Apache License 2.0](runtime/licenses/GOOSE-LICENSE).
 
+The shared integer, formatting, regex and character-table code now lives in
+[Katamari](https://github.com/jolt-lang/compiler-playground/blob/main/katamari/THIRD_PARTY_NOTICES.md), with its source and license details.
+
 The Unicode 17.0.0 tables in [src/bbp/tables_unicode_data.blood](src/bbp/tables_unicode_data.blood)
 derive from [QuickJS](https://github.com/bellard/quickjs/tree/7d1c13c5d8f8c6b32893786ed35cdcebd88194d2)
 and the Unicode Character Database. See the [QuickJS license](runtime/licenses/QUICKJS-LICENSE),
@@ -103,5 +106,5 @@ and the Unicode Character Database. See the [QuickJS license](runtime/licenses/Q
 
 ## Blood dependencies
 
-Pinned Blood package dependencies are listed in `package.lock` with their own
+Pinned Blood package dependencies are listed in the workspace lockfile (`package.lock` at the workspace root) with their own
 licenses (currently the test-only `verify` package from `anomalyco/blood`).

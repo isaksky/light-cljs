@@ -24,7 +24,7 @@ priv fn utf8_char_count(bs: [u8]) -> u64 {
     let i: u64 = 0
     let count: u64 = 0
     while i < bs.len() {
-        let (_, step) = light_cljs.tokenizer.decode_utf8(bs, i)
+        let (_, step) = katamari.tokenizer.decode_utf8(bs, i)
         i += step
         count += 1
     }

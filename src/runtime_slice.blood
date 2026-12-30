@@ -429,7 +429,7 @@ pub enum Demand {
     Expression {
         expr: light_cljs.ir.ExprId
         source_index: u64
-        span: light_cljs.tokenizer.Span
+        span: katamari.tokenizer.Span
     }
     NamespaceRegistration
 }

@@ -1,0 +1,4 @@
+(ns goog.net.Jsonp)
+
+(defn send [& _]
+  (throw (js/Error. "goog.net.Jsonp shim: not implemented in static build smoke")))

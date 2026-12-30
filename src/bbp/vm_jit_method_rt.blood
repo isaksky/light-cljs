@@ -42,15 +42,15 @@ priv fn MmapBuf.empty() -> MmapBuf {
     MmapBuf { addr: 0, cap_bytes: 0 }
 }
 
-priv fn mmap_rw(bytes: u64) -> u64 needs { bbp.host.sys.BbpHostSys } {
+priv fn mmap_rw(bytes: u64) -> u64 needs { light_cljs.bbp.host.sys.BbpHostSys } {
     if bytes == 0 { return 0 }
-    let prot = bbp.host.sys.PROT_READ | bbp.host.sys.PROT_WRITE
-    let flags = bbp.host.sys.MAP_PRIVATE | bbp.host.sys.map_anon_flag()
-    let p = bbp.host.sys.BbpHostSys.mmap(0, bytes, prot, flags, -1, 0)
-    if p == 0 || p == bbp.host.sys.MAP_FAILED { 0 } else { p }
+    let prot = light_cljs.bbp.host.sys.PROT_READ | light_cljs.bbp.host.sys.PROT_WRITE
+    let flags = light_cljs.bbp.host.sys.MAP_PRIVATE | light_cljs.bbp.host.sys.map_anon_flag()
+    let p = light_cljs.bbp.host.sys.BbpHostSys.mmap(0, bytes, prot, flags, -1, 0)
+    if p == 0 || p == light_cljs.bbp.host.sys.MAP_FAILED { 0 } else { p }
 }
 
-priv fn ensure_u64_buf(mut buf: MmapBuf, need_slots: u64) -> bool needs { bbp.host.sys.BbpHostSys } {
+priv fn ensure_u64_buf(mut buf: MmapBuf, need_slots: u64) -> bool needs { light_cljs.bbp.host.sys.BbpHostSys } {
     if need_slots > std.u64.MAX / 8 {
         return false
     }
@@ -71,7 +71,7 @@ priv fn ensure_u64_buf(mut buf: MmapBuf, need_slots: u64) -> bool needs { bbp.ho
     let new_addr = mmap_rw(rounded)
     if new_addr == 0 { return false }
     if buf.addr != 0 {
-        let _ = bbp.host.sys.BbpHostSys.memcpy(new_addr, buf.addr, buf.cap_bytes)
+        let _ = light_cljs.bbp.host.sys.BbpHostSys.memcpy(new_addr, buf.addr, buf.cap_bytes)
         bbp.host.jit.drop_page(buf.addr, buf.cap_bytes.to_i64())
     }
     buf.addr = new_addr
@@ -79,7 +79,7 @@ priv fn ensure_u64_buf(mut buf: MmapBuf, need_slots: u64) -> bool needs { bbp.ho
     true
 }
 
-priv fn drop_buf(mut buf: MmapBuf) needs { bbp.host.sys.BbpHostSys } {
+priv fn drop_buf(mut buf: MmapBuf) needs { light_cljs.bbp.host.sys.BbpHostSys } {
     if buf.addr != 0 {
         bbp.host.jit.drop_page(buf.addr, buf.cap_bytes.to_i64())
         buf.addr = 0
@@ -271,7 +271,7 @@ priv fn record_deopt_backoff(
     mc.fn_backoff_rem[fid] = (1u16 << capped)
 }
 
-pub fn MethodCache.reclaim_quiescent(mut mc: MethodCache, h: bbp.vm.eval_core.VmHeap) -> u64 needs { bbp.host.sys.BbpHostSys } {
+pub fn MethodCache.reclaim_quiescent(mut mc: MethodCache, h: bbp.vm.eval_core.VmHeap) -> u64 needs { light_cljs.bbp.host.sys.BbpHostSys } {
     if !h.frames.is_empty() || mc.pool.retired_chunks == 0 {
         return 0
     }
@@ -284,7 +284,7 @@ priv fn MethodCache.reset_code_state(
     code: bbp.vm.code.Code,
     compact_gen: u64,
     quiescent: bool
-) needs { bbp.host.sys.BbpHostSys, std.Unsafe } {
+) needs { light_cljs.bbp.host.sys.BbpHostSys, std.Unsafe } {
     mc.fn_ptrs.clear()
     mc.fn_fps.clear()
     mc.fn_deopts.clear()
@@ -327,7 +327,7 @@ priv fn MethodCache.sync_code_identity(
     mut mc: MethodCache,
     h: bbp.vm.eval_core.VmHeap,
     code: bbp.vm.code.Code
-) needs { bbp.host.sys.BbpHostSys, std.Unsafe } {
+) needs { light_cljs.bbp.host.sys.BbpHostSys, std.Unsafe } {
     let cid = if code.code_id != 0 { code.code_id } else { bbp.vm.code.compute_code_id(code) }
     let mismatch = mc.code_id != cid
         || mc.code_gen != code.code_gen
@@ -362,7 +362,7 @@ priv fn MethodCache.sync_session_code(
     mut lc: bbp.vm.numeric_loop.LoopCache,
     h: bbp.vm.eval_core.VmHeap,
     code: bbp.vm.code.Code
-) needs { bbp.host.sys.BbpHostSys, std.Unsafe } {
+) needs { light_cljs.bbp.host.sys.BbpHostSys, std.Unsafe } {
     let cid = if code.code_id != 0 { code.code_id } else { bbp.vm.code.compute_code_id(code) }
     let mismatch = mc.code_id != cid
         || mc.code_gen != code.code_gen
@@ -383,7 +383,7 @@ priv fn MethodCache.sync_session_code(
     lc.enable_method_jit(code.functions.len())
 }
 
-pub fn MethodCache.destroy(mut mc: MethodCache) needs { bbp.host.sys.BbpHostSys } {
+pub fn MethodCache.destroy(mut mc: MethodCache) needs { light_cljs.bbp.host.sys.BbpHostSys } {
     mc.pool.destroy()
     mc.loops.destroy()
     drop_buf(mut mc.ctx_buf)
@@ -404,7 +404,7 @@ pub fn MethodCache.destroy(mut mc: MethodCache) needs { bbp.host.sys.BbpHostSys 
     mc.initialized = false
 }
 
-pub fn method_ensure_init(mut mc: MethodCache, code: bbp.vm.code.Code) -> bool needs { bbp.host.sys.BbpHostSys, std.Unsafe } {
+pub fn method_ensure_init(mut mc: MethodCache, code: bbp.vm.code.Code) -> bool needs { light_cljs.bbp.host.sys.BbpHostSys, std.Unsafe } {
     if !mc.initialized {
         if !ensure_u64_buf(mut mc.ctx_buf, bbp.vm.jit_method.CTX_SLOTS) {
             return false
@@ -474,7 +474,7 @@ pub fn method_compile_fn(
     mut lc: bbp.vm.numeric_loop.LoopCache,
     mut code: bbp.vm.code.Code,
     fid: u64
-) -> u64 needs { bbp.host.sys.BbpHostSys, std.Unsafe } {
+) -> u64 needs { light_cljs.bbp.host.sys.BbpHostSys, std.Unsafe } {
     if fid >= code.functions.len() {
         return 0
     }
@@ -557,7 +557,7 @@ priv fn method_prepare_fn(
     mut lc: bbp.vm.numeric_loop.LoopCache,
     mut code: bbp.vm.code.Code,
     fid: u64
-) -> u64 needs { bbp.host.sys.BbpHostSys, std.Unsafe } {
+) -> u64 needs { light_cljs.bbp.host.sys.BbpHostSys, std.Unsafe } {
     if fid >= code.functions.len() {
         return 0
     }
@@ -669,7 +669,7 @@ priv fn method_sync_full_rebuild(
     mut mc: MethodCache,
     mut h: bbp.vm.eval_core.VmHeap,
     code: bbp.vm.code.Code
-) -> bool needs { bbp.host.sys.BbpHostSys, std.Unsafe } {
+) -> bool needs { light_cljs.bbp.host.sys.BbpHostSys, std.Unsafe } {
     let ctx = std.ffi.MutPtr.from_raw<u64>(mc.ctx_buf.addr)
     let nobj = h.objs.len()
     let ncaps = h.captures.len()
@@ -710,7 +710,7 @@ priv fn method_sync_context(
     mut mc: MethodCache,
     mut h: bbp.vm.eval_core.VmHeap,
     code: bbp.vm.code.Code
-) -> bool needs { bbp.host.sys.BbpHostSys, std.Unsafe } {
+) -> bool needs { light_cljs.bbp.host.sys.BbpHostSys, std.Unsafe } {
     let ctx = std.ffi.MutPtr.from_raw<u64>(mc.ctx_buf.addr)
     let nobj = h.objs.len()
     let ncaps = h.captures.len()
@@ -809,7 +809,7 @@ priv fn method_sync_context(
     true
 }
 
-priv fn compute_safe_max_depth(mc: MethodCache, h: bbp.vm.eval_core.VmHeap) -> u64 needs { bbp.host.sys.BbpHostSys } {
+priv fn compute_safe_max_depth(mc: MethodCache, h: bbp.vm.eval_core.VmHeap) -> u64 needs { light_cljs.bbp.host.sys.BbpHostSys } {
     let max_depth = bbp.vm.jit_method.METHOD_MAX_DEPTH.to_u64()
     if h.has_stack_limit {
         if h.frames.len() >= h.max_frames {
@@ -842,7 +842,7 @@ pub fn method_try_enter(
     mut h: bbp.vm.eval_core.VmHeap,
     mut code: bbp.vm.code.Code,
     step_limit: i64
-) -> bool needs { bbp.host.sys.BbpHostSys, std.Unsafe } {
+) -> bool needs { light_cljs.bbp.host.sys.BbpHostSys, std.Unsafe } {
     if !bbp.host.jit.is_arm64() || !h.jit_enabled || h.frames.is_empty() {
         return false
     }
@@ -975,7 +975,7 @@ pub fn evaluate_method_jit(
     mut h: bbp.vm.eval_core.VmHeap,
     mut code: bbp.vm.code.Code,
     step_limit: i64
-) -> bbp.vm.eval_core.EvalResult needs { bbp.host.sys.BbpHostSys, std.Unsafe } {
+) -> bbp.vm.eval_core.EvalResult needs { light_cljs.bbp.host.sys.BbpHostSys, std.Unsafe } {
     let lc = bbp.vm.numeric_loop.LoopCache.new()
     mc.sync_code_identity(h, code)
     lc.enable_method_jit(code.functions.len())
@@ -1046,7 +1046,7 @@ pub fn run_code_method_jit(
     mut code: bbp.vm.code.Code,
     step_limit: i64,
     mut mc: MethodCache
-) -> (bbp.vm.eval_core.VmHeap, bbp.vm.eval_core.EvalResult) needs { bbp.host.sys.BbpHostSys, std.Unsafe } {
+) -> (bbp.vm.eval_core.VmHeap, bbp.vm.eval_core.EvalResult) needs { light_cljs.bbp.host.sys.BbpHostSys, std.Unsafe } {
     let (h, ok) = bbp.vm.eval_core.prepare_run_code(mut code, step_limit)
     if !ok {
         return (move h, bbp.vm.eval_core.EvalResult {
@@ -1065,7 +1065,7 @@ pub fn eval_js_method_jit(
     source: [u8],
     step_limit: i64,
     mut mc: MethodCache
-) -> (bbp.vm.eval_core.VmHeap, bbp.vm.eval_core.EvalResult) needs { bbp.host.sys.BbpHostSys, std.Unsafe } {
+) -> (bbp.vm.eval_core.VmHeap, bbp.vm.eval_core.EvalResult) needs { light_cljs.bbp.host.sys.BbpHostSys, std.Unsafe } {
     let p = bbp.vm.js_syntax.Tree.new()
     p.mode = .Script
     p.inherited_strict = false
@@ -1095,7 +1095,7 @@ pub fn eval_script_method_jit(
     source: [u8],
     step_limit: i64,
     mut mc: MethodCache
-) -> bbp.vm.eval_core.EvalResult needs { bbp.host.sys.BbpHostSys, std.Unsafe } {
+) -> bbp.vm.eval_core.EvalResult needs { light_cljs.bbp.host.sys.BbpHostSys, std.Unsafe } {
     let (ok, limit) = bbp.vm.eval_core.prepare_session_script(mut s, source, step_limit)
     if !ok {
         return bbp.vm.eval_core.EvalResult {
@@ -1124,7 +1124,7 @@ pub fn evaluate_method_jit_session_bridged(
     mut h: bbp.vm.eval_core.VmHeap,
     mut code: bbp.vm.code.Code,
     step_limit: i64
-) -> bbp.vm.eval_core.EvalResult needs { bbp.vm.eval_core.HostStringBridge, bbp.host.sys.BbpHostSys, std.Unsafe } {
+) -> bbp.vm.eval_core.EvalResult needs { bbp.vm.eval_core.HostStringBridge, light_cljs.bbp.host.sys.BbpHostSys, std.Unsafe } {
     mc.sync_session_code(mut lc, h, code)
     loop {
         if lc.method_ready && !h.frames.is_empty() {
@@ -1197,7 +1197,7 @@ pub fn call_fn_method_jit_session_bridged(
     step_limit: i64,
     mut mc: MethodCache,
     mut lc: bbp.vm.numeric_loop.LoopCache
-) -> bbp.vm.eval_core.EvalResult needs { bbp.vm.eval_core.HostStringBridge, bbp.host.sys.BbpHostSys, std.Unsafe } {
+) -> bbp.vm.eval_core.EvalResult needs { bbp.vm.eval_core.HostStringBridge, light_cljs.bbp.host.sys.BbpHostSys, std.Unsafe } {
     let (need_run, limit, early) = bbp.vm.eval_core.prepare_session_call_fn_b(mut s, callee, recv, args, step_limit)
     if early is .Some(res) {
         return res

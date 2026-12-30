@@ -128,8 +128,8 @@
 (defn lint []
   (let [blood (blood-binary)
         env (blood-wasm-env)]
-    (run! {:command [blood "check"] :env env :dir wasm-dir})
-    (run! {:command [blood "lint"] :env env :dir wasm-dir})))
+    (run! {:command [blood "check" "src/"] :env env :dir wasm-dir})
+    (run! {:command [blood "lint" "src/"] :env env :dir wasm-dir})))
 
 (defn check []
   (run! {:command ["node" (str (fs/path playground-dir "check.mjs"))] :env {} :dir playground-dir}))

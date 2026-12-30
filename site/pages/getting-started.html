@@ -6,7 +6,7 @@
   <pre class="sh">git clone https://github.com/isaksky/light-cljs.git
 cd light-cljs
 blood pkg fetch
-blood build -o target/light-cljs
+blood build light_cljs.cli.main -o target/light-cljs
 ./target/light-cljs -e '(mapv inc [1 2 3])'</pre>
   <p>The last command prints <code>[2 3 4]</code>. Copy <code>target/light-cljs</code> to a directory on your <code>PATH</code> (for example <code>~/.local/bin</code>) to run <code>light-cljs</code> directly.</p>
 </section>

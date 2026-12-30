@@ -1149,7 +1149,7 @@ priv fn read_debug_code(data: [u8], mut at: u64, mut snap: bbp.vm.snapshot.VmSna
     let .Some(pon32) = read_u32(data, mut at) else { return false }
     let pon = pon32.to_u64()
     if pon > (data.len() - at) / 18 { return false }
-    let pattern_ops: Vec<bbp.vm.program.PatternOp> = Vec.with_capacity(pon)
+    let pattern_ops: Vec<katamari.regex.PatternOp> = Vec.with_capacity(pon)
     for _ in 0..pon {
         let .Some(kind) = read_u8(data, mut at) else { return false }
         let .Some(flags) = read_u8(data, mut at) else { return false }
@@ -1157,7 +1157,7 @@ priv fn read_debug_code(data: [u8], mut at: u64, mut snap: bbp.vm.snapshot.VmSna
         let .Some(b) = read_u32(data, mut at) else { return false }
         let .Some(c) = read_u32(data, mut at) else { return false }
         let .Some(d) = read_u32(data, mut at) else { return false }
-        pattern_ops.push(bbp.vm.program.PatternOp { kind, flags, a, b, c, d })
+        pattern_ops.push(katamari.regex.PatternOp { kind, flags, a, b, c, d })
     }
     snap.source_bytes = move source_bytes
     snap.code_constants = move code_constants

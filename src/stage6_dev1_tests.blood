@@ -159,7 +159,7 @@ test "stage6_dev1 NamePolicy check_program denies core global js package" {
     p_ok.js_globals.push(move jg)
     p_ok.exprs.push(light_cljs.ir.Expr {
         kind: .JsGlobal(jid)
-        span: light_cljs.tokenizer.Span { start: 0, end: 1 }
+        span: katamari.tokenizer.Span { start: 0, end: 1 }
         source_index: 0
         context: .Value
         compile_half: false

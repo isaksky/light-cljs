@@ -9000,3 +9000,15 @@ console.log('transient vector edit tokens stay hidden, preserve constructor tail
   assert.equal(c.get(m, other), 2);
   assert.equal(c.get(m, null), 5);
 }
+
+// cljs.reader/read-string supports #= via :default or :readers {'= ...},
+// while rejecting #= without a handler and in clojure.edn/read-string.
+{
+  const defOpts = runtime.mapFromArray([c.keyword(null, 'default'), (tag, val) => '#' + tag + val], 'array-map');
+  assert.equal(c.readerReadString(defOpts, '#=(+ 1 2)'), '#=(+ 1 2)');
+  const eqReader = runtime.mapFromArray([c.symbol(null, '='), val => c.vector(c.keyword(null, 'eq'), val)], 'array-map');
+  const eqOpts = runtime.mapFromArray([c.keyword(null, 'readers'), eqReader], 'array-map');
+  assert.equal(c.equal(c.readerReadString(eqOpts, '#=(+ 1 2)'), c.vector(c.keyword(null, 'eq'), c.list(c.symbol(null, '+'), 1, 2))), true);
+  assert.throws(() => c.readerReadString('#=(+ 1 2)'), /Unsupported dispatch syntax/);
+  assert.throws(() => c.ednReadString(defOpts, '#=(+ 1 2)'), /Unsupported dispatch syntax/);
+}

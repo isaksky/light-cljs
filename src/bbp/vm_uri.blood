@@ -197,7 +197,7 @@ pub fn regexp_escape(units: [u16]) -> Vec<u16> {
         }
         if (i == 1 && bbp.vm.uri_core.uri_alpha_num(c.to_i64()))
             || punct
-            || bbp.vm.date_strings.str_white_space(c)
+            || katamari.ecma.str_white_space(c)
             || (c >= 55296 && c <= 57343) {
             out.push(92)
             out.push(if c <= 255 { 120 } else { 117 })

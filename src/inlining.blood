@@ -134,7 +134,7 @@ priv fn child_roles(
             out.push((body, true))
         }
         .Fn(fid) => {
-            let methods = prog.fn_data(fid).methods
+            let methods = prog.fn_data(fid).methods.view_of()
             out.reserve(methods.len())
             for i in 0..methods.len() {
                 out.push((methods[i].body, true))
@@ -1268,9 +1268,9 @@ pub fn InlineScratch.new() -> InlineScratch {
 priv fn reset_u32_buf_par(mut v: Vec<u32>, n: u64, fill: u32, slots: light_cljs.scheduler.Slots) needs { std.tasks.Tasks } {
     if v.is_empty() {
         let cap = n + n / 4 + 4096
-        v = std.Vec.filled(cap, 0u32)
+        v = std.Vec.filled(cap, fill)
         v.truncate(n)
-        if fill == 0u32 { return }
+        return
     } else if v.len() < n {
         v.reserve(n - v.len())
         while v.len() < n { v.push(fill) }
@@ -1291,18 +1291,8 @@ priv fn reset_sparse_u32_buf(mut v: Vec<u32>, mut touched: Vec<u32>, n: u64, fil
     if v.is_empty() {
         touched.clear()
         let cap = n + n / 4 + 4096
-        v = std.Vec.filled(cap, 0u32)
+        v = std.Vec.filled(cap, fill)
         v.truncate(n)
-        if fill != 0u32 {
-            if slots.count > 1 && n >= 131072 {
-                let pchunk = light_cljs.scheduler.uniform_chunk_size(slots, n, 32768)
-                std.tasks.par_for_chunks_mut(mut v.items.slice_mut(0, n), pchunk) { _, mut ch =>
-                    for elem in mut ch { elem = fill }
-                }
-            } else {
-                for i in 0..n { v[i] = fill }
-            }
-        }
         return
     }
     if touched.len() * 4 >= n {
@@ -1679,7 +1669,7 @@ priv fn fused_inline_range_into(
                     }
                 }
                 .Fn(fid) => {
-                    let methods = prog.fn_data(fid).methods
+                    let methods = prog.fn_data(fid).methods.view_of()
                     for mi in 0..methods.len() {
                         child_items.push((methods[mi].body, true, false))
                     }
@@ -1944,14 +1934,14 @@ priv fn inline_pre_measure_fused(
     let unique_bodies: Vec<(u64, light_cljs.ir.ExprId, u64)> = []
     let eligible_calls: Vec<(u32, u32, u32)> = []
     for sidx in 0..pre_slices.len() {
-        let cs = pre_slices[sidx].0
+        let cs = pre_slices[sidx].0.view_of()
         for i in 0..cs.len() {
             let (key, body_u, limit) = cs[i]
             if seen_keys.insert(key) {
                 unique_bodies.push((key, light_cljs.ir.ExprId { index: body_u.to_u64() }, limit))
             }
         }
-        let el = pre_slices[sidx].1
+        let el = pre_slices[sidx].1.view_of()
         for i in 0..el.len() {
             eligible_calls.push(el[i])
         }
@@ -2232,7 +2222,7 @@ pub fn inline_with_facts_fused_with_slots(
     let (functions, closed_bits, resolved, name_resolved) = light_cljs.call_shapes.classify_inlining_from_scan(
         prog, exports, sc.parent_buf.view_of(), top_bs, def_disc,
         definitions_count.view_of(), definition_expr.view_of(), fixed.view_of(),
-        mut escaped, local_calls_map, local_escapes.view_of(), object_captures.view_of(), cs_sites.view_of()
+        mut escaped, local_calls_map, local_escapes.view_of(), object_captures.view_of(), cs_sites.view_of(), slots
     )
     sc.definitions_count = move definitions_count
     sc.definition_expr = move definition_expr
@@ -2313,6 +2303,26 @@ pub fn inline_with_facts_fused_with_slots(
             ridx = r_u
         }
         let (direct_fn, direct_method) = resolved_directs[ridx.to_u64()]
+        let func32 = direct_fn.index.to_u32()
+        let key: u64 = (func32.to_u64() << 32) | direct_method
+        let cur_ver = fn_versions.get_cloned(func32) ?? 0
+        // Negative body measurements dominate. Check the same invalidation
+        // versions before allocating copies of the arguments and parameters.
+        if used_pre_measure && measured_bodies.get_view(key) is .Some(cb)
+            && cb.version == cur_ver && cb.shared_ver == shared_ver {
+            let .Some(body) = cb.body else { continue }
+            if body.binds && !call_is_block(call_info) { continue }
+            let .Call { callee, args: span } = prog.exprs[call_info.id.to_u64()].kind else { continue }
+            let .Global(g) = prog.exprs[callee.index].kind else { continue }
+            let closed = g.index < closed_bits.len() && closed_bits[g.index]
+            if !(closed && call_count == 1) {
+                if !body.pure || growth < body.nodes { continue }
+                let .Fn(fid) = prog.exprs[direct_fn.index].kind else { continue }
+                let fixed = prog.fn_data(fid).methods[direct_method].params.len()
+                let sites: Option<u64> = if closed { .Some(call_count) } else { .None }
+                if !lowers_cost(body.nodes, span.count(), fixed, sites) { continue }
+            }
+        }
         let call_id = light_cljs.ir.ExprId { index: call_info.id.to_u64() }
         let global_opt: Option<light_cljs.ir.GlobalId> = .None
         let args: Vec<light_cljs.ir.ExprId> = []
@@ -2364,14 +2374,11 @@ pub fn inline_with_facts_fused_with_slots(
             if m_async || m_caps_len > 0 || prog.recur_targets[m_target.index].used || (m_rest.is_none() && args.len() != fixed_n) || args.len() < fixed_n { continue }
         }
         let closed = global.index < closed_bits.len() && closed_bits[global.index]
-        let func32 = direct_fn.index.to_u32()
         if !used_pre_measure {
             call_count = sc.sites[func32.to_u64()].to_u64()
         }
         let single = closed && call_count == 1
         let limit = if single { SINGLE_USE_LIMIT } else { INLINE_BUDGET }
-        let key: u64 = (func32.to_u64() << 32) | direct_method
-        let cur_ver = fn_versions.get_cloned(func32) ?? 0
         let accepted_inline = false
         let inlined_nodes: u64 = 0
         if single {

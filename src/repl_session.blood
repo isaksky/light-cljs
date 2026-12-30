@@ -383,19 +383,20 @@ priv fn fmt_diag(file_name: str, line_no: u64, col_no: u64, msg: str, start: u64
     "$file_name:$line_no:$col_no: $msg (bytes $start..$end)"
 }
 
-priv fn node_slice(src: str, span: light_cljs.tokenizer.Span) -> str {
+priv fn node_slice(src: str, span: katamari.tokenizer.Span) -> str {
     let bs: [u8] = src
     std.text.from_utf8_slice(bs[span.start..span.end]) catch { std.Malformed { .. } => { assert false; "" } }
 }
 
-priv fn unwrap_quoted_sym(tree: light_cljs.parser.SyntaxTree, id: light_cljs.parser.NodeId, src: str) -> Option<str> {
+priv fn unwrap_quoted_sym(tree: katamari.syntax.SyntaxTree, id: katamari.syntax.NodeId, src: str) -> Option<str> {
     match tree.nodes[id.index].kind {
         .Prefix { kind: .Quote, form: inner } => {
             if tree.nodes[inner.index].kind is .Symbol {
                 .Some(node_slice(src, tree.nodes[inner.index].span))
             } else { .None }
         }
-        .Collection { kind: .List, children } => {
+        .Collection { kind: .List, children: range } => {
+            let children = tree.child_slice(range)
             if children.len() == 2 && tree.nodes[children[0].index].kind is .Symbol && node_slice(src, tree.nodes[children[0].index].span) == "quote" {
                 if tree.nodes[children[1].index].kind is .Symbol {
                     .Some(node_slice(src, tree.nodes[children[1].index].span))
@@ -406,9 +407,10 @@ priv fn unwrap_quoted_sym(tree: light_cljs.parser.SyntaxTree, id: light_cljs.par
     }
 }
 
-priv fn list_head_name(tree: light_cljs.parser.SyntaxTree, id: light_cljs.parser.NodeId, src: str) -> Option<str> {
+priv fn list_head_name(tree: katamari.syntax.SyntaxTree, id: katamari.syntax.NodeId, src: str) -> Option<str> {
     match tree.nodes[id.index].kind {
-        .Collection { kind: .List, children } => {
+        .Collection { kind: .List, children: range } => {
+            let children = tree.child_slice(range)
             if children.is_empty() { return .None }
             if tree.nodes[children[0].index].kind is .Symbol {
                 .Some(node_slice(src, tree.nodes[children[0].index].span))
@@ -425,13 +427,14 @@ priv struct ParsedReqSpec {
 }
 
 priv fn parse_req_spec_node(
-    tree: light_cljs.parser.SyntaxTree
-    id: light_cljs.parser.NodeId
+    tree: katamari.syntax.SyntaxTree
+    id: katamari.syntax.NodeId
     src: str
 ) -> Result<ParsedReqSpec, str> {
     match tree.nodes[id.index].kind {
         .Symbol => .Ok(ParsedReqSpec { ns_name: node_slice(src, tree.nodes[id.index].span), alias: .None, refers: [] })
-        .Collection { kind: .Vector | .List, children } => {
+        .Collection { kind: .Vector | .List, children: range } => {
+            let children = tree.child_slice(range)
             if children.is_empty() { return .Err("empty :require libspec") }
             if !(tree.nodes[children[0].index].kind is .Symbol) {
                 return .Err("expected namespace symbol in :require libspec")
@@ -454,7 +457,8 @@ priv fn parse_req_spec_node(
                 } else if opt == ":refer" {
                     if i >= children.len() { return .Err("expected vector after :refer") }
                     match tree.nodes[children[i].index].kind {
-                        .Collection { kind: .Vector | .List, children: rcs } => {
+                        .Collection { kind: .Vector | .List, children: range } => {
+                            let rcs = tree.child_slice(range)
                             for rc in rcs {
                                 if tree.nodes[rc.index].kind is .Symbol {
                                     raw_refers.push(node_slice(src, tree.nodes[rc.index].span))
@@ -467,7 +471,8 @@ priv fn parse_req_spec_node(
                 } else if opt == ":rename" {
                     if i >= children.len() { return .Err("expected map after :rename") }
                     match tree.nodes[children[i].index].kind {
-                        .Collection { kind: .Map, children: mcs } => {
+                        .Collection { kind: .Map, children: range } => {
+                            let mcs = tree.child_slice(range)
                             let pairs = mcs.len() / 2
                             for pi in 0..pairs {
                                 let k = node_slice(src, tree.nodes[mcs[pi * 2].index].span)
@@ -530,13 +535,13 @@ priv fn ReplSession.ensure_ns_loaded(
     let file_src = inp.source
     let file_path = inp.file
     let bytes: [u8] = file_src
-    let parser = light_cljs.parser.Parser.new().retaining_discards()
-    let lines = light_cljs.parser.LineIndex.new(file_src)
-    let form_spans: Vec<light_cljs.tokenizer.Span> = []
+    let parser = katamari.syntax.Parser.new(light_cljs.parser.features()).retaining_discards()
+    let lines = katamari.syntax.LineIndex.new(file_src)
+    let form_spans: Vec<katamari.tokenizer.Span> = []
     let parse_err: Option<str> = .None
     loop {
         match try parser.read_form(bytes) {
-            .Ok(.Some(id)) => form_spans.push(parser.nodes[id.index].span)
+            .Ok(.Some(id)) => form_spans.push(parser.tree.nodes[id.index].span)
             .Ok(.None) => break
             .Err(e) => {
                 parse_err = .Some(e.message())
@@ -632,9 +637,10 @@ priv fn ReplSession.eval_form_internal(
     let head_opt = list_head_name(tree, root_id, form_src)
     if head_opt is .Some(head) {
         if head == "in-ns" {
-            let .Collection { children, .. } = tree.nodes[root_id.index].kind else {
+            let .Collection { children: range, .. } = tree.nodes[root_id.index].kind else {
                 return ReplStepOutput { ok: false, printed: "", error: "invalid in-ns", stdout_bytes: move out_bytes, stderr_bytes: move err_bytes }
             }
+            let children = tree.child_slice(range)
             if children.len() != 2 {
                 let msg = fmt_diag(file_name, line_no, col_no, "in-ns requires a quoted namespace symbol", 0, form_src.len())
                 if commit_repl_history { s.remember_synthetic_error(msg, "analysis", file_name, line_no, col_no) }
@@ -659,9 +665,10 @@ priv fn ReplSession.eval_form_internal(
             return ReplStepOutput { ok: true, printed: move printed, error: "", stdout_bytes: move out_bytes, stderr_bytes: move err_bytes }
         }
         if head == "ns" {
-            let .Collection { children, .. } = tree.nodes[root_id.index].kind else {
+            let .Collection { children: range, .. } = tree.nodes[root_id.index].kind else {
                 return ReplStepOutput { ok: false, printed: "", error: "invalid ns", stdout_bytes: move out_bytes, stderr_bytes: move err_bytes }
             }
+            let children = tree.child_slice(range)
             if children.len() < 2 || !(tree.nodes[children[1].index].kind is .Symbol) {
                 let msg = fmt_diag(file_name, line_no, col_no, "ns requires a namespace symbol", 0, form_src.len())
                 if commit_repl_history { s.remember_synthetic_error(msg, "analysis", file_name, line_no, col_no) }
@@ -673,7 +680,8 @@ priv fn ReplSession.eval_form_internal(
             let req_specs: Vec<ParsedReqSpec> = []
             for ci in 2..children.len() {
                 match tree.nodes[children[ci].index].kind {
-                    .Collection { kind: .List, children: cl } => {
+                    .Collection { kind: .List, children: range } => {
+                        let cl = tree.child_slice(range)
                         if !cl.is_empty() && tree.nodes[cl[0].index].kind is .Keyword {
                             let kw = node_slice(form_src, tree.nodes[cl[0].index].span)
                             if kw == ":require" || kw == ":require-macros" {
@@ -718,15 +726,17 @@ priv fn ReplSession.eval_form_internal(
             return ReplStepOutput { ok: true, printed: move printed, error: "", stdout_bytes: move out_bytes, stderr_bytes: move err_bytes }
         }
         if head == "require" || head == "cljs.core/require" || head == "clojure.core/require" {
-            let .Collection { children, .. } = tree.nodes[root_id.index].kind else {
+            let .Collection { children: range, .. } = tree.nodes[root_id.index].kind else {
                 return ReplStepOutput { ok: false, printed: "", error: "invalid require", stdout_bytes: move out_bytes, stderr_bytes: move err_bytes }
             }
+            let children = tree.child_slice(range)
             let ctx = s.current_context()
             let cur_ns = s.ns.clone()
             for ci in 1..children.len() {
                 let spec_node = match tree.nodes[children[ci].index].kind {
                     .Prefix { kind: .Quote, form: inner } => inner
-                    .Collection { kind: .List, children: cl } => {
+                    .Collection { kind: .List, children: range } => {
+                        let cl = tree.child_slice(range)
                         if cl.len() == 2 && tree.nodes[cl[0].index].kind is .Symbol && node_slice(form_src, tree.nodes[cl[0].index].span) == "quote" {
                             cl[1]
                         } else {
@@ -853,7 +863,7 @@ priv fn ReplSession.eval_form_text_jit(
     form_src: str
     line_no: u64
     col_no: u64
-) -> ReplStepOutput needs { std.sys.Fs, bbp.host.sys.BbpHostSys, std.Unsafe } {
+) -> ReplStepOutput needs { std.sys.Fs, light_cljs.bbp.host.sys.BbpHostSys, std.Unsafe } {
     let out_bytes: Vec<u8> = []
     let err_bytes: Vec<u8> = []
     let tree = match try light_cljs.parser.parse_bytes(form_src) {
@@ -962,12 +972,12 @@ pub fn ReplSession.eval_script_source(
     src: str
 ) -> Result<(Vec<u8>, Vec<u8>, str), str> needs { std.sys.Fs } {
     let bytes: [u8] = src
-    let parser = light_cljs.parser.Parser.new().retaining_discards()
-    let lines = light_cljs.parser.LineIndex.new(src)
-    let spans: Vec<light_cljs.tokenizer.Span> = []
+    let parser = katamari.syntax.Parser.new(light_cljs.parser.features()).retaining_discards()
+    let lines = katamari.syntax.LineIndex.new(src)
+    let spans: Vec<katamari.tokenizer.Span> = []
     loop {
         match try parser.read_form(bytes) {
-            .Ok(.Some(id)) => spans.push(parser.nodes[id.index].span)
+            .Ok(.Some(id)) => spans.push(parser.tree.nodes[id.index].span)
             .Ok(.None) => break
             .Err(e) => return .Err(fmt_diag(file_name, 1, 1, e.message(), e.span.start, e.span.end))
         }
@@ -996,7 +1006,7 @@ pub fn ReplSession.eval_script_source(
 test "stage8 ReplSession eval_form_text_jit executes recursive fn under MethodCache" {
     provide { std.sys.Host } {
         provide { std.Unsafe } {
-            provide { bbp.host.sys.BbpHostSys } {
+            provide { light_cljs.bbp.host.sys.BbpHostSys } {
                 let opts = light_cljs.eval_cli.EvalCliOptions.new(true)
                 let .Ok(rs) = ReplSession.new_cached(opts, []) else { assert false; return }
                 let mc = bbp.vm.jit_method_rt.MethodCache.new()

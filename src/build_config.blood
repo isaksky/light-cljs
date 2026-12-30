@@ -236,7 +236,7 @@ pub fn debug_quote(s: str) -> str {
     out.push_byte('"')
     let i: u64 = 0
     while i < sb.len() {
-        let (cp, step) = light_cljs.tokenizer.decode_utf8(sb, i)
+        let (cp, step) = katamari.tokenizer.decode_utf8(sb, i)
         i += step
         if cp == 0x09 { out.push_str("\\t") }
         else if cp == 0x0d { out.push_str("\\r") }
@@ -347,7 +347,7 @@ priv fn configuration_key(key: str) -> str fails { BuildConfigError } {
         fail BuildConfigError { msg: "the key $key is written without its colon, as $stripped" }
     }
     let text = ":$key"
-    let tree_opt: Option<light_cljs.parser.SyntaxTree> = try light_cljs.parser.parse(text)
+    let tree_opt: Option<katamari.syntax.SyntaxTree> = try light_cljs.parser.parse(text)
     if tree_opt is .Some(tree) {
         if tree.roots.len() == 1 {
             let root = tree.nodes[tree.roots[0].index]
@@ -408,9 +408,9 @@ priv fn repeated(source: str, what: str, ident: str) -> str {
 }
 
 priv fn canonical_value(
-    tree: light_cljs.parser.SyntaxTree,
+    tree: katamari.syntax.SyntaxTree,
     source: str,
-    id: light_cljs.parser.NodeId,
+    id: katamari.syntax.NodeId,
     mut out: std.bytes.Bytes
 ) -> str fails { BuildConfigError } {
     let sb: [u8] = source
@@ -434,10 +434,11 @@ priv fn canonical_value(
             }
         }
         .String(sv) => {
-            let units = sv.to_utf16(sb)
+            let units = sv.to_utf16(sb, tree.strings)
             canonical_string_into(units.view_of(), mut out)
         }
-        .Collection { kind, children } => {
+        .Collection { kind, children: range } => {
+            let children = tree.child_slice(range)
             if kind == .AnonymousFn {
                 fail BuildConfigError { msg: "${debug_quote(spelled)} is not a configuration value: use keywords, numbers, strings, booleans, nil and lists, vectors, maps and sets of them" }
             }

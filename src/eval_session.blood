@@ -1222,7 +1222,7 @@ priv fn utf16_len_bytes(bs: [u8]) -> u64 {
     u
 }
 
-priv fn is_incomplete_parse(err: light_cljs.parser.ParseError) -> bool {
+priv fn is_incomplete_parse(err: katamari.syntax.ParseError) -> bool {
     match err.kind {
         .UnexpectedEof(_) => true
         .Lexical(lex) => lex is .UnterminatedString || lex is .UnterminatedRegex
@@ -1270,7 +1270,7 @@ pub fn EvalSession.read_input_form_bridged(
         let tbs: [u8] = text
         let offset = utf16_offset_to_byte(tbs, units)
         let rest_bs = tbs[offset..tbs.len()]
-        let p = light_cljs.parser.Parser.new().retaining_discards()
+        let p = katamari.syntax.Parser.new(light_cljs.parser.features()).retaining_discards()
         match try p.read_form(rest_bs) {
             .Err(err) => {
                 if !eof && is_incomplete_parse(err) {
@@ -1278,7 +1278,7 @@ pub fn EvalSession.read_input_form_bridged(
                     continue
                 }
                 let _ = s.vm.eval_script("globalThis.__lightRt.core.compilerInputDiscard(); null;", FORM_STEP_LIMIT)
-                let idx = light_cljs.parser.LineIndex.new(text)
+                let idx = katamari.syntax.LineIndex.new(text)
                 let (ln, cl) = idx.line_column(offset + err.span.start) ?? (1, 1)
                 let eff_ln = base_line + ln - 1
                 let msg = err.message()
@@ -1297,7 +1297,7 @@ pub fn EvalSession.read_input_form_bridged(
                 return .Ok(.None)
             }
             .Ok(.Some(id)) => {
-                let sp = p.nodes[id.index].span
+                let sp = p.tree.nodes[id.index].span
                 let rest_str = (try std.text.from_utf8_slice(rest_bs)).ok() ?? ""
                 let inp = light_cljs.source_provider.SourceInput.new("<stdin>.cljc", rest_str)
                 let cur: u64 = 0
@@ -1305,7 +1305,7 @@ pub fn EvalSession.read_input_form_bridged(
                     .Ok(.Some(read)) => {
                         let consumed_u16 = utf16_len_bytes(rest_bs[0..read.next_cursor])
                         let _ = s.vm.eval_script("globalThis.__lightRt.core.compilerInputConsume($consumed_u16); null;", FORM_STEP_LIMIT)
-                        let idx = light_cljs.parser.LineIndex.new(text)
+                        let idx = katamari.syntax.LineIndex.new(text)
                         let (ln, cl) = idx.line_column(offset + sp.start) ?? (1, 1)
                         let eff_ln = base_line + ln - 1
                         return .Ok(.Some((move read, eff_ln, cl)))

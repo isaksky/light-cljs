@@ -94,53 +94,13 @@ pub fn byte_at(s: [u8], i: i64) -> u8 {
     if i < s.len().to_i64() { s[i.to_u64()] } else { 0 }
 }
 
-@inline(always)
-pub fn digit(c: i64) -> i64 {
-    if 48 <= c && c <= 57 {
-        return c - 48
-    }
-    if 97 <= c && c <= 102 {
-        return (c - 97) + 10
-    }
-    if 65 <= c && c <= 70 {
-        return (c - 65) + 10
-    }
-    16
-}
-
-priv fn in_ranges(ranges: [u32], c: i64) -> bool {
-    let lo: u64 = 0
-    let hi: u64 = ranges.len() / 2
-    while lo < hi {
-        let mid = (lo + hi) / 2
-        if c < ranges[2 * mid].to_i64() {
-            hi = mid
-        } else if c > ranges[2 * mid + 1].to_i64() {
-            lo = mid + 1
-        } else {
-            return true
-        }
-    }
-    false
-}
-
-pub fn identifier_char(c: i64, first: bool) -> bool {
-    if c < 128 {
-        return (c >= 97 && c <= 122) || (c >= 65 && c <= 90) || c == 36 || c == 95 || (!first && digit(c) < 10)
-    }
-    if first {
-        return in_ranges(bbp.tables.js_identifiers.ID_START, c)
-    }
-    c == 8204 || c == 8205 || in_ranges(bbp.tables.js_identifiers.ID_CONTINUE, c)
-}
-
 priv fn lex_digits(s: [u8], mut i: i64, radix: i64, separator: bool) -> bool {
     let start = i
     let slen = s.len().to_i64()
-    while i < slen && digit(s[i.to_u64()].to_i64()) < radix {
+    while i < slen && katamari.ecma.digit(s[i.to_u64()].to_i64()) < radix {
         i += 1
         if byte_at(s, i) == 95 {
-            if !separator || digit(byte_at(s, i + 1).to_i64()) >= radix {
+            if !separator || katamari.ecma.digit(byte_at(s, i + 1).to_i64()) >= radix {
                 return false
             }
             i += 1
@@ -171,7 +131,7 @@ priv fn numeric_token(s: [u8], mut t: Token) -> bool {
             return false
         }
     } else {
-        leading_zero = first == 48 && digit(second.to_i64()) < 10
+        leading_zero = first == 48 && katamari.ecma.digit(second.to_i64()) < 10
         if first == 48 && second == 95 {
             return false
         }
@@ -181,7 +141,7 @@ priv fn numeric_token(s: [u8], mut t: Token) -> bool {
         if byte_at(s, i) == 46 {
             i += 1
             integral = false
-            if digit(byte_at(s, i).to_i64()) < 10 && !lex_digits(s, mut i, 10, true) {
+            if katamari.ecma.digit(byte_at(s, i).to_i64()) < 10 && !lex_digits(s, mut i, 10, true) {
                 return false
             }
         }
@@ -208,7 +168,7 @@ priv fn numeric_token(s: [u8], mut t: Token) -> bool {
     if i < s.len().to_i64() {
         let j = i
         let c = code_point(s, mut j)
-        if identifier_char(c, true) || c == 92 || digit(c) < 10 {
+        if katamari.ecma.identifier_char(c, true) || c == 92 || katamari.ecma.digit(c) < 10 {
             return false
         }
     }
@@ -225,7 +185,7 @@ pub fn hex_value(s: [u8], mut pos: i64, count: i64) -> i64 {
     let n: i64 = 0
     let slen = s.len().to_i64()
     while (braced || (pos - start) < count) && pos < slen {
-        let d = digit(s[pos.to_u64()].to_i64())
+        let d = katamari.ecma.digit(s[pos.to_u64()].to_i64())
         if d >= 16 {
             break
         }
@@ -256,7 +216,7 @@ priv fn punct_len(s: [u8], i: i64) -> i64 {
     if a == 46 && b == 46 && c == 46 {
         return 3
     }
-    if a == 63 && b == 46 && digit(c.to_i64()) >= 10 {
+    if a == 63 && b == 46 && katamari.ecma.digit(c.to_i64()) >= 10 {
         return 2
     }
     if a == 61 && b == 62 {
@@ -319,7 +279,7 @@ pub fn scan(s: [u8], from: i64) -> Token {
             continue
         }
         let t = Token { kind: .Invalid, start: at, end: i, newline: line, escaped: false, external: false }
-        if digit(c) < 10 || (c == 46 && digit(b.to_i64()) < 10) {
+        if katamari.ecma.digit(c) < 10 || (c == 46 && katamari.ecma.digit(b.to_i64()) < 10) {
             if !numeric_token(s, mut t) {
                 t.kind = .Invalid
             }
@@ -347,7 +307,7 @@ pub fn scan(s: [u8], from: i64) -> Token {
             }
             return t
         }
-        if identifier_char(c, true) || c == 92 {
+        if katamari.ecma.identifier_char(c, true) || c == 92 {
             i = at
             while i < slen {
                 let pos = i
@@ -358,11 +318,11 @@ pub fn scan(s: [u8], from: i64) -> Token {
                     }
                     i += 1
                     let value = hex_value(s, mut i, 4)
-                    if value < 0 || !identifier_char(value, pos == at) {
+                    if value < 0 || !katamari.ecma.identifier_char(value, pos == at) {
                         return t
                     }
                     t.escaped = true
-                } else if !identifier_char(ch, pos == at) {
+                } else if !katamari.ecma.identifier_char(ch, pos == at) {
                     i = pos
                     break
                 }
@@ -403,7 +363,7 @@ pub fn scan_regexp(s: [u8], start: i64) -> Token {
         } else if c == 47 && !in_class {
             while i < slen {
                 let j = i
-                if !identifier_char(code_point(s, mut j), false) {
+                if !katamari.ecma.identifier_char(code_point(s, mut j), false) {
                     break
                 }
                 i = j
@@ -431,16 +391,6 @@ pub fn scan_template(s: [u8], start: i64) -> Token {
         }
     }
     Token { kind: .Invalid, start, end: i, newline: false, escaped: false, external: false }
-}
-
-@overflow(wrap)
-pub fn append_point(mut units: Vec<u16>, cp: i64) {
-    if cp <= 65535 {
-        units.push(cp.to_u16())
-    } else {
-        units.push((55296 + ((cp - 65536) >> 10)).to_u16())
-        units.push((56320 + (cp & 1023)).to_u16())
-    }
 }
 
 @derive(Copy, Eq, Show)
@@ -479,17 +429,17 @@ pub fn decode(mut out: Vec<u16>, s: [u8], mode: EscapeMode) -> bool {
                 if c < 0 {
                     return false
                 }
-            } else if c == 48 && digit(byte_at(s, i).to_i64()) >= 10 {
+            } else if c == 48 && katamari.ecma.digit(byte_at(s, i).to_i64()) >= 10 {
                 c = 0
-            } else if digit(c) < 10 {
+            } else if katamari.ecma.digit(c) < 10 {
                 if strict {
                     return false
                 }
-                if digit(c) < 8 {
+                if katamari.ecma.digit(c) < 8 {
                     c -= 48
                     let more: i64 = if c < 4 { 2 } else { 1 }
                     for _ in 0..more {
-                        let d = digit(byte_at(s, i).to_i64())
+                        let d = katamari.ecma.digit(byte_at(s, i).to_i64())
                         if d >= 8 {
                             break
                         }
@@ -509,7 +459,7 @@ pub fn decode(mut out: Vec<u16>, s: [u8], mode: EscapeMode) -> bool {
                 }
             }
         }
-        append_point(mut out, c)
+        katamari.ecma.append_point(mut out, c)
     }
     true
 }

@@ -2541,7 +2541,7 @@ pub fn try_incremental_release(
     let root_id = light_cljs.ir.ExprId { index: ex.mini.exprs.len() }
     ex.mini.exprs.push(light_cljs.ir.Expr {
         kind: .Do(root_span)
-        span: light_cljs.tokenizer.Span { start: 0, end: 0 }
+        span: katamari.tokenizer.Span { start: 0, end: 0 }
         context: .Return
         source_index: 0
         compile_half: false

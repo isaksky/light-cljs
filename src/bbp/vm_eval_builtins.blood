@@ -1048,7 +1048,7 @@ priv fn json_parse_str(mut h: bbp.vm.eval_core.VmHeap, bs: [u8], mut c: JsonCur)
         } else if b < 0x80 {
             buf.push(b.to_u16())
         } else {
-            let (cp, ln) = light_cljs.tokenizer.decode_utf8(bs, c.pos - 1)
+            let (cp, ln) = katamari.tokenizer.decode_utf8(bs, c.pos - 1)
             c.pos += ln - 1
             if cp < 0x10000 {
                 buf.push(cp.to_u16())
@@ -1615,12 +1615,12 @@ priv fn get_or_compile_regexp(
     }
     let pat_u = light_cljs.compiler_data.utf8_to_utf16(pat)
     let fl_u = light_cljs.compiler_data.utf8_to_utf16(fl)
-    let (p, ops, _) = bbp.vm.regexp_compile.compile_direct_budgeted(pat_u, fl_u, bbp.vm.regexp_parse.max_compile_steps())
+    let (p, ops, _) = bbp.vm.regexp_compile.compile_direct_budgeted(pat_u, fl_u, katamari.regex.parser.max_compile_steps())
     if p.failure != 0 {
         let _ = h.throw_error(h.syntax_err_proto, "SyntaxError", "Invalid regular expression")
         return .None
     }
-    let fast_plan = bbp.vm.regexp_match.analyze_fast_plan(p, ops.view_of())
+    let fast_plan = katamari.regex.matcher.analyze_fast_plan(p, ops.view_of())
     if h.re_cache.len() >= 512 {
         h.re_cache.clear()
     }
@@ -1641,7 +1641,7 @@ priv fn strip_gy_flags(flags: str) -> str {
 
 priv fn re_exec_cached_inner(
     mut h: bbp.vm.eval_core.VmHeap,
-    mut m: bbp.vm.regexp_match.Matcher,
+    mut m: katamari.regex.matcher.Matcher,
     re_oid: u64,
     ck: str,
     input_v: bbp.vm.value.Value,
@@ -1654,7 +1654,7 @@ priv fn re_exec_cached_inner(
     let estart: u64 = if sid < h.strings.len() { h.strings[sid].start } else { 0 }
     let elen: u64 = if sid < h.strings.len() { h.strings[sid].len } else { 0 }
     let (status, match_start, match_end, used_fast) = match h.re_cache.get_view(ck) {
-        .Some(cre) => bbp.vm.regexp_match.search_u16_with_plan(
+        .Some(cre) => katamari.regex.matcher.search_u16_with_plan(
             mut m
             cre.fast_plan
             cre.ops.view_of()
@@ -1664,7 +1664,7 @@ priv fn re_exec_cached_inner(
         )
         .None => return bbp.vm.value.js_undefined()
     }
-    if status != bbp.vm.regexp_match.MATCH_MATCHED {
+    if status != katamari.regex.matcher.MATCH_MATCHED {
         if use_last { h.regexps[rid].last_index = 0 }
         return bbp.vm.value.js_null()
     }
@@ -1708,7 +1708,7 @@ priv fn re_exec_at(mut h: bbp.vm.eval_core.VmHeap, re_oid: u64, input_v: bbp.vm.
             return bbp.vm.value.js_undefined()
         }
     }
-    let m = bbp.vm.regexp_match.Matcher.with_allowance(bbp.vm.regexp_match.max_match_steps())
+    let m = katamari.regex.matcher.Matcher.with_allowance(katamari.regex.matcher.max_match_steps())
     re_exec_cached_inner(mut h, mut m, re_oid, ck, input_v, advance)
 }
 
@@ -2496,7 +2496,7 @@ pub fn call_builtin(
         B_PARSE_INT => {
             let u = u16_slice_str(h, a0)
             let s: u64 = 0
-            while s < u.len() && bbp.vm.date_strings.str_white_space(u[s]) { s += 1 }
+            while s < u.len() && katamari.ecma.str_white_space(u[s]) { s += 1 }
             let rad = if bbp.vm.value.is_undefined(a1) { 0 } else { bbp.vm.eval_core.to_int32(bbp.vm.eval_core.to_number(h, a1)) }
             let (n, _) = bbp.vm.number_text.parse_int_u16(u[s..u.len()], rad)
             bbp.vm.value.number(n)
@@ -2504,7 +2504,7 @@ pub fn call_builtin(
         B_PARSE_FLOAT => {
             let u = u16_slice_str(h, a0)
             let s: u64 = 0
-            while s < u.len() && bbp.vm.date_strings.str_white_space(u[s]) { s += 1 }
+            while s < u.len() && katamari.ecma.str_white_space(u[s]) { s += 1 }
             let (n, consumed) = bbp.vm.number_text.parse_float_u16(u[s..u.len()])
             if consumed > 0 { bbp.vm.value.number(n) } else { bbp.vm.value.number(std.f64.NAN) }
         }
@@ -2746,7 +2746,7 @@ pub fn call_builtin(
                 return h.write_bigint(bi)
             }
             if bbp.vm.value.is_string(a0) {
-                match bbp.vm.bigint_core.parse_bigint_u16(h.str_u16_vec(a0)) {
+                match bbp.vm.integer.parse_ecma_utf16(h.str_u16_vec(a0)) {
                     .Some(bi) => return h.write_bigint(bi)
                     .None => return h.throw_error(h.syntax_err_proto, "SyntaxError", "Cannot convert string to a BigInt")
                 }
@@ -4347,10 +4347,10 @@ pub fn call_builtin(
                 let .Some(ck) = get_or_compile_regexp(mut h, pat, split_flags) else {
                     return bbp.vm.value.js_undefined()
                 }
-                let m = bbp.vm.regexp_match.Matcher.with_allowance(bbp.vm.regexp_match.max_match_steps())
+                let m = katamari.regex.matcher.Matcher.with_allowance(katamari.regex.matcher.max_match_steps())
                 if elen == 0 {
                     let (st_empty, _, _, _) = match h.re_cache.get_view(ck) {
-                        .Some(cre) => bbp.vm.regexp_match.search_u16_with_plan(
+                        .Some(cre) => katamari.regex.matcher.search_u16_with_plan(
                             mut m
                             cre.fast_plan
                             cre.ops.view_of()
@@ -4360,7 +4360,7 @@ pub fn call_builtin(
                         )
                         .None => return bbp.vm.value.js_undefined()
                     }
-                    if st_empty != bbp.vm.regexp_match.MATCH_MATCHED {
+                    if st_empty != katamari.regex.matcher.MATCH_MATCHED {
                         let empty_sv = h.intern_empty_str()
                         h.objs[out_id.to_u64()].elems.push(empty_sv)
                     }
@@ -4370,7 +4370,7 @@ pub fn call_builtin(
                 let q: u64 = 0
                 while q < elen {
                     let (st, ms, me, used_fast) = match h.re_cache.get_view(ck) {
-                        .Some(cre) => bbp.vm.regexp_match.search_u16_with_plan(
+                        .Some(cre) => katamari.regex.matcher.search_u16_with_plan(
                             mut m
                             cre.fast_plan
                             cre.ops.view_of()
@@ -4380,7 +4380,7 @@ pub fn call_builtin(
                         )
                         .None => break
                     }
-                    if st != bbp.vm.regexp_match.MATCH_MATCHED {
+                    if st != katamari.regex.matcher.MATCH_MATCHED {
                         break
                     }
                     let m_start = ms.to_u64()
@@ -4468,8 +4468,8 @@ pub fn call_builtin(
                     let e = h.strings[sid]
                     let s: u64 = 0
                     let end = e.len
-                    while s < end && bbp.vm.date_strings.str_white_space(h.units[e.start + s]) { s += 1 }
-                    while end > s && bbp.vm.date_strings.str_white_space(h.units[e.start + end - 1]) { end -= 1 }
+                    while s < end && katamari.ecma.str_white_space(h.units[e.start + s]) { s += 1 }
+                    while end > s && katamari.ecma.str_white_space(h.units[e.start + end - 1]) { end -= 1 }
                     if s == 0 && end == e.len { return recv }
                     return h.intern_u16_range(e.start + s, end - s)
                 }
@@ -4477,8 +4477,8 @@ pub fn call_builtin(
             let u = u16_slice_str(h, recv)
             let s: u64 = 0
             let e = u.len()
-            while s < e && bbp.vm.date_strings.str_white_space(u[s]) { s += 1 }
-            while e > s && bbp.vm.date_strings.str_white_space(u[e - 1]) { e -= 1 }
+            while s < e && katamari.ecma.str_white_space(u[s]) { s += 1 }
+            while e > s && katamari.ecma.str_white_space(u[e - 1]) { e -= 1 }
             h.intern_u16(u[s..e])
         }
         B_STR_P_TRIM_START => {
@@ -4487,14 +4487,14 @@ pub fn call_builtin(
                 if sid < h.strings.len() {
                     let e = h.strings[sid]
                     let s: u64 = 0
-                    while s < e.len && bbp.vm.date_strings.str_white_space(h.units[e.start + s]) { s += 1 }
+                    while s < e.len && katamari.ecma.str_white_space(h.units[e.start + s]) { s += 1 }
                     if s == 0 { return recv }
                     return h.intern_u16_range(e.start + s, e.len - s)
                 }
             }
             let u = u16_slice_str(h, recv)
             let s: u64 = 0
-            while s < u.len() && bbp.vm.date_strings.str_white_space(u[s]) { s += 1 }
+            while s < u.len() && katamari.ecma.str_white_space(u[s]) { s += 1 }
             h.intern_u16(u[s..u.len()])
         }
         B_STR_P_TRIM_END => {
@@ -4503,14 +4503,14 @@ pub fn call_builtin(
                 if sid < h.strings.len() {
                     let e = h.strings[sid]
                     let end = e.len
-                    while end > 0 && bbp.vm.date_strings.str_white_space(h.units[e.start + end - 1]) { end -= 1 }
+                    while end > 0 && katamari.ecma.str_white_space(h.units[e.start + end - 1]) { end -= 1 }
                     if end == e.len { return recv }
                     return h.intern_u16_range(e.start, end)
                 }
             }
             let u = u16_slice_str(h, recv)
             let e = u.len()
-            while e > 0 && bbp.vm.date_strings.str_white_space(u[e - 1]) { e -= 1 }
+            while e > 0 && katamari.ecma.str_white_space(u[e - 1]) { e -= 1 }
             h.intern_u16(u[0..e])
         }
         B_STR_P_TO_LOWER => {
@@ -4597,7 +4597,7 @@ pub fn call_builtin(
                 let .Some(ck) = get_or_compile_regexp(mut h, pat, fl) else {
                     return bbp.vm.value.js_undefined()
                 }
-                let m = bbp.vm.regexp_match.Matcher.with_allowance(bbp.vm.regexp_match.max_match_steps())
+                let m = katamari.regex.matcher.Matcher.with_allowance(katamari.regex.matcher.max_match_steps())
                 let from: i64 = if is_global {
                     h.regexps[rid].last_index = 0
                     0
@@ -4611,7 +4611,7 @@ pub fn call_builtin(
                     let prev: u64 = 0
                     loop {
                         let (st, ms, me, used_fast) = match h.re_cache.get_view(ck) {
-                            .Some(cre) => bbp.vm.regexp_match.search_u16_with_plan(
+                            .Some(cre) => katamari.regex.matcher.search_u16_with_plan(
                                 mut m
                                 cre.fast_plan
                                 cre.ops.view_of()
@@ -4621,7 +4621,7 @@ pub fn call_builtin(
                             )
                             .None => break
                         }
-                        if st != bbp.vm.regexp_match.MATCH_MATCHED {
+                        if st != katamari.regex.matcher.MATCH_MATCHED {
                             if is_global || is_sticky { h.regexps[rid].last_index = 0 }
                             break
                         }
@@ -4684,7 +4684,7 @@ pub fn call_builtin(
                 let all_caps: Vec<i64> = []
                 loop {
                     let (st, ms, me, used_fast) = match h.re_cache.get_view(ck) {
-                        .Some(cre) => bbp.vm.regexp_match.search_u16_with_plan(
+                        .Some(cre) => katamari.regex.matcher.search_u16_with_plan(
                             mut m
                             cre.fast_plan
                             cre.ops.view_of()
@@ -4694,7 +4694,7 @@ pub fn call_builtin(
                         )
                         .None => break
                     }
-                    if st != bbp.vm.regexp_match.MATCH_MATCHED {
+                    if st != katamari.regex.matcher.MATCH_MATCHED {
                         if is_global || is_sticky { h.regexps[rid].last_index = 0 }
                         break
                     }
@@ -4857,11 +4857,11 @@ pub fn call_builtin(
             }
             h.regexps[rid].last_index = 0
             let out_id = new_arr(mut h)
-            let m = bbp.vm.regexp_match.Matcher.with_allowance(bbp.vm.regexp_match.max_match_steps())
+            let m = katamari.regex.matcher.Matcher.with_allowance(katamari.regex.matcher.max_match_steps())
             let from: i64 = 0
             loop {
                 let (st, ms, me, _) = match h.re_cache.get_view(ck) {
-                    .Some(cre) => bbp.vm.regexp_match.search_u16_with_plan(
+                    .Some(cre) => katamari.regex.matcher.search_u16_with_plan(
                         mut m
                         cre.fast_plan
                         cre.ops.view_of()
@@ -4871,7 +4871,7 @@ pub fn call_builtin(
                     )
                     .None => break
                 }
-                if st != bbp.vm.regexp_match.MATCH_MATCHED {
+                if st != katamari.regex.matcher.MATCH_MATCHED {
                     break
                 }
                 let m0 = h.intern_u16_range(estart + ms.to_u64(), (me - ms).to_u64())
@@ -4914,9 +4914,9 @@ pub fn call_builtin(
             let sid = bbp.vm.value.sid(sv).to_u64()
             let estart: u64 = if sid < h.strings.len() { h.strings[sid].start } else { 0 }
             let elen: u64 = if sid < h.strings.len() { h.strings[sid].len } else { 0 }
-            let m = bbp.vm.regexp_match.Matcher.with_allowance(bbp.vm.regexp_match.max_match_steps())
+            let m = katamari.regex.matcher.Matcher.with_allowance(katamari.regex.matcher.max_match_steps())
             let (st, ms, _, _) = match h.re_cache.get_view(ck) {
-                .Some(cre) => bbp.vm.regexp_match.search_u16_with_plan(
+                .Some(cre) => katamari.regex.matcher.search_u16_with_plan(
                     mut m
                     cre.fast_plan
                     cre.ops.view_of()
@@ -4926,7 +4926,7 @@ pub fn call_builtin(
                 )
                 .None => return bbp.vm.value.number(-1.0f64)
             }
-            if st != bbp.vm.regexp_match.MATCH_MATCHED {
+            if st != katamari.regex.matcher.MATCH_MATCHED {
                 return bbp.vm.value.number(-1.0f64)
             }
             bbp.vm.value.number(ms.to_f64())
@@ -5316,7 +5316,7 @@ pub fn call_builtin(
         B_BI_P_TO_STR => {
             let rad: i64 = if bbp.vm.value.is_undefined(a0) { 10 } else { bbp.vm.eval_core.to_int32(bbp.vm.eval_core.to_number(h, a0)) }
             if rad < 2 || rad > 36 { return h.throw_error(h.range_err_proto, "RangeError", "radix must be between 2 and 36") }
-            h.intern_str(bbp.vm.bigint_core.format_bigint(h.read_bigint(recv), rad))
+            h.intern_str(bbp.vm.integer.format(h.read_bigint(recv), rad))
         }
         B_BI_P_VALUE_OF => recv
 

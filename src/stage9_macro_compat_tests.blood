@@ -285,7 +285,7 @@ test "stage9 Gap #5 defmacro body does not pollute locals or recur counters" {
 
 test "stage9 Gap #6 lazy MacroHost MAP_JIT stays zero-mmap for ordinary macros and compiles hot loops" {
     provide { std.Unsafe } {
-        provide { bbp.host.sys.BbpHostSys } {
+        provide { light_cljs.bbp.host.sys.BbpHostSys } {
             assert light_cljs.macro_host.stage9_jit_smoke_test()
         }
     }

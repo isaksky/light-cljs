@@ -1,0 +1,1073 @@
+namespace katamari.syntax
+
+/// An index into one parser/tree's node arena. IDs survive arena reallocation.
+@derive(Copy, Eq, Show, Hash)
+pub struct NodeId {
+    pub index: u64
+}
+
+@derive(Copy, Eq, Show)
+pub enum CollectionKind {
+    List
+    Vector
+    Map
+    Set
+    AnonymousFn
+}
+
+@derive(Copy, Eq, Show)
+pub enum PrefixKind {
+    Quote
+    SyntaxQuote
+    Unquote
+    UnquoteSplicing
+    Deref
+    VarQuote
+}
+
+@derive(Copy, Eq, Show)
+pub enum SymbolicValue {
+    Infinity
+    NegativeInfinity
+    NaN
+}
+
+/// Half-open range in the owning tree's child arena.
+@derive(Copy, Eq, Show)
+pub struct ChildRange {
+    pub start: u64
+    pub end: u64
+}
+
+@derive(Copy, Eq, Show)
+pub enum NodeKind {
+    Nil
+    Boolean(bool)
+    Symbol
+    Keyword { auto_resolve: bool }
+    Number(katamari.literals.NumberKind)
+    String(katamari.literals.StringValue)
+    /// Raw pattern inside #"..."; compilation belongs to the target runtime.
+    Regex
+    Character(u32)
+    SymbolicValue(SymbolicValue)
+    Collection {
+        kind: CollectionKind
+        children: ChildRange
+    }
+    Prefix {
+        kind: PrefixKind
+        form: NodeId
+    }
+    Metadata {
+        metadata: NodeId
+        target: NodeId
+    }
+    Discard {
+        form: NodeId
+    }
+    ReadEval {
+        form: NodeId
+    }
+    Tagged {
+        tag: NodeId
+        form: NodeId
+    }
+    Conditional {
+        splicing: bool
+        branches: NodeId
+    }
+    NamespacedMap {
+        auto_resolve: bool
+        namespace_end: u64
+        map: NodeId
+    }
+    Argument {
+        rest: bool
+        index: Option<NodeId>
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct Node {
+    pub kind: NodeKind
+    pub span: katamari.tokenizer.Span
+}
+
+/// The namespace starts just after #: or #::. Its end precedes any trivia
+/// before the map, so only that offset needs to be stored on the node.
+pub fn namespace_span(span: katamari.tokenizer.Span, auto_resolve: bool, end: u64) -> katamari.tokenizer.Span {
+    katamari.tokenizer.Span { start: span.start + (if auto_resolve { 3 } else { 2 }), end }
+}
+
+/// Owns syntax storage, not the source. Keep the original source alongside it.
+@derive(Eq, Show)
+pub struct SyntaxTree {
+    pub nodes: Vec<Node>
+    pub roots: Vec<NodeId>
+    pub children: Vec<NodeId>
+    pub strings: Vec<u16>
+}
+
+pub fn SyntaxTree.new() -> SyntaxTree {
+    SyntaxTree { nodes: [], roots: [], children: [], strings: [] }
+}
+
+pub fn SyntaxTree.clone_with_roots(tree: SyntaxTree, move roots: Vec<NodeId>) -> SyntaxTree {
+    SyntaxTree {
+        nodes: tree.nodes.clone()
+        roots
+        children: tree.children.clone()
+        strings: tree.strings.clone()
+    }
+}
+
+pub fn SyntaxTree.clear(mut tree: SyntaxTree) {
+    tree.nodes.clear()
+    tree.roots.clear()
+    tree.children.clear()
+    tree.strings.clear()
+}
+
+@inline
+pub fn SyntaxTree.child_slice(tree: SyntaxTree, range: ChildRange) -> [NodeId] from { tree } {
+    tree.children.view_of()[range.start..range.end]
+}
+
+@inline
+pub fn SyntaxTree.push_children(mut tree: SyntaxTree, ids: [NodeId]) -> ChildRange {
+    let start = tree.children.len()
+    tree.children.reserve(ids.len())
+    for i in 0..ids.len() { tree.children.push(ids[i]) }
+    ChildRange { start, end: tree.children.len() }
+}
+
+pub fn SyntaxTree.replace_children(mut tree: SyntaxTree, old: ChildRange, ids: [NodeId]) -> ChildRange {
+    if ids.len() > old.end - old.start { return tree.push_children(ids) }
+    for i in 0..ids.len() { tree.children[old.start + i] = ids[i] }
+    ChildRange { start: old.start, end: old.start + ids.len() }
+}
+
+pub fn SyntaxTree.string_slice(tree: SyntaxTree, range: katamari.literals.StringRange) -> [u16] from { tree } {
+    tree.strings.view_of()[range.start..range.end]
+}
+
+pub fn SyntaxTree.push_string(mut tree: SyntaxTree, units: [u16]) -> katamari.literals.StringValue {
+    let start = tree.strings.len()
+    tree.strings.reserve(units.len())
+    for i in 0..units.len() { tree.strings.push(units[i]) }
+    .Decoded(katamari.literals.StringRange { start, end: tree.strings.len() })
+}
+
+@derive(Copy, Eq, Show)
+pub enum ExpectedEof {
+    Form
+    ClosingDelimiter
+}
+
+@derive(Copy, Eq, Show)
+pub enum ReservedFeature {
+    Else
+    NoneFeature
+}
+
+@derive(Copy, Eq, Show)
+pub enum ErrorKind {
+    Lexical(katamari.tokenizer.LexError)
+    UnexpectedDelimiter(u8)
+    MismatchedDelimiter { expected: u8, found: u8 }
+    UnexpectedEof(ExpectedEof)
+    NestingLimit
+    OddMap
+    InvalidNumber
+    InvalidSymbol
+    InvalidKeyword
+    InvalidEscape
+    InvalidCharacter
+    InvalidMetadata
+    InvalidTag
+    InvalidConditional
+    ReservedConditionalFeature(ReservedFeature)
+    InvalidNamespace
+    InvalidSymbolicValue
+    InvalidArgument
+    NestedAnonymousFunction
+}
+
+@derive(Copy, Eq, Show)
+pub struct ParseError {
+    pub kind: ErrorKind
+    /// Primary byte span; EOF errors use an empty span at source.len().
+    pub span: katamari.tokenizer.Span
+    /// Opening delimiter or prefix responsible for a missing/mismatched form.
+    pub related: Option<katamari.tokenizer.Span>
+}
+
+priv fn show_lex_error(e: katamari.tokenizer.LexError) -> str {
+    match e {
+        .UnterminatedString => "UnterminatedString"
+        .UnterminatedRegex => "UnterminatedRegex"
+        .MissingCharacter => "MissingCharacter"
+        .MissingDispatch => "MissingDispatch"
+        .UnreadableForm => "UnreadableForm"
+    }
+}
+
+priv fn show_error_kind(k: ErrorKind) -> str {
+    match k {
+        .Lexical(e) => {
+            let s = show_lex_error(e)
+            "Lexical($s)"
+        }
+        .UnexpectedDelimiter(found) => {
+            let ch = delim_str(found)
+            "UnexpectedDelimiter('$ch')"
+        }
+        .MismatchedDelimiter { expected, found } => {
+            let exp = delim_str(expected)
+            let fnd = delim_str(found)
+            "MismatchedDelimiter { expected: '$exp', found: '$fnd' }"
+        }
+        .UnexpectedEof(expected) => match expected {
+            .Form => "UnexpectedEof(\"a form\")"
+            .ClosingDelimiter => "UnexpectedEof(\"a closing delimiter\")"
+        }
+        .NestingLimit => "NestingLimit"
+        .OddMap => "OddMap"
+        .InvalidNumber => "InvalidNumber"
+        .InvalidSymbol => "InvalidSymbol"
+        .InvalidKeyword => "InvalidKeyword"
+        .InvalidEscape => "InvalidEscape"
+        .InvalidCharacter => "InvalidCharacter"
+        .InvalidMetadata => "InvalidMetadata"
+        .InvalidTag => "InvalidTag"
+        .InvalidConditional => "InvalidConditional"
+        .ReservedConditionalFeature(feat) => match feat {
+            .Else => "ReservedConditionalFeature(\":else\")"
+            .NoneFeature => "ReservedConditionalFeature(\":none\")"
+        }
+        .InvalidNamespace => "InvalidNamespace"
+        .InvalidSymbolicValue => "InvalidSymbolicValue"
+        .InvalidArgument => "InvalidArgument"
+        .NestedAnonymousFunction => "NestedAnonymousFunction"
+    }
+}
+
+pub fn ParseError.message(err: ParseError) -> str {
+    match err.kind {
+        .Lexical(e) => {
+            let s = show_lex_error(e)
+            "lexical error: $s"
+        }
+        .UnexpectedDelimiter(found) => {
+            let ch = delim_str(found)
+            "unexpected closing delimiter $ch"
+        }
+        .MismatchedDelimiter { expected, found } => {
+            let exp = delim_str(expected)
+            let fnd = delim_str(found)
+            "expected $exp, found $fnd"
+        }
+        .UnexpectedEof(expected) => match expected {
+            .Form => "unexpected end of input; expected a form"
+            .ClosingDelimiter => "unexpected end of input; expected a closing delimiter"
+        }
+        .NestingLimit => "nesting limit exceeded"
+        .OddMap => "map requires an even number of forms"
+        .ReservedConditionalFeature(feat) => {
+            let f = match feat {
+                .Else => ":else"
+                .NoneFeature => ":none"
+            }
+            "reader conditional feature $f is reserved; use :default for a fallback branch"
+        }
+        .NestedAnonymousFunction => "nested #() forms are not allowed"
+        other => {
+            let s = show_error_kind(other)
+            "invalid reader form: $s"
+        }
+    }
+}
+
+priv fn delim_str(b: u8) -> str {
+    match b {
+        ')' => ")"
+        ']' => "]"
+        '}' => "}"
+        _ => "?"
+    }
+}
+
+/// Newline index built separately from parsing, so diagnostics impose no scan
+/// or allocation on successful parses. Positions are 1-based lines/byte columns.
+pub struct LineIndex {
+    starts: Vec<u64>
+    length: u64
+}
+
+@overflow(wrap)
+pub fn LineIndex.new(source: str) -> LineIndex {
+    let bytes: [u8] = source
+    let n = bytes.len()
+    let starts: Vec<u64> = Vec.with_capacity(n / 32 + 4)
+    starts.push(0)
+    let i: u64 = 0
+    while i < n {
+        let pos = std.bytes.find_byte2(bytes, i, n, '\r', '\n')
+        if pos >= n {
+            break
+        }
+        let ch = bytes[pos]
+        i = pos + 1
+        if ch == '\r' && i < n && (bytes[i] == '\n' || bytes[i] == 0x0c) {
+            i += 1
+        }
+        starts.push(i)
+    }
+    LineIndex { starts, length: n }
+}
+
+pub fn LineIndex.line_column(idx: LineIndex, offset: u64) -> Option<(u64, u64)> {
+    if offset > idx.length {
+        return .None
+    }
+    // Binary search for first start > offset (partition_point(|s| s <= offset)).
+    let lo: u64 = 0
+    let hi: u64 = idx.starts.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if idx.starts[mid] <= offset {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    let line = lo - 1
+    .Some((line + 1, offset - idx.starts[line] + 1))
+}
+
+/// Recursive descent over a borrowing scanner.
+/// Siblings use loops; only nested forms recurse. An error terminates the parser.
+pub struct Parser {
+    lexer: katamari.tokenizer.Tokenizer
+    features: Features
+    pub tree: SyntaxTree
+    // Each open collection owns a suffix while its nested forms are read.
+    scratch: Vec<NodeId>
+    nesting_limit: u64
+    in_anonymous_fn: bool
+    suppressed_conditionals: u64
+    finished: bool
+    retain_discards: bool
+    pub discarded: Vec<NodeId>
+}
+
+pub fn Parser.new(move features: Features) -> Parser {
+    Parser.with_capacity(0, move features)
+}
+
+pub fn Parser.with_capacity(cap: u64, move features: Features) -> Parser {
+    Parser {
+        lexer: katamari.tokenizer.Tokenizer.new()
+        features: move features
+        tree: SyntaxTree {
+            nodes: Vec.with_capacity(cap)
+            roots: []
+            children: Vec.with_capacity(cap)
+            strings: []
+        }
+        scratch: []
+        nesting_limit: 128
+        in_anonymous_fn: false
+        suppressed_conditionals: 0
+        finished: false
+        retain_discards: false
+        discarded: []
+    }
+}
+
+pub fn Parser.with_nesting_limit(limit: u64, move features: Features) -> Parser {
+    let p = Parser.new(move features)
+    p.nesting_limit = if limit > 128 { 128 } else { limit }
+    p
+}
+
+pub fn Parser.at_offset(offset: u64, move features: Features) -> Parser {
+    let p = Parser.new(move features)
+    p.lexer.cursor = offset
+    p
+}
+
+pub fn Parser.position(p: Parser) -> u64 {
+    p.lexer.cursor
+}
+
+pub fn Parser.retaining_discards(move p: Parser) -> Parser {
+    p.retain_discards = true
+    p
+}
+
+pub fn Parser.into_tree(move p: Parser, move roots: Vec<NodeId>) -> SyntaxTree {
+    p.tree.roots = move roots
+    p.tree
+}
+
+@derive(Copy)
+priv struct Mark {
+    nodes: u64
+    children: u64
+    strings: u64
+    discarded: u64
+    scratch: u64
+}
+
+priv fn checkpoint(p: Parser) -> Mark {
+    Mark {
+        nodes: p.tree.nodes.len()
+        children: p.tree.children.len()
+        strings: p.tree.strings.len()
+        discarded: p.discarded.len()
+        scratch: p.scratch.len()
+    }
+}
+
+priv fn rollback(mut p: Parser, mark: Mark) {
+    p.tree.nodes.truncate(mark.nodes)
+    p.tree.children.truncate(mark.children)
+    p.tree.strings.truncate(mark.strings)
+    p.discarded.truncate(mark.discarded)
+    p.scratch.truncate(mark.scratch)
+}
+
+/// Read one retained top-level form. After EOF or the first error, returns .None.
+pub fn Parser.read_form(mut p: Parser, bytes: [u8]) -> Option<NodeId> fails { ParseError } {
+    if p.finished {
+        return .None
+    }
+    let mark = checkpoint(p)
+    let form = try {
+        match next_non_discard(mut p, bytes, 0, false)? {
+            .None => .None
+            .Some(tok) => .Some(read_token_hot(mut p, bytes, tok, 0, false)?)
+        }
+    } catch {
+        err => {
+            p.finished = true
+            rollback(mut p, mark)
+            fail err
+        }
+    }
+    if form.is_none() {
+        p.finished = true
+    }
+    form
+}
+
+@inline(always)
+priv fn take(mut p: Parser, bytes: [u8]) -> Option<katamari.tokenizer.Token> {
+    while p.lexer.next(bytes) is .Some(tok) {
+        if tok.kind != katamari.tokenizer.TokenKind.Comment {
+            return .Some(tok)
+        }
+    }
+    .None
+}
+
+@cold
+priv fn make_error(kind: ErrorKind, span: katamari.tokenizer.Span) -> ParseError {
+    ParseError { kind, span, related: .None }
+}
+
+@cold
+priv fn eof_error(len: u64, expected: ExpectedEof, related: Option<katamari.tokenizer.Span>) -> ParseError {
+    ParseError {
+        kind: .UnexpectedEof(expected)
+        span: katamari.tokenizer.Span { start: len, end: len }
+        related
+    }
+}
+
+@cold
+priv fn mismatched_delimiter_error(
+    expected: u8,
+    found: u8,
+    span: katamari.tokenizer.Span,
+    related: katamari.tokenizer.Span
+) -> ParseError {
+    ParseError {
+        kind: .MismatchedDelimiter { expected, found }
+        span
+        related: .Some(related)
+    }
+}
+
+@cold
+priv fn check_odd_map(p: Parser, children: [NodeId], span: katamari.tokenizer.Span) fails { ParseError } {
+    let has_cond = for i in 0..children.len() {
+        if p.tree.nodes[children[i].index].kind is .Conditional { .. } {
+            break true
+        }
+    } else {
+        false
+    }
+    if !has_cond {
+        fail make_error(.OddMap, span)
+    }
+}
+
+@inline(always)
+priv fn add_node(mut p: Parser, kind: NodeKind, span: katamari.tokenizer.Span) -> NodeId {
+    let id = NodeId { index: p.tree.nodes.len() }
+    p.tree.nodes.push(Node { kind, span })
+    id
+}
+
+@inline(always)
+priv fn next_non_discard(
+    mut p: Parser,
+    bytes: [u8],
+    depth: u64,
+    in_collection: bool
+) -> Option<katamari.tokenizer.Token> fails { ParseError } {
+    let .Some(tok) = take(mut p, bytes) else {
+        return .None
+    }
+    if tok.kind == katamari.tokenizer.TokenKind.Discard {
+        return skip_discarded_slow(mut p, bytes, tok, depth, in_collection)?
+    }
+    .Some(tok)
+}
+
+@cold
+priv fn skip_discarded_slow(
+    mut p: Parser,
+    bytes: [u8],
+    first_prefix: katamari.tokenizer.Token,
+    depth: u64,
+    in_collection: bool
+) -> Option<katamari.tokenizer.Token> fails { ParseError } {
+    let pref = first_prefix
+    loop {
+        if depth >= p.nesting_limit {
+            fail make_error(.NestingLimit, pref.span)
+        }
+        let mark = checkpoint(p)
+        let form = required(mut p, bytes, depth + 1, in_collection, pref.span)?
+        if p.retain_discards {
+            let end = p.tree.nodes[form.index].span.end
+            let span = katamari.tokenizer.Span { start: pref.span.start, end }
+            let discard = add_node(mut p, NodeKind.Discard { form }, span)
+            p.discarded.push(discard)
+        } else {
+            rollback(mut p, mark)
+        }
+        let .Some(next) = take(mut p, bytes) else {
+            return .None
+        }
+        if next.kind != katamari.tokenizer.TokenKind.Discard {
+            return .Some(next)
+        }
+        pref = next
+    }
+    .None
+}
+
+priv fn required(
+    mut p: Parser,
+    bytes: [u8],
+    depth: u64,
+    in_collection: bool,
+    prefix: katamari.tokenizer.Span
+) -> NodeId fails { ParseError } {
+    try {
+        read_one(mut p, bytes, depth, in_collection)?
+    } catch {
+        err => {
+            let related = if err.related.is_none() { Option.Some(prefix) } else { err.related }
+            fail ParseError { kind: err.kind, span: err.span, related }
+        }
+    }
+}
+
+priv fn read_one(mut p: Parser, bytes: [u8], depth: u64, in_collection: bool) -> NodeId fails { ParseError } {
+    let .Some(token) = next_non_discard(mut p, bytes, depth, in_collection)? else {
+        fail eof_error(bytes.len(), .Form, .None)
+    }
+    read_token(mut p, bytes, token, depth, in_collection)?
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn read_token_hot(
+    mut p: Parser,
+    bytes: [u8],
+    token: katamari.tokenizer.Token,
+    depth: u64,
+    in_collection: bool
+) -> NodeId fails { ParseError } {
+    if depth >= p.nesting_limit {
+        fail make_error(.NestingLimit, token.span)
+    }
+    // Fast path for the overwhelmingly most common token kinds, keeping the hot
+    // stack frame small and avoiding a 29-way match dispatch on every atom/list.
+    if token.kind == katamari.tokenizer.TokenKind.Atom {
+        let start = token.span.start
+        if p.in_anonymous_fn && bytes[start] == '%' {
+            return read_argument(mut p, bytes, token, depth, in_collection)?
+        }
+        let kind = match katamari.literals.classify_atom(bytes, start, token.span.end) {
+            .Nil => NodeKind.Nil
+            .BoolTrue => NodeKind.Boolean(true)
+            .BoolFalse => NodeKind.Boolean(false)
+            .Symbol => NodeKind.Symbol
+            .KeywordPlain => NodeKind.Keyword { auto_resolve: false }
+            .KeywordAuto => NodeKind.Keyword { auto_resolve: true }
+            .NumInteger => NodeKind.Number(.Integer)
+            .NumBigInteger => NodeKind.Number(.BigInteger)
+            .NumFloat => NodeKind.Number(.Float)
+            .NumDecimal => NodeKind.Number(.Decimal)
+            .NumRatio => NodeKind.Number(.Ratio)
+            .InvalidNumber => fail make_error(.InvalidNumber, token.span)
+            .InvalidSymbol => fail make_error(.InvalidSymbol, token.span)
+            .InvalidKeyword => fail make_error(.InvalidKeyword, token.span)
+        }
+        return add_node(mut p, kind, token.span)
+    }
+    if token.kind == katamari.tokenizer.TokenKind.OpenParen
+        || token.kind == katamari.tokenizer.TokenKind.OpenBracket
+        || token.kind == katamari.tokenizer.TokenKind.OpenBrace
+        || token.kind == katamari.tokenizer.TokenKind.SetStart
+        || token.kind == katamari.tokenizer.TokenKind.AnonymousFnStart
+    {
+        return read_collection(mut p, bytes, token, depth)?
+    }
+    if token.kind == katamari.tokenizer.TokenKind.String {
+        let span = token.span
+        let inner = katamari.tokenizer.Span { start: span.start + 1, end: span.end - 1 }
+        let sv = try {
+            katamari.literals.string(bytes, inner, mut p.tree.strings)?
+        } catch {
+            katamari.literals.InvalidEscapeSpan { span: err_span } => {
+                fail make_error(.InvalidEscape, err_span)
+            }
+        }
+        return add_node(mut p, NodeKind.String(sv), span)
+    }
+    read_token_rare(mut p, bytes, token, depth, in_collection)?
+}
+
+priv fn read_token(
+    mut p: Parser,
+    bytes: [u8],
+    token: katamari.tokenizer.Token,
+    depth: u64,
+    in_collection: bool
+) -> NodeId fails { ParseError } {
+    read_token_hot(mut p, bytes, token, depth, in_collection)?
+}
+
+@cold
+priv fn read_token_rare(
+    mut p: Parser,
+    bytes: [u8],
+    token: katamari.tokenizer.Token,
+    depth: u64,
+    in_collection: bool
+) -> NodeId fails { ParseError } {
+    let start = token.span.start
+    let end = token.span.end
+    let child_depth = depth + 1
+    match token.kind {
+        .ErrUnterminatedString => fail make_error(.Lexical(.UnterminatedString), token.span)
+        .ErrUnterminatedRegex => fail make_error(.Lexical(.UnterminatedRegex), token.span)
+        .ErrMissingCharacter => fail make_error(.Lexical(.MissingCharacter), token.span)
+        .ErrMissingDispatch => fail make_error(.Lexical(.MissingDispatch), token.span)
+        .ErrUnreadableForm => fail make_error(.Lexical(.UnreadableForm), token.span)
+        .CloseParen => fail make_error(.UnexpectedDelimiter(')'), token.span)
+        .CloseBracket => fail make_error(.UnexpectedDelimiter(']'), token.span)
+        .CloseBrace => fail make_error(.UnexpectedDelimiter('}'), token.span)
+        .Regex => return add_node(mut p, NodeKind.Regex, token.span)
+        .Character => {
+            let .Some(ch) = katamari.literals.character(bytes, start + 1, end) else {
+                fail make_error(.InvalidCharacter, token.span)
+            }
+            return add_node(mut p, NodeKind.Character(ch), token.span)
+        }
+        .Quote | .SyntaxQuote | .Unquote | .UnquoteSplicing | .Deref | .VarQuote => {
+            let pk = match token.kind {
+                .Quote => PrefixKind.Quote
+                .SyntaxQuote => PrefixKind.SyntaxQuote
+                .Unquote => PrefixKind.Unquote
+                .UnquoteSplicing => PrefixKind.UnquoteSplicing
+                .Deref => PrefixKind.Deref
+                _ => PrefixKind.VarQuote
+            }
+            let form = required(mut p, bytes, child_depth, in_collection, token.span)?
+            let span = katamari.tokenizer.Span { start, end: p.tree.nodes[form.index].span.end }
+            return add_node(mut p, NodeKind.Prefix { kind: pk, form }, span)
+        }
+        .Metadata => {
+            let metadata = required(mut p, bytes, child_depth, in_collection, token.span)?
+            let valid_meta = match p.tree.nodes[metadata.index].kind {
+                .Keyword { .. } => true
+                .Symbol => true
+                .String(_) => true
+                .Collection { kind: .Map, .. } => true
+                .NamespacedMap { .. } => true
+                _ => false
+            }
+            if !valid_meta {
+                fail make_error(.InvalidMetadata, p.tree.nodes[metadata.index].span)
+            }
+            let target = required(mut p, bytes, child_depth, in_collection, token.span)?
+            let span = katamari.tokenizer.Span { start, end: p.tree.nodes[target.index].span.end }
+            return add_node(mut p, NodeKind.Metadata { metadata, target }, span)
+        }
+        .Dispatch => {
+            let tag = required(mut p, bytes, child_depth, in_collection, token.span)?
+            let is_sym = p.tree.nodes[tag.index].kind is .Symbol
+            if !is_sym {
+                fail make_error(.InvalidTag, p.tree.nodes[tag.index].span)
+            }
+            let form = required(mut p, bytes, child_depth, in_collection, token.span)?
+            let span = katamari.tokenizer.Span { start, end: p.tree.nodes[form.index].span.end }
+            return add_node(mut p, NodeKind.Tagged { tag, form }, span)
+        }
+        .ReaderConditional | .ReaderConditionalSplicing => {
+            return read_conditional(mut p, bytes, token, depth, in_collection)?
+        }
+        .NamespacedMap | .AutoNamespacedMap => {
+            let auto_resolve = token.kind == katamari.tokenizer.TokenKind.AutoNamespacedMap
+            let ns_start = start + (if auto_resolve { 3 } else { 2 })
+            let ns_empty = ns_start == end
+            if (!auto_resolve || !ns_empty)
+                && (!katamari.literals.symbol(bytes, ns_start, end)
+                    || katamari.literals.contains_byte(bytes, ns_start, end, '/')
+                    || (!ns_empty && bytes[ns_start] == ':'))
+            {
+                fail make_error(.InvalidNamespace, token.span)
+            }
+            let map = required(mut p, bytes, child_depth, in_collection, token.span)?
+            let is_map = p.tree.nodes[map.index].kind is .Collection { kind: .Map, .. }
+            if !is_map {
+                fail make_error(.InvalidNamespace, p.tree.nodes[map.index].span)
+            }
+            let span = katamari.tokenizer.Span { start, end: p.tree.nodes[map.index].span.end }
+            return add_node(
+                mut p,
+                NodeKind.NamespacedMap { auto_resolve, namespace_end: end, map },
+                span
+            )
+        }
+        .SymbolicValue => {
+            let mark = checkpoint(p)
+            let val_id = required(mut p, bytes, child_depth, in_collection, token.span)?
+            let val_span = p.tree.nodes[val_id.index].span
+            let is_sym = p.tree.nodes[val_id.index].kind is .Symbol
+            let sv = if is_sym && katamari.literals.bytes_eq(bytes, val_span.start, val_span.end, b"Inf") {
+                SymbolicValue.Infinity
+            } else if is_sym && katamari.literals.bytes_eq(bytes, val_span.start, val_span.end, b"-Inf") {
+                SymbolicValue.NegativeInfinity
+            } else if is_sym && katamari.literals.bytes_eq(bytes, val_span.start, val_span.end, b"NaN") {
+                SymbolicValue.NaN
+            } else {
+                fail make_error(.InvalidSymbolicValue, val_span)
+            }
+            let span = katamari.tokenizer.Span { start, end: val_span.end }
+            if !p.retain_discards {
+                rollback(mut p, mark)
+            }
+            return add_node(mut p, NodeKind.SymbolicValue(sv), span)
+        }
+        .ReadEval => {
+            let form = required(mut p, bytes, child_depth, in_collection, token.span)?
+            let span = katamari.tokenizer.Span { start, end: p.tree.nodes[form.index].span.end }
+            return add_node(mut p, NodeKind.ReadEval { form }, span)
+        }
+        _ => {
+            let eof = katamari.tokenizer.Span { start: bytes.len(), end: bytes.len() }
+            fail make_error(.UnexpectedEof(.Form), eof)
+        }
+    }
+}
+
+@inline(always)
+priv fn close_byte(kind: katamari.tokenizer.TokenKind) -> Option<u8> {
+    match kind {
+        .CloseParen => .Some(')')
+        .CloseBracket => .Some(']')
+        .CloseBrace => .Some('}')
+        _ => .None
+    }
+}
+
+@inline
+priv fn finish_collection(mut p: Parser, kind: CollectionKind, base: u64, span: katamari.tokenizer.Span) -> NodeId {
+    let children = p.tree.push_children(p.scratch.view_of()[base..p.scratch.len()])
+    p.scratch.truncate(base)
+    add_node(mut p, NodeKind.Collection { kind, children }, span)
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn read_collection(
+    mut p: Parser,
+    bytes: [u8],
+    token: katamari.tokenizer.Token,
+    depth: u64
+) -> NodeId fails { ParseError } {
+    let kind = match token.kind {
+        .OpenParen => CollectionKind.List
+        .OpenBracket => CollectionKind.Vector
+        .OpenBrace => CollectionKind.Map
+        .SetStart => CollectionKind.Set
+        _ => CollectionKind.AnonymousFn
+    }
+    let expected: u8 = match token.kind {
+        .OpenParen => ')'
+        .OpenBracket => ']'
+        .OpenBrace => '}'
+        .SetStart => '}'
+        _ => ')'
+    }
+    let previous_fn = p.in_anonymous_fn
+    if kind == CollectionKind.AnonymousFn {
+        if previous_fn {
+            fail make_error(.NestedAnonymousFunction, token.span)
+        }
+        p.in_anonymous_fn = true
+    }
+    let base = p.scratch.len()
+    let child_depth = depth + 1
+    loop {
+        let .Some(next_tok) = next_non_discard(mut p, bytes, child_depth, true)? else {
+            fail eof_error(bytes.len(), .ClosingDelimiter, .Some(token.span))
+        }
+        if close_byte(next_tok.kind) is .Some(found) {
+            if found != expected {
+                fail mismatched_delimiter_error(expected, found, next_tok.span, token.span)
+            }
+            let span = katamari.tokenizer.Span { start: token.span.start, end: next_tok.span.end }
+            if kind == CollectionKind.Map && ((p.scratch.len() - base) & 1) != 0 {
+                check_odd_map(p, p.scratch.view_of()[base..p.scratch.len()], span)?
+            }
+            p.in_anonymous_fn = previous_fn
+            return finish_collection(mut p, kind, base, span)
+        }
+        let child = read_token_hot(mut p, bytes, next_tok, child_depth, true)?
+        p.scratch.push(child)
+    }
+    fail eof_error(bytes.len(), .ClosingDelimiter, .None)
+}
+
+@cold
+priv fn read_argument(
+    mut p: Parser,
+    bytes: [u8],
+    token: katamari.tokenizer.Token,
+    depth: u64,
+    in_collection: bool
+) -> NodeId fails { ParseError } {
+    let start = token.span.start
+    // Re-scan after `%` (or `%&`) so numeric reader boundaries apply inside `#()`.
+    p.lexer.cursor = start + 1
+    if token.span.end == start + 1 {
+        let span = katamari.tokenizer.Span { start, end: start + 1 }
+        return add_node(mut p, NodeKind.Argument { rest: false, index: .None }, span)
+    }
+    if bytes[start + 1] == '&' {
+        p.lexer.cursor += 1
+        let span = katamari.tokenizer.Span { start, end: start + 2 }
+        return add_node(mut p, NodeKind.Argument { rest: true, index: .None }, span)
+    }
+    let idx = required(mut p, bytes, depth + 1, in_collection, token.span)?
+    let valid_idx = match p.tree.nodes[idx.index].kind {
+        .Number(.Integer) | .Number(.BigInteger) | .Number(.Ratio) => true
+        _ => false
+    }
+    let idx_end = p.tree.nodes[idx.index].span.end
+    let span = katamari.tokenizer.Span { start, end: idx_end }
+    if !valid_idx {
+        fail make_error(.InvalidArgument, span)
+    }
+    add_node(mut p, NodeKind.Argument { rest: false, index: .Some(idx) }, span)
+}
+
+priv fn reserved_conditional_feature(bytes: [u8], span: katamari.tokenizer.Span) -> Option<ReservedFeature> {
+    if katamari.literals.bytes_eq(bytes, span.start, span.end, b":else") {
+        return .Some(.Else)
+    }
+    if katamari.literals.bytes_eq(bytes, span.start, span.end, b":none") {
+        return .Some(.NoneFeature)
+    }
+    .None
+}
+
+@cold
+priv fn read_conditional(
+    mut p: Parser,
+    bytes: [u8],
+    token: katamari.tokenizer.Token,
+    depth: u64,
+    in_collection: bool
+) -> NodeId fails { ParseError } {
+    let splicing = token.kind == katamari.tokenizer.TokenKind.ReaderConditionalSplicing
+    if splicing && !in_collection {
+        fail make_error(.InvalidConditional, token.span)
+    }
+    let child_depth = depth + 1
+    let branches = try {
+        read_conditional_branches(mut p, bytes, token.span, child_depth, in_collection)?
+    } catch {
+        err => {
+            let keep_none = err.kind is .InvalidConditional | .ReservedConditionalFeature(_)
+            let related = if err.related.is_none() && !keep_none {
+                Option.Some(token.span)
+            } else {
+                err.related
+            }
+            fail ParseError { kind: err.kind, span: err.span, related }
+        }
+    }
+    let span = katamari.tokenizer.Span {
+        start: token.span.start
+        end: p.tree.nodes[branches.index].span.end
+    }
+    add_node(mut p, NodeKind.Conditional { splicing, branches }, span)
+}
+
+@cold
+priv fn read_conditional_branches(
+    mut p: Parser,
+    bytes: [u8],
+    prefix: katamari.tokenizer.Span,
+    depth: u64,
+    in_collection: bool
+) -> NodeId fails { ParseError } {
+    let .Some(open) = next_non_discard(mut p, bytes, depth, in_collection)? else {
+        fail eof_error(bytes.len(), .Form, .Some(prefix))
+    }
+    if open.kind != katamari.tokenizer.TokenKind.OpenParen {
+        let bad = try {
+            read_token(mut p, bytes, open, depth, in_collection)?
+        } catch {
+            err => {
+                let related = if err.related.is_none() { Option.Some(prefix) } else { err.related }
+                fail ParseError { kind: err.kind, span: err.span, related }
+            }
+        }
+        fail make_error(.InvalidConditional, p.tree.nodes[bad.index].span)
+    }
+    if depth >= p.nesting_limit {
+        fail make_error(.NestingLimit, open.span)
+    }
+    let elem_depth = depth + 1
+    let base = p.scratch.len()
+    let matched = false
+    loop {
+        let suppress_feature = matched || p.suppressed_conditionals > 0
+        if suppress_feature { p.suppressed_conditionals += 1 }
+        let next_feat_opt = try {
+            next_non_discard(mut p, bytes, elem_depth, true)?
+        } catch {
+            err => {
+                if suppress_feature { p.suppressed_conditionals -= 1 }
+                fail err
+            }
+        }
+        if suppress_feature { p.suppressed_conditionals -= 1 }
+
+        let .Some(nt) = next_feat_opt else {
+            fail eof_error(bytes.len(), .ClosingDelimiter, .Some(open.span))
+        }
+        if close_byte(nt.kind) is .Some(found) {
+            if found != ')' {
+                fail mismatched_delimiter_error(')', found, nt.span, open.span)
+            }
+            let span = katamari.tokenizer.Span { start: open.span.start, end: nt.span.end }
+            return finish_collection(mut p, .List, base, span)
+        }
+
+        if suppress_feature { p.suppressed_conditionals += 1 }
+        let feature = try {
+            read_token(mut p, bytes, nt, elem_depth, true)?
+        } catch {
+            err => {
+                if suppress_feature { p.suppressed_conditionals -= 1 }
+                fail err
+            }
+        }
+        if suppress_feature { p.suppressed_conditionals -= 1 }
+
+        let selected_branch = false
+        if !suppress_feature {
+            let is_plain_kw = p.tree.nodes[feature.index].kind is .Keyword { auto_resolve: false }
+            let feat_span = p.tree.nodes[feature.index].span
+            if !is_plain_kw {
+                fail make_error(.InvalidConditional, feat_span)
+            }
+            if reserved_conditional_feature(bytes, feat_span) is .Some(res) {
+                fail make_error(.ReservedConditionalFeature(res), feat_span)
+            }
+            if p.features.selects(bytes[feat_span.start..feat_span.end]) {
+                selected_branch = true
+            }
+        }
+        p.scratch.push(feature)
+
+        let suppress_value = !selected_branch
+        if suppress_value { p.suppressed_conditionals += 1 }
+        let next_val_opt = try {
+            next_non_discard(mut p, bytes, elem_depth, true)?
+        } catch {
+            err => {
+                if suppress_value { p.suppressed_conditionals -= 1 }
+                fail err
+            }
+        }
+        if suppress_value { p.suppressed_conditionals -= 1 }
+
+        let .Some(vt) = next_val_opt else {
+            fail eof_error(bytes.len(), .ClosingDelimiter, .Some(open.span))
+        }
+        if close_byte(vt.kind) is .Some(found) {
+            if found != ')' {
+                fail mismatched_delimiter_error(')', found, vt.span, open.span)
+            }
+            let span = katamari.tokenizer.Span { start: open.span.start, end: vt.span.end }
+            fail make_error(.InvalidConditional, span)
+        }
+
+        if suppress_value { p.suppressed_conditionals += 1 }
+        let value = try {
+            read_token(mut p, bytes, vt, elem_depth, true)?
+        } catch {
+            err => {
+                if suppress_value { p.suppressed_conditionals -= 1 }
+                fail err
+            }
+        }
+        if suppress_value { p.suppressed_conditionals -= 1 }
+
+        p.scratch.push(value)
+        if selected_branch {
+            matched = true
+        }
+    }
+    fail eof_error(bytes.len(), .ClosingDelimiter, .None)
+}
+
+@overflow(wrap)
+pub fn parse_bytes(bytes: [u8], move features: Features) -> SyntaxTree fails { ParseError } {
+    let parser = Parser.with_capacity(bytes.len() / 6 + 8, move features)
+    let roots: Vec<NodeId> = Vec.with_capacity(bytes.len() / 128 + 4)
+    while parser.read_form(bytes)? is .Some(form) {
+        roots.push(form)
+    }
+    parser.into_tree(move roots)
+}
+
+pub fn parse(source: str, move features: Features) -> SyntaxTree fails { ParseError } {
+    let bytes: [u8] = source
+    parse_bytes(bytes, move features)?
+}

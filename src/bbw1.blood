@@ -49,7 +49,7 @@ pub enum BbwNode {
     Null
     Leaf(u32)
     SnapshotScalar { id: u32, datum: light_cljs.compiler_data.DatumId }
-    Branch { kind: light_cljs.parser.CollectionKind, id: u32, items: Vec<BbwId> }
+    Branch { kind: katamari.syntax.CollectionKind, id: u32, items: Vec<BbwId> }
     Boolean(bool)
     Number(f64)
     String(Vec<u16>)
@@ -254,7 +254,7 @@ priv struct BinParser {
 
 priv struct Container {
     is_branch: bool
-    kind: light_cljs.parser.CollectionKind
+    kind: katamari.syntax.CollectionKind
     id: u32
     slot: WireSlot
     remaining: u64
@@ -615,7 +615,7 @@ pub fn parse_wire(mut doc: BbwDoc, bytes: [u8], references: bool, initial_slot: 
                 }
             }
             let code = tag & 0x0f
-            let kind_opt: Option<light_cljs.parser.CollectionKind> = match code {
+            let kind_opt: Option<katamari.syntax.CollectionKind> = match code {
                 8 => .Some(.List)
                 9 => .Some(.Vector)
                 10 => .Some(.Map)

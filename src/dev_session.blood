@@ -338,31 +338,35 @@ priv fn strip_source_url(js: str) -> str {
     js.trim_end()
 }
 
-priv fn is_directive_node(text: str, nodes: [light_cljs.parser.Node], root: light_cljs.parser.NodeId) -> bool {
+priv fn is_directive_node(text: str, tree: katamari.syntax.SyntaxTree, root: katamari.syntax.NodeId) -> bool {
+    let nodes = tree.nodes.view_of()
     if root.index >= nodes.len() { return false }
     match nodes[root.index].kind {
         .Conditional { splicing, branches } => {
             if branches.index >= nodes.len() { return false }
-            let .Collection { children, .. } = nodes[branches.index].kind else { return false }
+            let .Collection { children: range, .. } = nodes[branches.index].kind else { return false }
+            let children = tree.child_slice(range)
             let i: u64 = 0
             while i + 1 < children.len() {
                 let expr = children[i + 1]
                 if splicing {
                     if expr.index < nodes.len() {
-                        if nodes[expr.index].kind is .Collection { children: cs, .. } {
+                        if nodes[expr.index].kind is .Collection { children: range, .. } {
+                            let cs = tree.child_slice(range)
                             for ci in 0..cs.len() {
-                                if is_directive_node(text, nodes, cs[ci]) { return true }
+                                if is_directive_node(text, tree, cs[ci]) { return true }
                             }
                         }
                     }
-                } else if is_directive_node(text, nodes, expr) {
+                } else if is_directive_node(text, tree, expr) {
                     return true
                 }
                 i += 2
             }
             false
         }
-        .Collection { kind: .List, children } => {
+        .Collection { kind: .List, children: range } => {
+            let children = tree.child_slice(range)
             if children.is_empty() { return false }
             let h = children[0]
             if h.index >= nodes.len() { return false }
@@ -398,9 +402,11 @@ priv fn form_head_is_any(form: light_cljs.compiler_data.Form, names: [str]) -> b
     false
 }
 
-priv fn node_is_top_level_do_with_nsstar(text: str, nodes: [light_cljs.parser.Node], id: light_cljs.parser.NodeId) -> bool {
+priv fn node_is_top_level_do_with_nsstar(text: str, tree: katamari.syntax.SyntaxTree, id: katamari.syntax.NodeId) -> bool {
+    let nodes = tree.nodes.view_of()
     if id.index >= nodes.len() { return false }
-    let .Collection { kind: .List, children } = nodes[id.index].kind else { return false }
+    let .Collection { kind: .List, children: range } = nodes[id.index].kind else { return false }
+    let children = tree.child_slice(range)
     if children.is_empty() { return false }
     let h = children[0]
     if h.index >= nodes.len() || !(nodes[h.index].kind is .Symbol) { return false }
@@ -411,7 +417,8 @@ priv fn node_is_top_level_do_with_nsstar(text: str, nodes: [light_cljs.parser.No
     for i in 1..children.len() {
         let ch = children[i]
         if ch.index < nodes.len() {
-            if nodes[ch.index].kind is .Collection { kind: .List, children: cs } {
+            if nodes[ch.index].kind is .Collection { kind: .List, children: range } {
+                let cs = tree.child_slice(range)
                 if !cs.is_empty() && cs[0].index < nodes.len() && (nodes[cs[0].index].kind is .Symbol) {
                     let csp = nodes[cs[0].index].span
                     if csp.end <= text.len() {
@@ -423,7 +430,7 @@ priv fn node_is_top_level_do_with_nsstar(text: str, nodes: [light_cljs.parser.No
                 }
             }
         }
-        if node_is_top_level_do_with_nsstar(text, nodes, ch) { return true }
+        if node_is_top_level_do_with_nsstar(text, tree, ch) { return true }
     }
     false
 }
@@ -478,10 +485,7 @@ priv fn clone_read_form_with_sub_datum(
     let f = light_cljs.compiler_data.Form.from_data(move arena, child_did, sp, .Source)
     light_cljs.eval_compiler.ReadFormResult {
         form: move f
-        syntax: light_cljs.parser.SyntaxTree {
-            nodes: clone_parser_nodes(read.syntax.nodes.view_of())
-            roots: [read.root]
-        }
+        syntax: read.syntax.clone_with_roots([read.root])
         root: read.root
         source_text: read.source_text.clone()
         file_name: read.file_name.clone()
@@ -489,12 +493,6 @@ priv fn clone_read_form_with_sub_datum(
         span_end: read.span_end
         next_cursor: read.next_cursor
     }
-}
-
-priv fn clone_parser_nodes(src: [light_cljs.parser.Node]) -> Vec<light_cljs.parser.Node> {
-    let out: Vec<light_cljs.parser.Node> = Vec.with_capacity(src.len())
-    for i in 0..src.len() { out.push(src[i].clone()) }
-    out
 }
 
 pub fn DevSession.new(move opts: DevSessionOptions) -> DevSession {
@@ -805,13 +803,13 @@ pub fn DevSession.install_compiled(
         let text_bytes: [u8] = text
         loop {
             if cursor >= text_bytes.len() { break }
-            let parser = light_cljs.parser.Parser.at_offset(cursor).retaining_discards()
+            let parser = katamari.syntax.Parser.at_offset(cursor, light_cljs.parser.features()).retaining_discards()
             let root = match try parser.read_form(text_bytes) {
                 .Ok(.Some(r)) => r
                 _ => break
             }
             let pos = parser.position()
-            let is_dir = is_directive_node(text, parser.nodes.view_of(), root)
+            let is_dir = is_directive_node(text, parser.tree, root)
             if !is_dir {
                 cursor = if pos > cursor { pos } else { text_bytes.len() }
                 continue
@@ -859,7 +857,7 @@ pub fn DevSession.take_observation_log(mut s: DevSession) -> light_cljs.dependen
     s.compiler.take_observation_log()
 }
 
-pub fn DevSession.collect_garbage_if_dirty(mut s: DevSession) needs { bbp.host.sys.BbpHostSys } {
+pub fn DevSession.collect_garbage_if_dirty(mut s: DevSession) needs { light_cljs.bbp.host.sys.BbpHostSys } {
     s.compiler.state.macro_host.collect_garbage_if_dirty()
 }
 
@@ -1326,8 +1324,8 @@ priv fn DevSession.run_two_file_into(
             }
         }
     }
-    let cljc_idx = light_cljs.parser.LineIndex.new(cljc_in.source)
-    let rt_idx = light_cljs.parser.LineIndex.new(rt_in.source)
+    let cljc_idx = katamari.syntax.LineIndex.new(cljc_in.source)
+    let rt_idx = katamari.syntax.LineIndex.new(rt_in.source)
     loop {
         let next = match s.next_form_sh(rt_in, mut rt_cursor) {
             .Ok(.Some(r)) => move r
@@ -1412,7 +1410,7 @@ priv fn DevSession.compile_form_into(
     let sp1 = read.span_end
     // Split do forms retain their parent's syntax. Tagged and metadata
     // forms can also lower to directives, so check the datum in those cases.
-    let dir_opt: Option<light_cljs.eval_compiler.DirectiveResult> = if is_directive_node(f_text, read.syntax.nodes.view_of(), read.root)
+    let dir_opt: Option<light_cljs.eval_compiler.DirectiveResult> = if is_directive_node(f_text, read.syntax, read.root)
         || form_head_is_any(read.form, ["ns", "ns*", "in-ns", "require"]) {
         let loaded_snap = clone_str_set(s.loaded)
         let prov_snap = clone_opt_provider(s.provider)

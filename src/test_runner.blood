@@ -111,7 +111,7 @@ pub fn run_script(js: str) -> Result<RunResult, str> {
     .Ok(RunResult { outcome, stdout: move out, stderr: move err })
 }
 
-pub fn run_script_jit(js: str) -> Result<RunResult, str> needs { bbp.host.sys.BbpHostSys, std.Unsafe } {
+pub fn run_script_jit(js: str) -> Result<RunResult, str> needs { light_cljs.bbp.host.sys.BbpHostSys, std.Unsafe } {
     let vm = bbp.vm.eval_core.SessionVm.new()
     let mc = bbp.vm.jit_method_rt.MethodCache.new()
     let res = bbp.vm.jit_method_rt.eval_script_method_jit(mut vm, js, TEST_STEP_LIMIT, mut mc)
@@ -270,18 +270,6 @@ pub fn source_namespaces(roots: [str]) -> Vec<str> needs { std.sys.Fs } fails { 
     namespaces
 }
 
-priv fn utf8_to_u16(s: str) -> Vec<u16> {
-    let out: Vec<u16> = []
-    let b: [u8] = s
-    let i: i64 = 0
-    let slen = b.len().to_i64()
-    while i < slen {
-        let cp = bbp.vm.js_lexer.code_point(b, mut i)
-        bbp.vm.js_lexer.append_point(mut out, cp)
-    }
-    out
-}
-
 pub fn matching(pattern: str, names: [str]) -> Vec<str> fails { TestRunnerError } {
     if names.is_empty() {
         return []
@@ -295,35 +283,22 @@ pub fn matching(pattern: str, names: [str]) -> Vec<str> fails { TestRunnerError 
         }
         return out
     }
-    let pu = utf8_to_u16(pattern)
+    let pu = katamari.text.utf8_to_utf16(pattern)
     let fu: Vec<u16> = []
-    let compile_out = bbp.vm.js_image.Output.new()
-    let (failure, _) = bbp.vm.regexp_compile.compile_budgeted(
-        mut compile_out,
+    let program = katamari.regex.compile(
         pu.view_of(),
         fu.view_of(),
-        4294967295,
-        bbp.vm.regexp_parse.max_compile_steps()
+        katamari.regex.parser.max_compile_steps()
     )
-    if failure != 0 {
-        let msg = light_cljs.compiler_data.utf16_to_utf8_lossy(compile_out.pattern_units.view_of())
+    if program.pattern.failure != 0 {
+        let msg = katamari.text.utf16_to_utf8_lossy(program.units.view_of())
         fail TestRunnerError { msg: "invalid regular expression $pattern: $msg" }
-    }
-    let bytes: Vec<u8> = []
-    bbp.vm.js_image.write_patterns(mut bytes, compile_out)
-    let bs = bytes.view_of()
-    let pl = bbp.vm.program.pattern_layout(bs, 0)
-    let p = bbp.vm.program.pattern_at(bs, pl, 0)
-    let total = ((p.instructions + p.members) + p.names).to_i64()
-    let ops: Vec<bbp.vm.program.PatternOp> = Vec.with_capacity(total.to_u64())
-    for i in 0..total {
-        ops.push(bbp.vm.program.pattern_op(bs, pl, i))
     }
     let out: Vec<str> = []
     for i in 0..names.len() {
-        let tu = utf8_to_u16(names[i])
-        let m = bbp.vm.regexp_match.Matcher.with_allowance(bbp.vm.regexp_match.max_match_steps())
-        let status = bbp.vm.regexp_match.search_u16(mut m, ops.view_of(), p, tu.view_of(), 0)
+        let tu = katamari.text.utf8_to_utf16(names[i])
+        let m = katamari.regex.matcher.Matcher.with_allowance(katamari.regex.matcher.max_match_steps())
+        let status = katamari.regex.matcher.search_u16(mut m, program.ops.view_of(), program.pattern, tu.view_of(), 0)
         if status == 1 {
             out.push(names[i].clone())
         }

@@ -747,6 +747,7 @@ pub fn NamespaceUnits.new(prog: light_cljs.ir.Program) -> NamespaceUnits {
             js_exposed_locals: move exposed
             assignable_locals: move assignable
             local_watches: Set.new()
+            record_fields: Set.new()
             literal_factories: Set.new()
             has_dispatchers: false
             dispatchers: Map.new()
@@ -987,6 +988,7 @@ pub fn SharedTables.new_with_slots(
         js_exposed_locals: move exposed
         assignable_locals: move assignable
         local_watches: private_watches(prog, app)
+        record_fields: record_field_names(prog)
         literal_factories: literal_map_factories(prog, app)
         has_dispatchers: true
         dispatchers: move dispatchers
@@ -994,6 +996,24 @@ pub fn SharedTables.new_with_slots(
         constant_classes: move cc
         ops: []
     }
+}
+
+priv fn record_field_names(prog: light_cljs.ir.Program) -> Set<Vec<u16>> {
+    let fields: Set<Vec<u16>> = Set.new()
+    if prog.extra_def_types.is_empty() { return fields }
+    // The arena can still contain earlier versions of a type after its
+    // methods were analyzed. Cache replay only installs the final version.
+    let roots: Vec<light_cljs.ir.ExprId> = []
+    light_cljs.ir.flatten_top_level(prog, prog.root, mut roots)
+    for id in roots {
+        let .DefType(dtid) = prog.exprs[id.index].kind else { continue }
+        let dt = prog.def_type_data(dtid)
+        if !dt.record || !dt.methods.is_empty() { continue }
+        for field in dt.layout.view().fields {
+            let _ = fields.insert(str_to_utf16(field))
+        }
+    }
+    fields
 }
 
 pub fn SharedTables.new(prog: light_cljs.ir.Program, app: Application, has_direct: bool) -> SharedTables {
@@ -1004,6 +1024,7 @@ pub fn SharedTables.new(prog: light_cljs.ir.Program, app: Application, has_direc
             js_exposed_locals: move exposed
             assignable_locals: move assignable
             local_watches: Set.new()
+            record_fields: Set.new()
             literal_factories: Set.new()
             has_dispatchers: false
             dispatchers: Map.new()
@@ -1023,6 +1044,7 @@ pub fn SharedTables.new(prog: light_cljs.ir.Program, app: Application, has_direc
         js_exposed_locals: move exposed
         assignable_locals: move assignable
         local_watches: private_watches(prog, app)
+        record_fields: record_field_names(prog)
         literal_factories: literal_map_factories(prog, app)
         has_dispatchers: true
         dispatchers: move dispatchers
@@ -1268,6 +1290,7 @@ priv fn flatten_top(prog: light_cljs.ir.Program, id: light_cljs.ir.ExprId, conte
 }
 
 priv struct SliceOutput {
+    reads_current_ns: bool
     output: std.bytes.Bytes
     raw_segments: Vec<ByteRange>
     has_marks: bool
@@ -1375,6 +1398,7 @@ priv fn emit_one_parallel_slice(
     }
     let ops_decl = e.operands.declared
     SliceOutput {
+        reads_current_ns: e.reads_current_ns
         output: move e.output
         raw_segments: move e.raw_segments
         has_marks: e.has_marks
@@ -1395,6 +1419,45 @@ priv fn emit_one_parallel_slice(
     }
 }
 
+priv struct Registration {
+    text: str
+    runtime: light_cljs.runtime_slice.RuntimeRoots
+    cells: Vec<(str, light_cljs.runtime_slice.RuntimeName)>
+}
+
+priv fn build_registration(
+    prog: light_cljs.ir.Program
+    manifest: light_cljs.runtime_manifest.RuntimeManifest
+    app: Application
+    slice: bool
+) -> Registration {
+    let setup = Setup {
+        demand_roots: false
+        application_roots: false
+        module: false
+        mapped: false
+        has_app: true
+        has_direct: slice
+        use_shared_tables: false
+        has_function_names: false
+        has_shared_exposed: false
+        shared_exposed: []
+        unit_root: .None
+        constant_slice: .None
+        track_runtime: true
+    }
+    let re = Emitter.new(prog, app, SharedTables.empty(), setup, true)
+    let empty_reg: [str; 0] = []
+    let empty_added: [(str, u64); 0] = []
+    let txt = re.registration(prog, manifest, app, RegFlags { has_registered: false, current: true, filter_retained: slice, has_indexes: false }, empty_reg, empty_added, Map.new(), Map.new())
+    Registration { text: move txt, runtime: move re.runtime, cells: move re.core_cells }
+}
+
+priv enum EmitTask {
+    Body(SliceOutput)
+    Register(Registration)
+}
+
 priv fn run_parallel_stage1_with_slots(
     prog: light_cljs.ir.Program
     manifest: light_cljs.runtime_manifest.RuntimeManifest
@@ -1409,6 +1472,7 @@ priv fn run_parallel_stage1_with_slots(
     slice: bool
     register_namespaces: bool
     slots: light_cljs.scheduler.Slots
+    mut registration: Option<Registration>
 ) -> Vec<SliceOutput> needs { std.tasks.Tasks } {
     if slots.count <= 1 || ranges.len() <= 1 {
         let outs: Vec<SliceOutput> = Vec.with_capacity(ranges.len())
@@ -1418,6 +1482,30 @@ priv fn run_parallel_stage1_with_slots(
                 sidx, ranges[sidx], slice_costs[sidx],
                 module, mapped, slice, register_namespaces
             ))
+        }
+        return outs
+    }
+    // Registering reader namespaces depends only on the retained program.
+    // It can run alongside the body slices. Merge its runtime requirements
+    // in their original position, after the constants have been processed.
+    if register_namespaces && prog.namespaces.len() >= 64 {
+        let tasks = std.tasks.for_n_bounded(ranges.len() + 1, slots.count) { task =>
+            if task == 0 {
+                EmitTask.Register(build_registration(prog, manifest, app, slice))
+            } else {
+                let si = task - 1
+                EmitTask.Body(emit_one_parallel_slice(
+                    prog, manifest, app, shared, fns, items,
+                    si, ranges[si], slice_costs[si], module, mapped, slice, true
+                ))
+            }
+        }
+        let outs: Vec<SliceOutput> = Vec.with_capacity(ranges.len())
+        for task in move tasks {
+            match move task {
+                .Register(r) => registration = .Some(move r)
+                .Body(out) => outs.push(move out)
+            }
         }
         return outs
     }
@@ -1431,6 +1519,7 @@ priv fn run_parallel_stage1_with_slots(
 }
 
 priv struct MergedConstants {
+    boundaries: Vec<u64> = []
     inlined: u64
     canon_lazy: Vec<bool>
     canon_composites: u64
@@ -1490,6 +1579,7 @@ priv fn batch_keywords(
 }
 
 priv struct ConstantHead {
+    boundaries: Vec<u64> = []
     batched: bool
     inlined: u64
     canon_numbers: Map<ConstantKey, u64>
@@ -1821,6 +1911,7 @@ priv fn merge_parallel_constants(
 }
 
 priv struct ParallelHeader {
+    constants_at: u64
     header_s: str
     header_marks: light_cljs.source_map.Marks
     embedding: light_cljs.runtime_slice.RuntimeEmbedding
@@ -1853,37 +1944,26 @@ priv fn build_parallel_header(
     needs_host: bool
     needs_package: bool
     truth_used: bool
+    move registration: Option<Registration>
 ) -> ParallelHeader {
     let reg_text = if embed {
         if slice { merged_rt.record(light_cljs.runtime_slice.RuntimeName.direct(RUNTIME_KEY_UNIT, .None), .None, .Keep) }
         if reg_ns {
-            let setup = Setup {
-                demand_roots: false
-                application_roots: false
-                module: false
-                mapped: false
-                has_app: true
-                has_direct: slice
-                use_shared_tables: false
-                has_function_names: false
-                has_shared_exposed: false
-                shared_exposed: []
-                unit_root: .None
-                constant_slice: .None
-                track_runtime: true
+            let reg = match move registration {
+                .Some(r) => move r
+                .None => build_registration(prog, manifest, app, slice)
             }
-            let re = Emitter.new(prog, app, SharedTables.empty(), setup, true)
-            re.runtime = move merged_rt
-            re.core_cells = move merged_cells
-            let empty_reg: [str; 0] = []
-            let empty_added: [(str, u64); 0] = []
-            let txt = re.registration(prog, manifest, app, RegFlags { has_registered: false, current: true, filter_retained: slice, has_indexes: false }, empty_reg, empty_added, Map.new(), Map.new())
-            merged_rt = move re.runtime
-            merged_cells = move re.core_cells
-            txt
+            merged_rt.extend(reg.runtime)
+            for cell in move reg.cells {
+                let seen = for prev in merged_cells.view_of() {
+                    if prev.0 == cell.0 { break true }
+                } else { false }
+                if !seen { merged_cells.push(move cell) }
+            }
+            move reg.text
         } else { "" }
     } else { "" }
-    let header = std.bytes.Bytes.new()
+    let header = std.bytes.Bytes.with_capacity(canon_decls.len() + reg_text.len() + prog.globals.len() * 16 + 65536)
     let header_marks = light_cljs.source_map.Marks.new()
     if !app.has_inference || truth_used { header.push_str(PRELUDE_TRUTH) }
     let embedding: light_cljs.runtime_slice.RuntimeEmbedding = .None
@@ -2051,6 +2131,7 @@ priv fn build_parallel_header(
         }
     }
     ParallelHeader {
+        constants_at
         header_s
         header_marks
         embedding
@@ -2074,6 +2155,8 @@ priv fn finalize_non_terse_slices(
     has_raw_js: bool
     has_h_seg: bool
     h_seg: ByteRange
+    constants_at: u64
+    boundaries: [u64]
     slice: bool
     mapped: bool
     slots: light_cljs.scheduler.Slots
@@ -2098,56 +2181,58 @@ priv fn finalize_non_terse_slices(
         let hskip: Vec<light_cljs.terse.ByteRange> = if has_h_seg {
             [light_cljs.terse.ByteRange { start: h_seg.start, end: h_seg.end }]
         } else { [] }
-        let (rh, hanc) = light_cljs.terse.rename_compiler_names(final_h, hskip.view_of(), { w => "$hy$w" })
-        if mapped { final_hm.relocate({ off => .Some(light_cljs.terse.renamed_offset(hanc.view_of(), off)) }) }
-        final_h = move rh
         if slots.count > 1 && outs.len() > 1 {
-            let renamed_bodies = std.tasks.for_n_bounded(outs.len(), slots.count) { si =>
-                let tr_raw: Vec<light_cljs.terse.ByteRange> = Vec.with_capacity(outs[si].raw_segments.len())
-                for ri in 0..outs[si].raw_segments.len() {
-                    tr_raw.push(light_cljs.terse.ByteRange { start: outs[si].raw_segments[ri].start, end: outs[si].raw_segments[ri].end })
+            // The header has its own raw segment and no slice-local
+            // constants, so it can be renamed alongside the bodies.
+            // Split only at complete declarations. Source maps keep a
+            // single offset space for the entire header.
+            let heads = if mapped { 1 } else { 1 + boundaries.len() }
+            let renamed_bodies = std.tasks.for_n_bounded(outs.len() + heads, slots.count) { task =>
+                if task < heads {
+                    let st = if task == 0 { 0 } else { constants_at + boundaries[task - 1] }
+                    let en = if task + 1 == heads { final_h.len() } else { constants_at + boundaries[task] }
+                    let seg: view str = final_h[st..en]
+                    let skip = if task == 0 { hskip.view_of() } else { hskip.view_of()[0..0] }
+                    light_cljs.terse.prefix_slice_names(seg, skip, hy, "", [], mapped)
+                } else {
+                    let si = task - heads
+                    let tr_raw: Vec<light_cljs.terse.ByteRange> = Vec.with_capacity(outs[si].raw_segments.len())
+                    for ri in 0..outs[si].raw_segments.len() {
+                        tr_raw.push(light_cljs.terse.ByteRange { start: outs[si].raw_segments[ri].start, end: outs[si].raw_segments[ri].end })
+                    }
+                    let kp = if slice { "k${si}_" } else { "" }
+                    let (rb, banc) = light_cljs.terse.prefix_slice_names(s_texts[si], tr_raw.view_of(), hy, kp, remaps[si].view_of(), mapped)
+                    (move rb, move banc)
                 }
-                let kp = "k${si}_"
-                let rm = remaps[si]
-                let (rb, banc) = light_cljs.terse.rename_compiler_names(s_texts[si], tr_raw.view_of(), { w =>
-                    if slice && w.starts_with(kp) {
-                        let wb: [u8] = w
-                        let kpb: [u8] = kp
-                        let rest = std.text.from_utf8_slice(wb[kpb.len()..wb.len()]) catch { std.Malformed { .. } => { assert false; "" } }
-                        let lo: Option<u64> = try std.num.parse_u64(rest)
-                        if lo is .Some(lv) {
-                            if lv < rm.len() { "${hy}k${rm[lv]}" } else { "$hy$w" }
-                        } else { "$hy$w" }
-                    } else { "$hy$w" }
-                })
-                (move rb, move banc)
             }
-            for si in 0..renamed_bodies.len() {
+            if heads == 1 {
+                final_h = std.mem.replace(mut renamed_bodies[0].0, "")
+            } else {
+                let size = 0u64
+                for i in 0..heads { size += renamed_bodies[i].0.len() }
+                let joined = std.bytes.Bytes.with_capacity(size)
+                for i in 0..heads { joined.push_str(renamed_bodies[i].0) }
+                final_h = std.bytes.Bytes.into_str(move joined) ?? ""
+            }
+            if mapped { final_hm.relocate({ off => .Some(light_cljs.terse.renamed_offset(renamed_bodies[0].1.view_of(), off)) }) }
+            for si in 0..outs.len() {
                 if mapped {
-                    outs[si].marks.relocate({ off => .Some(light_cljs.terse.renamed_offset(renamed_bodies[si].1.view_of(), off)) })
+                    outs[si].marks.relocate({ off => .Some(light_cljs.terse.renamed_offset(renamed_bodies[si + heads].1.view_of(), off)) })
                 }
-                let rb = std.mem.replace(mut renamed_bodies[si].0, "")
+                let rb = std.mem.replace(mut renamed_bodies[si + heads].0, "")
                 final_bodies.push((move rb, std.mem.replace(mut outs[si].marks, light_cljs.source_map.Marks.new())))
             }
         } else {
+            let (rh, hanc) = light_cljs.terse.prefix_slice_names(final_h, hskip.view_of(), hy, "", [], mapped)
+            if mapped { final_hm.relocate({ off => .Some(light_cljs.terse.renamed_offset(hanc.view_of(), off)) }) }
+            final_h = move rh
             for si in 0..outs.len() {
                 let tr_raw: Vec<light_cljs.terse.ByteRange> = Vec.with_capacity(outs[si].raw_segments.len())
                 for ri in 0..outs[si].raw_segments.len() {
                     tr_raw.push(light_cljs.terse.ByteRange { start: outs[si].raw_segments[ri].start, end: outs[si].raw_segments[ri].end })
                 }
-                let kp = "k${si}_"
-                let rm = remaps[si]
-                let (rb, banc) = light_cljs.terse.rename_compiler_names(s_texts[si], tr_raw.view_of(), { w =>
-                    if slice && w.starts_with(kp) {
-                        let wb: [u8] = w
-                        let kpb: [u8] = kp
-                        let rest = std.text.from_utf8_slice(wb[kpb.len()..wb.len()]) catch { std.Malformed { .. } => { assert false; "" } }
-                        let lo: Option<u64> = try std.num.parse_u64(rest)
-                        if lo is .Some(lv) {
-                            if lv < rm.len() { "${hy}k${rm[lv]}" } else { "$hy$w" }
-                        } else { "$hy$w" }
-                    } else { "$hy$w" }
-                })
+                let kp = if slice { "k${si}_" } else { "" }
+                let (rb, banc) = light_cljs.terse.prefix_slice_names(s_texts[si], tr_raw.view_of(), hy, kp, remaps[si].view_of(), mapped)
                 if mapped { outs[si].marks.relocate({ off => .Some(light_cljs.terse.renamed_offset(banc.view_of(), off)) }) }
                 final_bodies.push((move rb, std.mem.replace(mut outs[si].marks, light_cljs.source_map.Marks.new())))
             }
@@ -4938,13 +5023,14 @@ pub fn emit_application_parallel_with_slots(
     let shared = SharedTables.new_with_slots(prog, app, slice, slots)
     let fns = if mapped { FunctionNames.new(prog, 0) } else { FunctionNames.empty() }
     let reg_ns = !slice
-    let outs = run_parallel_stage1_with_slots(prog, manifest, app, shared, fns, plan.items.view_of(), plan.ranges.view_of(), plan.slice_costs.view_of(), module, mapped, slice, reg_ns, slots)
+    let registration: Option<Registration> = .None
+    let outs = run_parallel_stage1_with_slots(prog, manifest, app, shared, fns, plan.items.view_of(), plan.ranges.view_of(), plan.slice_costs.view_of(), module, mapped, slice, reg_ns, slots, mut registration)
     let merged_rt = light_cljs.runtime_slice.RuntimeRoots.new()
     for i in 0..outs.len() { merged_rt.extend(outs[i].runtime) }
     if slice && !merged_rt.is_empty() { record_application_roots_into(manifest, mut merged_rt, app) }
     if slice && merged_rt.reach_reflection(manifest) {
         reg_ns = true
-        outs = run_parallel_stage1_with_slots(prog, manifest, app, shared, fns, plan.items.view_of(), plan.ranges.view_of(), plan.slice_costs.view_of(), module, mapped, slice, true, slots)
+        outs = run_parallel_stage1_with_slots(prog, manifest, app, shared, fns, plan.items.view_of(), plan.ranges.view_of(), plan.slice_costs.view_of(), module, mapped, slice, true, slots, mut registration)
         merged_rt = light_cljs.runtime_slice.RuntimeRoots.new()
         for i in 0..outs.len() { merged_rt.extend(outs[i].runtime) }
         if !merged_rt.is_empty() { record_application_roots_into(manifest, mut merged_rt, app) }
@@ -4957,7 +5043,7 @@ pub fn emit_application_parallel_with_slots(
     let hdr = build_parallel_header(
         prog, manifest, tr, app, mut merged_rt, mut meta.merged_cells, meta.merged_declared,
         mc.canon_decls, move mc.canon_marks, meta.max_ops, slice, terse, mapped,
-        embed, reg_ns, meta.needs_host, meta.needs_package, meta.truth_used
+        embed, reg_ns, meta.needs_host, meta.needs_package, meta.truth_used, move registration
     )
     let s_texts: Vec<str> = Vec.with_capacity(outs.len())
     for out_s in mut outs {
@@ -5070,7 +5156,7 @@ pub fn emit_application_parallel_with_slots(
         mut s_texts, mut outs, mut remaps,
         move hdr.header_s, move hdr.header_marks,
         meta.has_raw_js, hdr.has_h_seg, hdr.h_seg,
-        slice, mapped, slots
+        hdr.constants_at, mc.boundaries.view_of(), slice, mapped, slots
     )
     pack_parallel_non_terse(
         move final_h, move final_hm, mut final_bodies,

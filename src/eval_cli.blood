@@ -523,7 +523,7 @@ pub fn eval_cljs_source_mode(
     src: str
     opts: EvalCliOptions
     mode: EvalSourceMode
-) -> Result<(Vec<u8>, Vec<u8>, str), (Vec<u8>, Vec<u8>, str)> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc, std.sys.Stdio, bbp.host.sys.BbpHostSys, std.Unsafe } {
+) -> Result<(Vec<u8>, Vec<u8>, str), (Vec<u8>, Vec<u8>, str)> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc, std.sys.Stdio, light_cljs.bbp.host.sys.BbpHostSys, std.Unsafe } {
     let stdin_eof_only = mode.stdin_eof_only
     let stream_io = mode.stream_io
     if src.len() > opts.source_limit {
@@ -651,7 +651,7 @@ priv fn eval_cljs_main_mode(
     target: str
     opts: EvalCliOptions
     stream_io: bool
-) -> Result<(Vec<u8>, Vec<u8>), (Vec<u8>, Vec<u8>, str)> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc, std.sys.Stdio, bbp.host.sys.BbpHostSys, std.Unsafe } {
+) -> Result<(Vec<u8>, Vec<u8>), (Vec<u8>, Vec<u8>, str)> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc, std.sys.Stdio, light_cljs.bbp.host.sys.BbpHostSys, std.Unsafe } {
     let (ns_name, fn_name) = match parse_main_target(target) {
         .Ok(p) => p
         .Err(e) => return .Err(([], [], move e))
@@ -710,7 +710,7 @@ priv fn eval_cljs_main_mode(
     }
 }
 
-pub fn eval_cljs_main(target: str, opts: EvalCliOptions) -> Result<(Vec<u8>, Vec<u8>), str> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc, std.sys.Stdio, bbp.host.sys.BbpHostSys, std.Unsafe } {
+pub fn eval_cljs_main(target: str, opts: EvalCliOptions) -> Result<(Vec<u8>, Vec<u8>), str> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc, std.sys.Stdio, light_cljs.bbp.host.sys.BbpHostSys, std.Unsafe } {
     match eval_cljs_main_mode(target, opts, false) {
         .Ok(v) => .Ok(move v)
         .Err((_, _, msg)) => .Err(move msg)
@@ -777,7 +777,7 @@ priv fn resolve_repl_roots(opts: EvalCliOptions) -> Vec<str> needs { std.sys.Fs 
     []
 }
 
-priv fn is_incomplete_parse_err(err: light_cljs.parser.ParseError) -> bool {
+priv fn is_incomplete_parse_err(err: katamari.syntax.ParseError) -> bool {
     match err.kind {
         .UnexpectedEof(_) => true
         .Lexical(lex) => lex is .UnterminatedString || lex is .UnterminatedRegex
@@ -820,7 +820,7 @@ priv fn format_repl_diag(diag: light_cljs.eval_compiler.EvalDiagnostic, form_lin
     ("<stdin>.cljc:$eff_line:$eff_col: $body", eff_line, eff_col)
 }
 
-priv fn run_repl_cli(opts: EvalCliOptions) -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc, bbp.host.sys.BbpHostSys, std.Unsafe } {
+priv fn run_repl_cli(opts: EvalCliOptions) -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc, light_cljs.bbp.host.sys.BbpHostSys, std.Unsafe } {
     let roots = match resolve_effective_roots(opts) {
         .Ok(r) => move r
         .Err(msg) => {
@@ -962,7 +962,7 @@ priv fn print_eval_stats(engine: str, start_ns: u64) -> bool needs { std.sys.Std
     }
 }
 
-priv fn run_eval_opts(repl: bool, opts: EvalCliOptions) -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc, bbp.host.sys.BbpHostSys, light_cljs.jsc_host.JscFfi, std.Unsafe } {
+priv fn run_eval_opts(repl: bool, opts: EvalCliOptions) -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc, light_cljs.bbp.host.sys.BbpHostSys, light_cljs.jsc_host.JscFfi, std.Unsafe } {
     if repl {
         if opts.engine == "jsc" {
             std.sys.Stdio.eprintln("REPL mode is not supported with --engine jsc")
@@ -1080,7 +1080,7 @@ priv fn run_eval_opts(repl: bool, opts: EvalCliOptions) -> u8 needs { std.sys.En
     }
 }
 
-pub fn run_eval_cli(repl: bool, args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc, bbp.host.sys.BbpHostSys, light_cljs.jsc_host.JscFfi, std.Unsafe } {
+pub fn run_eval_cli(repl: bool, args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc, light_cljs.bbp.host.sys.BbpHostSys, light_cljs.jsc_host.JscFfi, std.Unsafe } {
     if !repl && args.len() >= 2 && args[0] == "--engine" && args[1] == "__stage6_dev1_oracle" {
         return light_cljs.eval_compiler.run_dev1_oracle_cmd(args.view_of())
     }

@@ -1,6 +1,6 @@
 namespace light_cljs.stage14_jolt_rt_tests
 
-priv fn eval_cljs(src: str) -> str needs { std.sys.Host, std.os.Libc, std.Unsafe, bbp.host.sys.BbpHostSys } {
+priv fn eval_cljs(src: str) -> str needs { std.sys.Host, std.os.Libc, std.Unsafe, light_cljs.bbp.host.sys.BbpHostSys } {
     let opts = light_cljs.eval_cli.EvalCliOptions.new(false)
     let mode = light_cljs.eval_cli.EvalSourceMode { stdin_eof_only: false, stream_io: false }
     match light_cljs.eval_cli.eval_cljs_source_mode("<jolt-rt>.cljs", src, opts, mode) {
@@ -13,7 +13,7 @@ priv fn eval_cljs(src: str) -> str needs { std.sys.Host, std.os.Libc, std.Unsafe
     }
 }
 
-priv fn assert_cljs(src: str, expected: str) needs { std.sys.Host, std.os.Libc, std.Unsafe, bbp.host.sys.BbpHostSys } {
+priv fn assert_cljs(src: str, expected: str) needs { std.sys.Host, std.os.Libc, std.Unsafe, light_cljs.bbp.host.sys.BbpHostSys } {
     let got = eval_cljs(src)
     if got != expected {
         dbg(got)
@@ -134,7 +134,7 @@ test "stage14 jolt rt subvec bounds before int32 truncation" {
      (throws? #(subvec v 1 nil))]))
 """
     let expected = "\"[[20 30] [20 30] [10 20] [10 20] \\\"Index out of bounds\\\" \\\"Index out of bounds\\\" \\\"Index out of bounds\\\" \\\"Index out of bounds\\\" \\\"Index out of bounds\\\" \\\"Index out of bounds\\\" \\\"Index out of bounds\\\" \\\"Index out of bounds\\\" \\\"Index out of bounds\\\" \\\"Assert failed: subvec indices cannot be nil\\\" \\\"Assert failed: subvec indices cannot be nil\\\"]\""
-    provide { std.sys.Host } { provide { std.os.Libc } { provide { std.Unsafe } { provide { bbp.host.sys.BbpHostSys } {
+    provide { std.sys.Host } { provide { std.os.Libc } { provide { std.Unsafe } { provide { light_cljs.bbp.host.sys.BbpHostSys } {
         assert_cljs(src, expected)
     } } } }
 }
@@ -166,7 +166,7 @@ test "stage14 jolt rt partitionv-all single seq and concatMany passthrough" {
      (= (vec c4-rest) tail)]))
 """
     let expected = "\"[1 ([1 2] [3 4] [5]) ([1 2] [4 5] [7]) [[1 2] [3 4] [5]] true true 1080 true true]\""
-    provide { std.sys.Host } { provide { std.os.Libc } { provide { std.Unsafe } { provide { bbp.host.sys.BbpHostSys } {
+    provide { std.sys.Host } { provide { std.os.Libc } { provide { std.Unsafe } { provide { light_cljs.bbp.host.sys.BbpHostSys } {
         assert_cljs(src, expected)
     } } } }
 }
@@ -197,7 +197,7 @@ test "stage14 jolt rt fnil all arities including 3-2 and undefined" {
      (f3 nil nil nil 4 5 6)]))
 """
     let expected = "\"[[10] [10] [false] [0] [10 2] [10 2 3] [10 2 3 4] [10 2 3 4 5 6] [10 11] [10 11] [false 0] [10 11 3] [10 11 3 4 5 6] [10 11] [10 11] [10 11 12] [1 11 3] [10 11 12 4 5 6]]\""
-    provide { std.sys.Host } { provide { std.os.Libc } { provide { std.Unsafe } { provide { bbp.host.sys.BbpHostSys } {
+    provide { std.sys.Host } { provide { std.os.Libc } { provide { std.Unsafe } { provide { light_cljs.bbp.host.sys.BbpHostSys } {
         assert_cljs(src, expected)
     } } } }
 }
@@ -242,7 +242,7 @@ test "stage14 jolt rt frequencies update-vals update-keys meta and map types" {
      (update-keys nil name)]))
 """
     let expected = "\"[{:a 3, :b 1, nil 2} 20 2 1 {:a 2, :b 3} {:tag :am} {:a 1, :b 2} true true true {:tag :hm} {:a 2, :b 3} {:tag :sm} {} {0 11, 1 21} {\\\"a\\\" 1, \\\"b\\\" 2} {:tag :am} true true {:tag :hm} {\\\"a\\\" 1, \\\"b\\\" 2} {:tag :sm} {}]\""
-    provide { std.sys.Host } { provide { std.os.Libc } { provide { std.Unsafe } { provide { bbp.host.sys.BbpHostSys } {
+    provide { std.sys.Host } { provide { std.os.Libc } { provide { std.Unsafe } { provide { light_cljs.bbp.host.sys.BbpHostSys } {
         assert_cljs(src, expected)
     } } } }
 }
@@ -279,7 +279,7 @@ test "stage14 jolt rt get-in assoc-in update-in short long empty custom seq and 
      (update-in {:a {:b 1}} (list :a :b) + 5)]))
 """
     let expected = "\"[{:a {:b {:c 1}, :n nil}, :nil nil, :f false} {:a {:b {:c 1}, :n nil}, :nil nil, :f false} 1 nil :nf :nf false 1 1 :leaf [:leaf :ok] {:a 1, nil :v} {:a {:b 2}} {:a {:b {:c 9}}} {:a {:b 3}} {:a 1, nil :empty-u} {:a {:b 2}} {:a {:b 11}} {:a {:b 31}} {:a {:b 61}} {:a {:b 151}} {:a {:b 6}}]\""
-    provide { std.sys.Host } { provide { std.os.Libc } { provide { std.Unsafe } { provide { bbp.host.sys.BbpHostSys } {
+    provide { std.sys.Host } { provide { std.os.Libc } { provide { std.Unsafe } { provide { light_cljs.bbp.host.sys.BbpHostSys } {
         assert_cljs(src, expected)
     } } } }
 }
@@ -319,7 +319,7 @@ test "stage14 jolt rt range chunked slots suppliedCount and mapSeq1" {
      (count m100)]))
 """
     let expected = "\"[10 true nil 32 nil 32 1 32 99 68 32 36 34 33 2 4 32 16 80 true 1 100 100]\""
-    provide { std.sys.Host } { provide { std.os.Libc } { provide { std.Unsafe } { provide { bbp.host.sys.BbpHostSys } {
+    provide { std.sys.Host } { provide { std.os.Libc } { provide { std.Unsafe } { provide { light_cljs.bbp.host.sys.BbpHostSys } {
         assert_cljs(src, expected)
     } } } }
 }
@@ -352,7 +352,7 @@ test "stage14 jolt rt distinct transducer and chunked lazy purity" {
      u]))
 """
     let expected = "\"[[1 2 3 nil 4] true true 32 [99 100] true true [:a :b :c nil]]\""
-    provide { std.sys.Host } { provide { std.os.Libc } { provide { std.Unsafe } { provide { bbp.host.sys.BbpHostSys } {
+    provide { std.sys.Host } { provide { std.os.Libc } { provide { std.Unsafe } { provide { light_cljs.bbp.host.sys.BbpHostSys } {
         assert_cljs(src, expected)
     } } } }
 }
@@ -394,7 +394,7 @@ test "stage14 jolt rt vecConjBatch multi-tail 32 33 64 70 and root growth" {
      (= sv-40 (into [2 3 4 5] (range 40)))]))
 """
     let expected = "\"[0 true {:m :v0} true true true {:m :v0} 5 true {:m :b5} true 32 true true true true true true true true]\""
-    provide { std.sys.Host } { provide { std.os.Libc } { provide { std.Unsafe } { provide { bbp.host.sys.BbpHostSys } {
+    provide { std.sys.Host } { provide { std.os.Libc } { provide { std.Unsafe } { provide { light_cljs.bbp.host.sys.BbpHostSys } {
         assert_cljs(src, expected)
     } } } }
 }

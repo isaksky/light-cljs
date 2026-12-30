@@ -57,7 +57,7 @@ test "stage11 watch reload keeps delta_log empty, retained exprs bounded, and li
     // Verify real live_counts and value_roots on DevSession after macro expansion + GC.
     provide { std.sys.MemFs } {
         provide { std.Unsafe } {
-            provide { bbp.host.sys.BbpHostSys } {
+            provide { light_cljs.bbp.host.sys.BbpHostSys } {
                 let ds = light_cljs.dev_session.DevSession.new(light_cljs.dev_session.DevSessionOptions.default_options())
                 assert ds.live_counts() == light_cljs.compile_stats.LiveCounts.zero()
                 assert ds.value_roots() == 0
@@ -177,7 +177,7 @@ test "stage11 eval_cli eval_cljs_source_mode formats parse and analysis errors c
     provide { std.sys.Host } {
         provide { std.os.Libc } {
             provide { std.Unsafe } {
-                provide { bbp.host.sys.BbpHostSys } {
+                provide { light_cljs.bbp.host.sys.BbpHostSys } {
                     let opts = light_cljs.eval_cli.EvalCliOptions.new(false)
                     let mode = light_cljs.eval_cli.EvalSourceMode { stdin_eof_only: false, stream_io: false }
                     match light_cljs.eval_cli.eval_cljs_source_mode("<text>.cljc", "(+ 1", opts, mode) {

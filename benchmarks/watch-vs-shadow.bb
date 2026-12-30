@@ -9,9 +9,9 @@
 ;;                                           [--pause-jitter-ms MS]
 ;;   bb benchmarks/watch-vs-shadow.bb report RAW [RAW ...]
 ;;
-;; APP is todomvc (re-frame's example, research/re-frame/examples/todomvc for
-;; shadow-cljs and its port research/todomvc-port for light-cljs, as
-;; benchmarks/re-frame.bb sets them up) or re-frame-200k (a copy of the
+;; APP is todomvc (stage re-frame's example in research/re-frame/examples/todomvc
+;; with npm dependencies and its light-cljs port in research/todomvc-port)
+;; or re-frame-200k (a copy of the
 ;; generated re-frame app research/shadow-credibility/projects/
 ;; re-frame-200k-seed42 in research/watch-vs-shadow/re-frame-200k, which
 ;; prepare makes). research/ is gitignored; see the shadow-comparison-
@@ -149,14 +149,16 @@
 (defn prepare [app]
   (case app
     "todomvc"
-    (let [out (get-in apps ["todomvc" :light :out])
-          html (slurp (fs/file todomvc-dir "resources/public/index.html"))]
-      (when-not (fs/exists? (fs/path todomvc-dir "node_modules"))
-        (throw (ex-info "run bb benchmarks/re-frame.bb setup first" {})))
-      (fs/create-dirs out)
-      (fs/copy (fs/path todomvc-dir "resources/public/todos.css") out {:replace-existing true})
-      (packages-bundle todomvc-dir (fs/path out "packages.js"))
-      (spit (fs/file out "index.html") (str/replace html "<script src=\"js/client.js\"></script>\n" light-loader)))
+    (do
+      (when-not (and (fs/directory? (fs/path todomvc-dir "node_modules"))
+                     (fs/directory? todomvc-port))
+        (throw (ex-info "Stage research/re-frame/examples/todomvc with npm dependencies and its port in research/todomvc-port first" {})))
+      (let [out (get-in apps ["todomvc" :light :out])
+            html (slurp (fs/file todomvc-dir "resources/public/index.html"))]
+        (fs/create-dirs out)
+        (fs/copy (fs/path todomvc-dir "resources/public/todos.css") out {:replace-existing true})
+        (packages-bundle todomvc-dir (fs/path out "packages.js"))
+        (spit (fs/file out "index.html") (str/replace html "<script src=\"js/client.js\"></script>\n" light-loader))))
 
     "re-frame-200k"
     (let [dir generated-dir]

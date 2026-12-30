@@ -29,7 +29,7 @@ priv fn assert_bbp_matches_jsc(src: str) needs { light_cljs.jsc_host.JscFfi, std
 
 priv fn bi_from_str(s: str) -> bbp.vm.integer.BigInt {
     let u = utf8_to_u16(s)
-    match bbp.vm.bigint_core.parse_bigint_u16(u.view_of()) {
+    match bbp.vm.integer.parse_ecma_utf16(u.view_of()) {
         .Some(v) => move v
         .None => {
             assert false
@@ -62,65 +62,65 @@ test "regexp Matcher.reset, prefilter, PatternOutput, and FastRegexPlan unit che
     }
 
     // 2. Matcher.reset reuses matcher cleanly across multiple searches
-    let m = bbp.vm.regexp_match.Matcher.with_allowance(1000000)
+    let m = katamari.regex.matcher.Matcher.with_allowance(1000000)
     let t1 = utf8_to_u16("___foo-42___")
-    let st1 = bbp.vm.regexp_match.search_u16(mut m, ops_dir.view_of(), p_dir, t1.view_of(), 0)
+    let st1 = katamari.regex.matcher.search_u16(mut m, ops_dir.view_of(), p_dir, t1.view_of(), 0)
     assert st1 == 1 && m.caps[0] == 3 && m.caps[1] == 9 && m.caps[2] == 3 && m.caps[3] == 6 && m.caps[4] == 7 && m.caps[5] == 9
-    bbp.vm.regexp_match.Matcher.reset(mut m, 1000000)
+    katamari.regex.matcher.Matcher.reset(mut m, 1000000)
     assert m.caps.is_empty() && m.reps.is_empty() && m.trail.is_empty() && m.stack.is_empty() && m.used == 0
     let t2 = utf8_to_u16("bar-999")
-    let st2 = bbp.vm.regexp_match.search_u16(mut m, ops_dir.view_of(), p_dir, t2.view_of(), 0)
+    let st2 = katamari.regex.matcher.search_u16(mut m, ops_dir.view_of(), p_dir, t2.view_of(), 0)
     assert st2 == 1 && m.caps[0] == 0 && m.caps[1] == 7 && m.caps[2] == 0 && m.caps[3] == 3 && m.caps[4] == 4 && m.caps[5] == 7
 
     // 3. Prefilter safety on optional/zero repeats vs mandatory repeats
     let no_flags: [u16] = []
     let (p_opt, ops_opt, _) = bbp.vm.regexp_compile.compile_direct_budgeted(utf8_to_u16("a*b").view_of(), no_flags, 1000000)
     let t_opt = utf8_to_u16("xxb")
-    bbp.vm.regexp_match.Matcher.reset(mut m, 1000000)
-    assert bbp.vm.regexp_match.search_u16(mut m, ops_opt.view_of(), p_opt, t_opt.view_of(), 0) == 1 && m.caps[0] == 2 && m.caps[1] == 3
+    katamari.regex.matcher.Matcher.reset(mut m, 1000000)
+    assert katamari.regex.matcher.search_u16(mut m, ops_opt.view_of(), p_opt, t_opt.view_of(), 0) == 1 && m.caps[0] == 2 && m.caps[1] == 3
 
     let (p_zero, ops_zero, _) = bbp.vm.regexp_compile.compile_direct_budgeted(utf8_to_u16("a{0}b").view_of(), no_flags, 1000000)
-    bbp.vm.regexp_match.Matcher.reset(mut m, 1000000)
-    assert bbp.vm.regexp_match.search_u16(mut m, ops_zero.view_of(), p_zero, t_opt.view_of(), 0) == 1 && m.caps[0] == 2 && m.caps[1] == 3
+    katamari.regex.matcher.Matcher.reset(mut m, 1000000)
+    assert katamari.regex.matcher.search_u16(mut m, ops_zero.view_of(), p_zero, t_opt.view_of(), 0) == 1 && m.caps[0] == 2 && m.caps[1] == 3
 
     let (p_cap, ops_cap, _) = bbp.vm.regexp_compile.compile_direct_budgeted(utf8_to_u16("(([0-9]+))x").view_of(), no_flags, 1000000)
     let t_cap = utf8_to_u16("hello 123x!")
-    bbp.vm.regexp_match.Matcher.reset(mut m, 1000000)
-    assert bbp.vm.regexp_match.search_u16(mut m, ops_cap.view_of(), p_cap, t_cap.view_of(), 0) == 1 && m.caps[0] == 6 && m.caps[1] == 10
+    katamari.regex.matcher.Matcher.reset(mut m, 1000000)
+    assert katamari.regex.matcher.search_u16(mut m, ops_cap.view_of(), p_cap, t_cap.view_of(), 0) == 1 && m.caps[0] == 6 && m.caps[1] == 10
 
     // 4. FastRegexPlan classification invariants
     let (p_lit, ops_lit, _) = bbp.vm.regexp_compile.compile_direct_budgeted(utf8_to_u16("café").view_of(), no_flags, 1000000)
-    assert bbp.vm.regexp_match.analyze_fast_plan(p_lit, ops_lit.view_of()) is .LiteralU16 { .. }
+    assert katamari.regex.matcher.analyze_fast_plan(p_lit, ops_lit.view_of()) is .LiteralU16 { .. }
 
     let (p_dig, ops_dig, _) = bbp.vm.regexp_compile.compile_direct_budgeted(utf8_to_u16("\\d+").view_of(), no_flags, 1000000)
-    assert bbp.vm.regexp_match.analyze_fast_plan(p_dig, ops_dig.view_of()) is .AsciiClassPlus { .. }
+    assert katamari.regex.matcher.analyze_fast_plan(p_dig, ops_dig.view_of()) is .AsciiClassPlus { .. }
 
     let (p_word, ops_word, _) = bbp.vm.regexp_compile.compile_direct_budgeted(utf8_to_u16("\\w").view_of(), utf8_to_u16("u").view_of(), 1000000)
-    assert bbp.vm.regexp_match.analyze_fast_plan(p_word, ops_word.view_of()) is .AsciiClassSingle { .. }
+    assert katamari.regex.matcher.analyze_fast_plan(p_word, ops_word.view_of()) is .AsciiClassSingle { .. }
 
     let (p_cls, ops_cls, _) = bbp.vm.regexp_compile.compile_direct_budgeted(utf8_to_u16("[a-z0-9_]+").view_of(), no_flags, 1000000)
-    assert bbp.vm.regexp_match.analyze_fast_plan(p_cls, ops_cls.view_of()) is .AsciiClassPlus { .. }
+    assert katamari.regex.matcher.analyze_fast_plan(p_cls, ops_cls.view_of()) is .AsciiClassPlus { .. }
 
     let (p_sp, ops_sp, _) = bbp.vm.regexp_compile.compile_direct_budgeted(utf8_to_u16("\\s+").view_of(), utf8_to_u16("u").view_of(), 1000000)
-    assert bbp.vm.regexp_match.analyze_fast_plan(p_sp, ops_sp.view_of()) is .SpacePlus { negated: false }
+    assert katamari.regex.matcher.analyze_fast_plan(p_sp, ops_sp.view_of()) is .SpacePlus { negated: false }
 
     // Bail to .General for ignore_case, negated && unicode, captures, and lazy quantifiers
     let (p_ic, ops_ic, _) = bbp.vm.regexp_compile.compile_direct_budgeted(utf8_to_u16("abc").view_of(), utf8_to_u16("i").view_of(), 1000000)
-    assert bbp.vm.regexp_match.analyze_fast_plan(p_ic, ops_ic.view_of()) is .General
+    assert katamari.regex.matcher.analyze_fast_plan(p_ic, ops_ic.view_of()) is .General
 
     let (p_ic2, ops_ic2, _) = bbp.vm.regexp_compile.compile_direct_budgeted(utf8_to_u16("(?i:abc)").view_of(), no_flags, 1000000)
-    assert bbp.vm.regexp_match.analyze_fast_plan(p_ic2, ops_ic2.view_of()) is .General
+    assert katamari.regex.matcher.analyze_fast_plan(p_ic2, ops_ic2.view_of()) is .General
 
     let (p_nu, ops_nu, _) = bbp.vm.regexp_compile.compile_direct_budgeted(utf8_to_u16("[^a-z]+").view_of(), utf8_to_u16("u").view_of(), 1000000)
-    assert bbp.vm.regexp_match.analyze_fast_plan(p_nu, ops_nu.view_of()) is .General
+    assert katamari.regex.matcher.analyze_fast_plan(p_nu, ops_nu.view_of()) is .General
 
     let (p_su, ops_su, _) = bbp.vm.regexp_compile.compile_direct_budgeted(utf8_to_u16("\\S+").view_of(), utf8_to_u16("u").view_of(), 1000000)
-    assert bbp.vm.regexp_match.analyze_fast_plan(p_su, ops_su.view_of()) is .General
+    assert katamari.regex.matcher.analyze_fast_plan(p_su, ops_su.view_of()) is .General
 
     let (p_lazy, ops_lazy, _) = bbp.vm.regexp_compile.compile_direct_budgeted(utf8_to_u16("\\d+?").view_of(), no_flags, 1000000)
-    assert bbp.vm.regexp_match.analyze_fast_plan(p_lazy, ops_lazy.view_of()) is .General
+    assert katamari.regex.matcher.analyze_fast_plan(p_lazy, ops_lazy.view_of()) is .General
 
-    assert bbp.vm.regexp_match.analyze_fast_plan(p_dir, ops_dir.view_of()) is .General
+    assert katamari.regex.matcher.analyze_fast_plan(p_dir, ops_dir.view_of()) is .General
 }
 
 test "BigInt 2-3 limb u64 divide, quotient, and remainder unit checks" {

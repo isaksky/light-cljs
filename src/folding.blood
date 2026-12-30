@@ -379,9 +379,9 @@ priv fn scan_fold_unreachable_words(
                     }
                 }
                 .Fn(fid) => {
-                    let methods = prog.fn_data(fid).methods
+                    let methods = prog.fn_data(fid).methods.view_of()
                     for mi in 0..methods.len() {
-                        let caps = methods[mi].captures
+                        let caps = methods[mi].captures.view_of()
                         for ci in 0..caps.len() { pinned_ids.push(caps[ci].index.to_u32()) }
                     }
                 }
@@ -389,7 +389,7 @@ priv fn scan_fold_unreachable_words(
                     let d = prog.reify_data(rid)
                     for ci in 0..d.captures.len() { pinned_ids.push(d.captures[ci].index.to_u32()) }
                     for mi in 0..d.methods.len() {
-                        let caps = d.methods[mi].method.captures
+                        let caps = d.methods[mi].method.captures.view_of()
                         for ci in 0..caps.len() { pinned_ids.push(caps[ci].index.to_u32()) }
                     }
                 }
@@ -400,14 +400,14 @@ priv fn scan_fold_unreachable_words(
                     if lv.constructor is .Some(c) { assigned_ids.push(c.index.to_u32()) }
                     if lv.map_constructor is .Some(mc) { assigned_ids.push(mc.index.to_u32()) }
                     for mi in 0..d.methods.len() {
-                        let caps = d.methods[mi].method.captures
+                        let caps = d.methods[mi].method.captures.view_of()
                         for ci in 0..caps.len() { pinned_ids.push(caps[ci].index.to_u32()) }
                     }
                 }
                 .ExtendType(etid) => {
-                    let methods = prog.extend_type_data(etid).methods
+                    let methods = prog.extend_type_data(etid).methods.view_of()
                     for mi in 0..methods.len() {
-                        let caps = methods[mi].method.captures
+                        let caps = methods[mi].method.captures.view_of()
                         for ci in 0..caps.len() { pinned_ids.push(caps[ci].index.to_u32()) }
                     }
                 }
@@ -673,9 +673,9 @@ priv fn scan_fold_reach_and_arena_with_slots(
                         if init.is_some() || once { defs.push((global.index.to_u32(), id.index.to_u32(), pos)) }
                     }
                     .Fn(fid) => {
-                        let methods = prog.fn_data(fid).methods
+                        let methods = prog.fn_data(fid).methods.view_of()
                         for mi in 0..methods.len() {
-                            let caps = methods[mi].captures
+                            let caps = methods[mi].captures.view_of()
                             for ci in 0..caps.len() { let _ = pinned.set(caps[ci].index) }
                         }
                     }
@@ -683,7 +683,7 @@ priv fn scan_fold_reach_and_arena_with_slots(
                         let d = prog.reify_data(rid)
                         for ci in 0..d.captures.len() { let _ = pinned.set(d.captures[ci].index) }
                         for mi in 0..d.methods.len() {
-                            let caps = d.methods[mi].method.captures
+                            let caps = d.methods[mi].method.captures.view_of()
                             for ci in 0..caps.len() { let _ = pinned.set(caps[ci].index) }
                         }
                     }
@@ -694,14 +694,14 @@ priv fn scan_fold_reach_and_arena_with_slots(
                         if lv.constructor is .Some(c) { let _ = assigned.set(c.index) }
                         if lv.map_constructor is .Some(mc) { let _ = assigned.set(mc.index) }
                         for mi in 0..d.methods.len() {
-                            let caps = d.methods[mi].method.captures
+                            let caps = d.methods[mi].method.captures.view_of()
                             for ci in 0..caps.len() { let _ = pinned.set(caps[ci].index) }
                         }
                     }
                     .ExtendType(etid) => {
-                        let methods = prog.extend_type_data(etid).methods
+                        let methods = prog.extend_type_data(etid).methods.view_of()
                         for mi in 0..methods.len() {
-                            let caps = methods[mi].method.captures
+                            let caps = methods[mi].method.captures.view_of()
                             for ci in 0..caps.len() { let _ = pinned.set(caps[ci].index) }
                         }
                     }
@@ -925,9 +925,9 @@ priv fn scan_fold_arena(prog: light_cljs.ir.Program, position: [u32]) -> FoldAre
             }
             .Global(_) => ()
             .Fn(fid) => {
-                let methods = prog.fn_data(fid).methods
+                let methods = prog.fn_data(fid).methods.view_of()
                 for mi in 0..methods.len() {
-                    let caps = methods[mi].captures
+                    let caps = methods[mi].captures.view_of()
                     for ci in 0..caps.len() {
                         let _ = pinned.set(caps[ci].index)
                     }
@@ -939,7 +939,7 @@ priv fn scan_fold_arena(prog: light_cljs.ir.Program, position: [u32]) -> FoldAre
                     let _ = pinned.set(d.captures[ci].index)
                 }
                 for mi in 0..d.methods.len() {
-                    let caps = d.methods[mi].method.captures
+                    let caps = d.methods[mi].method.captures.view_of()
                     for ci in 0..caps.len() {
                         let _ = pinned.set(caps[ci].index)
                     }
@@ -952,16 +952,16 @@ priv fn scan_fold_arena(prog: light_cljs.ir.Program, position: [u32]) -> FoldAre
                 if lv.constructor is .Some(c) { let _ = assigned.set(c.index) }
                 if lv.map_constructor is .Some(mc) { let _ = assigned.set(mc.index) }
                 for mi in 0..d.methods.len() {
-                    let caps = d.methods[mi].method.captures
+                    let caps = d.methods[mi].method.captures.view_of()
                     for ci in 0..caps.len() {
                         let _ = pinned.set(caps[ci].index)
                     }
                 }
             }
             .ExtendType(etid) => {
-                let methods = prog.extend_type_data(etid).methods
+                let methods = prog.extend_type_data(etid).methods.view_of()
                 for mi in 0..methods.len() {
-                    let caps = methods[mi].method.captures
+                    let caps = methods[mi].method.captures.view_of()
                     for ci in 0..caps.len() {
                         let _ = pinned.set(caps[ci].index)
                     }
@@ -1287,42 +1287,24 @@ priv fn constant_globals_from_defs(
     let known = ConstantGlobals { values, collections, returns }
     let ov = light_cljs.folding_eval.FoldOverlay.empty(prog)
 
-    let order: Vec<(u32, u64, light_cljs.ir.ExprId)> = []
-    for index in 0..definitions.len() {
-        let .Some(def) = definitions[index] else { continue }
-        let at = if no_sharing && index < def_positions.len() {
-            def_positions[index]
-        } else {
-            position[def.index]
-        }
-        if at.to_u64() >= top.len() || top[at.to_u64()].index != def.index {
-            continue
-        }
-        if prog.exprs[def.index].kind is .Def { init: init_opt, once: false, test_expr: test_opt, .. } {
-            if test_opt.is_some() { continue }
-            let .Some(init) = init_opt.to_opt() else { continue }
-            let init_u = light_cljs.ir.unwrap_do(prog, init)
-            if prog.exprs[init_u.index].kind is .Fn(fid) {
-                let methods = prog.fn_data(fid).methods
-                if methods.len() != 1 || methods[0].params.len() != 0 || methods[0].rest.is_some() || methods[0].asynchronous {
-                    continue
-                }
-            }
-            order.push((at, index, init))
-        }
-    }
-    order.sort_by { a, b =>
-        if a.0 < b.0 { std.Ordering.Less }
-        else if a.0 > b.0 { std.Ordering.Greater }
-        else if a.1 < b.1 { std.Ordering.Less }
-        else if a.1 > b.1 { std.Ordering.Greater }
-        else { std.Ordering.Equal }
-    }
-
-    for oi in 0..order.len() {
-        let (at, index, init_raw) = order[oi]
-        let binding = prog.globals[index]
+    // The top-level spine is already in evaluation order. Check both the
+    // unique definition and its first position for shared subexpressions.
+    for i in 0..top.len() {
+        let def = top[i]
+        let .Def { global, init: init_opt, once: false, test_expr: test_opt, .. } = prog.exprs[def.index].kind else { continue }
+        let index = global.index
+        if test_opt.is_some() || definitions[index] != .Some(def) { continue }
+        let at = if no_sharing && index < def_positions.len() { def_positions[index] } else { position[def.index] }
+        if at.to_u64() != i { continue }
+        let .Some(init_raw) = init_opt.to_opt() else { continue }
         let init = light_cljs.ir.unwrap_do(prog, init_raw)
+        if prog.exprs[init.index].kind is .Fn(fid) {
+            let methods = prog.fn_data(fid).methods.view_of()
+            if methods.len() != 1 || methods[0].params.len() != 0 || methods[0].rest.is_some() || methods[0].asynchronous {
+                continue
+            }
+        }
+        let binding = prog.globals[index]
         if binding.constant && light_cljs.folding_eval.constant_of_ov(prog, ov, init).is_some() {
             known.values[index] = .Some((at, prog.exprs[init.index].kind))
         } else if known_value(prog, ov, known, init, at) is .Some(val) {
@@ -1337,7 +1319,7 @@ priv fn constant_globals_from_defs(
         } else if binding.constant && light_cljs.folding_eval.shape_unwrapped_ov(prog, ov, init).is_some() {
             known.collections[index] = .Some((at, init))
         } else if prog.exprs[init.index].kind is .Fn(fid) {
-            let methods = prog.fn_data(fid).methods
+            let methods = prog.fn_data(fid).methods.view_of()
             if methods.len() == 1 {
                 let m = methods[0]
                 if m.params.len() == 0 && m.rest.is_none() && !m.asynchronous {
@@ -2964,7 +2946,7 @@ priv fn folder_visit_rare(
             }
         }
         .Fn(fid) => {
-            let methods = prog.fn_data(fid).methods
+            let methods = prog.fn_data(fid).methods.view_of()
             for mi in 0..methods.len() {
                 folder_visit(prog, facts, ops, tables, built, mut f, methods[mi].body, false)
             }
@@ -3149,7 +3131,7 @@ priv fn folder_visit(
             }
         }
         .Fn(fid) => {
-            let methods = prog.fn_data(fid).methods
+            let methods = prog.fn_data(fid).methods.view_of()
             for mi in 0..methods.len() {
                 folder_visit(prog, facts, ops, tables, built, mut f, methods[mi].body, false)
             }
@@ -3525,6 +3507,13 @@ priv fn reachable_reads_and_lets_into(
 }
 
 pub struct SweepReachSlot {
+    // Dependencies encountered during the last complete post-fold walk.
+    // The high bit denotes a declaration expression, other entries are
+    // GlobalIds. Each slice walks its roots in reverse source order.
+    pub roots: Vec<u32>
+    pub ends: Vec<u32>
+    pub edges: Vec<u32>
+    pub indexed: bool
     reached: light_cljs.bitset.PagedBitSet
     reads: light_cljs.bitset.PagedBitSet
     lets: Vec<u64>
@@ -3545,6 +3534,7 @@ priv fn reachable_reads_and_lets_with_slots(
     let l_len = prog.locals.len()
     let top_items: Vec<light_cljs.ir.ExprId> = []
     let can_par = false
+    if !reach_parts.is_empty() { reach_parts[0].indexed = false }
     reached.reset_all()
     if slots.count > 1 && count >= 8192 {
         light_cljs.program_fragment.collect_top_marking_spine(prog, mut reached, mut top_items)
@@ -3562,10 +3552,14 @@ priv fn reachable_reads_and_lets_with_slots(
             reach_parts[pi].reached.reset_for(count)
             reach_parts[pi].reads.reset_for(l_len)
             reach_parts[pi].lets.clear()
+            reach_parts[pi].roots.clear()
+            reach_parts[pi].ends.clear()
+            reach_parts[pi].edges.clear()
         }
     }
     while reach_parts.len() < actual {
         reach_parts.push(SweepReachSlot {
+            roots: [], ends: [], edges: [], indexed: false,
             reached: light_cljs.bitset.PagedBitSet.new(count),
             reads: light_cljs.bitset.PagedBitSet.new(l_len),
             lets: []
@@ -3577,30 +3571,47 @@ priv fn reachable_reads_and_lets_with_slots(
         let en = st + chunk
         if en > top_items.len() { en = top_items.len() }
         let lpending: Vec<light_cljs.ir.ExprId> = Vec.with_capacity(en - st + 64)
-        let lkids: Vec<light_cljs.ir.ExprId> = Vec.with_capacity(16)
-        for ti in st..en {
+        ch[0].indexed = count < 0x80000000 && prog.globals.len() < 0x80000000
+        let seen = light_cljs.bitset.PagedBitSet.new(count)
+        let ti = en
+        while ti > st {
+            ti -= 1
             let item = top_items[ti]
-            if !ch[0].reached.set(item.index) {
-                lpending.push(item)
-            }
-        }
-        while lpending.len() > 0 {
-            let id = lpending.pop() catch { std.NotFound { .. } => break }
-            let kind = prog.exprs[id.index].kind
-            match kind {
-                .Local(local) => {
-                    let _ = ch[0].reads.set(local.index)
+            ch[0].roots.push(item.index.to_u32())
+            seen.reset_for(count)
+            lpending.push(item)
+            while !lpending.is_empty() {
+                let id = lpending.pop() catch { std.NotFound { .. } => break }
+                let kind = prog.exprs[id.index].kind
+                let shared = ch[0].reached.set(id.index)
+                match kind {
+                    .Global(g) => {
+                        ch[0].edges.push(g.index.to_u32())
+                        continue
+                    }
+                    .Local(local) => {
+                        let _ = ch[0].reads.set(local.index)
+                        continue
+                    }
+                    .Nil | .Bool(_) | .Number(_) | .String(_) | .Keyword(_) | .Symbol(_)
+                    | .CoreFn(_) | .JsGlobal(_) | .JsArguments | .LoadableType => continue
+                    _ => ()
+                }
+                // A shared subtree may be reached through a different root.
+                // Use the normal graph walk if its attribution is ambiguous.
+                if shared {
+                    if !seen.contains(id.index) { ch[0].indexed = false }
                     continue
                 }
-                .Let { .. } => ch[0].lets.push(id.index)
-                _ => ()
+                let _ = seen.set(id.index)
+                match kind {
+                    .Def { .. } | .DefType(_) | .DefProtocol(_) => ch[0].edges.push(id.index.to_u32() | 0x80000000u32)
+                    .Let { .. } => ch[0].lets.push(id.index)
+                    _ => ()
+                }
+                light_cljs.program_fragment.push_children_fast(prog, kind, mut lpending)
             }
-            lkids.clear()
-            light_cljs.program_fragment.push_children_fast(prog, kind, mut lkids)
-            for ki in 0..lkids.len() {
-                let cid = lkids[ki]
-                if !ch[0].reached.set(cid.index) { lpending.push(cid) }
-            }
+            ch[0].ends.push(ch[0].edges.len().to_u32())
         }
     }
     let nw = reached.words.len()
@@ -3630,6 +3641,7 @@ priv fn reachable_reads_and_lets_with_slots(
         if overlaps { break }
     }
     if overlaps {
+        reach_parts[0].indexed = false
         reachable_reads_and_lets_into(prog, mut reached, mut reads, mut lets, mut pending, mut children)
         return
     }
@@ -3815,9 +3827,9 @@ priv fn scan_fold_arena_range(
             }
             .Global(_) => ()
             .Fn(fid) => {
-                let methods = prog.fn_data(fid).methods
+                let methods = prog.fn_data(fid).methods.view_of()
                 for mi in 0..methods.len() {
-                    let caps = methods[mi].captures
+                    let caps = methods[mi].captures.view_of()
                     for ci in 0..caps.len() { pinned_ids.push(caps[ci].index.to_u32()) }
                 }
             }
@@ -3825,7 +3837,7 @@ priv fn scan_fold_arena_range(
                 let d = prog.reify_data(rid)
                 for ci in 0..d.captures.len() { pinned_ids.push(d.captures[ci].index.to_u32()) }
                 for mi in 0..d.methods.len() {
-                    let caps = d.methods[mi].method.captures
+                    let caps = d.methods[mi].method.captures.view_of()
                     for ci in 0..caps.len() { pinned_ids.push(caps[ci].index.to_u32()) }
                 }
             }
@@ -3836,14 +3848,14 @@ priv fn scan_fold_arena_range(
                 if lv.constructor is .Some(c) { assigned_ids.push(c.index.to_u32()) }
                 if lv.map_constructor is .Some(mc) { assigned_ids.push(mc.index.to_u32()) }
                 for mi in 0..d.methods.len() {
-                    let caps = d.methods[mi].method.captures
+                    let caps = d.methods[mi].method.captures.view_of()
                     for ci in 0..caps.len() { pinned_ids.push(caps[ci].index.to_u32()) }
                 }
             }
             .ExtendType(etid) => {
-                let methods = prog.extend_type_data(etid).methods
+                let methods = prog.extend_type_data(etid).methods.view_of()
                 for mi in 0..methods.len() {
-                    let caps = methods[mi].method.captures
+                    let caps = methods[mi].method.captures.view_of()
                     for ci in 0..caps.len() { pinned_ids.push(caps[ci].index.to_u32()) }
                 }
             }
@@ -4554,6 +4566,7 @@ pub fn fold_with_facts_scratch(
 
     let out_reads = move tables.reads
     let out_sweep_slots = move sc.sweep_slots
+    if !out_sweep_slots.is_empty() { out_sweep_slots[0].indexed = false }
     let reached_exact = false
     if total_folded > 0 || saw_shared_unread_let {
         let (sw, re, r2, rd2, ss2) = sweep_with_slots(mut prog, mut built, tables.pinned, tables.kept, tables.fenced, move out_reached, move out_reads, move out_sweep_slots, slots)

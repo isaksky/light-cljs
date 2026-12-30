@@ -3,6 +3,8 @@ Package {
     version: "0.1.0"
     deps: [
         Dep { name: "light_cljs", source: .Path { path: "../.." } }
+        Dep { name: "katamari.syntax", caps: [] }
+        Dep { name: "katamari.prims", caps: [] }
     ]
     ffi: Ffi {
         symbols: [

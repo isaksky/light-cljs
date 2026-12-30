@@ -5,7 +5,7 @@ namespace light_cljs.compile_cache
 // `compile_stats` (port of the core serial path of `src/compile_cache.rs`).
 
 // Blood's semantic key format is distinct from the shared wire schema.
-priv const FORMAT_VERSION: u64 = 3
+priv const FORMAT_VERSION: u64 = 4
 pub const DEFAULT_DIR: str = ".light-cljs/cache"
 pub const LOOKUP_WINDOW_MAX_NS: u64 = 1024
 pub const LOOKUP_WINDOW_MAX_BYTES: u64 = 134217728
@@ -22,8 +22,8 @@ pub struct DeclarationSource {
     pub source_index: u64
     pub text: str
     pub compile_half_text: Option<str>
-    pub signatures: Vec<light_cljs.tokenizer.Span>
-    pub form_spans: Vec<light_cljs.tokenizer.Span>
+    pub signatures: Vec<katamari.tokenizer.Span>
+    pub form_spans: Vec<katamari.tokenizer.Span>
     pub start_exprs: u64
     pub top_end: u64 = 0
     pub body_start: u64 = 0
@@ -231,9 +231,9 @@ pub fn default_compiler_build_id() -> light_cljs.sha256.Digest {
     light_cljs.sha256.digest("light-cljs-blood-v2-bundle-forms")
 }
 
-pub fn detect_binary_build_id() -> light_cljs.sha256.Digest needs { bbp.host.sys.BbpHostSys, std.Unsafe, std.sys.Fs } {
+pub fn detect_binary_build_id() -> light_cljs.sha256.Digest needs { light_cljs.bbp.host.sys.BbpHostSys, std.Unsafe, std.sys.Fs } {
     if std.os.macos() {
-        if bbp.host.sys.read_macho_uuid() is .Some(uuid) {
+        if light_cljs.bbp.host.sys.read_macho_uuid() is .Some(uuid) {
             let buf = std.bytes.Bytes.with_capacity(48)
             buf.push_str("light-cljs-blood-macho-uuid:")
             for i in 0..16 {
@@ -242,7 +242,7 @@ pub fn detect_binary_build_id() -> light_cljs.sha256.Digest needs { bbp.host.sys
             return light_cljs.sha256.digest(buf.view_of())
         }
     } else if std.os.linux() {
-        if bbp.host.sys.read_binary_build_id() is .Some(bid) {
+        if light_cljs.bbp.host.sys.read_binary_build_id() is .Some(bid) {
             let buf = std.bytes.Bytes.with_capacity(32 + bid.len())
             buf.push_str("light-cljs-blood-elf-build-id:")
             buf.push_bytes(bid.view_of())
@@ -842,7 +842,7 @@ priv fn sort_dedup_view_strs(mut xs: Vec<str>) {
     }
 }
 
-priv fn enclosing_form(forms: [light_cljs.tokenizer.Span], span: light_cljs.tokenizer.Span) -> Option<u64> {
+priv fn enclosing_form(forms: [katamari.tokenizer.Span], span: katamari.tokenizer.Span) -> Option<u64> {
     let lo: u64 = 0
     let hi = forms.len()
     while lo < hi {
@@ -925,20 +925,20 @@ priv fn fingerprint_bundle_forms(
     let retained = std.bytes.Bytes.new()
     for i in 0..headers.len() {
         let sp = forms[i]
-        // Other forms are already retained in full by the interface.
-        let text: view str = src.text[sp.start..sp.end]
-        if !text.starts_with("(defn ") && !text.starts_with("(defn- ") { continue }
-        let stop = if keep.contains(i) { sp.end } else { headers[i] }
-        retained.push_byte(if keep.contains(i) { 1 } else { 0 })
+        // Methods may read ordinary data Vars whose initializers are
+        // opaque to runtime callers. Retain them in the bundle key.
+        let full = keep.contains(i)
+        let stop = if full { sp.end } else { headers[i] }
+        retained.push_byte(if full { 1 } else { 0 })
         append_form(mut retained, src.text[sp.start..stop])
     }
     fp.digest(light_cljs.cache_key.fast_digest(retained.view_of()))
 }
 
 // Retain token boundaries while ignoring comments. The parser has already
-// excluded ordinary defn bodies and supplied every arity's argument vector.
+// excluded ordinary defn bodies and closed collection initializers.
 priv fn append_form(mut data: std.bytes.Bytes, text: str) {
-    let tok = light_cljs.tokenizer.Tokenizer.new()
+    let tok = katamari.tokenizer.Tokenizer.new()
     while tok.next(text) is .Some(t) {
         if t.kind != .Comment {
             data.push_u64_le(t.span.end - t.span.start)

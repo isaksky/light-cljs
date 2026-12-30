@@ -1,0 +1,22 @@
+(ns day8.re-frame.tracing)
+
+;; Matches day8.re-frame.tracing-stubs (used by upstream shadow-cljs release).
+(defmacro fn-traced
+  [& definition]
+  `(fn ~@definition))
+
+(defmacro defn-traced
+  [& definition]
+  `(defn ~@definition))
+
+(defmacro with-trace
+  [& body]
+  `(do ~@body))
+
+(defmacro merge-trace!
+  [& _]
+  nil)
+
+(defn is-trace-enabled? [] false)
+(defn reset-indent-level! [])
+(defn set-print-seq-length! [_])

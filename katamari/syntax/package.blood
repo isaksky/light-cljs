@@ -1,0 +1,5 @@
+Package {
+    name: "katamari.syntax"
+    src: "src"
+    caps: []
+}

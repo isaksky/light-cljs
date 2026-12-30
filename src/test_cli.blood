@@ -319,7 +319,7 @@ priv fn write_bytes(bytes: [u8], is_err: bool) -> Result<(), str> needs { std.sy
     .Ok(())
 }
 
-priv fn execute_test_cli(mut opts: TestCliOptions) -> Result<u8, str> needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.os.Libc, std.tasks.Tasks, bbp.host.sys.BbpHostSys, std.Unsafe } {
+priv fn execute_test_cli(mut opts: TestCliOptions) -> Result<u8, str> needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.os.Libc, std.tasks.Tasks, light_cljs.bbp.host.sys.BbpHostSys, std.Unsafe } {
     let deps_flag = match deps_flag_of(opts) {
         .Ok(d) => move d
         .Err(e) => return .Err(move e)
@@ -561,7 +561,7 @@ priv fn execute_test_cli(mut opts: TestCliOptions) -> Result<u8, str> needs { st
     }
 }
 
-pub fn run_test_cli(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.os.Libc, std.tasks.Tasks, bbp.host.sys.BbpHostSys, std.Unsafe } {
+pub fn run_test_cli(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.os.Libc, std.tasks.Tasks, light_cljs.bbp.host.sys.BbpHostSys, std.Unsafe } {
     let rest: Vec<str> = []
     for i in 1..args.len() {
         rest.push(args[i].clone())

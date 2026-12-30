@@ -137,7 +137,7 @@ test "stage6_dev2 DevSession require cycle detection" {
 
 test "stage6_dev2 WatchBuildState incremental edit flags macros and rollback" {
     provide { std.sys.Host } {
-        provide { std.tasks.PoolTasks } { provide { std.Unsafe } { provide { bbp.host.sys.BbpHostSys } {
+        provide { std.tasks.PoolTasks } { provide { std.Unsafe } { provide { light_cljs.bbp.host.sys.BbpHostSys } {
             try {
                 let td = std.r#test.TempDir.with_prefix("light-s6d2-watch-")?
                 let root = td.path().clone()

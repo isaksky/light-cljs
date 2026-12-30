@@ -48,7 +48,7 @@ pub fn EvalDiagnostic.new_terminal(message: str) -> EvalDiagnostic {
 }
 
 pub fn EvalDiagnostic.at(message: str, file: str, text: str, start: u64, end: u64) -> EvalDiagnostic {
-    let idx = light_cljs.parser.LineIndex.new(text)
+    let idx = katamari.syntax.LineIndex.new(text)
     let (line_opt, col_opt): (Option<u64>, Option<u64>) = match idx.line_column(start) {
         .Some((ln, cl)) => (.Some(ln), .Some(cl))
         .None => (.None, .None)
@@ -235,7 +235,7 @@ pub fn NamePolicy.check_program(
     prog: light_cljs.ir.Program
     start_expr: u64
     exposed: Set<str>
-) -> Result<(), (str, light_cljs.tokenizer.Span)> {
+) -> Result<(), (str, katamari.tokenizer.Span)> {
     if p.unrestricted { return .Ok(()) }
     if !p.has_allow && p.deny.is_empty() { return .Ok(()) }
     for ei in start_expr..prog.exprs.len() {
@@ -419,8 +419,8 @@ pub struct HookDefinition {
 
 pub struct ReadFormResult {
     pub form: light_cljs.compiler_data.Form
-    pub syntax: light_cljs.parser.SyntaxTree
-    pub root: light_cljs.parser.NodeId
+    pub syntax: katamari.syntax.SyntaxTree
+    pub root: katamari.syntax.NodeId
     pub source_text: str
     pub file_name: str
     pub span_start: u64
@@ -646,7 +646,7 @@ priv fn clone_expr_data(
         let nid = light_cljs.ir.ExprId { index: dst.exprs.len() }
         dst.exprs.push(light_cljs.ir.Expr {
             kind: .Nil
-            span: light_cljs.tokenizer.Span { start: 0, end: 0 }
+            span: katamari.tokenizer.Span { start: 0, end: 0 }
             context: .Value
             source_index: 0
             compile_half: false
@@ -1528,7 +1528,7 @@ pub fn InteractiveCompiler.dev_hooks(
     ordered_hooks(p, c.hook_definitions, namespaces)
 }
 
-priv fn syntax_tree_has_syntax_quote(tree: light_cljs.parser.SyntaxTree) -> bool {
+priv fn syntax_tree_has_syntax_quote(tree: katamari.syntax.SyntaxTree) -> bool {
     for i in 0..tree.nodes.len() {
         if tree.nodes[i].kind is .Prefix { kind: .SyntaxQuote, .. } {
             return true
@@ -1636,35 +1636,32 @@ priv fn InteractiveCompiler.build_reader_view(
     view_ns
 }
 
-priv fn clone_parser_nodes(src: [light_cljs.parser.Node]) -> Vec<light_cljs.parser.Node> {
-    let out: Vec<light_cljs.parser.Node> = Vec.with_capacity(src.len())
-    for i in 0..src.len() { out.push(src[i].clone()) }
-    out
-}
-
-priv fn clone_node_subtree(src: [light_cljs.parser.Node], id: light_cljs.parser.NodeId, mut dst: Vec<light_cljs.parser.Node>) -> light_cljs.parser.NodeId {
-    if id.index >= src.len() {
-        let nid = light_cljs.parser.NodeId { index: dst.len() }
-        dst.push(light_cljs.parser.Node { kind: .Nil, span: light_cljs.tokenizer.Span { start: 0, end: 0 } })
+priv fn clone_node_subtree(src: katamari.syntax.SyntaxTree, id: katamari.syntax.NodeId, mut dst: katamari.syntax.SyntaxTree) -> katamari.syntax.NodeId {
+    if id.index >= src.nodes.len() {
+        let nid = katamari.syntax.NodeId { index: dst.nodes.len() }
+        dst.nodes.push(katamari.syntax.Node { kind: .Nil, span: katamari.tokenizer.Span { start: 0, end: 0 } })
         return nid
     }
-    let node = src[id.index]
-    let kind: light_cljs.parser.NodeKind = match node.kind {
+    let node = src.nodes[id.index]
+    let kind: katamari.syntax.NodeKind = match node.kind {
         .Nil => .Nil
         .Boolean(v) => .Boolean(v)
         .Symbol => .Symbol
         .Keyword { auto_resolve } => .Keyword { auto_resolve }
         .Number(nk) => .Number(nk)
-        .String(sv) => .String(sv.clone())
+        .String(.Decoded(range)) => .String(dst.push_string(src.string_slice(range)))
+        .String(sv) => .String(sv)
         .Regex => .Regex
         .Character(c) => .Character(c)
         .SymbolicValue(s) => .SymbolicValue(s)
         .Collection { kind: ck, children } => {
-            let cs: Vec<light_cljs.parser.NodeId> = Vec.with_capacity(children.len())
-            for i in 0..children.len() {
-                cs.push(clone_node_subtree(src, children[i], mut dst))
+            let ids = src.child_slice(children)
+            let range = dst.push_children(ids)
+            for i in 0..ids.len() {
+                let child = clone_node_subtree(src, ids[i], mut dst)
+                dst.children[range.start + i] = child
             }
-            .Collection { kind: ck, children: move cs }
+            .Collection { kind: ck, children: range }
         }
         .Prefix { kind: pk, form } => .Prefix { kind: pk, form: clone_node_subtree(src, form, mut dst) }
         .Metadata { metadata, target } => {
@@ -1680,31 +1677,32 @@ priv fn clone_node_subtree(src: [light_cljs.parser.Node], id: light_cljs.parser.
             .Tagged { tag: nt, form: nf }
         }
         .Conditional { splicing, branches } => .Conditional { splicing, branches: clone_node_subtree(src, branches, mut dst) }
-        .NamespacedMap { auto_resolve, namespace_span, map } => .NamespacedMap {
+        .NamespacedMap { auto_resolve, namespace_end, map } => .NamespacedMap {
             auto_resolve
-            namespace_span
+            namespace_end
             map: clone_node_subtree(src, map, mut dst)
         }
         .Argument { rest, index } => {
-            let nidx: Option<light_cljs.parser.NodeId> = match index {
+            let nidx: Option<katamari.syntax.NodeId> = match index {
                 .Some(ix) => .Some(clone_node_subtree(src, ix, mut dst))
                 .None => .None
             }
             .Argument { rest, index: nidx }
         }
     }
-    let nid = light_cljs.parser.NodeId { index: dst.len() }
-    dst.push(light_cljs.parser.Node { kind: move kind, span: node.span })
+    let nid = katamari.syntax.NodeId { index: dst.nodes.len() }
+    dst.nodes.push(katamari.syntax.Node { kind: move kind, span: node.span })
     nid
 }
 
-priv fn clone_subtree_syntax(src: [light_cljs.parser.Node], root: light_cljs.parser.NodeId) -> light_cljs.parser.SyntaxTree {
-    let nodes: Vec<light_cljs.parser.Node> = []
-    let new_root = clone_node_subtree(src, root, mut nodes)
-    light_cljs.parser.SyntaxTree { nodes: move nodes, roots: [new_root] }
+priv fn clone_subtree_syntax(src: katamari.syntax.SyntaxTree, root: katamari.syntax.NodeId) -> katamari.syntax.SyntaxTree {
+    let tree = katamari.syntax.SyntaxTree.new()
+    let new_root = clone_node_subtree(src, root, mut tree)
+    tree.roots.push(new_root)
+    tree
 }
 
-priv fn mask_discards_for_single_form(source: str, nodes: [light_cljs.parser.Node]) -> str {
+priv fn mask_discards_for_single_form(source: str, nodes: [katamari.syntax.Node]) -> str {
     if !source.contains("#_") {
         return source.clone()
     }
@@ -1738,7 +1736,7 @@ priv fn mask_discards_for_single_form(source: str, nodes: [light_cljs.parser.Nod
         i += 1
     }
     if max_e > min_s && source[min_s..max_e].contains("#_") {
-        let tok = light_cljs.tokenizer.Tokenizer.new()
+        let tok = katamari.tokenizer.Tokenizer.new()
         let sub = bs[min_s..max_e]
         while tok.next(sub) is .Some(t) {
             if t.kind == .Discard && t.span.end >= t.span.start + 2 && min_s + t.span.end <= out.len() {
@@ -1801,8 +1799,8 @@ priv fn InteractiveCompiler.compact_retained_metadata(mut c: InteractiveCompiler
     c.retained_meta_overwrites = 0
 }
 
-priv fn clone_node_ids(src: [light_cljs.parser.NodeId]) -> Vec<light_cljs.parser.NodeId> {
-    let out: Vec<light_cljs.parser.NodeId> = Vec.with_capacity(src.len())
+priv fn clone_node_ids(src: [katamari.syntax.NodeId]) -> Vec<katamari.syntax.NodeId> {
+    let out: Vec<katamari.syntax.NodeId> = Vec.with_capacity(src.len())
     for i in 0..src.len() { out.push(src[i]) }
     out
 }
@@ -1860,7 +1858,7 @@ pub fn InteractiveCompiler.next_form_with_warnings_sh(
     let src = light_cljs.compiler_data.Source.new(sid, input.file, input.source)
     let allows_rc = light_cljs.source_provider.allows_reader_conditionals(input.file)
     loop {
-        let p = light_cljs.parser.Parser.at_offset(cursor).retaining_discards()
+        let p = katamari.syntax.Parser.at_offset(cursor, light_cljs.parser.features()).retaining_discards()
         let root_opt = match try p.read_form(bytes) {
             .Ok(r) => r
             .Err(e) => {
@@ -1877,25 +1875,22 @@ pub fn InteractiveCompiler.next_form_with_warnings_sh(
             cursor = p.position()
             if allows_rc {
                 let disc = clone_node_ids(p.discarded.view_of())
-                let tree = light_cljs.parser.SyntaxTree { nodes: p.into_nodes(), roots: [] }
+                let tree = p.into_tree([])
                 if (try light_cljs.compiler_reader.select_cljs(input.source, mut tree, mut disc)) is .Err(se) {
                     return .Err(EvalDiagnostic.at(se.message, input.file, input.source, se.span.start, se.span.end))
                 }
             }
             return .Ok(.None)
         }
-        let sel_tree: light_cljs.parser.SyntaxTree = light_cljs.parser.SyntaxTree { nodes: [], roots: [] }
-        let sel_disc: Vec<light_cljs.parser.NodeId> = []
+        let sel_tree: katamari.syntax.SyntaxTree = katamari.syntax.SyntaxTree.new()
+        let sel_disc: Vec<katamari.syntax.NodeId> = []
         let next_pos = p.position()
         let form_warnings: Vec<light_cljs.compiler_reader.ReaderWarning> = []
         if allows_rc {
-            let roots: Vec<light_cljs.parser.NodeId> = [first_root]
+            let roots: Vec<katamari.syntax.NodeId> = [first_root]
             loop {
                 let disc_try = clone_node_ids(p.discarded.view_of())
-                let tree_try = light_cljs.parser.SyntaxTree {
-                    nodes: clone_parser_nodes(p.nodes.view_of())
-                    roots: clone_node_ids(roots.view_of())
-                }
+                let tree_try = p.tree.clone_with_roots(roots.clone())
                 let w_try: Vec<light_cljs.compiler_reader.ReaderWarning> = []
                 let res = try light_cljs.compiler_reader.select_cljs_with_warnings(input.source, mut tree_try, mut disc_try, mut w_try)
                 match res {
@@ -1909,7 +1904,7 @@ pub fn InteractiveCompiler.next_form_with_warnings_sh(
                         break
                     }
                     .Err(se) => {
-                        let last_end = p.nodes[roots[roots.len() - 1].index].span.end
+                        let last_end = p.tree.nodes[roots[roots.len() - 1].index].span.end
                         if se.message == "reader prefix requires one selected form" && se.span.end == last_end {
                             match try p.read_form(bytes) {
                                 .Ok(.Some(nxt)) => {
@@ -1927,7 +1922,7 @@ pub fn InteractiveCompiler.next_form_with_warnings_sh(
         } else {
             next_pos = p.position()
             sel_disc = clone_node_ids(p.discarded.view_of())
-            sel_tree = light_cljs.parser.SyntaxTree { nodes: p.into_nodes(), roots: [first_root] }
+            sel_tree = p.into_tree([first_root])
         }
         cursor = next_pos
         if sel_tree.roots.is_empty() {
@@ -2047,7 +2042,7 @@ priv fn apply_package_require(
     arena: light_cljs.compiler_data.DatumArena
     parts: [light_cljs.compiler_data.DatumId]
     pkg_name: str
-    span: light_cljs.tokenizer.Span
+    span: katamari.tokenizer.Span
     mut aliases: Vec<light_cljs.analyzer.AliasPair>
     mut res: light_cljs.analyzer.NamespaceResolution
     mut warnings: Vec<light_cljs.ir.AnalysisWarning>
@@ -2181,7 +2176,7 @@ priv fn parse_ns_require_clause(
     specs: [light_cljs.compiler_data.DatumId]
     only: bool
     warning_mode: bool
-    span: light_cljs.tokenizer.Span
+    span: katamari.tokenizer.Span
     mut aliases: Vec<light_cljs.analyzer.AliasPair>
     mut reqs: Vec<str>
     mut res: light_cljs.analyzer.NamespaceResolution
@@ -2255,7 +2250,7 @@ priv fn parse_ns_require_clause(
                 let .Some(an) = datum_sym_text(arena, val) else {
                     return .Err(":as alias must be a supported namespace symbol; js is reserved")
                 }
-                if !light_cljs.source_provider.valid_namespace(an) && !(warning_mode && an == "js") {
+                if !light_cljs.source_provider.valid_alias(an) && !(warning_mode && an == "js") {
                     return .Err(":as alias must be a supported namespace symbol; js is reserved")
                 }
                 alias_opt = .Some(move an)
@@ -2396,7 +2391,7 @@ priv fn parse_ns_clauses(
     arena: light_cljs.compiler_data.DatumArena
     clauses: [light_cljs.compiler_data.DatumId]
     warning_mode: bool
-    span: light_cljs.tokenizer.Span
+    span: katamari.tokenizer.Span
     mut aliases: Vec<light_cljs.analyzer.AliasPair>
     mut reqs: Vec<str>
     mut res: light_cljs.analyzer.NamespaceResolution
@@ -2552,13 +2547,13 @@ pub fn InteractiveCompiler.two_file_directive(
     let warnings: Vec<light_cljs.ir.AnalysisWarning> = []
     let cljc_clauses: Vec<light_cljs.compiler_data.DatumId> = []
     for ci in 2..cljc_children.len() { cljc_clauses.push(cljc_children[ci]) }
-    let cljc_span = light_cljs.tokenizer.Span { start: cljc_read.span_start, end: cljc_read.span_end }
+    let cljc_span = katamari.tokenizer.Span { start: cljc_read.span_start, end: cljc_read.span_end }
     if parse_ns_clauses(cljc_arena, cljc_clauses.view_of(), c.options.warning_mode, cljc_span, mut aliases, mut reqs, mut res, mut imports, mut warnings) is .Err(msg) {
         return .Err(EvalDiagnostic.at(msg, cljc_read.file_name, cljc_read.source_text, cljc_read.span_start, cljc_read.span_end))
     }
     let rt_clauses: Vec<light_cljs.compiler_data.DatumId> = []
     for ci in 2..rt_children.len() { rt_clauses.push(rt_children[ci]) }
-    let rt_span = light_cljs.tokenizer.Span { start: rt_read.span_start, end: rt_read.span_end }
+    let rt_span = katamari.tokenizer.Span { start: rt_read.span_start, end: rt_read.span_end }
     if parse_ns_clauses(rt_arena, rt_clauses.view_of(), c.options.warning_mode, rt_span, mut aliases, mut reqs, mut res, mut imports, mut warnings) is .Err(msg) {
         return .Err(EvalDiagnostic.at(msg, rt_read.file_name, rt_read.source_text, rt_read.span_start, rt_read.span_end))
     }
@@ -2618,7 +2613,7 @@ pub fn InteractiveCompiler.directive(
     let .Some(children) = datum_children(arena, root_did) else { return .Ok(.None) }
     if children.is_empty() { return .Ok(.None) }
     let .Some(head) = datum_sym_text(arena, children[0]) else { return .Ok(.None) }
-    let span = light_cljs.tokenizer.Span { start: read.span_start, end: read.span_end }
+    let span = katamari.tokenizer.Span { start: read.span_start, end: read.span_end }
     if head == "ns" {
         if children.len() < 2 {
             return .Err(EvalDiagnostic.at("ns requires a namespace name", read.file_name, read.source_text, read.span_start, read.span_end))
@@ -2988,7 +2983,7 @@ pub fn InteractiveCompiler.analyze_form_for_emit_sh(
     let old_ns_len = c.state.namespaces.len()
     let old_field_len = c.state.record_fields.len()
     if defer_units && c.program.is_none() { c.program = .Some(light_cljs.ir.Program.new()) }
-    let single_tree = clone_subtree_syntax(read.syntax.nodes.view_of(), read.root)
+    let single_tree = clone_subtree_syntax(read.syntax, read.root)
     let analyze_src = mask_discards_for_single_form(read.source_text, single_tree.nodes.view_of())
     c.state.macro_host.set_analyzing_site(0, c.ns_name.clone(), .Some(read.file_name.clone()))
     let analyzed = if defer_units {
@@ -3683,7 +3678,7 @@ priv fn dev1_run_oracle() -> str {
     out.push_str("policy_unrestricted=${dev1_bool_u8(p_unr.permits(.Some("cljs.core"), "inc", true))}\n")
 
     // Touch Parser.at_offset/position and auxiliary public APIs so lint stays 0.
-    let _pchk = light_cljs.parser.Parser.at_offset(0)
+    let _pchk = katamari.syntax.Parser.at_offset(0, light_cljs.parser.features())
     let _ppos = _pchk.position()
     let _fb = clojure_fallback("clojure.pprint", dev1_always_false_str)
     let _fl = NsMetaFlags.empty()

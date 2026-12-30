@@ -64,24 +64,24 @@ priv fn round_up_multiple(val: u64, mult: u64) -> u64 {
 }
 
 @overflow(wrap)
-priv fn release_pages(base: u64, len: u64) needs { bbp.host.sys.BbpHostSys } {
+priv fn release_pages(base: u64, len: u64) needs { light_cljs.bbp.host.sys.BbpHostSys } {
     // Keep the first page intact (it holds the intrusive FreeNode pointer)
     // and advise the OS to drop the remaining physical pages.
     let mask = 0u64 - RELEASE_PAGE_SIZE
     let start = (base + RELEASE_PAGE_SIZE) & mask
     let end = (base + len) & mask
     if end > start {
-        let _ = bbp.host.sys.BbpHostSys.madvise(start, end - start, bbp.host.sys.madv_release_advice())
+        let _ = light_cljs.bbp.host.sys.BbpHostSys.madvise(start, end - start, light_cljs.bbp.host.sys.madv_release_advice())
     }
 }
 
-pub fn IsolateArena.open(cap_bytes: u64) -> Option<IsolateArena> needs { bbp.host.sys.BbpHostSys } {
+pub fn IsolateArena.open(cap_bytes: u64) -> Option<IsolateArena> needs { light_cljs.bbp.host.sys.BbpHostSys } {
     let floored = if cap_bytes < ARENA_PAGE_GRANULARITY { ARENA_PAGE_GRANULARITY } else { cap_bytes }
     let cap = round_up_multiple(floored, ARENA_PAGE_GRANULARITY)
-    let prot = bbp.host.sys.PROT_READ | bbp.host.sys.PROT_WRITE
-    let flags = bbp.host.sys.MAP_PRIVATE | bbp.host.sys.map_anon_flag()
-    let base = bbp.host.sys.BbpHostSys.mmap(0, cap, prot, flags, -1, 0)
-    if base == 0 || base == bbp.host.sys.MAP_FAILED {
+    let prot = light_cljs.bbp.host.sys.PROT_READ | light_cljs.bbp.host.sys.PROT_WRITE
+    let flags = light_cljs.bbp.host.sys.MAP_PRIVATE | light_cljs.bbp.host.sys.map_anon_flag()
+    let base = light_cljs.bbp.host.sys.BbpHostSys.mmap(0, cap, prot, flags, -1, 0)
+    if base == 0 || base == light_cljs.bbp.host.sys.MAP_FAILED {
         return .None
     }
     .Some(IsolateArena {
@@ -155,7 +155,7 @@ pub fn IsolateArena.alloc(mut a: IsolateArena, bytes: u64, align: u64) -> u64 ne
 }
 
 @overflow(wrap)
-pub fn IsolateArena.free(mut a: IsolateArena, p: u64, bytes: u64, align: u64) needs { bbp.host.sys.BbpHostSys, std.Unsafe } {
+pub fn IsolateArena.free(mut a: IsolateArena, p: u64, bytes: u64, align: u64) needs { light_cljs.bbp.host.sys.BbpHostSys, std.Unsafe } {
     if p == 0 || bytes == 0 {
         return
     }
@@ -182,7 +182,7 @@ pub fn IsolateArena.free(mut a: IsolateArena, p: u64, bytes: u64, align: u64) ne
     a.freelists[cls] = p
 }
 
-pub fn IsolateArena.trim(mut a: IsolateArena) needs { bbp.host.sys.BbpHostSys, std.Unsafe } {
+pub fn IsolateArena.trim(mut a: IsolateArena) needs { light_cljs.bbp.host.sys.BbpHostSys, std.Unsafe } {
     for cls in 0..NUM_CLASSES {
         let rounded = 1u64 << (cls + MIN_CLASS_SHIFT)
         if rounded < TRIM_THRESHOLD {
@@ -199,7 +199,7 @@ pub fn IsolateArena.trim(mut a: IsolateArena) needs { bbp.host.sys.BbpHostSys, s
 }
 
 @overflow(wrap)
-pub fn IsolateArena.realloc(mut a: IsolateArena, p: u64, old_bytes: u64, new_bytes: u64, align: u64) -> u64 needs { bbp.host.sys.BbpHostSys, std.Unsafe } {
+pub fn IsolateArena.realloc(mut a: IsolateArena, p: u64, old_bytes: u64, new_bytes: u64, align: u64) -> u64 needs { light_cljs.bbp.host.sys.BbpHostSys, std.Unsafe } {
     if p == 0 || old_bytes == 0 {
         return a.alloc(new_bytes, align)
     }
@@ -232,14 +232,14 @@ pub fn IsolateArena.realloc(mut a: IsolateArena, p: u64, old_bytes: u64, new_byt
         return 0
     }
     let copy_len = if old_bytes < new_bytes { old_bytes } else { new_bytes }
-    let _ = bbp.host.sys.BbpHostSys.memcpy(np, p, copy_len)
+    let _ = light_cljs.bbp.host.sys.BbpHostSys.memcpy(np, p, copy_len)
     a.free(p, old_bytes, align)
     np
 }
 
-pub fn IsolateArena.destroy(mut a: IsolateArena) needs { bbp.host.sys.BbpHostSys } {
+pub fn IsolateArena.destroy(mut a: IsolateArena) needs { light_cljs.bbp.host.sys.BbpHostSys } {
     if a.base != 0 && a.cap > 0 {
-        let _ = bbp.host.sys.BbpHostSys.munmap(a.base, a.cap)
+        let _ = light_cljs.bbp.host.sys.BbpHostSys.munmap(a.base, a.cap)
     }
     a.base = 0
     a.cap = 0
@@ -265,7 +265,7 @@ pub fn ArenaBuf.new<T>() -> ArenaBuf<T> {
     }
 }
 
-pub fn ArenaBuf.with_capacity<T: std.Copy>(mut arena: IsolateArena, cap: u64) -> ArenaBuf<T> needs { bbp.host.sys.BbpHostSys, std.Unsafe } {
+pub fn ArenaBuf.with_capacity<T: std.Copy>(mut arena: IsolateArena, cap: u64) -> ArenaBuf<T> needs { light_cljs.bbp.host.sys.BbpHostSys, std.Unsafe } {
     let b = ArenaBuf.new<T>()
     if cap > 0 {
         b.reserve_exact(mut arena, cap)
@@ -288,7 +288,7 @@ pub fn ArenaBuf.set<T: std.Copy>(mut b: ArenaBuf<T>, i: u64, move val: T) needs 
     b.ptr.write_at(i, move val)
 }
 
-priv fn buf_realloc_to<T>(mut b: ArenaBuf<T>, mut arena: IsolateArena, new_cap: u64) needs { bbp.host.sys.BbpHostSys, std.Unsafe } {
+priv fn buf_realloc_to<T>(mut b: ArenaBuf<T>, mut arena: IsolateArena, new_cap: u64) needs { light_cljs.bbp.host.sys.BbpHostSys, std.Unsafe } {
     let elem_size = std.mem.size_of<T>()
     if elem_size == 0 {
         assert new_cap <= std.u32.MAX.to_u64()
@@ -307,7 +307,7 @@ priv fn buf_realloc_to<T>(mut b: ArenaBuf<T>, mut arena: IsolateArena, new_cap: 
     let raw = if b.cap == 0 {
         let p = arena.alloc(bucket_bytes, align)
         if p != 0 && b.len != 0 {
-            let _ = bbp.host.sys.BbpHostSys.memcpy(p, b.ptr.raw(), b.len * elem_size)
+            let _ = light_cljs.bbp.host.sys.BbpHostSys.memcpy(p, b.ptr.raw(), b.len * elem_size)
         }
         p
     } else {
@@ -318,7 +318,7 @@ priv fn buf_realloc_to<T>(mut b: ArenaBuf<T>, mut arena: IsolateArena, new_cap: 
     b.cap = fitted_cap
 }
 
-priv fn buf_grow_for<T>(mut b: ArenaBuf<T>, mut arena: IsolateArena, additional: u64) needs { bbp.host.sys.BbpHostSys, std.Unsafe } {
+priv fn buf_grow_for<T>(mut b: ArenaBuf<T>, mut arena: IsolateArena, additional: u64) needs { light_cljs.bbp.host.sys.BbpHostSys, std.Unsafe } {
     let needed = b.len + additional
     let elem_size = std.mem.size_of<T>()
     let min_cap: u64 = if elem_size <= 1 { 16 } else if elem_size <= 8 { 8 } else { 4 }
@@ -330,13 +330,13 @@ priv fn buf_grow_for<T>(mut b: ArenaBuf<T>, mut arena: IsolateArena, additional:
     buf_realloc_to(mut b, mut arena, new_cap)
 }
 
-pub fn ArenaBuf.reserve_exact<T: std.Copy>(mut b: ArenaBuf<T>, mut arena: IsolateArena, new_cap: u64) needs { bbp.host.sys.BbpHostSys, std.Unsafe } {
+pub fn ArenaBuf.reserve_exact<T: std.Copy>(mut b: ArenaBuf<T>, mut arena: IsolateArena, new_cap: u64) needs { light_cljs.bbp.host.sys.BbpHostSys, std.Unsafe } {
     if new_cap > b.cap {
         buf_realloc_to(mut b, mut arena, new_cap)
     }
 }
 
-pub fn ArenaBuf.push<T: std.Copy>(mut b: ArenaBuf<T>, mut arena: IsolateArena, move val: T) needs { bbp.host.sys.BbpHostSys, std.Unsafe } {
+pub fn ArenaBuf.push<T: std.Copy>(mut b: ArenaBuf<T>, mut arena: IsolateArena, move val: T) needs { light_cljs.bbp.host.sys.BbpHostSys, std.Unsafe } {
     if b.len >= b.cap {
         buf_grow_for(mut b, mut arena, 1)
     }
@@ -354,7 +354,7 @@ pub fn ArenaBuf.pop<T: std.Copy>(mut b: ArenaBuf<T>) -> Option<T> needs { std.Un
     .Some(b.ptr.read_at(next_len))
 }
 
-pub fn ArenaBuf.append_slice<T: std.Copy>(mut b: ArenaBuf<T>, mut arena: IsolateArena, src: [T]) needs { bbp.host.sys.BbpHostSys, std.Unsafe } {
+pub fn ArenaBuf.append_slice<T: std.Copy>(mut b: ArenaBuf<T>, mut arena: IsolateArena, src: [T]) needs { light_cljs.bbp.host.sys.BbpHostSys, std.Unsafe } {
     let add = src.len()
     if add == 0 { return }
     if b.cap - b.len < add {
@@ -383,7 +383,7 @@ pub fn ArenaBuf.clear<T>(mut b: ArenaBuf<T>) {
     }
 }
 
-pub fn ArenaBuf.destroy<T>(mut b: ArenaBuf<T>, mut arena: IsolateArena) needs { bbp.host.sys.BbpHostSys, std.Unsafe } {
+pub fn ArenaBuf.destroy<T>(mut b: ArenaBuf<T>, mut arena: IsolateArena) needs { light_cljs.bbp.host.sys.BbpHostSys, std.Unsafe } {
     b.len = 0
     let elem_size = std.mem.size_of<T>()
     if elem_size != 0 && b.cap != 0 {

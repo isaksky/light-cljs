@@ -118,6 +118,37 @@ pub fn valid_namespace(name: str) -> bool {
     false
 }
 
+pub fn valid_alias(name: str) -> bool {
+    if name == "js" || name.is_empty() {
+        return false
+    }
+    let bs: [u8] = name
+    if (bs[0] >= '0' && bs[0] <= '9') || bs[0] == '.' || bs[bs.len() - 1] == '.' || bs[0] == '\'' {
+        return false
+    }
+    let prev_dot = false
+    for i in 0..bs.len() {
+        let b = bs[i]
+        if b <= 0x20 || b >= 0x7f {
+            return false
+        }
+        if b == '/' || b == ':' || b == '(' || b == ')' || b == '[' || b == ']' || b == '{' || b == '}'
+            || b == '"' || b == ';' || b == '@' || b == '^' || b == '`' || b == '~' || b == '\\' || b == ',' || b == '#'
+        {
+            return false
+        }
+        if b == '.' {
+            if prev_dot {
+                return false
+            }
+            prev_dot = true
+        } else {
+            prev_dot = false
+        }
+    }
+    true
+}
+
 pub fn allows_reader_conditionals(name: str) -> bool {
     name.ends_with(".lcljs") || name.ends_with(".cljc")
 }

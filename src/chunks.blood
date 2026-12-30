@@ -1266,7 +1266,7 @@ test "chunks_are_named_by_their_roots_and_long_names_by_a_hash" {
 
 test "single_chunk_fast_path_constructs_startup_plan" {
     let source = "(def a 1) (defn f [x] (+ a x)) (f 41)"
-    let tree = light_cljs.parser.parse(source) catch { light_cljs.parser.ParseError { .. } => { assert false; return } }
+    let tree = light_cljs.parser.parse(source) catch { katamari.syntax.ParseError { .. } => { assert false; return } }
     let prog = light_cljs.analyzer.analyze(source, tree) catch { light_cljs.ir.AnalysisError { .. } => { assert false; return } }
     assert prog.lazy_namespaces.is_empty()
     let p = plan_with(prog, prog, [], false)

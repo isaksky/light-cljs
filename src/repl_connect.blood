@@ -12,7 +12,7 @@ pub enum NextKind {
     Error(str)
 }
 
-priv fn is_incomplete_error(err: light_cljs.parser.ParseError) -> bool {
+priv fn is_incomplete_error(err: katamari.syntax.ParseError) -> bool {
     match err.kind {
         .UnexpectedEof(_) => true
         .Lexical(lex) => lex is .UnterminatedString || lex is .UnterminatedRegex
@@ -22,10 +22,10 @@ priv fn is_incomplete_error(err: light_cljs.parser.ParseError) -> bool {
 
 pub fn next_single_form(text: str) -> NextKind {
     let bytes: [u8] = text
-    let parser = light_cljs.parser.Parser.new().retaining_discards()
+    let parser = katamari.syntax.Parser.new(light_cljs.parser.features()).retaining_discards()
     let step = try parser.read_form(bytes)
     match step {
-        .Ok(.Some(id)) => .Forms(parser.nodes[id.index].span.end)
+        .Ok(.Some(id)) => .Forms(parser.tree.nodes[id.index].span.end)
         .Ok(.None) => .Empty
         .Err(err) => {
             if is_incomplete_error(err) {
@@ -39,13 +39,13 @@ pub fn next_single_form(text: str) -> NextKind {
 
 pub fn next_forms(text: str) -> NextKind {
     let bytes: [u8] = text
-    let parser = light_cljs.parser.Parser.new().retaining_discards()
+    let parser = katamari.syntax.Parser.new(light_cljs.parser.features()).retaining_discards()
     let end: Option<u64> = .None
     loop {
         let step = try parser.read_form(bytes)
         match step {
             .Ok(.Some(id)) => {
-                end = .Some(parser.nodes[id.index].span.end)
+                end = .Some(parser.tree.nodes[id.index].span.end)
             }
             .Ok(.None) => {
                 return match end {

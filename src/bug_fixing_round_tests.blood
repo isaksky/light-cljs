@@ -443,3 +443,35 @@ test "bfr S4 valid no-resolve forward def compiles" {
         assert compile_mem_none("bfrs4.main", files.view_of(), 1, false).is_ok()
     }
 }
+
+test "oss compat valid_alias accepts arrow and rejects reserved or malformed" {
+    assert light_cljs.source_provider.valid_alias("a->b")
+    assert light_cljs.source_provider.valid_alias("dart->clj")
+    assert light_cljs.source_provider.valid_alias("foo.bar")
+    assert light_cljs.source_provider.valid_alias("a!?+*=<>'")
+    assert !light_cljs.source_provider.valid_alias("")
+    assert !light_cljs.source_provider.valid_alias("js")
+    assert !light_cljs.source_provider.valid_alias("1abc")
+    assert !light_cljs.source_provider.valid_alias(".foo")
+    assert !light_cljs.source_provider.valid_alias("foo.")
+    assert !light_cljs.source_provider.valid_alias("foo..bar")
+    assert !light_cljs.source_provider.valid_alias("foo/bar")
+    assert !light_cljs.source_provider.valid_alias("foo:bar")
+    assert !light_cljs.source_provider.valid_alias("'foo")
+    assert !light_cljs.source_provider.valid_alias("foo bar")
+}
+
+test "oss compat arrow alias, ns metadata, file-and-line, and reader default compile" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let files: Vec<(str, str)> = [
+            ("demo/alias.cljs", "(ns demo.alias (:require [clojure.string :as a->b]))\n(def out (a->b/upper-case \"hi\"))\n"),
+            ("demo/meta_ns.cljs", "^:cljstyle/ignore\n(ns demo.meta-ns)\n(def x 42)\n"),
+            ("demo/test_loc.cljs", "(ns demo.test-loc (:require [cljs.test :as t]))\n(def loc (t/file-and-line (js/Error. \"boom\") 1))\n"),
+            ("demo/reader_eq.cljs", "(ns demo.reader-eq (:require [cljs.reader :as r]))\n(def out (r/read-string {:default #(str \"#\" %1 %2)} \"#=(+ 1 2)\"))\n")
+        ]
+        assert compile_mem_none("demo.alias", files.view_of(), 1, false).is_ok()
+        assert compile_mem_none("demo.meta-ns", files.view_of(), 1, false).is_ok()
+        assert compile_mem_none("demo.test-loc", files.view_of(), 1, false).is_ok()
+        assert compile_mem_none("demo.reader-eq", files.view_of(), 1, false).is_ok()
+    }
+}

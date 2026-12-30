@@ -58,29 +58,29 @@ test "stage10 frontend fast paths preserve exact UTF-16, parser, reader, name_in
 
     // StringValue.to_utf16 ASCII and non-ASCII fast paths.
     let src_bytes: [u8] = "abc😀xyz"
-    let sv_ascii = light_cljs.literals.StringValue.Source(light_cljs.tokenizer.Span { start: 0, end: 3 })
-    let u_ascii = sv_ascii.to_utf16(src_bytes)
+    let sv_ascii = katamari.literals.StringValue.Source(katamari.tokenizer.Span { start: 0, end: 3 })
+    let u_ascii = sv_ascii.to_utf16(src_bytes, [])
     assert light_cljs.compiler_data.u16_eq_ascii(u_ascii.view_of(), "abc")
-    let sv_full = light_cljs.literals.StringValue.Source(light_cljs.tokenizer.Span { start: 0, end: src_bytes.len() })
-    let u_full = sv_full.to_utf16(src_bytes)
+    let sv_full = katamari.literals.StringValue.Source(katamari.tokenizer.Span { start: 0, end: src_bytes.len() })
+    let u_full = sv_full.to_utf16(src_bytes, [])
     assert u_full.len() == 8
     assert !light_cljs.compiler_data.has_lone_surrogate(u_full.view_of())
 
     // Parser.with_capacity and LineIndex.
     let p_src = "(def a 1)\n(def b \"hi\")\n(+ a 2)"
-    let p = light_cljs.parser.Parser.with_capacity(p_src.len())
+    let p = katamari.syntax.Parser.with_capacity(p_src.len(), light_cljs.parser.features())
     let pbytes: [u8] = p_src
     let n_read: u64 = 0
     while (p.read_form(pbytes)?) is .Some(_) { n_read += 1 }
     assert n_read == 3
-    let li = light_cljs.parser.LineIndex.new(p_src)
+    let li = katamari.syntax.LineIndex.new(p_src)
     assert li.line_column(0) == .Some((1, 1))
     assert li.line_column(10) == .Some((2, 1))
     assert li.line_column(23) == .Some((3, 1))
 
     // select_cljs_with_warnings fast skip when no reader conditionals or discards.
     let tree = light_cljs.parser.parse(p_src)?
-    let discards: Vec<light_cljs.parser.NodeId> = []
+    let discards: Vec<katamari.syntax.NodeId> = []
     let warnings: Vec<light_cljs.compiler_reader.ReaderWarning> = []
     light_cljs.compiler_reader.select_cljs_with_warnings(p_src, mut tree, mut discards, mut warnings)?
     assert tree.roots.len() == 3

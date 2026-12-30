@@ -411,7 +411,7 @@ pub struct Code {
     pub site_sources: Vec<SiteSource>
     pub site_records: Vec<u8>
     pub patterns: Vec<bbp.vm.program.Pattern>
-    pub pattern_ops: Vec<bbp.vm.program.PatternOp>
+    pub pattern_ops: Vec<katamari.regex.PatternOp>
     pub cold_ins_bytes: Vec<u8>
     pub cold_fn_offs: Vec<u32>
     pub cold_fn_lens: Vec<u32>

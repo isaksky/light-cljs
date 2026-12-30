@@ -2943,10 +2943,11 @@ priv fn shared_tables_fast_with_slots(
     }
     if !has_direct {
         return SharedTables {
-            reify_sites: release_reify_sites(prog)
+            reify_sites: release_reify_sites_with_slots(prog, slots)
             js_exposed_locals: move exposed
             assignable_locals: move assignable
             local_watches: Set.new()
+            record_fields: Set.new()
             literal_factories: Set.new()
             has_dispatchers: false
             dispatchers: Map.new()
@@ -2967,10 +2968,11 @@ priv fn shared_tables_fast_with_slots(
     }
     let sf = compute_scope_flags_fast_from_items_with_slots(prog, top_ids.view_of(), slots)
     SharedTables {
-        reify_sites: release_reify_sites(prog)
+        reify_sites: release_reify_sites_with_slots(prog, slots)
         js_exposed_locals: move exposed
         assignable_locals: move assignable
         local_watches: private_watches(prog, app)
+        record_fields: record_field_names(prog)
         literal_factories: literal_map_factories(prog, app)
         has_dispatchers: true
         dispatchers: move dispatchers
@@ -7335,6 +7337,120 @@ priv fn pack_parallel_terse_fast_with_slots(
     }
 }
 
+
+priv struct SliceConstants {
+    entries: Vec<LocalConstant>
+    novel: Vec<(u64, u64, bool, bool)>
+    changed: Vec<(u64, bool)>
+    decls: std.bytes.Bytes = std.bytes.Bytes.new()
+    boundaries: Vec<u64> = []
+    sites: Vec<RecordKitSite> = []
+}
+
+priv fn number_slice_constants(mut part: SliceConstants, sidx: u64, remap: [u64], mapped: bool, app: Application, pack: bool, slots: light_cljs.scheduler.Slots) needs { std.tasks.Tasks } {
+    let new_entries = std.mem.replace(mut part.novel, [])
+    let entries = std.mem.replace(mut part.entries, [])
+    let changed = part.changed.view_of()
+    new_entries.sort_by({ a, b =>
+        let fa = entries[a.0].finalized_order
+        let fb = entries[b.0].finalized_order
+        if fa < fb { .Less } else if fa > fb { .Greater } else { .Equal }
+    })
+    let kp = "k${sidx}_"
+    if pack && changed.is_empty() && new_entries.len() > 512 && !(for ent in new_entries.view_of() {
+        if !entries[ent.0].record_kit_sites.is_empty() { break true }
+    } else { false }) {
+        let width = light_cljs.scheduler.par_chunk_size(slots, new_entries.len(), 128)
+        let count = (new_entries.len() + width - 1) / width
+        let pieces = std.tasks.for_n_bounded(count, slots.count) { s =>
+            let lo = s * width
+            let hi = std.num.min(lo + width, new_entries.len())
+            let size = 0u64
+            for i in lo..hi { size += entries[new_entries[i].0].value.len() + 64 }
+            let buf = std.bytes.Bytes.with_capacity(size)
+            for i in lo..hi {
+                let (lid, cid, _, rewrite) = new_entries[i]
+                constant_prefix(mut buf, app, cid, entries[lid].is_lazy)
+                let value = entries[lid].value
+                if rewrite && value.contains(kp) {
+                    let _ = light_cljs.terse.prefix_names_into(mut buf, value, [], "", kp, remap, false)
+                } else { buf.push_str(value) }
+                buf.push_str(";\n")
+            }
+            move buf
+        }
+        let len = 0u64
+        for b in pieces.view_of() { len += b.len() }
+        let buf = std.bytes.Bytes.with_capacity(len)
+        for b in pieces.view_of() {
+            buf.push_bytes(b.view_of())
+            part.boundaries.push(buf.len())
+        }
+        part.decls = move buf
+        return
+    }
+    for ni in 0..new_entries.len() {
+        let (lid, _, _, rewrite) = new_entries[ni]
+        let ent_val = entries[lid].value
+        let needs_rw = rewrite && ent_val.contains(kp)
+        if needs_rw {
+            let empty_raw: [ByteRange; 0] = []
+            let (rw, anc) = if !mapped && entries[lid].record_kit_sites.is_empty() && changed.is_empty() {
+                light_cljs.terse.prefix_slice_names(ent_val, [], "", kp, remap, false)
+            } else { rewrite_slice_k_names(ent_val, empty_raw, kp, remap, changed) }
+            if mapped {
+                for mi in 0..entries[lid].marks.len() {
+                    entries[lid].marks[mi].output = light_cljs.terse.renamed_offset(anc.view_of(), entries[lid].marks[mi].output)
+                }
+            }
+            for rki in 0..entries[lid].record_kit_sites.len() {
+                let st = light_cljs.terse.renamed_offset(anc.view_of(), entries[lid].record_kit_sites[rki].range.start)
+                let en = light_cljs.terse.renamed_offset(anc.view_of(), entries[lid].record_kit_sites[rki].range.end)
+                entries[lid].record_kit_sites[rki].range = ByteRange { start: st, end: en }
+            }
+            entries[lid].value = move rw
+        }
+    }
+    if pack {
+        // Mapped declarations and lazy-literal inlining need the original
+        // entries. Otherwise only the bytes and relative sites cross the
+        // join, and each slice frees its local constants on its own thread.
+        let size: u64 = 0
+        for ent in new_entries.view_of() { size += entries[ent.0].value.len() + 64 }
+        let decls = std.bytes.Bytes.with_capacity(size)
+        for ent in new_entries.view_of() {
+            let lid = ent.0
+            constant_prefix(mut decls, app, ent.1, entries[lid].is_lazy)
+            let at = decls.len()
+            for hs in mut entries[lid].record_kit_sites {
+                hs.range.start += at
+                hs.range.end += at
+                part.sites.push(RecordKitSite { range: hs.range, expr: hs.expr, prefix: std.mem.replace(mut hs.prefix, ""), sole: hs.sole })
+            }
+            decls.push_str(entries[lid].value)
+            decls.push_str(";\n")
+        }
+        part.decls = move decls
+    } else {
+        part.novel = move new_entries
+        part.entries = move entries
+    }
+}
+
+priv fn remap_owned_key(move key: ConstantKey, remap: [u64]) -> ConstantKey {
+    match move key {
+        .Composite { constructor, parts } => {
+            for p in mut parts { if p is .Entry(l) { p = .Entry(remap[l]) } }
+            .Composite { constructor, parts: move parts }
+        }
+        .Shape { is_set, keys } => {
+            for p in mut keys { if p is .Entry(l) { p = .Entry(remap[l]) } }
+            .Shape { is_set, keys: move keys }
+        }
+        k => move k
+    }
+}
+
 @inline(never)
 @overflow(wrap)
 priv fn merge_parallel_constants_head_fast(
@@ -7342,7 +7458,8 @@ priv fn merge_parallel_constants_head_fast(
     slice: bool
     mapped: bool
     app: Application
-) -> ConstantHead {
+    slots: light_cljs.scheduler.Slots
+) -> ConstantHead needs { std.tasks.Tasks } {
     let total_c: u64 = 0
     let total_val_bytes: u64 = 0
     for sidx in 0..outs.len() {
@@ -7358,18 +7475,24 @@ priv fn merge_parallel_constants_head_fast(
     let canon_composites: u64 = 0
     let canon_functions: u64 = 0
     let canon_decls = std.bytes.Bytes.with_capacity(total_val_bytes)
+    let boundaries: Vec<u64> = []
     let batched = slice && app.terse && !mapped && batch_keywords(outs.view_of(), mut canon_numbers, mut canon_lazy, mut canon_decls)
     let canon_marks = light_cljs.source_map.Marks.new()
     let canon_rk: Vec<RecordKitSite> = []
     let remaps: Vec<Vec<u64>> = Vec.with_capacity(outs.len())
     if slice {
+        let slices: Vec<SliceConstants> = Vec.with_capacity(outs.len())
         for sidx in 0..outs.len() {
             let entries = std.mem.replace(mut outs[sidx].constants, [])
             let remap: Vec<u64> = Vec.with_capacity(entries.len())
             let changed: Vec<(u64, bool)> = []
-            let new_entries: Vec<(u64, u64)> = []
+            let new_entries: Vec<(u64, u64, bool, bool)> = Vec.with_capacity(entries.len())
             for lid in 0..entries.len() {
-                let dkey = remap_constant_key(entries[lid].key, remap.view_of())
+                let composite = entries[lid].key is .Composite { .. }
+                let method = entries[lid].key is .Method { .. }
+                let rewrite = is_k_rewrite_key(entries[lid].key)
+                let key = std.mem.replace(mut entries[lid].key, .Method { function: light_cljs.ir.ExprId { index: 0 }, method: 0 })
+                let dkey = remap_owned_key(move key, remap.view_of())
                 let next_cid = canon_lazy.len()
                 let slot = canon_numbers.ensure(move dkey, next_cid)
                 let cid = canon_numbers.values_view()[slot]
@@ -7381,37 +7504,46 @@ priv fn merge_parallel_constants_head_fast(
                     remap.push(cid)
                 } else {
                     canon_lazy.push(entries[lid].is_lazy)
-                    if entries[lid].key is .Composite { .. } { canon_composites += 1 }
-                    if entries[lid].key is .Method { .. } { canon_functions += 1 }
+                    if composite { canon_composites += 1 }
+                    if method { canon_functions += 1 }
                     remap.push(cid)
-                    new_entries.push((lid, cid))
+                    new_entries.push((lid, cid, composite, rewrite))
                 }
             }
-            new_entries.sort_by({ a, b =>
-                let fa = entries[a.0].finalized_order
-                let fb = entries[b.0].finalized_order
-                if fa < fb { .Less } else if fa > fb { .Greater } else { .Equal }
-            })
-            let kp = "k${sidx}_"
-            for ni in 0..new_entries.len() {
-                let (lid, cid) = new_entries[ni]
-                let ent_val = entries[lid].value
-                let needs_rw = (entries[lid].key is .Composite { .. } || entries[lid].key is .Shape { .. } || entries[lid].key is .Method { .. }) && ent_val.contains(kp)
-                if needs_rw {
-                    let empty_raw: [ByteRange; 0] = []
-                    let (rw, anc) = rewrite_slice_k_names(ent_val, empty_raw, kp, remap.view_of(), changed.view_of())
-                    if mapped {
-                        for mi in 0..entries[lid].marks.len() {
-                            entries[lid].marks[mi].output = light_cljs.terse.renamed_offset(anc.view_of(), entries[lid].marks[mi].output)
-                        }
-                    }
-                    for rki in 0..entries[lid].record_kit_sites.len() {
-                        let st = light_cljs.terse.renamed_offset(anc.view_of(), entries[lid].record_kit_sites[rki].range.start)
-                        let en = light_cljs.terse.renamed_offset(anc.view_of(), entries[lid].record_kit_sites[rki].range.end)
-                        entries[lid].record_kit_sites[rki].range = ByteRange { start: st, end: en }
-                    }
-                    entries[lid].value = move rw
+
+            remaps.push(move remap)
+            slices.push(SliceConstants { entries: move entries, novel: move new_entries, changed: move changed })
+        }
+        // First encounter order fixes the global numbers. Every slice
+        // can now rewrite its declarations independently.
+        if slots.count > 1 && slices.len() > 1 {
+            std.tasks.par_for_chunks_mut(mut slices.items.slice_mut(0, slices.len()), 1) { si, mut batch =>
+                number_slice_constants(mut batch[0], si, remaps[si].view_of(), mapped, app, !mapped && !app.terse && !outs[si].has_marks, slots)
+            }
+        } else {
+            for si in 0..slices.len() {
+                number_slice_constants(mut slices[si], si, remaps[si].view_of(), mapped, app, false, slots)
+            }
+        }
+        for sidx in 0..slices.len() {
+            let entries = std.mem.replace(mut slices[sidx].entries, [])
+            let changed = std.mem.replace(mut slices[sidx].changed, [])
+            if slices[sidx].decls.len() > 0 {
+                let at = canon_decls.len()
+                let prev = if boundaries.is_empty() { 0 } else { boundaries[boundaries.len() - 1] }
+                if at >= prev + 131072 { boundaries.push(at) }
+                for end in slices[sidx].boundaries.view_of() { boundaries.push(at + end) }
+                let sites = std.mem.replace(mut slices[sidx].sites, [])
+                for site in move sites {
+                    site.range.start += at
+                    site.range.end += at
+                    canon_rk.push(move site)
                 }
+                canon_decls.push_bytes(slices[sidx].decls.view_of())
+            }
+            let new_entries = slices[sidx].novel.view_of()
+            for ni in 0..new_entries.len() {
+                let (lid, cid, composite, _) = new_entries[ni]
                 let start = canon_decls.len()
                 constant_prefix(mut canon_decls, app, cid, entries[lid].is_lazy)
                 let at = canon_decls.len()
@@ -7425,13 +7557,12 @@ priv fn merge_parallel_constants_head_fast(
                 }
                 canon_decls.push_str(entries[lid].value)
                 canon_decls.push_str(";\n")
-                if app.terse && entries[lid].is_lazy && entries[lid].key is .Composite { .. } {
+                if app.terse && entries[lid].is_lazy && composite {
                     lazy_reads.insert(cid, outs[sidx].lazy_reads.lookup(lid) ?? 0)
                     lazy_literals.push(LazyLiteral { number: cid, start, value: at, end: canon_decls.len() })
                 }
             }
             if !changed.is_empty() { call_changes.insert(sidx, move changed) }
-            remaps.push(move remap)
         }
     } else {
         for _ in 0..outs.len() { remaps.push([]) }
@@ -7440,6 +7571,7 @@ priv fn merge_parallel_constants_head_fast(
         lazy_literals.view_of(), lazy_reads, mut canon_decls, mut canon_marks.list, mut canon_rk
     )
     ConstantHead {
+        boundaries
         batched
         inlined
         canon_numbers
@@ -7466,7 +7598,7 @@ priv fn merge_parallel_constants_fast_with_slots(
     mapped: bool
     slots: light_cljs.scheduler.Slots
 ) -> MergedConstants needs { std.tasks.Tasks } {
-    let head = merge_parallel_constants_head_fast(mut outs, slice, mapped, app)
+    let head = merge_parallel_constants_head_fast(mut outs, slice, mapped, app, slots)
     if head.batched {
         merged_rt.record(light_cljs.runtime_slice.RuntimeName.direct("keywordBatch", .None), .None, .Call)
     }
@@ -7524,6 +7656,7 @@ priv fn merge_parallel_constants_fast_with_slots(
         }
     }
     MergedConstants {
+        boundaries: if head.canon_rk.is_empty() { move head.boundaries } else { [] }
         inlined: head.inlined
         canon_lazy: move head.canon_lazy
         canon_composites: head.canon_composites
@@ -7599,14 +7732,26 @@ pub fn emit_application_fast_with_inc_capture_with_slots(
     let split_active = split_leaf && leaf_split_form.is_some()
     let shared = shared_tables_fast_with_slots(prog, app, slice, plan.items.view_of(), slots)
     let fns = if mapped { FunctionNames.new(prog, 0) } else { FunctionNames.empty() }
-    let reg_ns = !slice
-    let outs = run_parallel_stage1_with_slots(prog, manifest, app, shared, fns, plan.items.view_of(), plan.ranges.view_of(), plan.slice_costs.view_of(), module, mapped, slice, reg_ns, slots)
+    // A surviving *ns* read needs namespace registration. Try that mode
+    // first, then check what was actually emitted in case RTA removed the
+    // read. Generated namespace entries do not count as source reads.
+    let reg_ns = !slice || for ex in prog.exprs.view_of() {
+        if ex.kind is .CoreFn(.CurrentNs) { break true }
+    } else { false }
+    let registration: Option<Registration> = .None
+    let outs = run_parallel_stage1_with_slots(prog, manifest, app, shared, fns, plan.items.view_of(), plan.ranges.view_of(), plan.slice_costs.view_of(), module, mapped, slice, reg_ns, slots, mut registration)
+    if slice && reg_ns && !for out in outs.view_of() {
+        if out.reads_current_ns { break true }
+    } else { false } {
+        reg_ns = false
+        outs = run_parallel_stage1_with_slots(prog, manifest, app, shared, fns, plan.items.view_of(), plan.ranges.view_of(), plan.slice_costs.view_of(), module, mapped, slice, reg_ns, slots, mut registration)
+    }
     let merged_rt = light_cljs.runtime_slice.RuntimeRoots.new()
     for i in 0..outs.len() { merged_rt.extend(outs[i].runtime) }
     if slice && !merged_rt.is_empty() { record_application_roots_into(manifest, mut merged_rt, app) }
-    if slice && merged_rt.reach_reflection(manifest) {
+    if slice && !reg_ns && merged_rt.reach_reflection(manifest) {
         reg_ns = true
-        outs = run_parallel_stage1_with_slots(prog, manifest, app, shared, fns, plan.items.view_of(), plan.ranges.view_of(), plan.slice_costs.view_of(), module, mapped, slice, true, slots)
+        outs = run_parallel_stage1_with_slots(prog, manifest, app, shared, fns, plan.items.view_of(), plan.ranges.view_of(), plan.slice_costs.view_of(), module, mapped, slice, true, slots, mut registration)
         merged_rt = light_cljs.runtime_slice.RuntimeRoots.new()
         for i in 0..outs.len() { merged_rt.extend(outs[i].runtime) }
         if !merged_rt.is_empty() { record_application_roots_into(manifest, mut merged_rt, app) }
@@ -7624,7 +7769,7 @@ pub fn emit_application_fast_with_inc_capture_with_slots(
     let hdr = build_parallel_header(
         prog, manifest, tr, app, mut merged_rt, mut meta.merged_cells, meta.merged_declared,
         mc.canon_decls, move mc.canon_marks, meta.max_ops, slice, terse, mapped,
-        embed, reg_ns, meta.needs_host, meta.needs_package, meta.truth_used
+        embed, reg_ns, meta.needs_host, meta.needs_package, meta.truth_used, move registration
     )
     let s_texts: Vec<str> = if slots.count > 1 && outs.len() > 1 {
         let pairs: Vec<(std.bytes.Bytes, str)> = Vec.with_capacity(outs.len())
@@ -7766,7 +7911,7 @@ pub fn emit_application_fast_with_inc_capture_with_slots(
         mut s_texts, mut outs, mut remaps,
         move hdr.header_s, move hdr.header_marks,
         meta.has_raw_js, hdr.has_h_seg, hdr.h_seg,
-        slice, mapped, slots
+        hdr.constants_at, mc.boundaries.view_of(), slice, mapped, slots
     )
     let (code, rt_rep, mp) = pack_parallel_non_terse(
         move final_h, move final_hm, mut final_bodies,

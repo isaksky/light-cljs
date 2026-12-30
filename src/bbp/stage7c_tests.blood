@@ -7,9 +7,21 @@ priv fn utf8_to_u16(s: str) -> Vec<u16> {
     let slen = b.len().to_i64()
     while i < slen {
         let cp = bbp.vm.js_lexer.code_point(b, mut i)
-        bbp.vm.js_lexer.append_point(mut out, cp)
+        katamari.ecma.append_point(mut out, cp)
     }
     out
+}
+
+priv fn unpack(p: bbp.vm.program.Pattern) -> katamari.regex.Pattern {
+    katamari.regex.Pattern {
+        flags: p.flags
+        failure: p.failure
+        captures: p.captures
+        repeats: p.repeats
+        instructions: p.instructions
+        members: p.members
+        names: p.names
+    }
 }
 
 priv fn run_match_u16(pat: str, flags: str, text: str, from: i64) -> (i64, Vec<i64>) {
@@ -21,15 +33,15 @@ priv fn run_match_u16(pat: str, flags: str, text: str, from: i64) -> (i64, Vec<i
     let bs = bytes.view_of()
     let pl = bbp.vm.program.pattern_layout(bs, 0)
     assert bbp.vm.program.validate_patterns(bs, pl, 0, false) == .None
-    let p = bbp.vm.program.pattern_at(bs, pl, 0)
+    let p = unpack(bbp.vm.program.pattern_at(bs, pl, 0))
     assert p.failure == 0
     let total = ((p.instructions + p.members) + p.names).to_i64()
-    let ops: Vec<bbp.vm.program.PatternOp> = Vec.with_capacity<bbp.vm.program.PatternOp>(total.to_u64())
+    let ops: Vec<katamari.regex.PatternOp> = Vec.with_capacity<katamari.regex.PatternOp>(total.to_u64())
     for i in 0..total {
         ops.push(bbp.vm.program.pattern_op(bs, pl, i))
     }
-    let m = bbp.vm.regexp_match.Matcher.with_allowance(bbp.vm.regexp_match.max_match_steps())
-    let st = bbp.vm.regexp_match.search_u16(mut m, ops.view_of(), p, t_u16.view_of(), from)
+    let m = katamari.regex.matcher.Matcher.with_allowance(katamari.regex.matcher.max_match_steps())
+    let st = katamari.regex.matcher.search_u16(mut m, ops.view_of(), p, t_u16.view_of(), from)
     (st, move m.caps)
 }
 
@@ -100,13 +112,13 @@ test "regexp search_u8 matches ASCII and flags" {
     let _ = bbp.vm.regexp_compile.compile_runtime_budgeted(mut bytes, p_u.view_of(), f_u.view_of(), 1000000)
     let bs = bytes.view_of()
     let pl = bbp.vm.program.pattern_layout(bs, 0)
-    let p = bbp.vm.program.pattern_at(bs, pl, 0)
+    let p = unpack(bbp.vm.program.pattern_at(bs, pl, 0))
     let total = ((p.instructions + p.members) + p.names).to_i64()
-    let ops: Vec<bbp.vm.program.PatternOp> = Vec.with_capacity<bbp.vm.program.PatternOp>(total.to_u64())
+    let ops: Vec<katamari.regex.PatternOp> = Vec.with_capacity<katamari.regex.PatternOp>(total.to_u64())
     for i in 0..total {
         ops.push(bbp.vm.program.pattern_op(bs, pl, i))
     }
-    let m = bbp.vm.regexp_match.Matcher.with_allowance(1000000)
-    let st = bbp.vm.regexp_match.search_u8(mut m, ops.view_of(), p, "FOO=42", 0)
+    let m = katamari.regex.matcher.Matcher.with_allowance(1000000)
+    let st = katamari.regex.matcher.search_u8(mut m, ops.view_of(), p, "FOO=42", 0)
     assert st == 1 && m.caps[0] == 0 && m.caps[1] == 6 && m.caps[2] == 0 && m.caps[3] == 3 && m.caps[4] == 4 && m.caps[5] == 6
 }

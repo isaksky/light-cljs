@@ -523,7 +523,7 @@ priv fn locate_single_source_warnings(
     if start_idx >= warnings.len() {
         return
     }
-    let lines = light_cljs.parser.LineIndex.new(source)
+    let lines = katamari.syntax.LineIndex.new(source)
     for i in start_idx..warnings.len() {
         if file is .Some(f) {
             warnings[i].file = .Some(f.clone())

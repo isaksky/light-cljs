@@ -4,7 +4,7 @@ priv fn mk_desc(name: str, src: str, move reqs: Vec<str>, move aliases: Vec<ligh
     let tree = light_cljs.parser.parse(src) catch {
         _ => {
             assert false
-            light_cljs.parser.SyntaxTree { nodes: [], roots: [] }
+            katamari.syntax.SyntaxTree.new()
         }
     }
     light_cljs.parallel_top_level.TopLevelFileDesc.from_syntax(

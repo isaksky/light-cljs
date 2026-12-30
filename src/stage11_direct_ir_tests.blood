@@ -4,7 +4,7 @@ namespace light_cljs.stage11_direct_ir_tests
 // ReaderSet duplicate detection & hash-trie ordering, direct protocol IR,
 // ParseError prefix stripping, and terse.resolve_unwrapping_iife equivalence.
 
-priv fn analyze_src(src: str) -> light_cljs.ir.Program fails { light_cljs.parser.ParseError, light_cljs.ir.AnalysisError } {
+priv fn analyze_src(src: str) -> light_cljs.ir.Program fails { katamari.syntax.ParseError, light_cljs.ir.AnalysisError } {
     let tree = light_cljs.parser.parse(src)?
     light_cljs.analyzer.analyze(src, tree)?
 }
@@ -20,7 +20,7 @@ priv fn analyze_src_err(src: str) -> str {
     }
 }
 
-priv fn emit_js(src: str) -> str fails { light_cljs.parser.ParseError, light_cljs.ir.AnalysisError } {
+priv fn emit_js(src: str) -> str fails { katamari.syntax.ParseError, light_cljs.ir.AnalysisError } {
     let prog = analyze_src(src)?
     let ctx = light_cljs.application.PrepareContext.for_level(.Prepare, false)
     let app = light_cljs.application.prepare_owned_application_ctx(move prog, light_cljs.application.ApplicationOptions.new(.None), ctx)
@@ -186,18 +186,18 @@ test "stage11 large map literals reject duplicates and preserve deterministic or
 }
 
 test "stage11 ParseError.message strips enum prefixes" {
-    let e1 = light_cljs.parser.ParseError {
+    let e1 = katamari.syntax.ParseError {
         kind: .InvalidConditional,
-        span: light_cljs.tokenizer.Span { start: 0, end: 1 },
+        span: katamari.tokenizer.Span { start: 0, end: 1 },
         related: .None
     }
     let m1 = e1.message()
     assert m1 == "invalid reader form: InvalidConditional"
     assert !m1.contains("ErrorKind.")
 
-    let e2 = light_cljs.parser.ParseError {
+    let e2 = katamari.syntax.ParseError {
         kind: .Lexical(.UnterminatedString),
-        span: light_cljs.tokenizer.Span { start: 0, end: 1 },
+        span: katamari.tokenizer.Span { start: 0, end: 1 },
         related: .None
     }
     let m2 = e2.message()
