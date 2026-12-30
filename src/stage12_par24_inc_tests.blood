@@ -604,21 +604,35 @@ test "cold macro expansion preserves syntax quote, sequence types and destructur
     }
 }
 
+priv fn check_early_provider(test_expr: str) needs { std.sys.Fs, std.tasks.Tasks } {
+    let files: Vec<(str, str)> = [
+        ("a/prior.cljs", "(ns a.prior) (def z 10)"),
+        ("a/mk.cljs", "(ns a.mk) (defn look [] (find-ns 'a.prior)) (defmacro build [] (if $test_expr \"prior-seen\" \"prior-absent\")) (def x (build))"),
+        ("a/main.cljs", "(ns a.main (:require [a.prior] [a.mk :as m])) (js/console.log m/x)")
+    ]
+    let .Ok((_, one)) = compile_mem("a.main", files.view_of(), 1, false) else { assert false; return }
+    assert one.contains("prior-seen")
+    for jobs in [8u64, 12u64] {
+        let .Ok((_, out)) = compile_mem("a.main", files.view_of(), jobs, false) else { assert false; return }
+        assert out == one
+    }
+}
+
+test "early providers see the canonical namespace prefix with find-ns" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        check_early_provider("(find-ns 'a.prior)")
+    }
+}
+
 test "early providers see the canonical namespace prefix even through a lazy helper" {
     provide { std.sys.MemFs, std.tasks.PoolTasks } {
-        for test_expr in ["(find-ns 'a.prior)", "(look)", "(try (look) (catch :default _ nil))"] {
-            let files: Vec<(str, str)> = [
-                ("a/prior.cljs", "(ns a.prior) (def z 10)"),
-                ("a/mk.cljs", "(ns a.mk) (defn look [] (find-ns 'a.prior)) (defmacro build [] (if $test_expr \"prior-seen\" \"prior-absent\")) (def x (build))"),
-                ("a/main.cljs", "(ns a.main (:require [a.prior] [a.mk :as m])) (js/console.log m/x)")
-            ]
-            let .Ok((_, one)) = compile_mem("a.main", files.view_of(), 1, false) else { assert false; return }
-            assert one.contains("prior-seen")
-            for jobs in [8u64, 12u64] {
-                let .Ok((_, out)) = compile_mem("a.main", files.view_of(), jobs, false) else { assert false; return }
-                assert out == one
-            }
-        }
+        check_early_provider("(look)")
+    }
+}
+
+test "early providers see the canonical namespace prefix through a lazy helper in try" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        check_early_provider("(try (look) (catch :default _ nil))")
     }
 }
 
