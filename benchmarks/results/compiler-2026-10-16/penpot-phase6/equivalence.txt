@@ -1,3 +1,0 @@
-render application-body-identical true
-main-none application-body-identical true
-main-advanced application-body-identical true
