@@ -95,7 +95,7 @@ key, value and behavior.
 | `release --source-maps`, `--debug` | refused | Chunked output has no source maps yet (`--out-dir` refuses the source map flags) |
 | Open specs: an unknown key is ignored | Closed key sets: an unknown key is an error at its line and column | A misspelled key must not silently build something else (kept from e05a164) |
 | `deep-merge` throws "failed to merge config value" for a list, or a map, vector or set over a value of another kind | the upper value replaces the lower one | "Precedence": anything else is replaced, so `LIGHT_CLJS` can turn `:nrepl false` into `{:port 0}` and a `:config` list can be changed; the merged value is validated as any other |
-| Defaults: `:fs-watch {:loop-wait 500}`, `:compile-threads` the processor count | 100 ms; 1 | Today's `--poll-ms` default; `--jobs` is experimental and did not meet its gate (compiler-concurrency.md) |
+| Defaults for `:fs-watch {:loop-wait 500}` and `:compile-threads` (processor count) | 100 ms and 1 slot | These match the CLI defaults for `--poll-ms` and [`--jobs`](cli.md#parallel-compilation). |
 | The config watch compares a build's old and new configuration with `=` | Slot by slot by EDN text: a list for a vector, `1.0` for `1`, `-0.0` for `0` or a reordered map restarts the build | Each is visible to a macro through `light.build/config`, which shadow-cljs has no counterpart of, so treating them as equal would keep a stale compiler input ("As built (light-cljs-404)") |
 | A cache per build and mode, `.shadow-cljs/builds/<id>/<mode>` | One content-addressed store, `<:cache-root>/cache`, shared by every build and mode | Artifacts are keyed by their inputs (compiler-cache.md), so sharing is safe and saves work |
 | No retention count: each build's cache holds its one configuration | Top-level `:cache-retention N`, as `--cache-retention N`, three by default | The shared store keeps N artifacts per namespace; the Phase 3 test project's five builds give its shared namespace five keys and evict each other at three ("As built (light-cljs-409)") |
@@ -355,7 +355,7 @@ They are listed under "Names for review".
 | `:builds` | map of build id to build configuration, at least one | required |
 | `:cache-root` | directory string | `".light-cljs"`; the store is `.light-cljs/cache`, today's default |
 | `:cache-blockers` | set of namespace symbols | `#{}` |
-| `:compile-threads` | positive integer (experimental) | 1 |
+| `:compile-threads` | positive integer including the calling thread | 1 |
 | `:cache-retention` | positive integer: the artifacts the store keeps per namespace | 3 |
 | `:http` | `{:port N :host "HOST" :strict BOOL}` | `{:port 9630 :host "127.0.0.1"}` |
 | `:nrepl` | `{:port N}` or `false` | nREPL on the `:http` port only |

@@ -99,40 +99,21 @@ deferred-root access and bypass optional application optimization. See
 
 ### Work scheduler
 
-`scheduler` is the compiler's work pool. It is built on the standard library
-alone: scoped worker threads, one mutex over per-phase ready queues and
-per-worker deques, one condition variable for workers waiting for work and one
-for the coordinator waiting for outcomes. It claims batches, steals the far
-half of a peer's deque, ages phases so that none starves, bounds admission by
-job count and estimated bytes, and stops the build on a worker panic. It is
-generic over a job's phase, cost, bytes and priority, and knows nothing about
-the compiler. A phase may be served by only the first workers
-(`Config::servers`): the others never claim, steal or are assigned its jobs,
-a worker serves the runnable phase with the fewest servers it is one of
-first, and every wakeup then wakes all parked workers. The calling thread coordinates: it submits ready jobs, consumes
-outcomes and alone declares the build done. With one slot it runs every job
-inline without spawning. `--jobs N` (experimental, default 1) counts these
-slots, the coordinator's included, and reaches the compile entry as
-`EntryRecorders::slots`. The first phase on it is the parse queue: the
-loader reads and parses each source in a job, whose requires go back on the
-queue, then replays its depth-first walk over the results, so source order,
-diagnostics and the dependency manifest do not depend on completion order
-(a `SourceProvider` is called on the pool only when its `concurrent` method
-opts in, as source roots do). The second phase sends a namespace's deferred
-units to the unit pool when its top-level pass ends. Workers without a
-[macro engine](compiler-concurrency.md#parallel-compilation) take only
-macro-free units. The coordinator goes on with the next namespaces.
-It charges, publishes and merges the results at the namespace's drain point, after the
-top-level passes of the next `analyzer::DRAIN_LAG` (six) namespaces, so the
-definition order is the same at every `--jobs` value, `--jobs 1` included
-([compiler-concurrency.md](compiler-concurrency.md#stage-a-parallel-deferred-units),
-"As built (light-cljs-391)"). Debug builds also have a test-only
-`scheduler::Perturbation`, which a build takes through
-`EntryRecorders::perturbation`: seeded delays, random batches and steals,
-a forced assignment and tight bounds, which `tests/compiler/schedule_stress.rs`
-uses to check that output does not depend on the schedule. The design, the
-as-built details and what the tests cover are in
-[compiler-concurrency.md](compiler-concurrency.md#the-scheduler).
+The [scheduler](../src/scheduler.blood) uses Blood’s `std.tasks` pool.
+[`--jobs N`](cli.md#parallel-compilation) sets the number of CPU work slots,
+including the calling thread. With the default of one slot the compiler
+works inline. With eight slots it can use up to seven worker threads.
+
+The [namespace scheduler](../src/parallel_top_level.blood) starts independent
+namespaces as their dependencies become available. The coordinator publishes
+results in a fixed order so that worker completion order does not determine
+definition order or which error the compiler reports first. The
+[emitter](../src/emitter_parallel.blood) can also split work across slots.
+
+The [namespace tests](../src/stage6_par2_tests.blood) and
+[deferred definition tests](../src/stage6_par3_tests.blood) compare output
+at one, two, four and eight jobs. The [original scheduler design](compiler-concurrency.md#the-scheduler)
+describes the earlier Rust implementation.
 
 ### Namespace reflection and reading
 

@@ -1,135 +1,174 @@
-<p>Full production-build, output-size, load-time, and steady-state runtime measurements for <strong>light-cljs</strong> (embedding <a href="runtime/#bbp">big-boy-pants-js</a>), <strong>shadow-cljs</strong>, and <strong>clojurific</strong> on seeded 50,000- and 200,000-line ClojureScript codebases.</p>
+<p>We measured release builds, output size, startup and runtime for <strong>light-cljs</strong> (embedding <a href="runtime/#bbp">big-boy-pants-js</a>), <strong>shadow-cljs</strong> and <strong>clojurific</strong> on generated 50,000- and 200,000-line projects. The separate <a href="#penpot">Penpot comparison</a> covers development and release builds of the light-cljs port and the upstream shadow-cljs frontend.</p>
 
 <section id="summary">
   <h2>Executive summary</h2>
-  <p>All three compilers built the exact same generated <code>.cljs</code> and <code>.cljc</code> sources (50,073 and 199,128 nonblank lines, seed 42) and produced identical checksums verified against an independent Babashka oracle on every runtime run. <a href="https://github.com/WhimsicalCode/clojurific">Clojurific</a> is a fork of ClojureScript 1.12.145 that emits ES modules and pairs with Vite 8 (Rolldown + oxc) instead of Google Closure Compiler.</p>
+  <p>All three compilers built the same generated <code>.cljs</code> and <code>.cljc</code> sources (50,073 and 199,128 nonblank lines, seed 42). Every timed Node run matched an independent Babashka model. <a href="https://github.com/WhimsicalCode/clojurific">Clojurific</a> is a fork of ClojureScript 1.12.145 that emits ES modules and uses Vite 8 (Rolldown + oxc) to bundle and minify them.</p>
+  <p>The main comparison uses one light-cljs job, the default. Speedups use unrounded medians. Percentages compare elapsed time, memory or size against each alternative. The warm-JVM figure is the fastest of four shadow-cljs releases in one process.</p>
   <table>
     <thead><tr><th>Metric</th><th>Size</th><th>light-cljs (BBP)</th><th>shadow-cljs</th><th>clojurific (Vite 8)</th><th>light vs. shadow</th><th>light vs. clojurific</th></tr></thead>
     <tbody>
-      <tr><td>Clean build wall</td><td>50k</td><td><strong>0.47 s</strong></td><td>16.08 s</td><td>5.12 s*</td><td>33.9× faster</td><td>10.8× faster</td></tr>
-      <tr><td>Clean build wall</td><td>200k</td><td><strong>1.76 s</strong></td><td>39.72 s</td><td>9.67 s*</td><td>22.6× faster</td><td>5.5× faster</td></tr>
-      <tr><td>Clean build peak RSS</td><td>50k</td><td><strong>0.266 GB</strong></td><td>2.516 GB</td><td>1.860 GB</td><td>9.5× less RAM</td><td>7.0× less RAM</td></tr>
-      <tr><td>Clean build peak RSS</td><td>200k</td><td><strong>0.700 GB</strong></td><td>4.070 GB</td><td>3.236 GB</td><td>5.8× less RAM</td><td>4.6× less RAM</td></tr>
-      <tr><td>Cached rebuild (no change)</td><td>50k</td><td><strong>0.07 s</strong></td><td>13.25 s (5.98 s warm JVM)</td><td>2.87 s</td><td>190× (86× warm)</td><td>41× faster</td></tr>
-      <tr><td>Cached rebuild (no change)</td><td>200k</td><td><strong>0.23 s</strong></td><td>32.90 s (23.54 s warm JVM)</td><td>6.24 s</td><td>140× (100× warm)</td><td>27× faster</td></tr>
-      <tr><td>Cached rebuild (1-file edit)</td><td>50k</td><td><strong>0.27 s</strong></td><td>13.48 s</td><td>3.06 s</td><td>49× faster</td><td>11.2× faster</td></tr>
-      <tr><td>Cached rebuild (1-file edit)</td><td>200k</td><td><strong>0.99 s</strong></td><td>32.53 s</td><td>6.40 s</td><td>33× faster</td><td>6.5× faster</td></tr>
-      <tr><td>Output size (<code>gzip -9</code>)</td><td>50k</td><td><strong>260 KB</strong></td><td>281 KB</td><td>372 KB</td><td>-7.4%</td><td>-30.1%</td></tr>
-      <tr><td>Output size (<code>gzip -9</code>)</td><td>200k</td><td><strong>848 KB</strong></td><td>1,003 KB</td><td>1,295 KB</td><td>-15.4%</td><td>-34.5%</td></tr>
-      <tr><td>Pure ESM <code>await import()</code></td><td>50k</td><td><strong>28.3 ms</strong></td><td>—</td><td>68.8 ms</td><td>—</td><td>2.4× faster</td></tr>
-      <tr><td>Pure ESM <code>await import()</code></td><td>200k</td><td><strong>83.0 ms</strong></td><td>—</td><td>238.9 ms</td><td>—</td><td>2.9× faster</td></tr>
-      <tr><td>First output (1 iter, Node)</td><td>50k</td><td>137 ms</td><td><strong>127 ms</strong></td><td>147 ms</td><td>1.08×</td><td>0.94×</td></tr>
-      <tr><td>First output (1 iter, Node)</td><td>200k</td><td>282 ms</td><td><strong>278 ms</strong></td><td>345 ms</td><td>1.01×</td><td>0.82×</td></tr>
-      <tr><td>Steady state (ms / iter)</td><td>50k</td><td><strong>3.98 ms</strong></td><td>4.65 ms</td><td>4.22 ms</td><td>14% faster</td><td>6% faster</td></tr>
-      <tr><td>Steady state (ms / iter)</td><td>200k</td><td><strong>17.85 ms</strong></td><td>21.25 ms</td><td>19.44 ms</td><td>16% faster</td><td>8% faster</td></tr>
-      <tr><td>Runtime peak RSS</td><td>50k (80 iters)</td><td><strong>0.129 GB</strong></td><td>0.192 GB</td><td>0.226 GB</td><td>-33% RAM</td><td>-43% RAM</td></tr>
-      <tr><td>Runtime peak RSS</td><td>200k (40 iters)</td><td><strong>0.240 GB</strong></td><td>0.266 GB</td><td>0.407 GB</td><td>-10% RAM</td><td>-41% RAM</td></tr>
+      <tr><td>Clean build wall</td><td>50k</td><td><strong>0.47 s</strong></td><td>16.43 s</td><td>5.24 s*</td><td>35.0× faster</td><td>11.1× faster</td></tr>
+      <tr><td>Clean build wall</td><td>200k</td><td><strong>1.89 s</strong></td><td>43.02 s</td><td>10.24 s*</td><td>22.7× faster</td><td>5.4× faster</td></tr>
+      <tr><td>Clean build peak RSS</td><td>50k</td><td><strong>0.288 GB</strong></td><td>2.706 GB</td><td>1.910 GB</td><td>89% less RAM</td><td>85% less RAM</td></tr>
+      <tr><td>Clean build peak RSS</td><td>200k</td><td><strong>0.961 GB</strong></td><td>4.045 GB</td><td>3.301 GB</td><td>76% less RAM</td><td>71% less RAM</td></tr>
+      <tr><td>Cached rebuild (no change)</td><td>50k</td><td><strong>0.071 s</strong></td><td>13.96 s (6.09 s best warm JVM)</td><td>2.95 s</td><td>195× faster (85× warm)</td><td>41× faster</td></tr>
+      <tr><td>Cached rebuild (no change)</td><td>200k</td><td><strong>0.26 s</strong></td><td>35.07 s (26.35 s best warm JVM)</td><td>6.66 s</td><td>134× faster (100× warm)</td><td>25× faster</td></tr>
+      <tr><td>Cached rebuild (1-file edit)</td><td>50k</td><td><strong>0.27 s</strong></td><td>14.07 s</td><td>3.19 s</td><td>53.0× faster</td><td>12.0× faster</td></tr>
+      <tr><td>Cached rebuild (1-file edit)</td><td>200k</td><td><strong>1.05 s</strong></td><td>35.09 s</td><td>6.88 s</td><td>33.4× faster</td><td>6.5× faster</td></tr>
+      <tr><td>Output size (<code>gzip -9</code>)</td><td>50k</td><td><strong>219 KB</strong></td><td>281 KB</td><td>372 KB</td><td>-22.1%</td><td>-41.1%</td></tr>
+      <tr><td>Output size (<code>gzip -9</code>)</td><td>200k</td><td><strong>699 KB</strong></td><td>1,003 KB</td><td>1,295 KB</td><td>-30.3%</td><td>-46.0%</td></tr>
+      <tr><td>Pure ESM <code>await import()</code></td><td>50k</td><td><strong>24.6 ms</strong></td><td>—</td><td>75.3 ms</td><td>—</td><td>3.1× faster</td></tr>
+      <tr><td>Pure ESM <code>await import()</code></td><td>200k</td><td><strong>72.3 ms</strong></td><td>—</td><td>255.4 ms</td><td>—</td><td>3.5× faster</td></tr>
+      <tr><td>First output (1 iter, Node)</td><td>50k</td><td><strong>124 ms</strong></td><td>127 ms</td><td>146 ms</td><td>2.8% less time</td><td>15.1% less time</td></tr>
+      <tr><td>First output (1 iter, Node)</td><td>200k</td><td><strong>283 ms</strong></td><td>311 ms</td><td>374 ms</td><td>9.0% less time</td><td>24.5% less time</td></tr>
+      <tr><td>Steady state (ms / iter)</td><td>50k</td><td><strong>4.60 ms</strong></td><td>5.38 ms</td><td>4.92 ms</td><td>14.5% less time</td><td>6.5% less time</td></tr>
+      <tr><td>Steady state (ms / iter)</td><td>200k</td><td><strong>20.04 ms</strong></td><td>24.17 ms</td><td>22.12 ms</td><td>17.1% less time</td><td>9.4% less time</td></tr>
+      <tr><td>Runtime peak RSS</td><td>50k (80 iters)</td><td><strong>0.123 GB</strong></td><td>0.193 GB</td><td>0.228 GB</td><td>36% less RAM</td><td>46% less RAM</td></tr>
+      <tr><td>Runtime peak RSS</td><td>200k (40 iters)</td><td><strong>0.224 GB</strong></td><td>0.268 GB</td><td>0.399 GB</td><td>16% less RAM</td><td>44% less RAM</td></tr>
     </tbody>
   </table>
-  <p>*Clojurific clean builds keep its per-user <code>CLJF_CACHE_DIR</code> (AOT compiler classes and precompiled <code>cljs.core</code>) warm, matching Clojurific's own benchmark convention. With an empty <code>CLJF_CACHE_DIR</code>, Clojurific takes 7.02 s at 50k and 11.35 s at 200k. The table above runs <code>light-cljs</code> with its default single job (<code>--jobs 1</code>) while <code>shadow-cljs</code> and <code>clojurific</code> use parallel JVM threads; passing <code>--jobs 16</code> to <code>light-cljs</code> cuts a clean 200k release to <strong>0.50 s</strong> (79× faster than shadow-cljs), unchanged cached rebuilds to <strong>0.06 s</strong>, and one-file edits to <strong>0.40 s</strong> (50k clean drops to <strong>0.16 s</strong> at <code>--jobs 8</code>).</p>
+  <p>*Clojurific clean builds keep the per-user cache of compiler classes and <code>cljs.core</code> warm. With an empty <code>CLJF_CACHE_DIR</code>, the same builds took 7.26 s at 50k and 12.09 s at 200k.</p>
+  <h3>Parallel light-cljs builds</h3>
+  <p>These are medians of three runs per job count, with peak RSS in parentheses. The compiler used a separate cache for each job count.</p>
+  <table>
+    <thead><tr><th>Size</th><th>Jobs</th><th>Clean build</th><th>Cached (no change)</th><th>Cached (one-file edit)</th></tr></thead>
+    <tbody>
+      <tr><td>50k</td><td><code>--jobs 8</code></td><td>0.19 s (0.433 GB)</td><td>0.025 s (0.126 GB)</td><td>0.12 s (0.200 GB)</td></tr>
+      <tr><td>50k</td><td><code>--jobs 16</code></td><td>0.18 s (0.480 GB)</td><td>0.025 s (0.129 GB)</td><td>0.12 s (0.197 GB)</td></tr>
+      <tr><td>200k</td><td><code>--jobs 8</code></td><td>0.63 s (1.058 GB)</td><td>0.083 s (0.462 GB)</td><td>0.37 s (0.658 GB)</td></tr>
+      <tr><td>200k</td><td><code>--jobs 16</code></td><td>0.60 s (1.133 GB)</td><td>0.075 s (0.468 GB)</td><td>0.33 s (0.640 GB)</td></tr>
+    </tbody>
+  </table>
 </section>
 
 <section id="build-times">
   <h2>Build times and peak memory</h2>
-  <p>Medians (with min–max ranges across 5 rotated rounds at 50,000 lines and 3 rotated rounds at 200,000 lines), measured with <code>/usr/bin/time -l</code> and <code>System/nanoTime</code>.</p>
+  <p>Each command ran in a fresh process. We rotated compiler order across five rounds at 50,000 lines and three at 200,000 lines. The tables show medians with minimum and maximum wall times in parentheses. CPU and peak RSS come from <code>/usr/bin/time -l</code>, wall times from <code>System/nanoTime</code>. GB and KB are decimal.</p>
+  <p>Clean builds start without project caches. One untimed release per compiler fills the cache before unchanged runs. For each edit we add a new unused function to a leaf namespace. The next round replaces that function, keeping the workload’s result the same.</p>
   <h3>50,000 lines (50,073 nonblank lines, 112 workers)</h3>
   <table>
     <thead><tr><th>Scenario</th><th>Compiler</th><th>Wall time</th><th>User CPU</th><th>Peak RSS</th></tr></thead>
     <tbody>
-      <tr><td>Clean build</td><td>light-cljs</td><td>0.47 s (0.45–0.49)</td><td>0.40 s</td><td>0.266 GB</td></tr>
-      <tr><td>Clean build</td><td>shadow-cljs</td><td>16.08 s (15.70–16.22)</td><td>68.99 s</td><td>2.516 GB</td></tr>
-      <tr><td>Clean build</td><td>clojurific (Vite 8)</td><td>5.12 s (5.07–5.21)</td><td>27.32 s</td><td>1.860 GB</td></tr>
-      <tr><td>Clean (empty <code>CLJF_CACHE_DIR</code>)</td><td>clojurific (Vite 8)</td><td>7.02 s (6.98–7.06)</td><td>36.34 s</td><td>2.139 GB</td></tr>
-      <tr><td>Cached (no change)</td><td>light-cljs</td><td>0.07 s (0.07–0.07)</td><td>0.04 s</td><td>0.087 GB</td></tr>
-      <tr><td>Cached (no change)</td><td>shadow-cljs</td><td>13.25 s (13.21–13.28)</td><td>63.97 s</td><td>1.711 GB</td></tr>
-      <tr><td>Cached (no change)</td><td>clojurific (Vite 8)</td><td>2.87 s (2.85–2.92)</td><td>8.79 s</td><td>1.161 GB</td></tr>
-      <tr><td>Cached (one-file edit)</td><td>light-cljs</td><td>0.27 s (0.27–0.28)</td><td>0.22 s</td><td>0.149 GB</td></tr>
-      <tr><td>Cached (one-file edit)</td><td>shadow-cljs</td><td>13.48 s (13.43–13.66)</td><td>66.64 s</td><td>1.754 GB</td></tr>
-      <tr><td>Cached (one-file edit)</td><td>clojurific (Vite 8)</td><td>3.06 s (3.00–3.06)</td><td>10.15 s</td><td>1.159 GB</td></tr>
+      <tr><td>Clean build</td><td>light-cljs</td><td>0.47 s (0.46–0.47)</td><td>0.43 s</td><td>0.288 GB</td></tr>
+      <tr><td>Clean build</td><td>shadow-cljs</td><td>16.43 s (16.34–17.12)</td><td>71.65 s</td><td>2.706 GB</td></tr>
+      <tr><td>Clean build</td><td>clojurific (Vite 8)</td><td>5.24 s (5.23–5.53)</td><td>28.19 s</td><td>1.910 GB</td></tr>
+      <tr><td>Clean (empty <code>CLJF_CACHE_DIR</code>)</td><td>clojurific (Vite 8)</td><td>7.26 s (7.23–7.30)</td><td>37.25 s</td><td>2.132 GB</td></tr>
+      <tr><td>Cached (no change)</td><td>light-cljs</td><td>0.071 s (0.068–0.072)</td><td>0.050 s</td><td>0.119 GB</td></tr>
+      <tr><td>Cached (no change)</td><td>shadow-cljs</td><td>13.96 s (13.64–14.11)</td><td>65.13 s</td><td>1.730 GB</td></tr>
+      <tr><td>Cached (no change)</td><td>clojurific (Vite 8)</td><td>2.95 s (2.94–3.03)</td><td>8.83 s</td><td>1.179 GB</td></tr>
+      <tr><td>Cached (one-file edit)</td><td>light-cljs</td><td>0.27 s (0.26–0.29)</td><td>0.23 s</td><td>0.179 GB</td></tr>
+      <tr><td>Cached (one-file edit)</td><td>shadow-cljs</td><td>14.07 s (13.96–14.28)</td><td>66.26 s</td><td>1.992 GB</td></tr>
+      <tr><td>Cached (one-file edit)</td><td>clojurific (Vite 8)</td><td>3.19 s (3.13–3.23)</td><td>10.19 s</td><td>1.223 GB</td></tr>
     </tbody>
   </table>
-  <p>Warm-JVM shadow-cljs (4 consecutive releases in one JVM): <code>9.75 s</code>, <code>6.32 s</code>, <code>5.98 s</code>, <code>6.23 s</code> (peak RSS 4.134 GB). Clojurific stage split on cached one-file edit: JVM compile 1.51 s + Vite bundle/prune/minify 1.31 s (prune 0.73 s, oxc minify 0.21 s). Parallel <code>light-cljs --jobs 8</code>: clean <code>0.16 s</code> (0.456 GB), cached no-change <code>0.02 s</code> (0.113 GB), one-file edit <code>0.18 s</code> (0.193 GB).</p>
+  <p>In one JVM, four consecutive shadow-cljs releases took <code>10.36 s</code>, <code>6.83 s</code>, <code>6.09 s</code> and <code>6.26 s</code>. Peak RSS for the process was 2.326 GB.</p>
+  <p>After a one-file edit, Clojurific spent 1.59 s compiling on the JVM and 1.34 s in Vite, including 0.74 s pruning and 0.21 s minifying with oxc.</p>
 
   <h3>200,000 lines (199,128 nonblank lines, 450 workers)</h3>
   <table>
     <thead><tr><th>Scenario</th><th>Compiler</th><th>Wall time</th><th>User CPU</th><th>Peak RSS</th></tr></thead>
     <tbody>
-      <tr><td>Clean build</td><td>light-cljs</td><td>1.76 s (1.74–1.81)</td><td>1.61 s</td><td>0.700 GB</td></tr>
-      <tr><td>Clean build</td><td>shadow-cljs</td><td>39.72 s (38.86–40.12)</td><td>124.19 s</td><td>4.070 GB</td></tr>
-      <tr><td>Clean build</td><td>clojurific (Vite 8)</td><td>9.67 s (9.59–9.70)</td><td>60.90 s</td><td>3.236 GB</td></tr>
-      <tr><td>Clean (empty <code>CLJF_CACHE_DIR</code>)</td><td>clojurific (Vite 8)</td><td>11.35 s</td><td>65.76 s</td><td>3.226 GB</td></tr>
-      <tr><td>Cached (no change)</td><td>light-cljs</td><td>0.23 s (0.23–0.24)</td><td>0.15 s</td><td>0.276 GB</td></tr>
-      <tr><td>Cached (no change)</td><td>shadow-cljs</td><td>32.90 s (31.53–33.05)</td><td>96.84 s</td><td>4.270 GB</td></tr>
-      <tr><td>Cached (no change)</td><td>clojurific (Vite 8)</td><td>6.24 s (6.17–6.26)</td><td>16.13 s</td><td>3.246 GB</td></tr>
-      <tr><td>Cached (one-file edit)</td><td>light-cljs</td><td>0.99 s (0.97–0.99)</td><td>0.86 s</td><td>0.483 GB</td></tr>
-      <tr><td>Cached (one-file edit)</td><td>shadow-cljs</td><td>32.53 s (32.37–32.60)</td><td>98.20 s</td><td>3.643 GB</td></tr>
-      <tr><td>Cached (one-file edit)</td><td>clojurific (Vite 8)</td><td>6.40 s (6.40–6.41)</td><td>16.76 s</td><td>3.296 GB</td></tr>
+      <tr><td>Clean build</td><td>light-cljs</td><td>1.89 s (1.85–1.99)</td><td>1.71 s</td><td>0.961 GB</td></tr>
+      <tr><td>Clean build</td><td>shadow-cljs</td><td>43.02 s (42.15–43.53)</td><td>129.11 s</td><td>4.045 GB</td></tr>
+      <tr><td>Clean build</td><td>clojurific (Vite 8)</td><td>10.24 s (10.20–10.29)</td><td>60.25 s</td><td>3.301 GB</td></tr>
+      <tr><td>Clean (empty <code>CLJF_CACHE_DIR</code>)</td><td>clojurific (Vite 8)</td><td>12.09 s</td><td>66.33 s</td><td>3.232 GB</td></tr>
+      <tr><td>Cached (no change)</td><td>light-cljs</td><td>0.26 s (0.26–0.32)</td><td>0.18 s</td><td>0.434 GB</td></tr>
+      <tr><td>Cached (no change)</td><td>shadow-cljs</td><td>35.07 s (34.77–35.90)</td><td>104.34 s</td><td>3.254 GB</td></tr>
+      <tr><td>Cached (no change)</td><td>clojurific (Vite 8)</td><td>6.66 s (6.61–6.84)</td><td>16.30 s</td><td>3.313 GB</td></tr>
+      <tr><td>Cached (one-file edit)</td><td>light-cljs</td><td>1.05 s (1.05–1.19)</td><td>0.93 s</td><td>0.544 GB</td></tr>
+      <tr><td>Cached (one-file edit)</td><td>shadow-cljs</td><td>35.09 s (34.94–35.31)</td><td>103.27 s</td><td>3.443 GB</td></tr>
+      <tr><td>Cached (one-file edit)</td><td>clojurific (Vite 8)</td><td>6.88 s (6.78–6.88)</td><td>17.67 s</td><td>3.237 GB</td></tr>
     </tbody>
   </table>
-  <p>Warm-JVM shadow-cljs (4 consecutive releases in one JVM): <code>28.70 s</code>, <code>24.62 s</code>, <code>23.54 s</code>, <code>25.02 s</code> (peak RSS 4.290 GB). Clojurific stage split on cached one-file edit: JVM compile 1.93 s + Vite bundle/prune/minify 4.21 s (prune 2.49 s, oxc minify 0.67 s). Parallel <code>light-cljs --jobs 8</code>: clean <code>0.59 s</code> (1.026 GB), cached no-change <code>0.06 s</code> (0.401 GB), one-file edit <code>0.40 s</code> (0.680 GB); <code>--jobs 16</code>: clean <code>0.50 s</code> (1.055 GB), cached no-change <code>0.06 s</code> (0.405 GB), one-file edit <code>0.40 s</code> (0.640 GB).</p>
+  <p>In one JVM, four consecutive shadow-cljs releases took <code>32.61 s</code>, <code>26.47 s</code>, <code>26.35 s</code> and <code>26.78 s</code>. Peak RSS for the process was 4.745 GB.</p>
+  <p>After a one-file edit, Clojurific spent 2.06 s compiling on the JVM and 4.49 s in Vite, including 2.66 s pruning and 0.77 s minifying with oxc.</p>
 </section>
 
 <section id="output-size">
   <h2>Output size and dead-code elimination</h2>
-  <p>Generated projects embed intentional dead code—unused helpers, idle namespaces, unused multi-arity methods, unused protocol implementations, and unreachable <code>defmethod</code>s—checked with <code>check-waste.bb --strict</code>.</p>
+  <p>The generator marks unused helpers, arities, protocol implementations and other code. The strict check fails if a bundle retains a marker classified as removable. Checksums test the result of the program separately.</p>
   <table>
     <thead><tr><th>Size</th><th>Compiler</th><th>Raw bytes</th><th><code>gzip -9</code> bytes</th><th><code>gzip</code> vs. shadow</th><th>Waste retained</th><th>Strict check</th></tr></thead>
     <tbody>
-      <tr><td>50k</td><td>light-cljs</td><td><strong>1,064,040</strong></td><td><strong>260,157</strong></td><td>-7.4%</td><td>100 / 1,130 (0 removable, 0/112 proto-impl, 86/102 defmethod)</td><td>PASS</td></tr>
-      <tr><td>50k</td><td>shadow-cljs</td><td>1,167,005</td><td>280,970</td><td>0.0%</td><td>116 / 1,130 (0 removable, 0/112 proto-impl, 102/102 defmethod)</td><td>PASS</td></tr>
-      <tr><td>50k</td><td>clojurific (Vite 8)</td><td>1,811,275</td><td>372,003</td><td>+32.4%</td><td>327 / 1,130 (119 removable, 86/112 proto-impl, 102/102 defmethod)</td><td>FAIL</td></tr>
-      <tr><td>200k</td><td>light-cljs</td><td><strong>3,593,857</strong></td><td><strong>847,974</strong></td><td>-15.4%</td><td>418 / 4,526 (0 removable, 0/450 proto-impl, 369/406 defmethod)</td><td>PASS</td></tr>
-      <tr><td>200k</td><td>shadow-cljs</td><td>4,067,637</td><td>1,002,909</td><td>0.0%</td><td>457 / 4,526 (0 removable, 0/450 proto-impl, 406/406 defmethod)</td><td>PASS</td></tr>
-      <tr><td>200k</td><td>clojurific (Vite 8)</td><td>6,206,989</td><td>1,294,920</td><td>+29.1%</td><td>1,307 / 4,526 (479 removable, 341/450 proto-impl, 406/406 defmethod)</td><td>FAIL</td></tr>
+      <tr><td>50k</td><td>light-cljs</td><td><strong>792,741</strong></td><td><strong>218,994</strong></td><td>-22.1%</td><td>100 / 1,130 (0 removable, 14/51 arity, 0/112 proto-impl, 86/102 defmethod)</td><td>PASS</td></tr>
+      <tr><td>50k</td><td>shadow-cljs</td><td>1,167,005</td><td>280,970</td><td>0.0%</td><td>116 / 1,130 (0 removable, 14/51 arity, 0/112 proto-impl, 102/102 defmethod)</td><td>PASS</td></tr>
+      <tr><td>50k</td><td>clojurific (Vite 8)</td><td>1,811,275</td><td>372,003</td><td>+32.4%</td><td>327 / 1,130 (119 removable, 20/51 arity, 86/112 proto-impl, 102/102 defmethod)</td><td>FAIL</td></tr>
+      <tr><td>200k</td><td>light-cljs</td><td><strong>2,574,798</strong></td><td><strong>699,104</strong></td><td>-30.3%</td><td>418 / 4,526 (0 removable, 49/204 arity, 0/450 proto-impl, 369/406 defmethod)</td><td>PASS</td></tr>
+      <tr><td>200k</td><td>shadow-cljs</td><td>4,067,637</td><td>1,002,909</td><td>0.0%</td><td>457 / 4,526 (0 removable, 51/204 arity, 0/450 proto-impl, 406/406 defmethod)</td><td>PASS</td></tr>
+      <tr><td>200k</td><td>clojurific (Vite 8)</td><td>6,206,989</td><td>1,294,921</td><td>+29.1%</td><td>1,307 / 4,526 (479 removable, 81/204 arity, 341/450 proto-impl, 406/406 defmethod)</td><td>FAIL</td></tr>
     </tbody>
   </table>
 </section>
 
 <section id="runtime-and-load">
   <h2>Load time and steady-state runtime</h2>
-  <p>All three outputs ran under the same Node <code>v26.12.1</code> binary (V8 <code>14.6.202.34</code>), rotated across 9 rounds per iteration count at 50k and 7 rounds at 200k.</p>
-  <h3>50,000 lines (Node v26.12.1, 9 rounds)</h3>
+  <p>Each run started a fresh Node <code>v26.12.1</code> process. First output measures time to the first byte on stdout, including the requested iterations. Wall time includes process exit. We estimate steady-state time by dividing the change in median wall time by the number of extra iterations.</p>
+  <p>Direct ES module imports measure parsing and initialization inside Node with zero iterations. The shadow-cljs script invokes <code>main</code> on load, so it has no separate import time.</p>
+  <h3>50,000 lines (9 rounds)</h3>
   <table>
     <thead><tr><th>Iterations</th><th>Compiler</th><th>First output</th><th>Wall time</th><th>Peak RSS</th></tr></thead>
     <tbody>
-      <tr><td>1</td><td>light-cljs</td><td>0.137 s (0.129–0.146)</td><td>0.141 s (0.133–0.150)</td><td>0.073 GB</td></tr>
-      <tr><td>1</td><td>shadow-cljs</td><td>0.127 s (0.125–0.135)</td><td>0.131 s (0.129–0.139)</td><td>0.068 GB</td></tr>
-      <tr><td>1</td><td>clojurific (Vite 8)</td><td>0.147 s (0.145–0.159)</td><td>0.151 s (0.148–0.164)</td><td>0.105 GB</td></tr>
-      <tr><td>20</td><td>light-cljs</td><td>0.242 s (0.234–0.250)</td><td>0.245 s (0.237–0.254)</td><td>0.099 GB</td></tr>
-      <tr><td>20</td><td>shadow-cljs</td><td>0.235 s (0.232–0.247)</td><td>0.238 s (0.236–0.251)</td><td>0.117 GB</td></tr>
-      <tr><td>20</td><td>clojurific (Vite 8)</td><td>0.251 s (0.244–0.257)</td><td>0.255 s (0.248–0.261)</td><td>0.151 GB</td></tr>
-      <tr><td>80</td><td>light-cljs</td><td>0.452 s (0.448–0.463)</td><td>0.456 s (0.452–0.467)</td><td>0.129 GB</td></tr>
-      <tr><td>80</td><td>shadow-cljs</td><td>0.490 s (0.488–0.509)</td><td>0.498 s (0.496–0.517)</td><td>0.192 GB</td></tr>
-      <tr><td>80</td><td>clojurific (Vite 8)</td><td>0.476 s (0.469–0.481)</td><td>0.485 s (0.478–0.490)</td><td>0.226 GB</td></tr>
+      <tr><td>1</td><td>light-cljs</td><td>0.124 s (0.122–0.129)</td><td>0.127 s (0.125–0.132)</td><td>0.069 GB</td></tr>
+      <tr><td>1</td><td>shadow-cljs</td><td>0.127 s (0.126–0.130)</td><td>0.130 s (0.128–0.133)</td><td>0.066 GB</td></tr>
+      <tr><td>1</td><td>clojurific (Vite 8)</td><td>0.146 s (0.144–0.148)</td><td>0.149 s (0.147–0.151)</td><td>0.104 GB</td></tr>
+      <tr><td>20</td><td>light-cljs</td><td>0.243 s (0.236–0.270)</td><td>0.249 s (0.242–0.276)</td><td>0.085 GB</td></tr>
+      <tr><td>20</td><td>shadow-cljs</td><td>0.258 s (0.250–0.272)</td><td>0.263 s (0.254–0.277)</td><td>0.117 GB</td></tr>
+      <tr><td>20</td><td>clojurific (Vite 8)</td><td>0.269 s (0.261–0.276)</td><td>0.273 s (0.266–0.281)</td><td>0.153 GB</td></tr>
+      <tr><td>80</td><td>light-cljs</td><td>0.486 s (0.473–0.495)</td><td>0.490 s (0.478–0.499)</td><td>0.123 GB</td></tr>
+      <tr><td>80</td><td>shadow-cljs</td><td>0.544 s (0.538–0.553)</td><td>0.555 s (0.548–0.562)</td><td>0.193 GB</td></tr>
+      <tr><td>80</td><td>clojurific (Vite 8)</td><td>0.525 s (0.512–0.528)</td><td>0.537 s (0.523–0.540)</td><td>0.228 GB</td></tr>
     </tbody>
   </table>
-  <p>Steady-state slope (1→80 iterations): <strong>3.98 ms/iter</strong> for light-cljs (0.86× shadow, 14% faster), 4.22 ms/iter for clojurific (0.91×), and 4.65 ms/iter for shadow-cljs. Pure ESM <code>await import()</code> in fresh Node processes: <strong>28.3 ms</strong> (27.5–29.2) for light-cljs vs. 68.8 ms (67.2–72.0) for clojurific (2.43× faster).</p>
+  <p>From 1 to 80 iterations, light-cljs averaged <strong>4.60 ms/iter</strong>, shadow-cljs 5.38 ms/iter and Clojurific 4.92 ms/iter. Direct <code>await import()</code> took 24.6 ms (24.4–25.8) for light-cljs and 75.3 ms (74.2–76.6) for Clojurific.</p>
 
-  <h3>200,000 lines (Node v26.12.1, 7 rounds)</h3>
+  <h3>200,000 lines (7 rounds)</h3>
   <table>
     <thead><tr><th>Iterations</th><th>Compiler</th><th>First output</th><th>Wall time</th><th>Peak RSS</th></tr></thead>
     <tbody>
-      <tr><td>1</td><td>light-cljs</td><td>0.282 s (0.279–0.284)</td><td>0.285 s (0.283–0.287)</td><td>0.131 GB</td></tr>
-      <tr><td>1</td><td>shadow-cljs</td><td>0.278 s (0.276–0.295)</td><td>0.282 s (0.279–0.298)</td><td>0.121 GB</td></tr>
-      <tr><td>1</td><td>clojurific (Vite 8)</td><td>0.345 s (0.342–0.357)</td><td>0.349 s (0.347–0.362)</td><td>0.253 GB</td></tr>
-      <tr><td>10</td><td>light-cljs</td><td>0.498 s (0.490–0.512)</td><td>0.503 s (0.495–0.517)</td><td>0.183 GB</td></tr>
-      <tr><td>10</td><td>shadow-cljs</td><td>0.517 s (0.514–0.521)</td><td>0.522 s (0.519–0.526)</td><td>0.206 GB</td></tr>
-      <tr><td>10</td><td>clojurific (Vite 8)</td><td>0.578 s (0.573–0.598)</td><td>0.585 s (0.579–0.605)</td><td>0.333 GB</td></tr>
-      <tr><td>40</td><td>light-cljs</td><td>0.968 s (0.958–1.019)</td><td>0.981 s (0.970–1.032)</td><td>0.240 GB</td></tr>
-      <tr><td>40</td><td>shadow-cljs</td><td>1.103 s (1.087–1.138)</td><td>1.110 s (1.094–1.145)</td><td>0.266 GB</td></tr>
-      <tr><td>40</td><td>clojurific (Vite 8)</td><td>1.099 s (1.086–1.129)</td><td>1.108 s (1.094–1.137)</td><td>0.407 GB</td></tr>
+      <tr><td>1</td><td>light-cljs</td><td>0.283 s (0.276–0.291)</td><td>0.287 s (0.280–0.295)</td><td>0.121 GB</td></tr>
+      <tr><td>1</td><td>shadow-cljs</td><td>0.311 s (0.307–0.324)</td><td>0.315 s (0.310–0.328)</td><td>0.121 GB</td></tr>
+      <tr><td>1</td><td>clojurific (Vite 8)</td><td>0.374 s (0.373–0.395)</td><td>0.380 s (0.379–0.401)</td><td>0.251 GB</td></tr>
+      <tr><td>10</td><td>light-cljs</td><td>0.507 s (0.500–0.532)</td><td>0.512 s (0.505–0.538)</td><td>0.170 GB</td></tr>
+      <tr><td>10</td><td>shadow-cljs</td><td>0.570 s (0.563–0.620)</td><td>0.576 s (0.569–0.627)</td><td>0.206 GB</td></tr>
+      <tr><td>10</td><td>clojurific (Vite 8)</td><td>0.620 s (0.618–0.644)</td><td>0.629 s (0.626–0.652)</td><td>0.331 GB</td></tr>
+      <tr><td>40</td><td>light-cljs</td><td>1.061 s (1.034–1.087)</td><td>1.068 s (1.041–1.095)</td><td>0.224 GB</td></tr>
+      <tr><td>40</td><td>shadow-cljs</td><td>1.248 s (1.219–1.300)</td><td>1.257 s (1.227–1.310)</td><td>0.268 GB</td></tr>
+      <tr><td>40</td><td>clojurific (Vite 8)</td><td>1.231 s (1.215–1.284)</td><td>1.242 s (1.226–1.295)</td><td>0.399 GB</td></tr>
     </tbody>
   </table>
-  <p>Steady-state slope (1→40 iterations): <strong>17.85 ms/iter</strong> for light-cljs (0.84× shadow, 16% faster), 19.44 ms/iter for clojurific (0.91×), and 21.25 ms/iter for shadow-cljs. Pure ESM <code>await import()</code> in fresh Node processes: <strong>83.0 ms</strong> (82.3–83.4) for light-cljs vs. 238.9 ms (237.6–239.7) for clojurific (2.88× faster).</p>
+  <p>From 1 to 40 iterations, light-cljs averaged <strong>20.04 ms/iter</strong>, shadow-cljs 24.17 ms/iter and Clojurific 22.12 ms/iter. Direct <code>await import()</code> took 72.3 ms (69.9–75.1) for light-cljs and 255.4 ms (252.2–261.2) for Clojurific.</p>
 </section>
 
 <section id="methodology">
-  <h2>Setup and reproduction</h2>
+  <h2>Setup and reproduction for generated projects</h2>
+  <p>We ran the benchmarks on December 28, 2026 using an unreserved Apple M3 Ultra VM (<code>VirtualMac2,1</code>, 24 CPUs, 32 GiB RAM, macOS 15.7.3).</p>
   <ul>
-    <li><strong>Date and machine:</strong> December 26, 2026 on an Apple M3 Ultra VM (<code>VirtualMac2,1</code>, 24 CPUs, 32 GiB RAM, macOS 15.7.3), unreserved with rotated compiler order every round.</li>
-    <li><strong>Versions:</strong> light-cljs <code>c4b96fbb</code> (native PGO release binary embedding <code>big-boy-pants-js</code>, 27 MB, <code>:advanced</code>, <code>:target :esm</code>, default <code>--jobs 1</code>); shadow-cljs <code>3.5.3</code> (<code>-Xmx8g</code>, Closure <code>:advanced</code>, <code>:target :node-script</code>); clojurific <code>10171dd1</code> (<code>0.12.17</code>, <code>-Xmx8g</code>, <code>:parallel-build true</code>, <code>:optimize-constants true</code>, <code>:static-fns true</code>, <code>prune: true</code>) with Vite <code>8.4.5</code> / Rolldown <code>1.5.1</code> using its default JS prune workers.</li>
-    <li><strong>Runtimes:</strong> Node <code>v26.12.1</code> (V8 <code>14.6.202.34</code>, used for Vite 8 and all three compilers' outputs), OpenJDK <code>25.0.2</code>, Clojure CLI <code>1.12.7.1681</code>, Babashka <code>1.13.230</code>.</li>
-    <li><strong>Correctness:</strong> Every build output matched the independent Babashka oracle (<code>oracle.bb</code>): <code>183853</code> at 50k and <code>484264</code> at 200k for <code>(42, 3)</code>, plus exact oracle checksums at every iteration count.</li>
+    <li><strong>light-cljs</strong> at <code>9aaf5af72</code> used Blood <code>0.0.26</code> with LLVM profile-guided optimization, embedded <code>big-boy-pants-js</code>, <code>:advanced</code> and <code>:target :esm</code>.</li>
+    <li><strong>shadow-cljs</strong> <code>3.5.3</code> used <code>-Xmx8g</code>, Closure <code>:advanced</code> and <code>:target :node-script</code>.</li>
+    <li><strong>Clojurific</strong> at <code>10171dd1</code> (<code>0.12.17</code>) used <code>-Xmx8g</code>, <code>:parallel-build true</code>, <code>:optimize-constants true</code>, <code>:static-fns true</code> and <code>prune: true</code> with Vite <code>8.4.5</code>, Rolldown <code>1.5.1</code> and the default JS prune workers.</li>
+    <li>All runs used Node <code>v26.12.1</code> (V8 <code>14.6.202.34-node.40</code>), OpenJDK <code>25.0.2</code>, Clojure CLI <code>1.12.7.1681</code> and Babashka <code>1.13.230</code>.</li>
   </ul>
-  <p>See the <a href="https://github.com/isaksky/light-cljs/blob/master/benchmarks/three-way-comparison.md">raw markdown report</a>, the <a href="https://github.com/isaksky/light-cljs/blob/master/benchmarks/generated-project/compare-three-way.bb">Babashka benchmark harness</a>, and the <a href="https://github.com/isaksky/light-cljs/blob/master/benchmarks/generated-project/README.md">project generator</a> to reproduce these runs.</p>
+  <p>All 144 timed Node runs matched the independent <code>oracle.bb</code> checksums. For input 42 and three iterations, all three compilers returned <code>183853</code> at 50k and <code>484264</code> at 200k.</p>
+  <p>See the <a href="https://github.com/isaksky/light-cljs/blob/master/benchmarks/three-way-comparison.md">report and reproduction steps</a>, <a href="https://github.com/isaksky/light-cljs/blob/master/benchmarks/results/three-way-2026-12-28.edn">individual samples</a>, <a href="https://github.com/isaksky/light-cljs/blob/master/benchmarks/generated-project/compare-three-way.bb">Babashka harness</a> and <a href="https://github.com/isaksky/light-cljs/blob/master/benchmarks/generated-project/README.md">project generator</a>.</p>
+</section>
+
+<section id="penpot">
+  <h2>Penpot builds</h2>
+  <p>On December 28, 2026 we built the Penpot port with light-cljs and the upstream frontend with shadow-cljs. The port compiles <code>app.main</code> into one ES module and uses library shims. Penpot’s own <code>:main</code> build emits ten modules, including the renderer and rasterizer, and generates release source maps.</p>
+  <p>Each cell shows the median of three fresh processes on the same M3 Ultra VM. Times include JVM startup for shadow-cljs. The edit added a comment in the workspace palette namespace.</p>
+  <table>
+    <thead><tr><th>Build</th><th>Scenario</th><th>light-cljs time</th><th>light-cljs peak RSS</th><th>shadow-cljs time</th><th>shadow-cljs peak RSS</th></tr></thead>
+    <tbody>
+      <tr><td>Release</td><td>Clean</td><td>11.29 s</td><td>1.580 GB</td><td>65.13 s</td><td>4.887 GB</td></tr>
+      <tr><td>Release</td><td>Unchanged</td><td>0.37 s</td><td>0.401 GB</td><td>41.19 s</td><td>4.447 GB</td></tr>
+      <tr><td>Release</td><td>Comment edit</td><td>1.83 s</td><td>0.741 GB</td><td>41.29 s</td><td>3.852 GB</td></tr>
+      <tr><td>Development</td><td>Clean</td><td>10.27 s</td><td>1.497 GB</td><td>32.82 s</td><td>2.373 GB</td></tr>
+      <tr><td>Development</td><td>Unchanged</td><td>0.38 s</td><td>0.395 GB</td><td>13.05 s</td><td>2.123 GB</td></tr>
+      <tr><td>Development</td><td>Comment edit</td><td>0.88 s</td><td>0.697 GB</td><td>13.24 s</td><td>2.331 GB</td></tr>
+    </tbody>
+  </table>
+  <p>Clean light-cljs builds used one job and <code>--no-cache</code>. Building with an empty cache and writing it took 13.89 s for release and 11.39 s for development. The clean shadow-cljs builds also wrote their caches.</p>
+  <p>After fixing a bug in parallel analysis, we <a href="https://github.com/isaksky/light-cljs/blob/master/benchmarks/penpot-comparison.md#parallel-builds">repeated clean builds with one and eight jobs</a> on the same compiler. Median release time was 10.59 s with one job and 11.72 s with eight. Both produced identical JavaScript.</p>
+  <p>The clean release JavaScript totaled 2,720,745 bytes gzipped for the port and 3,564,422 bytes for upstream Penpot. We compressed each file separately and excluded source maps and npm packages. These totals include lazy modules and cover different entry points.</p>
+  <p>See the <a href="https://github.com/isaksky/light-cljs/blob/master/benchmarks/penpot-comparison.md">Penpot report and reproduction steps</a> for time ranges, output checks and the standalone renderer. The <a href="https://github.com/isaksky/light-cljs/blob/master/benchmarks/results/penpot-2026-12-28.edn">45 samples</a> include cache counters and JavaScript sizes.</p>
 </section>

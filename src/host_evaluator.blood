@@ -1144,6 +1144,50 @@ pub fn encode_one_str_arg(s: str) -> str {
 // ============================================================================
 // Host services script sent to `ScriptHost.open(session, services)`
 
+// Both engines register deferred methods through the same trigger queue.
+// A macro inside a defmethod can run this queue while its own method is
+// still compiling. Retry only after the requested getter changes. Reading
+// the root directly still reports genuine dependency cycles.
+pub const MACRO_TRIGGER_SCRIPT: str = r"
+mh.queueTrigger = function(key) {
+  if (mh.dirtyTriggerKeys.indexOf(key) < 0) mh.dirtyTriggerKeys.push(key);
+};
+mh.retryDirtyTriggers = function() {
+  // A trigger can suspend again. Keep the remaining keys for the next pass.
+  for (let i = mh.dirtyTriggerKeys.length; i > 0; i--) {
+    mh.runTriggers(mh.dirtyTriggerKeys.shift());
+  }
+};
+mh.runTriggers = function(key) {
+  const list = mh.triggers[key];
+  if (!list) return;
+  for (let i = 0; i < list.length; i++) {
+    const entry = list[i];
+    if (entry.done) continue;
+    if (entry.waiting) {
+      const d = Object.getOwnPropertyDescriptor(mh.roots, entry.waiting.key);
+      if (d && d.get === entry.waiting.get) {
+        mh.queueTrigger(key);
+        return;
+      }
+      entry.waiting = null;
+    }
+    entry.done = true;
+    try {
+      entry.fn();
+    } catch (err) {
+      if (mh.neededDef !== null) {
+        entry.done = false;
+        const d = Object.getOwnPropertyDescriptor(mh.roots, mh.neededDef);
+        if (d && d.get) entry.waiting = {key: mh.neededDef, get: d.get};
+        mh.queueTrigger(key);
+      }
+      throw err;
+    }
+  }
+};
+"
+
 pub fn build_services_script() -> str {
     let rt_src = light_cljs.runtime_source_data.dev_runtime_source()
     let b = std.bytes.Bytes.with_capacity(rt_src.len() + 24576)
@@ -1161,15 +1205,13 @@ pub fn build_services_script() -> str {
     b.push_byte('\n')
     b.push_str(r"mh.runSrc = function(s) { return (0, eval)('(' + s + ')')(r); };")
     b.push_byte('\n')
-    b.push_str(r"mh.retryDirtyTriggers = function() { if (mh.dirtyTriggerKeys.length === 0) return; const ks = mh.dirtyTriggerKeys.slice(); mh.dirtyTriggerKeys.length = 0; for (let i = 0; i < ks.length; i++) mh.runTriggers(ks[i]); };")
+    b.push_str(MACRO_TRIGGER_SCRIPT)
     b.push_byte('\n')
     b.push_str(r"mh.runNsSideEffects = function(ns) { if (!ns || mh.nsSideEffectsDone[ns]) return; const list = mh.nsSideEffects[ns]; if (!list || list.length === 0) return; mh.nsSideEffectsDone[ns] = true; mh.pendingNsSeCount--; for (let i = 0; i < list.length; i++) { const e = list[i]; if (e.done) continue; e.done = true; try { e.fn(); } catch (err) { if (mh.neededDef !== null) { e.done = false; if (mh.nsSideEffectsDone[ns] !== false) { mh.nsSideEffectsDone[ns] = false; mh.pendingNsSeCount++; } } throw err; } } };")
     b.push_byte('\n')
     b.push_str(r"mh.addNsSideEffect = function(ns, fn) { let list = mh.nsSideEffects[ns]; if (!list) { list = []; mh.nsSideEffects[ns] = list; } const _src = typeof fn === 'string' ? fn : null; if (_src !== null) { for (let _i = 0; _i < list.length; _i++) if (list[_i].src === _src) return; } const _f = _src !== null ? (() => { mh.initDepth++; mh.initStack.push(ns || ''); try { mh.runSrc(_src); } finally { mh.initStack.pop(); mh.initDepth--; } }) : fn; list.push({ fn: _f, src: _src, done: false }); if (mh.nsSideEffectsDone[ns] !== false) { mh.nsSideEffectsDone[ns] = false; mh.pendingNsSeCount++; } };")
     b.push_byte('\n')
-    b.push_str(r"mh.runTriggers = function(key) { const list = mh.triggers[key]; if (!list || list.length === 0) return; for (let i = 0; i < list.length; i++) { const e = list[i]; if (e.done) continue; e.done = true; try { e.fn(); } catch (err) { if (mh.neededDef !== null) { e.done = false; if (mh.dirtyTriggerKeys.indexOf(key) < 0) mh.dirtyTriggerKeys.push(key); } throw err; } } };")
-    b.push_byte('\n')
-    b.push_str(r"mh.addTrigger = function(key, fn, ns) { let list = mh.triggers[key]; if (!list) { list = []; mh.triggers[key] = list; } const _src = typeof fn === 'string' ? fn : null; if (_src !== null) { for (let _i = 0; _i < list.length; _i++) if (list[_i].src === _src) return; } const _tNs = ns || (key && key.indexOf('/') >= 0 ? key.slice(0, key.indexOf('/')) : ''); const _f = _src !== null ? (() => { mh.initDepth++; mh.initStack.push(_tNs); try { mh.runSrc(_src); } finally { mh.initStack.pop(); mh.initDepth--; } }) : fn; list.push({ fn: _f, src: _src, done: false }); if (mh.forcedKeys[key] && mh.dirtyTriggerKeys.indexOf(key) < 0) mh.dirtyTriggerKeys.push(key); };")
+    b.push_str(r"mh.addTrigger = function(key, fn, ns) { let list = mh.triggers[key]; if (!list) { list = []; mh.triggers[key] = list; } const _src = typeof fn === 'string' ? fn : null; if (_src !== null) { for (let _i = 0; _i < list.length; _i++) if (list[_i].src === _src) return; } const _tNs = ns || (key && key.indexOf('/') >= 0 ? key.slice(0, key.indexOf('/')) : ''); const _f = _src !== null ? (() => { mh.initDepth++; mh.initStack.push(_tNs); try { mh.runSrc(_src); } finally { mh.initStack.pop(); mh.initDepth--; } }) : fn; list.push({ fn: _f, src: _src, done: false }); if (mh.forcedKeys[key]) mh.queueTrigger(key); };")
     b.push_byte('\n')
     b.push_str(r"mh.wrapTracedRead = function(key, val) { let cur = val; const g = function() { if (mh.traceReads) mh.traceEvents.push([1, key]); return cur; }; g.__traced = true; Object.defineProperty(mh.roots, key, { configurable: true, enumerable: true, get: g, set: function(v) { cur = v; mh.forcedKeys[key] = true; mh.runTriggers(key); } }); };")
     b.push_byte('\n')

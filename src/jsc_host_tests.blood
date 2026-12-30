@@ -100,6 +100,32 @@ priv fn mkdir_ok(path: str) -> Result<(), str> needs { std.sys.Fs } {
     try { std.sys.Fs.make_dir_all(path)?; .Ok(()) } catch { std.sys.IoError { kind, .. } => .Err(kind.message()) }
 }
 
+test "defmethod can expand a local macro before compile-time dispatch" {
+    let src = r#"
+        (ns demo.methods)
+        (defmacro decorate [v] (list 'str "method-" v))
+        (defmulti render identity)
+        (defmethod render :a [_] (decorate "a"))
+        (defmethod render :b [_] (decorate "b"))
+        (defmacro dispatch-both [] (str (render :a) "|" (render :b)))
+        (println (dispatch-both))
+    "#
+    provide { std.sys.MemFs } {
+        provide { std.tasks.Tasks.Deterministic } {
+            let b = compile_with_bbp([("demo/methods.cljs", src.clone())], "demo.methods", light_cljs.build_config.BuildConfiguration.new())
+            assert (b.ok() ?? "").contains("method-a|method-b")
+            if std.os.target() is .MacOs {
+                provide { light_cljs.jsc_host.JscFfi } {
+                    provide { std.Unsafe } {
+                        let j = compile_with_jsc([("demo/methods.cljs", src)], "demo.methods", light_cljs.build_config.BuildConfiguration.new())
+                        assert (j.ok() ?? "").contains("method-a|method-b")
+                    }
+                }
+            }
+        }
+    }
+}
+
 test "jsc macro expansion parity with bbp on helpers, gensyms, env, floats, surrogates, mutated js, and snapshots" {
     if !(std.os.target() is .MacOs) { return }
     let sem_src = "(ns demo.main)\n(defn helper [x] (list 'inc x))\n(defmacro via-helper [x] (helper x))\n(defmacro line-of [] (:line (meta &form)))\n(defmacro local-names [] (vec (sort (map str (keys (:locals &env))))))\n(defmacro ident [x] x)\n(defmacro my-and ([] true) ([x] x) ([x & more] `(let [v# ~x] (if v# (my-and ~@more) v#))))\n(defmacro traced [label & body] (let [start (gensym \"start\")] `(let [~start ~label r# (do ~@body)] [~start r#])))\n(defmacro nums [] [##NaN ##Inf ##-Inf -0.0 0.1 1e300 9007199254740993])\n(defmacro text [s] (str s \"\\u00e9 \\ud83d\\ude00 \\ud800\"))\n(defmacro same? [a] (identical? a (second &form)))\n(defmacro bump [o] (aset o \"x\" 2) o)\n(let [a 1 b 2] [(local-names) (via-helper 41) (line-of) (pr-str (nums)) (text \"x\") (same? (+ 1 2)) (my-and 1 2 3) (traced :t (+ 1 2)) (.-x (bump #js {:x 1}))])\n"

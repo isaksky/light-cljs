@@ -5907,6 +5907,10 @@ pub fn analyze_deferred_batch_with_scratch_slot(
                 .None
             }
             if item_isolated {
+                // JS global IDs belong to this unit's program. The next ordinary
+                // definition resumes batch_prog, even if this unit falls back.
+                a.js_globals_index.clear()
+                a.js_globals_indexed = 0
                 let (own_ns_mut_ok, changed_globals) = collect_changed_globals(a, ctx_ns, item_is_def_init)
                 let failed = res.is_err()
                     || (had_mh && a.macro_host.macros.len() != init_macros)

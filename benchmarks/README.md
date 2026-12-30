@@ -1,4 +1,16 @@
-# Expanded lexer measurements
+# Benchmarks
+
+The [50k and 200k comparison](three-way-comparison.md) covers clean builds,
+cached rebuilds, peak memory, bundle size and Node runtime for light-cljs,
+shadow-cljs and Clojurific. It includes the individual samples and
+[reproduction steps](three-way-comparison.md#reproduction).
+
+The [Penpot comparison](penpot-comparison.md) measures the light-cljs port
+and the upstream shadow-cljs frontend in development and release mode.
+The [Babashka runner](penpot-comparison.bb) works on temporary copies and
+records clean builds, unchanged rebuilds and rebuilds after a comment edit.
+See the [individual samples](results/penpot-2026-12-28.edn) and the
+[separate comparison of one and eight jobs](penpot-comparison.md#parallel-builds).
 
 [Seeded large projects](generated-project/README.md) generate reproducible 5k,
 200k, or 800k-line applications in Babashka for light-cljs/shadow-cljs comparisons,
@@ -111,7 +123,7 @@ red-black trees on Node (`node --expose-gc benchmarks/bplus-tree/run.mjs`).
 
 ## The shadow-cljs head-to-head
 
-`generated-project/compare.bb` is the one kit for light-cljs against shadow-cljs.
+`generated-project/compare.bb` compares light-cljs with shadow-cljs.
 It takes any directory with a `light-cljs.edn`, and a `shadow-cljs.edn` there
 or in `--shadow-dir`, and runs release builds of both:
 
@@ -141,12 +153,14 @@ against its oracle and `check-waste.bb --strict`; any other project's report
 gives the bytes and gzip size of the `.js` files each build wrote.
 
 ```sh
-# Generated projects: build an immutable binary and name it by commit first.
-cargo build --locked --release
-cp target/release/light-cljs /some/dir/light-cljs-$(git rev-parse --short=8 HEAD)
-bb benchmarks/generated-project/generate.bb /tmp/g200k --seed 42 --lines 200k
-bb benchmarks/generated-project/compare.bb /tmp/g200k --light /some/dir/light-cljs-SHA \
-  --leaf src/workload/babomhol.cljs --warm-jvm 4
+# Keep the benchmark binary separate from local development builds.
+work=$(mktemp -d)
+light="$work/light-cljs-$(git rev-parse --short=9 HEAD)"
+blood pkg fetch
+bb scripts/build_pgo.bb --out "$light"
+bb benchmarks/generated-project/generate.bb "$work/g200k" --seed 42 --lines 200k
+bb benchmarks/generated-project/compare.bb "$work/g200k" --light "$light" \
+  --leaf src/workload/jourklijo.cljs --warm-jvm 4
 
 # Any other project: name the builds when a file has several, and where shadow lives.
 bb benchmarks/generated-project/compare.bb PORT-DIR --light BIN --shadow-dir UPSTREAM-DIR \
@@ -223,6 +237,8 @@ Use [evaluator measurements](../docs/evaluator.md#verification-and-measurements)
 for the embedded V8 path. Run
 `cargo bench --locked --bench evaluator -- --iterations 20` for validated fresh,
 reused and bounded-loop/reset/recovery scenarios.
+
+## Expanded lexer measurements
 
 Measured October 7, 2026. These numbers measure raw tokenization, including
 comment tokens and reader prefixes. They exclude literal decoding/validation,

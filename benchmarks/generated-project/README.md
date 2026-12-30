@@ -7,6 +7,11 @@ Generated projects need no porting, npm packages, or external application code.
 The [re-frame shape](#the-re-frame-shape) is the exception: it is a runnable
 re-frame app that uses reagent, re-frame and React.
 
+To reproduce the README figures, use the
+[50k and 200k three-way benchmark](../three-way-comparison.md#reproduction).
+It runs these projects through light-cljs, shadow-cljs and Clojurific with
+Vite, then checks each timed Node run against the independent oracle.
+
 From the repository root:
 
 ```sh
@@ -35,8 +40,9 @@ the gitignored `research/` directory, not in the repository's source tree.
 Build the current compiler first, then work in the generated directory:
 
 ```sh
-cargo build --release --locked --bin light-cljs
-export LIGHT="$PWD/target/release/light-cljs"
+blood pkg fetch
+bb scripts/build_pgo.bb
+export LIGHT="$PWD/target/light-cljs"
 cd /tmp/cljs-5k
 
 # Independent Babashka interpreter of the generated model:
@@ -529,7 +535,7 @@ bb benchmarks/generated-project/test.bb
 # Also compile two seeds at light none/prepare/advanced and shadow dev/release,
 # compare four input/iteration pairs against the oracle, check waste
 # expectations, and fail on shadow warnings:
-bb benchmarks/generated-project/test.bb --light target/release/light-cljs --shadow
+bb benchmarks/generated-project/test.bb --light target/light-cljs --shadow
 ```
 
 The re-frame shape has its own tests in a separate region of `test.bb`:

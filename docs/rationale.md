@@ -149,11 +149,14 @@ Suppose a change makes a runtime helper larger but saves a few bytes
 at each call. We ship the helper once. An app with ten calls can get
 larger while an app with ten thousand calls gets smaller.
 
-How much JavaScript does each compiler ship? In the
-[November 2026 benchmarks](../benchmarks/runtime-vs-shadow.md#2026-11-24-the-real-workloads-after-the-second-round-light-cljs-1126),
-the light-cljs bundle was 4% smaller after gzip on the generated
-50,000-line project. The savings grew to 11% at 200,000 lines and
-14% at 800,000 lines. The TodoMVC bundle was 13% larger.
+In the [December 2026 comparison](../benchmarks/three-way-comparison.md),
+light-cljs produced a 219 KB gzipped bundle at 50,000 lines and a
+699 KB bundle at 200,000 lines. That saved 22.1% and 30.3% respectively
+compared with shadow-cljs on the same generated projects.
+
+The [November 2026 benchmarks](../benchmarks/runtime-vs-shadow.md#2026-11-24-the-real-workloads-after-the-second-round-light-cljs-1126)
+also covered a generated 800,000-line project and TodoMVC. In that run,
+the 800,000-line bundle was 14% smaller after gzip and TodoMVC was 13% larger.
 
 ## How fast is the application?
 
@@ -174,7 +177,7 @@ needs a [port](porting.md). We also leave out the Google Closure Library.
 That's a separate decision from how we optimize JavaScript. Applications
 and libraries that import `goog.*` need replacements for those functions.
 
-The [build benchmarks](../benchmarks/shadow-comparison.md) show large
+The [build benchmarks](../benchmarks/three-way-comparison.md) show large
 time savings on generated projects. For an app that relies heavily on
 JVM macros, porting can cost more time than faster builds save.
 
