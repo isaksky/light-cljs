@@ -61,7 +61,7 @@ priv fn clone_units(us: [light_cljs.dev_session.Unit]) -> Vec<light_cljs.dev_ses
 }
 
 priv fn line_col_of(text: str, byte_pos: u64) -> (u64, u64) {
-    let idx = light_cljs.parser.LineIndex.new(text)
+    let idx = katamari.syntax.LineIndex.new(text)
     idx.line_column(byte_pos) ?? (1, 1)
 }
 

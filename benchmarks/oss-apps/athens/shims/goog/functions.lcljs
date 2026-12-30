@@ -1,0 +1,15 @@
+(ns goog.functions)
+
+(defn debounce [f interval]
+  (let [timer (atom nil)]
+    (fn [& args]
+      (when-let [t @timer] (js/clearTimeout t))
+      (reset! timer (js/setTimeout #(do (reset! timer nil) (apply f args)) interval)))))
+
+(defn throttle [f interval]
+  (let [last-ts (atom 0)]
+    (fn [& args]
+      (let [now (js/Date.now)]
+        (when (>= (- now @last-ts) interval)
+          (reset! last-ts now)
+          (apply f args))))))

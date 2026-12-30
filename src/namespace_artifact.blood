@@ -283,7 +283,7 @@ pub enum DatumKind {
     String(Vec<u16>)
     Symbol { ns_units: Option<Vec<u16>>, name_units: Vec<u16> }
     Keyword { ns_units: Option<Vec<u16>>, name_units: Vec<u16> }
-    Collection { kind: light_cljs.parser.CollectionKind, children: Vec<Datum> }
+    Collection { kind: katamari.syntax.CollectionKind, children: Vec<Datum> }
     CompilerLiteral { kind: light_cljs.compiler_data.CompilerLiteralKind, payload: Box<Datum> }
 }
 

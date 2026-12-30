@@ -20,12 +20,6 @@ pub enum DateFormat {
     Utc
 }
 
-pub fn str_white_space(u: u16) -> bool {
-    (u >= 9 && u <= 13) || u == 32 || u == 160 || u == 5760
-        || (u >= 8192 && u <= 8202) || u == 8232 || u == 8233
-        || u == 8239 || u == 8287 || u == 12288 || u == 65279
-}
-
 pub fn append_padded(mut out: Vec<u8>, n: i64, width: i64) {
     let digits: Vec<u8> = []
     let x = n
@@ -195,10 +189,10 @@ priv fn date_number(units: [u16], mut s: DateCursor, min_digits: i64, max_digits
 pub fn parse_date_u16(units: [u16]) -> f64 {
     let nan = bbp.vm.date_core.date_nan()
     let s = DateCursor { i: 0, end: units.len().to_i64() }
-    while s.i < s.end && str_white_space(units[s.i.to_u64()]) {
+    while s.i < s.end && katamari.ecma.str_white_space(units[s.i.to_u64()]) {
         s.i = i64_add(s.i, 1)
     }
-    while s.i < s.end && str_white_space(units[i64_sub(s.end, 1).to_u64()]) {
+    while s.i < s.end && katamari.ecma.str_white_space(units[i64_sub(s.end, 1).to_u64()]) {
         s.end = i64_sub(s.end, 1)
     }
     let year: i64 = 0

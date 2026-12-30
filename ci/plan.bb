@@ -37,6 +37,8 @@
 
 (defn- blood-path? [f]
   (or (full-trigger-files f)
+      (str/starts-with? f "cli/")
+      (str/starts-with? f "katamari/")
       (str/starts-with? f "src/")
       (str/starts-with? f "c/")
       (str/starts-with? f "runtime/")
@@ -47,6 +49,7 @@
 (defn- wasm-path? [f]
   (or (str/starts-with? f "playground/")
       (str/starts-with? f "scripter/")
+      (str/starts-with? f "katamari/")
       (str/starts-with? f "src/")
       (str/starts-with? f "runtime/")
       (= f "workspace.blood")
@@ -67,6 +70,7 @@
   (or (str/starts-with? f "site/")
       (str/starts-with? f "docs/")
       (= f "README.md")
+      (= f "benchmarks/oss-apps/README.md")
       (= f "benchmarks/three-way-comparison.md")))
 
 (defn compute-plan

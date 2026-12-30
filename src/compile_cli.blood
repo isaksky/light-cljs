@@ -620,7 +620,7 @@ pub fn report_compile_stats(
     }
 }
 
-priv fn run_build_cmd(cmd: str, args: [str], release: bool) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, std.os.Libc, bbp.host.sys.BbpHostSys, light_cljs.jsc_host.JscFfi, std.Unsafe } {
+priv fn run_build_cmd(cmd: str, args: [str], release: bool) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, std.os.Libc, light_cljs.bbp.host.sys.BbpHostSys, light_cljs.jsc_host.JscFfi, std.Unsafe } {
     let f = CliCompileFlags.empty()
     let i: u64 = 1
     let parse_res = try {
@@ -1355,7 +1355,7 @@ priv fn run_debug_cmd(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
     }
     if mode == "lex" {
         let bytes: [u8] = source
-        let tok = light_cljs.tokenizer.Tokenizer.new()
+        let tok = katamari.tokenizer.Tokenizer.new()
         let out = std.bytes.Bytes.new()
         let has_err = false
         while tok.next(bytes) is .Some(t) {
@@ -1371,7 +1371,7 @@ priv fn run_debug_cmd(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
     }
     let tree = light_cljs.parser.parse(source) catch {
         err => {
-            let lines = light_cljs.parser.LineIndex.new(source)
+            let lines = katamari.syntax.LineIndex.new(source)
             let (ln, col) = lines.line_column(err.span.start) ?? (1, 1)
             eprintln_err("light-cljs: $ln:$col: ${err.message()} (bytes ${err.span.start}..${err.span.end})")
             return 1
@@ -1398,7 +1398,7 @@ priv fn run_debug_cmd(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
     let asserts_on = !(f.elide_asserts ?? false)
     let ares = light_cljs.analyzer.analyze_named_with_warnings(source_name, source, tree, f.options, .None, asserts_on) catch {
         err => {
-            let lines = light_cljs.parser.LineIndex.new(source)
+            let lines = katamari.syntax.LineIndex.new(source)
             let (ln, col) = lines.line_column(err.span.start) ?? (1, 1)
             eprintln_err("light-cljs: $ln:$col: ${err.message()} (bytes ${err.span.start}..${err.span.end})")
             return 1
@@ -1438,7 +1438,7 @@ priv fn run_debug_cmd(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
     rc
 }
 
-pub fn run_compile_cmd(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, std.os.Libc, bbp.host.sys.BbpHostSys, light_cljs.jsc_host.JscFfi, std.Unsafe } {
+pub fn run_compile_cmd(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, std.os.Libc, light_cljs.bbp.host.sys.BbpHostSys, light_cljs.jsc_host.JscFfi, std.Unsafe } {
     if args.len() > 1 && !args[1].starts_with("-") {
         return light_cljs.config_cli.run_config_cmd("compile", args.view_of(), false)
     }
@@ -1547,7 +1547,7 @@ priv fn fast_cfg_parse_jobs(val: str) -> Option<light_cljs.scheduler.Slots> {
     if r is .Some(n) { light_cljs.scheduler.Slots.new(n) } else { .None }
 }
 
-priv fn try_run_fast_config_release(args: [str]) -> Option<u8> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, std.os.Libc, bbp.host.sys.BbpHostSys, std.Unsafe } {
+priv fn try_run_fast_config_release(args: [str]) -> Option<u8> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, std.os.Libc, light_cljs.bbp.host.sys.BbpHostSys, std.Unsafe } {
     if args.len() < 2 || args[1].starts_with("-") { return .None }
     if args.len() > 2 && !args[2].starts_with("-") { return .None }
     let build_name = args[1]
@@ -2070,7 +2070,7 @@ priv fn try_run_fast_config_release(args: [str]) -> Option<u8> needs { std.sys.E
     .Some(0)
 }
 
-pub fn run_release_cmd(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, std.os.Libc, bbp.host.sys.BbpHostSys, light_cljs.jsc_host.JscFfi, std.Unsafe } {
+pub fn run_release_cmd(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, std.os.Libc, light_cljs.bbp.host.sys.BbpHostSys, light_cljs.jsc_host.JscFfi, std.Unsafe } {
     if args.len() > 1 && !args[1].starts_with("-") {
         if try_run_fast_config_release(args.view_of()) is .Some(rc) {
             return rc

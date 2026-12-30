@@ -17,7 +17,7 @@ pub enum MacroDeltaOp {
     SetGensymScope { scope_id: u64, sub: u64 }
     EvalUnit { unit_js: str, gsp: Vec<u8> }
     RegisterMacro { key: str, unit_js: str, gsp: Vec<u8> }
-    DefineLazy { ns: str, names: Vec<str>, triggers: Vec<str>, unit_js: str, once: bool }
+    DefineLazy { ns: str, names: Vec<str>, triggers: Vec<str>, unit_js: str, once: bool, registry: bool }
     DefineDemand { key: str, triggers: Vec<str> }
     AddTrigger { ns: str, triggers: Vec<str>, unit_js: str }
     AddNsSideEffect { ns: str, unit_js: str }
@@ -47,8 +47,8 @@ priv fn clone_delta_op(op: MacroDeltaOp) -> MacroDeltaOp {
         .SetGensymScope { scope_id, sub } => .SetGensymScope { scope_id, sub }
         .EvalUnit { unit_js, gsp } => .EvalUnit { unit_js: unit_js.clone(), gsp: clone_u8_vec(gsp) }
         .RegisterMacro { key, unit_js, gsp } => .RegisterMacro { key: key.clone(), unit_js: unit_js.clone(), gsp: clone_u8_vec(gsp) }
-        .DefineLazy { ns, names, triggers, unit_js, once } => .DefineLazy {
-            ns: ns.clone(), names: clone_str_vec(names.view_of()), triggers: clone_str_vec(triggers.view_of()), unit_js: unit_js.clone(), once
+        .DefineLazy { ns, names, triggers, unit_js, once, registry } => .DefineLazy {
+            ns: ns.clone(), names: clone_str_vec(names.view_of()), triggers: clone_str_vec(triggers.view_of()), unit_js: unit_js.clone(), once, registry
         }
         .DefineDemand { key, triggers } => .DefineDemand {
             key: key.clone(), triggers: clone_str_vec(triggers.view_of())
@@ -93,10 +93,11 @@ priv fn unit_uses_ns_reg(unit: str) -> bool {
     unit.contains("findNs")
         || unit.contains("allNs")
         || unit.contains("theNs")
-        || unit.contains("currentNs")
+        // Only the code reader resolves syntax quotes and auto-keywords
+        // against the current namespace. The EDN and cljs.reader profiles
+        // have neither operation (ednReadString and readerReadString).
         || unit.contains("readString")
-        || unit.contains("ReadString")
-        || unit.contains("TagParser")
+        || unit.contains(".core.read(")
         || unit.contains("registerReaderNamespace")
         || unit.contains("macroReaderFunction")
         || unit.contains("nsResolve")
@@ -121,8 +122,12 @@ pub struct DeferredMacroForm {
 }
 
 pub struct MacroHost {
+    pub guard_lazy_triggers: bool = false
+    pub has_guarded_trigger: bool = false
     booted: bool
     vm: bbp.vm.eval_core.SessionVm
+    worker_sources: Vec<str>
+    compact_replay: bool
     manifest: Option<light_cljs.runtime_manifest.RuntimeManifest>
     terse: Option<light_cljs.terse.TerseRuntime>
     pub macros: Set<str>
@@ -204,6 +209,7 @@ pub struct MacroHost {
     delta_compiled_up_to: u64
     record_deltas: bool
     macro_dep_ns: Set<str>
+    direct_only: Set<str> = Set.new()
     macro_dep_ns_count: u64
     macro_dep_rc_count: u64
     macro_dep_req_count: u64
@@ -368,6 +374,8 @@ pub fn MacroHost.new() -> MacroHost {
     MacroHost {
         booted: false
         vm: bbp.vm.eval_core.SessionVm.new()
+        worker_sources: []
+        compact_replay: false
         manifest: .None
         terse: .None
         macros: Set.new()
@@ -590,7 +598,7 @@ pub fn MacroHost.new() -> MacroHost {
     }
 }
 
-pub fn MacroHost.destroy_jit(mut mh: MacroHost) needs { bbp.host.sys.BbpHostSys } {
+pub fn MacroHost.destroy_jit(mut mh: MacroHost) needs { light_cljs.bbp.host.sys.BbpHostSys } {
     mh.jit_cache.destroy()
     mh.jit_loops = bbp.vm.numeric_loop.LoopCache.new()
 }
@@ -841,7 +849,7 @@ pub fn MacroHost.compact_watch_scripts(mut mh: MacroHost) -> bool {
     true
 }
 
-pub fn MacroHost.collect_garbage_if_dirty(mut mh: MacroHost) needs { bbp.host.sys.BbpHostSys } {
+pub fn MacroHost.collect_garbage_if_dirty(mut mh: MacroHost) needs { light_cljs.bbp.host.sys.BbpHostSys } {
     if !mh.booted { return }
     if mh.watching && mh.vm.script_collection_due() {
         mh.collect_garbage()
@@ -1034,6 +1042,8 @@ priv fn MacroHost.install_cljs_intrinsics(mut mh: MacroHost, core_v: bbp.vm.valu
     let str_hash_map = mh.vm.heap.intern_str("hash-map")
     mh.vm.heap.cljs_intrin.fid_to_op.clear()
     let c = core_v
+    let entry_ctor = mh.vm.heap.get_prop(c, "MapEntry")
+    mh.vm.heap.cljs_intrin.proto_entry = obj_oid_or_zero(mh.vm.heap.get_prop(entry_ctor, "prototype"))
     let atom_ctor = mh.vm.heap.get_prop(c, "Atom")
     let proto_atom_oid = obj_oid_or_zero(mh.vm.heap.get_prop(atom_ctor, "prototype"))
     let proto_kw_base = mh.vm.heap.objs[mh.proto_kw_oid.to_u64()].proto ?? 0
@@ -1213,7 +1223,10 @@ priv fn MacroHost.install_cljs_intrinsics(mut mh: MacroHost, core_v: bbp.vm.valu
     register_cljs_op(mut mh.vm.heap, mh.vm.heap.get_prop(c, "isFalse"), bbp.vm.eval_core.CLJS_OP_IS_FALSE)
     register_cljs_op(mut mh.vm.heap, mh.vm.heap.get_prop(c, "isUndefined"), bbp.vm.eval_core.CLJS_OP_IS_UNDEF)
     register_cljs_op(mut mh.vm.heap, mh.vm.heap.get_prop(c, "isArray"), bbp.vm.eval_core.CLJS_OP_IS_ARRAY)
+    register_cljs_op(mut mh.vm.heap, mh.vm.heap.get_prop(c, "drop"), bbp.vm.eval_core.CLJS_OP_DROP)
     register_cljs_op(mut mh.vm.heap, mh.vm.heap.get_prop(c, "notEmpty"), bbp.vm.eval_core.CLJS_OP_NOT_EMPTY)
+    register_runtime_fn_by_name(mut mh.vm, "cons", bbp.vm.eval_core.CLJS_OP_CONS)
+    register_runtime_fn_by_name(mut mh.vm, "truth", bbp.vm.eval_core.CLJS_OP_BOOLEAN)
     register_runtime_fn_by_name(mut mh.vm, "fixedFn1", bbp.vm.eval_core.CLJS_OP_FIXED_FN1)
     register_runtime_fn_by_name(mut mh.vm, "fixedFn2", bbp.vm.eval_core.CLJS_OP_FIXED_FN2)
     register_runtime_fn_by_name(mut mh.vm, "call0", bbp.vm.eval_core.CLJS_OP_CALL0)
@@ -1601,7 +1614,7 @@ pub fn MacroHost.set_record_deltas(mut mh: MacroHost, v: bool) {
     mh.record_deltas = v
     if mh.host_session.is_some() || (std.os.target() is .Wasm) { return }
     if !v && mh.booted {
-        configure_worker_macro_gc(mut mh.vm)
+        configure_worker_macro_gc(mut mh.vm, mh.memory_limit)
     }
 }
 
@@ -1649,8 +1662,13 @@ pub fn MacroHost.delta_len(mh: MacroHost) -> u64 {
 }
 
 pub fn MacroHost.clone_delta_log(mh: MacroHost) -> Vec<MacroDeltaOp> {
-    let out: Vec<MacroDeltaOp> = Vec.with_capacity(mh.delta_log.len())
-    for i in 0..mh.delta_log.len() {
+    mh.clone_delta_since(0)
+}
+
+pub fn MacroHost.clone_delta_since(mh: MacroHost, start: u64) -> Vec<MacroDeltaOp> {
+    if start >= mh.delta_log.len() { return [] }
+    let out: Vec<MacroDeltaOp> = Vec.with_capacity(mh.delta_log.len() - start)
+    for i in start..mh.delta_log.len() {
         out.push(clone_delta_op(mh.delta_log[i]))
     }
     out
@@ -1658,9 +1676,7 @@ pub fn MacroHost.clone_delta_log(mh: MacroHost) -> Vec<MacroDeltaOp> {
 
 pub fn MacroHost.ensure_base_bbps(mut mh: MacroHost) -> Result<Vec<u8>, str> {
     if mh.base_bbps_cache is .Some(bs) {
-        let copy: Vec<u8> = Vec.with_capacity(bs.len())
-        for b in bs { copy.push(b) }
-        return .Ok(move copy)
+        return .Ok(clone_u8_vec(bs))
     }
     let vm = boot_base_macro_vm()?
     let ctrl = bbp.vm.snapshot.SnapControl.default()
@@ -1668,8 +1684,7 @@ pub fn MacroHost.ensure_base_bbps(mut mh: MacroHost) -> Result<Vec<u8>, str> {
         return .Err("macro host base BBPS capture failed: ${ctrl.error}")
     }
     let img = bbp.vm.service_image.encode(snap)
-    let ret: Vec<u8> = Vec.with_capacity(img.len())
-    for b in img { ret.push(b) }
+    let ret = clone_u8_vec(img)
     mh.base_bbps_cache = .Some(move img)
     .Ok(move ret)
 }
@@ -1775,6 +1790,10 @@ pub fn MacroHost.is_fn_var(mh: MacroHost, key: str) -> bool {
 pub fn MacroHost.set_runtime_var_kind(mut mh: MacroHost, key: str, is_fn: bool) {
     let kind: str = if is_fn { "fn-var" } else { "var" }
     set_prog_kind(mut mh, key, kind)
+}
+
+pub fn MacroHost.install_base_bbps(mut mh: MacroHost, move image: Vec<u8>) {
+    mh.base_bbps_cache = .Some(move image)
 }
 
 pub fn MacroHost.set_base_bbps(mut mh: MacroHost, bytes: [u8]) {
@@ -1938,14 +1957,34 @@ priv fn MacroHost.enable_classify(mut mh: MacroHost) {
 }
 
 priv fn MacroHost.note_unit_ns_reg(mut mh: MacroHost, unit: str) {
-    if !mh.uses_ns_reg && unit_uses_ns_reg(unit) {
+    if (!mh.uses_classify || !mh.uses_ns_reg) && (unit_uses_ns_reg(unit) || unit.contains("TagParser")) {
+        mh.enable_ns_reg()
+        mh.enable_classify()
+    }
+}
+
+// The coordinator maintains the registry even for lazy helpers. Merely
+// installing one does not observe the prefix. Workers defer such helpers
+// to the coordinator if a macro actually reads them (see replay_deltas).
+priv fn MacroHost.note_lazy_ns_reg(mut mh: MacroHost, unit: str) -> bool {
+    if mh.uses_ns_reg && !mh.record_deltas { return false }
+    if !unit_uses_ns_reg(unit) {
+        // Tag registration mutates per-engine state, independent of the
+        // namespace registry. Keep a worker demand guard for that case.
+        return unit.contains("TagParser")
+    }
+    if !mh.guard_lazy_triggers { mh.enable_ns_reg() }
+    true
+}
+
+priv fn MacroHost.enable_ns_reg(mut mh: MacroHost) {
+    if !mh.uses_ns_reg {
         mh.uses_ns_reg = true
         mh.synced_ns_reg_ns = 0
         mh.synced_ns_reg_globals = 0
         mh.synced_ns_reg_rc = 0
         mh.synced_ns_reg_macros = 0
         mh.ns_reg_dirty_ns.clear()
-        mh.enable_classify()
     }
 }
 
@@ -2876,6 +2915,7 @@ pub fn MacroHost.register_on_demand_def_sh(
                 ns: move d_ns
                 names: [key.clone()]
                 triggers: []
+                registry: unit_uses_ns_reg(unit_js) || unit_js.contains("TagParser")
                 unit_js: move lazy_js
                 once
             })
@@ -2899,6 +2939,7 @@ pub fn MacroHost.register_on_demand_def_sh(
                 ns: move d_ns
                 names: [key.clone()]
                 triggers: []
+                registry: unit_uses_ns_reg(unit_js) || unit_js.contains("TagParser")
                 unit_js: move lazy_js
                 once
             })
@@ -2939,7 +2980,14 @@ pub fn MacroHost.register_on_demand_side_effect_sh(
         }
         let _ = mh.on_demand_compiled.insert(key.clone())
         if mh.record_deltas {
-            mh.delta_log.push(.EvalUnit { unit_js: move wrapped, gsp: [] })
+            mh.delta_log.push(.DefineLazy {
+                ns: ""
+                names: [key.clone()]
+                triggers: []
+                registry: unit_uses_ns_reg(unit_js) || unit_js.contains("TagParser")
+                unit_js: move wrapped
+                once: false
+            })
         }
         return .Ok(())
     }
@@ -2954,7 +3002,14 @@ pub fn MacroHost.register_on_demand_side_effect_sh(
         }
         let _ = mh.on_demand_compiled.insert(key.clone())
         if mh.record_deltas {
-            mh.delta_log.push(.EvalUnit { unit_js: move wrapped, gsp: [] })
+            mh.delta_log.push(.DefineLazy {
+                ns: ""
+                names: [key.clone()]
+                triggers: []
+                registry: unit_uses_ns_reg(unit_js) || unit_js.contains("TagParser")
+                unit_js: move wrapped
+                once: false
+            })
         }
         return .Ok(())
     }
@@ -3016,6 +3071,7 @@ pub fn MacroHost.register_on_demand_bundle_sh(
                     ns: ns.clone()
                     names: clone_str_vec(names)
                     triggers: clone_str_vec(trigger_keys)
+                    registry: unit_uses_ns_reg(unit_js) || unit_js.contains("TagParser")
                     unit_js: unit_js.clone()
                     once: false
                 })
@@ -3043,6 +3099,7 @@ pub fn MacroHost.register_on_demand_bundle_sh(
                     ns: ns.clone()
                     names: clone_str_vec(names)
                     triggers: clone_str_vec(trigger_keys)
+                    registry: unit_uses_ns_reg(unit_js) || unit_js.contains("TagParser")
                     unit_js: unit_js.clone()
                     once: false
                 })
@@ -3249,12 +3306,13 @@ pub fn MacroHost.queue_units(
             let unit = if cur_ei == mapped_root { mapped.clone() } else {
                 light_cljs.emitter.emit_interactive_expr(prog, manifest, tr, light_cljs.ir.ExprId { index: cur_ei })
             }
-            mh.note_unit_ns_reg(unit)
+            let registry = mh.note_lazy_ns_reg(unit)
             if watch {
                 mh.park_watch_unit(info.ns, .DefineLazy {
                     ns: info.ns.clone()
                     names: move info.names
                     triggers: move info.trigger_keys
+                    registry
                     unit_js: move unit
                     once: info.once
                 })
@@ -3267,6 +3325,7 @@ pub fn MacroHost.queue_units(
                         ns: info.ns.clone()
                         names: move info.names
                         triggers: move info.trigger_keys
+                        registry
                         unit_js: move unit
                         once: info.once
                     }, false)
@@ -3276,6 +3335,7 @@ pub fn MacroHost.queue_units(
                     ns: info.ns.clone()
                     names: move info.names
                     triggers: move info.trigger_keys
+                    registry
                     unit_js: move unit
                     once: info.once
                 }, false))
@@ -3531,7 +3591,7 @@ priv fn MacroHost.flush_pending_units(mut mh: MacroHost) -> Result<(), str> {
 priv fn MacroHost.configure_watch_vm(mut mh: MacroHost) {
     mh.vm.track_scripts()
     if mh.memory_limit is .Some(limit) && limit < 67108864 {
-        configure_worker_macro_gc(mut mh.vm)
+        configure_worker_macro_gc(mut mh.vm, mh.memory_limit)
     } else {
         mh.vm.heap.gc_worker_mode = false
         mh.vm.set_gc_thresholds(147456, 2097152, 8388608)
@@ -3578,8 +3638,26 @@ priv fn MacroHost.has_macro_dep_trigger(mh: MacroHost, keys: [str]) -> bool {
     } else { false }
 }
 
+// A macro that only constructs data still needs its own namespace's
+// extensions. Defer transitive imports until a helper, effect or a
+// dependent macro can read that namespace's application globals.
+priv fn MacroHost.add_macro_provider(mut mh: MacroHost, ns: str, js: str) {
+    if mh.guard_lazy_triggers && !mh.uses_classify && js.starts_with(light_cljs.emitter.INTERACTIVE_OPEN) {
+        let body: view str = js[light_cljs.emitter.INTERACTIVE_OPEN.len()..js.len()]
+        if !body.contains("globalThis") && !body.contains("classify") && !body.contains("eval(") && !unit_uses_ns_reg(body) {
+            if mh.macro_dep_ns.insert(ns.clone()) {
+                let _ = mh.direct_only.insert(ns.clone())
+                mh.dirty_dep_ns.push(ns.clone())
+                mh.recheck_undrained_ns.push(ns.clone())
+            }
+            return
+        }
+    }
+    mh.add_macro_dep_ns(ns)
+}
+
 pub fn MacroHost.add_macro_dep_ns(mut mh: MacroHost, ns: str) {
-    if mh.macro_dep_ns.insert(ns.clone()) {
+    if mh.macro_dep_ns.insert(ns.clone()) || mh.direct_only.remove(ns) {
         mh.dirty_dep_ns.push(ns.clone())
         mh.recheck_undrained_ns.push(ns.clone())
     }
@@ -3641,6 +3719,7 @@ priv fn macro_bridge_source() -> str {
     bridge_b.push_str(r"mh.addTrigger = function(key, fn, ns) { let list = mh.triggers[key]; if (!list) { list = []; mh.triggers[key] = list; } const _src = typeof fn === 'string' ? fn : null; if (_src !== null) { for (let _i = 0; _i < list.length; _i++) if (list[_i].src === _src) return; } const _tNs = ns || (key && key.indexOf('/') >= 0 ? key.slice(0, key.indexOf('/')) : ''); const _f = _src !== null ? (() => { mh.initDepth++; mh.initStack.push(_tNs); try { mh.runSrc(_src); } finally { mh.initStack.pop(); mh.initDepth--; } }) : fn; list.push({ fn: _f, src: _src, done: false }); if (mh.forcedKeys[key]) mh.queueTrigger(key); }; ")
     bridge_b.push_str(r"mh.wrapTracedRead = function(key, val) { let cur = val; const g = function() { if (mh.traceReads) mh.traceEvents.push([1, key]); return cur; }; g.__traced = true; Object.defineProperty(mh.roots, key, { configurable: true, enumerable: true, get: g, set: function(v) { cur = v; mh.forcedKeys[key] = true; mh.runTriggers(key); } }); }; ")
     bridge_b.push_str(r"mh.defineLazy = function(ns, names, fn, once) { const roots = mh.roots; let ran = false; const active = []; for (let i = 0; i < names.length; i++) { const n = names[i]; if (once && Object.prototype.hasOwnProperty.call(roots, n)) { const desc = Object.getOwnPropertyDescriptor(roots, n); if (desc && (!desc.get || desc.get.__traced)) continue; } active.push(n); } if (active.length === 0) return; const _iNs = ns || (active.length > 0 && active[0].indexOf('/') >= 0 ? active[0].slice(0, active[0].indexOf('/')) : ''); const _run = typeof fn === 'string' ? (() => mh.runSrc(fn)) : fn; const install = function(n) { Object.defineProperty(roots, n, { configurable: true, enumerable: true, get: function() { force(); return roots[n]; }, set: function(v) { Object.defineProperty(roots, n, { value: v, writable: true, configurable: true, enumerable: true }); mh.forcedKeys[n] = true; mh.runTriggers(n); } }); }; const force = function() { if (ran) return; ran = true; const pf = new Array(active.length); for (let i = 0; i < active.length; i++) { const n = active[i]; pf[i] = !!mh.forcedKeys[n]; mh.forcedKeys[n] = true; delete roots[n]; } try { mh.initDepth++; mh.initStack.push(_iNs); try { _run(); } finally { mh.initStack.pop(); mh.initDepth--; } } catch (err) { if (mh.neededDef !== null) { ran = false; for (let i = 0; i < active.length; i++) { const n = active[i]; if (!pf[i]) delete mh.forcedKeys[n]; install(n); } } throw err; } if (mh.traceReads) { mh.traceEvents.push([0, active[0], 1]); for (let i = 0; i < active.length; i++) { const n = active[i]; mh.wrapTracedRead(n, roots[n]); } } if (ns) mh.runNsSideEffects(ns); for (let i = 0; i < active.length; i++) mh.runTriggers(active[i]); }; for (let i = 0; i < active.length; i++) { if (!once) delete mh.forcedKeys[active[i]]; install(active[i]); } }; ")
+    bridge_b.push_str(r"mh.defineWorkerLazy = function(ns, key, index) { const roots = mh.roots; delete mh.forcedKeys[key]; Object.defineProperty(roots, key, { configurable: true, enumerable: true, get: function() { const src = __bbpHostCall('lazy:' + index); mh.defineLazy(ns, [key], src, false); return roots[key]; }, set: function(v) { Object.defineProperty(roots, key, { value: v, writable: true, configurable: true, enumerable: true }); mh.forcedKeys[key] = true; mh.runTriggers(key); } }); }; ")
     bridge_b.push_str(r"mh.defineLazyWithTriggers = function(ns, names, triggers, src, once) { mh.defineLazy(ns, names, src, once); const first = names[0]; for (let i = 0; i < triggers.length; i++) mh.addTrigger(triggers[i], () => mh.roots[first]); }; ")
     bridge_b.push_str(r"mh.defineDemand = function(key) { const roots = mh.roots; Object.defineProperty(roots, key, { configurable: true, enumerable: true, get: function() { mh.neededDef = key; throw { __lightNeedDef: key }; }, set: function(v) { Object.defineProperty(roots, key, { value: v, writable: true, configurable: true, enumerable: true }); mh.forcedKeys[key] = true; mh.runTriggers(key); } }); }; ")
     bridge_b.push_str(r"mh.defineDemandWithTriggers = function(key, triggers) { mh.defineDemand(key); for (let i = 0; i < triggers.length; i++) mh.addTrigger(triggers[i], () => { if (Object.prototype.hasOwnProperty.call(mh.roots, key)) mh.roots[key]; }); }; ")
@@ -3705,9 +3784,9 @@ priv fn macro_bridge_source() -> str {
     bridge_b.push_str(r"return inner; }; ")
     bridge_b.push_str(r"mh.putMacroMeta = function(ns, name, metaDesc) { mh.macrosMetaMap = r.core.assoc(mh.macrosMetaMap, r.symbol(ns, name), mh.fromDesc(metaDesc)); return null; }; ")
     bridge_b.push_str(r"mh.putMacroMetaJson = function(ns, name, s) { return mh.putMacroMeta(ns, name, JSON.parse(s)); }; ")
-    bridge_b.push_str(r"mh.setEnvBase = function(nsName, fileStr, reqFlat, refersFlat, excludesArr) { ")
+    bridge_b.push_str(r"mh.setEnvBase = function(nsName, fileStr, reqFlat, refersFlat, excludesArr, requires) { if (requires == null) { ")
     bridge_b.push_str(r"const reqPairs = new Array(reqFlat.length); for (let i = 0; i < reqFlat.length; i += 2) { reqPairs[i] = r.symbol(null, reqFlat[i]); reqPairs[i + 1] = r.symbol(null, reqFlat[i + 1]); } ")
-    bridge_b.push_str(r"const nsMap = r.mapFromArray([mh.kwName, r.symbol(null, nsName), mh.kwReqs, r.mapFromArray(reqPairs)]); ")
+    bridge_b.push_str(r"requires = r.mapFromArray(reqPairs); } const nsMap = r.mapFromArray([mh.kwName, r.symbol(null, nsName), mh.kwReqs, requires]); ")
     bridge_b.push_str(r"const refN = (refersFlat.length / 3) | 0; const refVecs = new Array(refN); for (let i = 0; i < refN; i++) { const o = i * 3; refVecs[i] = r.vectorFromArray([refersFlat[o], refersFlat[o + 1], refersFlat[o + 2]]); } ")
     bridge_b.push_str(r"const rctxMap = r.mapFromArray([mh.kwRefers, r.vectorFromArray(refVecs), mh.kwExcl, r.vectorFromArray(excludesArr)]); ")
     bridge_b.push_str(r"mh.envBase = { ns: nsMap, nsName: nsName, nsObj: nsName ? r.core.createNs(r.symbol(null, nsName)) : null, file: fileStr, rctx: rctxMap }; return null; }; ")
@@ -3784,7 +3863,7 @@ priv fn macro_cache_extra() -> str {
 
 pub fn MacroHost.base_bbps_cache_key() -> str {
     let rt_src = light_cljs.runtime_source_data.dev_runtime_source()
-    bbp.vm.runtime_cache.cache_key_hex("mh-v32", rt_src, macro_cache_extra())
+    bbp.vm.runtime_cache.cache_key_hex("mh-v33", rt_src, macro_cache_extra())
 }
 
 priv fn boot_base_macro_vm() -> Result<bbp.vm.eval_core.SessionVm, str> {
@@ -3864,20 +3943,26 @@ priv fn configure_macro_gc(mut vm: bbp.vm.eval_core.SessionVm) {
     vm.heap.gc_buf_bytes_threshold = if want_bufs > 67108864 { want_bufs } else { 67108864 }
 }
 
-priv fn configure_worker_macro_gc(mut vm: bbp.vm.eval_core.SessionVm) {
+priv fn configure_worker_macro_gc(mut vm: bbp.vm.eval_core.SessionVm, limit: Option<u64>) {
+    // A larger nursery pays off on long-lived engines with room for it.
+    // Keep the small worker setting for low-budget builds and watch mode.
+    let small = limit is .Some(cap) && cap < 134217728
     vm.heap.gc_worker_mode = true
-    vm.heap.gc_min_objs = 32768
-    vm.heap.gc_min_units = 524288
+    vm.heap.gc_min_objs = if small { 32768 } else { 126976 }
+    vm.heap.gc_min_units = if small { 524288 } else { 1572864 }
     vm.heap.gc_min_buf_bytes = 8388608
-    vm.heap.gc_byte_threshold = 33554432
+    vm.heap.gc_byte_threshold = if small { 33554432 } else { 67108864 }
+    if limit is .Some(cap) && cap > 1 {
+        vm.heap.gc_byte_threshold = std.num.min(vm.heap.gc_byte_threshold, cap / 2)
+    }
     let live_objs = vm.heap.objs.len()
     let live_strs = vm.heap.strings.len()
     let live_ent = if live_objs > live_strs { live_objs } else { live_strs }
     let want_ent = live_ent * 2
     let want_units = vm.heap.units.len() * 2
     let want_bufs = vm.heap.gc_buf_bytes * 2
-    vm.heap.gc_threshold = if want_ent > 32768 { want_ent } else { 32768 }
-    vm.heap.gc_units_threshold = if want_units > 524288 { want_units } else { 524288 }
+    vm.heap.gc_threshold = std.num.max(want_ent, vm.heap.gc_min_objs)
+    vm.heap.gc_units_threshold = std.num.max(want_units, vm.heap.gc_min_units)
     vm.heap.gc_buf_bytes_threshold = if want_bufs > 8388608 { want_bufs } else { 8388608 }
 }
 
@@ -3917,7 +4002,7 @@ priv fn MacroHost.ensure_booted(mut mh: MacroHost) -> Result<(), str> {
     } else if mh.record_deltas {
         configure_macro_gc(mut mh.vm)
     } else {
-        configure_worker_macro_gc(mut mh.vm)
+        configure_worker_macro_gc(mut mh.vm, mh.memory_limit)
     }
     mh.rebind_handles()
     let cfg_oid = mh.config_map_oid.to_u64()
@@ -4214,7 +4299,7 @@ priv fn write_base_bbps_atomic(path: str, bytes: [u8]) -> bool needs { std.sys.F
 
 pub fn MacroHost.load_or_build_base_bbps_in(dir: str) -> Option<Vec<u8>> needs { std.sys.Fs } {
     let key = MacroHost.base_bbps_cache_key()
-    let path = std.path.join_in(std.path.host_flavor(), dir, bbp.vm.runtime_cache.image_filename("mh-v32", key))
+    let path = std.path.join_in(std.path.host_flavor(), dir, bbp.vm.runtime_cache.image_filename("mh-v33", key))
     if std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => false } {
         if (try std.sys.Fs.read(path)) is .Ok(bytes) {
             if bbp.vm.service_image.validate_checksum(bytes.view_of()) {
@@ -4240,7 +4325,7 @@ pub fn MacroHost.load_or_build_base_bbps_in(dir: str) -> Option<Vec<u8>> needs {
 
 pub fn MacroHost.boot_cached() -> Result<MacroHost, str> needs { std.sys.Env, std.sys.Fs } {
     let key = MacroHost.base_bbps_cache_key()
-    if bbp.vm.runtime_cache.load_cached_image("mh-v32", key) is .Some(bytes) {
+    if bbp.vm.runtime_cache.load_cached_image("mh-v33", key) is .Some(bytes) {
         let ctrl = bbp.vm.snapshot.SnapControl.default()
         if bbp.vm.service_image.install_trusted_image(bytes.view_of(), mut ctrl) is .Some(vm) {
             return .Ok(finalize_macro_host(move vm))
@@ -4250,7 +4335,7 @@ pub fn MacroHost.boot_cached() -> Result<MacroHost, str> needs { std.sys.Env, st
     let ctrl = bbp.vm.snapshot.SnapControl.default()
     if bbp.vm.snapshot.capture(vm, mut ctrl) is .Some(snap) {
         let img = bbp.vm.service_image.encode(snap)
-        let _ = bbp.vm.runtime_cache.save_cached_image("mh-v32", key, img)
+        let _ = bbp.vm.runtime_cache.save_cached_image("mh-v33", key, img)
     }
     .Ok(finalize_macro_host(move vm))
 }
@@ -4361,7 +4446,7 @@ pub fn MacroHost.fork_worker(mh: MacroHost) -> Result<MacroHost, str> {
     for i in 0..mh.ns_reg_dirty_ns.len() {
         child.ns_reg_dirty_ns.push(mh.ns_reg_dirty_ns[i].clone())
     }
-    configure_worker_macro_gc(mut child.vm)
+    configure_worker_macro_gc(mut child.vm, mh.memory_limit)
     child.cached_env_ns = mh.cached_env_ns.clone()
     child.cached_env_sig = mh.cached_env_sig
     child.has_macro_redef = mh.has_macro_redef
@@ -5152,6 +5237,38 @@ priv fn set_own_data_prop(mut h: bbp.vm.eval_core.VmHeap, oid: u64, key: str, va
     }
 }
 
+priv fn collect_vector_values(h: bbp.vm.eval_core.VmHeap, oid: u64, mut out: Vec<bbp.vm.value.Value>) -> bool {
+    let .Some(tv) = get_own_data_prop(h, oid, "tail$$LKEY") else { return false }
+    if !bbp.vm.value.is_object(tv) { return false }
+    let tid = bbp.vm.value.id(tv).to_u64()
+    if tid >= h.objs.len() || !(h.objs[tid].kind is .Array) { return false }
+    let .Some(cv) = get_own_data_prop(h, oid, "cnt$$LKEY") else { return false }
+    if !bbp.vm.value.is_number(cv) { return false }
+    let n = bbp.vm.value.num(cv)
+    if n < 0.0f64 || n > 1000000.0f64 || n != bbp.rt.math.trunc_f64(n) { return false }
+    let cnt = n.to_u64()
+    let tail = h.objs[tid].elems.len()
+    if tail > cnt || tail > 32 || (cnt <= 32 && cnt != tail) { return false }
+    out.reserve(cnt)
+    if cnt > 32 {
+        let .Some(shv) = get_own_data_prop(h, oid, "shift$$LKEY") else { return false }
+        if !bbp.vm.value.is_number(shv) { return false }
+        let shift = bbp.vm.value.num(shv)
+        if shift < 5.0f64 || shift > 35.0f64 || shift != bbp.rt.math.trunc_f64(shift) || shift.to_u64() % 5 != 0 { return false }
+        let .Some(root) = get_own_data_prop(h, oid, "root$$LKEY") else { return false }
+        let limit = out.len() + cnt - tail
+        // shift == 5 still denotes a root of leaf arrays. Only a leaf
+        // (level zero) stores the values themselves.
+        if !collect_vec_trie_elems(h, root, shift.to_u64(), limit, mut out) || out.len() != limit { return false }
+    }
+    for i in 0..tail {
+        let v = h.objs[tid].elems[i]
+        if bbp.vm.value.is_hole(v) { return false }
+        out.push(v)
+    }
+    true
+}
+
 priv fn MacroHost.walk_seq_native(
     mut mh: MacroHost,
     start_v: bbp.vm.value.Value,
@@ -5171,6 +5288,11 @@ priv fn MacroHost.walk_seq_native(
             return .Ok(false)
         }
         let cp_opt = mh.vm.heap.objs[coid].proto
+        // A spliced vector can be the raw result of a LazySeq thunk. It
+        // contributes its elements to the surrounding sequence in order.
+        if cp_opt == .Some(mh.proto_vec_oid) {
+            return .Ok(collect_vector_values(mh.vm.heap, coid, mut raw_items))
+        }
         if cp_opt == .Some(mh.proto_empty_list_oid) {
             match get_own_data_prop(mh.vm.heap, coid, "cell$$LKEY") {
                 .Some(tc) if bbp.vm.value.is_string(tc) && vm_str_eq_val(mh.vm.heap, tc, mh.str_list_val) => return .Ok(true)
@@ -5539,75 +5661,36 @@ priv fn MacroHost.vm_cljs_to_datum_inner(
         return mh.vm_cljs_to_datum_fallback(v, depth, mut arena, mut orig_ids)
     }
 
-    // 6. VectorCell (<= 32 tail fast path + > 32 trie traversal)
+    // 6. VectorCell
     if okind is .Plain && p_opt == .Some(mh.proto_vec_oid) {
-        if get_own_data_prop(mh.vm.heap, oid, "tail$$LKEY") is .Some(tail_v)
-            && bbp.vm.value.is_object(tail_v) {
-            let toid = bbp.vm.value.id(tail_v).to_u64()
-            if toid < mh.vm.heap.objs.len() && (mh.vm.heap.objs[toid].kind is .Array) {
-                if get_own_data_prop(mh.vm.heap, oid, "cnt$$LKEY") is .Some(cnt_v)
-                    && bbp.vm.value.is_number(cnt_v) {
-                    let cnt_f = bbp.vm.value.num(cnt_v)
-                    if cnt_f >= 0.0f64 && bbp.rt.math.trunc_f64(cnt_f) == cnt_f {
-                        let cnt = cnt_f.to_u64()
-                        let tail_len = mh.vm.heap.objs[toid].elems.len()
-                        let raw_elems: Vec<bbp.vm.value.Value> = []
-                        let vec_ok = false
-                        if cnt <= 32 && tail_len == cnt {
-                            raw_elems.reserve(cnt)
-                            for i in 0..cnt { raw_elems.push(mh.vm.heap.objs[toid].elems[i]) }
-                            vec_ok = true
-                        } else if cnt > 32 && tail_len <= cnt && tail_len <= 32 {
-                            let root_cnt = cnt - tail_len
-                            if get_own_data_prop(mh.vm.heap, oid, "shift$$LKEY") is .Some(sh_v)
-                                && bbp.vm.value.is_number(sh_v) {
-                                let sh_f = bbp.vm.value.num(sh_v)
-                                if sh_f >= 5.0f64 && bbp.rt.math.trunc_f64(sh_f) == sh_f {
-                                    let shift = sh_f.to_u64()
-                                    if (shift % 5) == 0 && shift <= 35 {
-                                        if get_own_data_prop(mh.vm.heap, oid, "root$$LKEY") is .Some(root_v) {
-                                            raw_elems.reserve(cnt)
-                                            if collect_vec_trie_elems(mh.vm.heap, root_v, shift - 5, root_cnt, mut raw_elems)
-                                                && raw_elems.len() == root_cnt {
-                                                for i in 0..tail_len { raw_elems.push(mh.vm.heap.objs[toid].elems[i]) }
-                                                vec_ok = true
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                        if vec_ok {
-                            let items: Vec<light_cljs.compiler_data.DatumId> = Vec.with_capacity(raw_elems.len())
-                            for i in 0..raw_elems.len() {
-                                items.push(mh.vm_cljs_to_datum_inner(raw_elems[i], depth + 1, mut arena, mut orig_ids)?)
-                            }
-                            let meta_v = match mh.vm.heap.get_prop_own_idx(oid, "meta$$LKEY") {
-                                .Some(mpi) => {
-                                    let mp = mh.vm.heap.objs[oid].props[mpi]
-                                    if !bbp.vm.value.is_hole(mp.getter) {
-                                        return mh.vm_cljs_to_datum_fallback(v, depth, mut arena, mut orig_ids)
-                                    }
-                                    mp.value
-                                }
-                                .None => bbp.vm.value.js_null()
-                            }
-                            let meta_d: Option<light_cljs.compiler_data.DatumId> = if !bbp.vm.value.is_null(meta_v) && !bbp.vm.value.is_undefined(meta_v) {
-                                .Some(mh.vm_cljs_to_datum_inner(meta_v, depth + 1, mut arena, mut orig_ids)?)
-                            } else {
-                                .None
-                            }
-                            let inner_id = arena.vector(move items)
-                            let res_id = match meta_d {
-                                .Some(mid) => arena.with_meta(inner_id, mid) ?? inner_id
-                                .None => inner_id
-                            }
-                            if orig_opt is .Some(o) { set_orig_id(mut orig_ids, res_id.index, o) }
-                            return .Ok(res_id)
-                        }
-                    }
-                }
+        let raw_elems: Vec<bbp.vm.value.Value> = []
+        if collect_vector_values(mh.vm.heap, oid, mut raw_elems) {
+            let items: Vec<light_cljs.compiler_data.DatumId> = Vec.with_capacity(raw_elems.len())
+            for i in 0..raw_elems.len() {
+                items.push(mh.vm_cljs_to_datum_inner(raw_elems[i], depth + 1, mut arena, mut orig_ids)?)
             }
+            let meta_v = match mh.vm.heap.get_prop_own_idx(oid, "meta$$LKEY") {
+                .Some(mpi) => {
+                    let mp = mh.vm.heap.objs[oid].props[mpi]
+                    if !bbp.vm.value.is_hole(mp.getter) {
+                        return mh.vm_cljs_to_datum_fallback(v, depth, mut arena, mut orig_ids)
+                    }
+                    mp.value
+                }
+                .None => bbp.vm.value.js_null()
+            }
+            let meta_d: Option<light_cljs.compiler_data.DatumId> = if !bbp.vm.value.is_null(meta_v) && !bbp.vm.value.is_undefined(meta_v) {
+                .Some(mh.vm_cljs_to_datum_inner(meta_v, depth + 1, mut arena, mut orig_ids)?)
+            } else {
+                .None
+            }
+            let inner_id = arena.vector(move items)
+            let res_id = match meta_d {
+                .Some(mid) => arena.with_meta(inner_id, mid) ?? inner_id
+                .None => inner_id
+            }
+            if orig_opt is .Some(o) { set_orig_id(mut orig_ids, res_id.index, o) }
+            return .Ok(res_id)
         }
         return mh.vm_cljs_to_datum_fallback(v, depth, mut arena, mut orig_ids)
     }
@@ -5917,6 +6000,32 @@ priv fn MacroHost.vm_cljs_to_datum(
     res
 }
 
+// The host only supplies symbol pairs. The general JS path still handles
+// collisions, small array maps, and engines without collection intrinsics.
+priv fn MacroHost.env_requires(
+    mut mh: MacroHost
+    env: MacroEnvStatic
+) -> (bbp.vm.value.Value, bbp.vm.value.Value) {
+    let n = env.req_pairs.len()
+    let values: Vec<bbp.vm.value.Value> = Vec.with_capacity(n * 2)
+    let nil = bbp.vm.value.js_null()
+    if n > 8 && n <= 96 && mh.native_bridge_ready() && mh.vm.heap.cljs_intrin.enabled {
+        for i in 0..n {
+            values.push(mh.alloc_sym_native(.None, light_cljs.compiler_data.utf8_to_utf16(env.req_pairs[i].0), nil))
+            values.push(mh.alloc_sym_native(.None, light_cljs.compiler_data.utf8_to_utf16(env.req_pairs[i].1), nil))
+        }
+        if bbp.vm.eval_core.cljs_env_hash_map(mut mh.vm.heap, values.view_of()) is .Some(map) {
+            return (nil, map)
+        }
+        values.clear()
+    }
+    for i in 0..n {
+        values.push(mh.vm.heap.intern_str(env.req_pairs[i].0))
+        values.push(mh.vm.heap.intern_str(env.req_pairs[i].1))
+    }
+    (push_arr(mut mh.vm.heap, move values), nil)
+}
+
 priv fn MacroHost.build_native_env(
     mut mh: MacroHost,
     locals: [str],
@@ -5966,6 +6075,8 @@ priv fn MacroHost.build_native_env(
                 let mr = mh.vm.call_fn(mh.fn_map_from_array, bbp.vm.value.js_undefined(), margs, MACRO_STEP_LIMIT)
                 if mr.status != .Returned { .Err(format_vm_err(mut mh, mr, "locals map fault")) } else { .Ok(mr.value) }
             }
+        } else if bbp.vm.eval_core.cljs_env_hash_map(mut mh.vm.heap, lp.view_of()) is .Some(map) {
+            .Ok(map)
         } else {
             let arr_v = push_arr(mut mh.vm.heap, move lp)
             let margs: [bbp.vm.value.Value; 1] = [arr_v]
@@ -5991,10 +6102,14 @@ priv fn MacroHost.build_native_env(
                 flat.push(mh.kw_async)
                 flat.push(bbp.vm.value.boolean(true))
             }
-            let arr_v = push_arr(mut mh.vm.heap, move flat)
-            let margs: [bbp.vm.value.Value; 1] = [arr_v]
-            let mr = mh.vm.call_fn(mh.fn_map_from_array, bbp.vm.value.js_undefined(), margs, MACRO_STEP_LIMIT)
-            if mr.status != .Returned { .Err(format_vm_err(mut mh, mr, "env map fault")) } else { .Ok(mr.value) }
+            if bbp.vm.eval_core.cljs_env_hash_map(mut mh.vm.heap, flat.view_of()) is .Some(map) {
+                .Ok(map)
+            } else {
+                let arr_v = push_arr(mut mh.vm.heap, move flat)
+                let margs: [bbp.vm.value.Value; 1] = [arr_v]
+                let mr = mh.vm.call_fn(mh.fn_map_from_array, bbp.vm.value.js_undefined(), margs, MACRO_STEP_LIMIT)
+                if mr.status != .Returned { .Err(format_vm_err(mut mh, mr, "env map fault")) } else { .Ok(mr.value) }
+            }
         }
         .Err(e) => .Err(move e)
     }
@@ -6047,6 +6162,19 @@ priv fn MacroHost.extract_form_call_args(
     out.push(env_val)
     for i in 1..n { out.push(mh.vm.heap.objs[ioid].elems[i]) }
     .Ok(move out)
+}
+
+// Match invokeFast's lookup before side effects. Triggers may allocate
+// enough to compact the heap, remapping the pending macro closure.
+priv fn MacroHost.prepare_macro_call(
+    mut mh: MacroHost
+    macro_ns: str
+    mut callee: bbp.vm.value.Value
+) -> Result<(), str> needs { light_cljs.build_services.ResourceIo } {
+    mh.vm.heap.host_roots.push(callee)
+    let result = mh.run_pending_triggers_and_se_io(macro_ns)
+    callee = mh.vm.heap.host_roots.pop() ?? bbp.vm.value.js_undefined()
+    move result
 }
 
 priv fn MacroHost.run_pending_triggers_and_se_io(mut mh: MacroHost, macro_ns: str) -> Result<(), str> needs { light_cljs.build_services.ResourceIo } {
@@ -6790,6 +6918,7 @@ priv fn collect_expr_global_ns_deps(
     root_ei: u64
     own_ns: str
     placeholders: Set<u64>
+    reads_only: bool
 ) -> (Vec<str>, Vec<u64>) {
     let seen_ns: Set<str> = Set.new()
     let out: Vec<str> = []
@@ -6805,7 +6934,9 @@ priv fn collect_expr_global_ns_deps(
             continue
         }
         gbuf.clear()
-        light_cljs.ir.push_globals(prog, prog.exprs[cur.index].kind, mut gbuf)
+        if !reads_only || (prog.exprs[cur.index].kind is .Global(_)) {
+            light_cljs.ir.push_globals(prog, prog.exprs[cur.index].kind, mut gbuf)
+        }
         for gi in 0..gbuf.len() {
             let gid = gbuf[gi]
             if gid.index < prog.globals.len() {
@@ -6821,6 +6952,7 @@ priv fn collect_expr_global_ns_deps(
     }
     (move out, move undrained)
 }
+
 
 priv fn MacroHost.recompute_macro_dep_ns_mode(mut mh: MacroHost, prog: light_cljs.ir.Program, walk_ir: bool) {
     let macros_len = mh.macros.len()
@@ -7026,6 +7158,12 @@ priv fn MacroHost.recompute_macro_dep_ns_mode(mut mh: MacroHost, prog: light_clj
     while wi < work.len() {
         let ns = work[wi].clone()
         wi += 1
+        if !mh.uses_classify && mh.direct_only.contains(ns) {
+            // An incoming edge discovered later in this same walk may
+            // promote the namespace and must be able to enqueue it again.
+            let _ = queued.remove(ns)
+            continue
+        }
         if walk_ir {
             // Lazily scan unscanned namespace_entries belonging to `ns`.
             let eids_to_scan: Vec<u64> = []
@@ -7039,7 +7177,7 @@ priv fn MacroHost.recompute_macro_dep_ns_mode(mut mh: MacroHost, prog: light_clj
             }
             for ei in 0..eids_to_scan.len() {
                 let eid = eids_to_scan[ei]
-                let (deps, undrained) = collect_expr_global_ns_deps(prog, eid, ns, mh.deferred_placeholders)
+                let (deps, undrained) = collect_expr_global_ns_deps(prog, eid, ns, mh.deferred_placeholders, false)
                 if !deps.is_empty() {
                     let prev: Vec<str> = match mh.ns_global_deps_cache.remove(ns) {
                         .Some(v) => move v
@@ -7060,7 +7198,7 @@ priv fn MacroHost.recompute_macro_dep_ns_mode(mut mh: MacroHost, prog: light_clj
         if prog.reader_contexts.get_view(ns) is .Some(rc) {
             for ai in 0..rc.aliases.len() {
                 let target = rc.aliases[ai].1
-                if mh.macro_dep_ns.insert(target.clone()) {
+                if mh.macro_dep_ns.insert(target.clone()) || (ns != target && mh.direct_only.remove(target)) {
                     mh.newly_added_dep_ns.push(target.clone())
                     mh.recheck_undrained_ns.push(target.clone())
                     if queued.insert(target.clone()) { work.push(target.clone()) }
@@ -7068,7 +7206,7 @@ priv fn MacroHost.recompute_macro_dep_ns_mode(mut mh: MacroHost, prog: light_clj
             }
             for ri in 0..rc.refers.len() {
                 let target = rc.refers[ri].1
-                if mh.macro_dep_ns.insert(target.clone()) {
+                if mh.macro_dep_ns.insert(target.clone()) || (ns != target && mh.direct_only.remove(target)) {
                     mh.newly_added_dep_ns.push(target.clone())
                     mh.recheck_undrained_ns.push(target.clone())
                     if queued.insert(target.clone()) { work.push(target.clone()) }
@@ -7078,7 +7216,7 @@ priv fn MacroHost.recompute_macro_dep_ns_mode(mut mh: MacroHost, prog: light_clj
                 let mk = rc.macros[mi].clone()
                 if mk.contains("/") {
                     let (mns, _) = split_macro_key(mk)
-                    if mh.macro_dep_ns.insert(mns.clone()) {
+                    if mh.macro_dep_ns.insert(mns.clone()) || (ns != mns && mh.direct_only.remove(mns)) {
                         mh.newly_added_dep_ns.push(mns.clone())
                         mh.recheck_undrained_ns.push(mns.clone())
                         if queued.insert(mns.clone()) { work.push(move mns) }
@@ -7089,7 +7227,7 @@ priv fn MacroHost.recompute_macro_dep_ns_mode(mut mh: MacroHost, prog: light_clj
         if mh.ns_requires_map.get_view(ns) is .Some(reqs) {
             for ri in 0..reqs.len() {
                 let target = reqs[ri]
-                if mh.macro_dep_ns.insert(target.clone()) {
+                if mh.macro_dep_ns.insert(target.clone()) || (ns != target && mh.direct_only.remove(target)) {
                     mh.newly_added_dep_ns.push(target.clone())
                     mh.recheck_undrained_ns.push(target.clone())
                     if queued.insert(target.clone()) { work.push(target.clone()) }
@@ -7103,7 +7241,7 @@ priv fn MacroHost.recompute_macro_dep_ns_mode(mut mh: MacroHost, prog: light_clj
                     let tsi = rids[ri]
                     if tsi < prog.namespaces.len() {
                         let target = prog.namespaces[tsi]
-                        if mh.macro_dep_ns.insert(target.clone()) {
+                        if mh.macro_dep_ns.insert(target.clone()) || (ns != target && mh.direct_only.remove(target)) {
                             mh.newly_added_dep_ns.push(target.clone())
                             mh.recheck_undrained_ns.push(target.clone())
                             if queued.insert(target.clone()) { work.push(target.clone()) }
@@ -7115,7 +7253,7 @@ priv fn MacroHost.recompute_macro_dep_ns_mode(mut mh: MacroHost, prog: light_clj
         if mh.ns_global_deps_cache.get_view(ns) is .Some(gdeps) {
             for gi in 0..gdeps.len() {
                 let target = gdeps[gi]
-                if mh.macro_dep_ns.insert(target.clone()) {
+                if mh.macro_dep_ns.insert(target.clone()) || (ns != target && mh.direct_only.remove(target)) {
                     mh.newly_added_dep_ns.push(target.clone())
                     mh.recheck_undrained_ns.push(target.clone())
                     if queued.insert(target.clone()) { work.push(target.clone()) }
@@ -7631,10 +7769,24 @@ priv fn serve_bridge_non_resource(mut st: BuildBridgeState, req: str) -> str {
     )
 }
 
+priv fn worker_source(sources: Vec<str>, req: str) -> Option<str> {
+    if !req.starts_with("lazy:") { return .None }
+    let parsed: Option<u64> = try std.num.parse_u64(req[5..req.len()].clone())
+    let .Some(idx) = parsed else { return .None }
+    if idx < sources.len() { return .Some(sources[idx].clone()) }
+    .None
+}
+
+priv layer WorkerSourceBridge(sources: view Vec<str>): bbp.vm.eval_core.HostStringBridge {
+    fn call(req: str) -> Option<str> { worker_source(sources, req) }
+}
+
 priv layer BuildHostBridge(
+    sources: view Vec<str>
     state: view std.sync.Shared<std.sync.Mutex<BuildBridgeState>>
 ): bbp.vm.eval_core.HostStringBridge needs { light_cljs.build_services.ResourceIo } {
     fn call(req: str) -> Option<str> {
+        if !sources.is_empty() && req.starts_with("lazy:") { return worker_source(sources, req) }
         let parts = split_req_5(req)
         let op: str = if parts.len() >= 3 { parts[2].clone() } else { "" }
         if op == "resource" || op == "resource?" || op == "depend-resource" {
@@ -7745,10 +7897,15 @@ priv fn MacroHost.restore_bridge_state(
 
 priv fn MacroHost.eval_unit_script_io(mut mh: MacroHost, src: str) -> bbp.vm.eval_core.EvalResult needs { light_cljs.build_services.ResourceIo } {
     if !mh.needs_bridge() {
+        if !mh.worker_sources.is_empty() {
+            return provide { WorkerSourceBridge(mh.worker_sources) } {
+                mh.vm.eval_script_bridged(src, MACRO_STEP_LIMIT)
+            }
+        }
         return mh.vm.eval_script(src, MACRO_STEP_LIMIT)
     }
     let shared = mh.take_bridge_state()
-    let res = provide { BuildHostBridge(shared) } {
+    let res = provide { BuildHostBridge(mh.worker_sources, shared) } {
         mh.vm.eval_script_bridged(src, MACRO_STEP_LIMIT)
     }
     mh.restore_bridge_state(move shared)
@@ -7757,10 +7914,15 @@ priv fn MacroHost.eval_unit_script_io(mut mh: MacroHost, src: str) -> bbp.vm.eva
 
 priv fn MacroHost.eval_unit_gsp_io(mut mh: MacroHost, gsp: [u8]) -> bbp.vm.eval_core.EvalResult needs { light_cljs.build_services.ResourceIo } {
     if !mh.needs_bridge() {
+        if !mh.worker_sources.is_empty() {
+            return provide { WorkerSourceBridge(mh.worker_sources) } {
+                mh.vm.eval_gsp_bridged(gsp, MACRO_STEP_LIMIT)
+            }
+        }
         return mh.vm.eval_gsp(gsp, MACRO_STEP_LIMIT)
     }
     let shared = mh.take_bridge_state()
-    let res = provide { BuildHostBridge(shared) } {
+    let res = provide { BuildHostBridge(mh.worker_sources, shared) } {
         mh.vm.eval_gsp_bridged(gsp, MACRO_STEP_LIMIT)
     }
     mh.restore_bridge_state(move shared)
@@ -7774,10 +7936,15 @@ priv fn MacroHost.call_fn_io(
     args: [bbp.vm.value.Value]
 ) -> bbp.vm.eval_core.EvalResult needs { light_cljs.build_services.ResourceIo } {
     if !mh.needs_bridge() {
+        if !mh.worker_sources.is_empty() {
+            return provide { WorkerSourceBridge(mh.worker_sources) } {
+                mh.vm.call_fn_bridged(callee, recv, args, MACRO_STEP_LIMIT)
+            }
+        }
         return mh.vm.call_fn(callee, recv, args, MACRO_STEP_LIMIT)
     }
     let shared = mh.take_bridge_state()
-    let res = provide { BuildHostBridge(shared) } {
+    let res = provide { BuildHostBridge(mh.worker_sources, shared) } {
         mh.vm.call_fn_bridged(callee, recv, args, MACRO_STEP_LIMIT)
     }
     mh.restore_bridge_state(move shared)
@@ -7789,8 +7956,21 @@ pub fn MacroHost.call_fn_jit_io(
     callee: bbp.vm.value.Value,
     recv: bbp.vm.value.Value,
     args: [bbp.vm.value.Value]
-) -> bbp.vm.eval_core.EvalResult needs { light_cljs.build_services.ResourceIo, bbp.host.sys.BbpHostSys, std.Unsafe } {
+) -> bbp.vm.eval_core.EvalResult needs { light_cljs.build_services.ResourceIo, light_cljs.bbp.host.sys.BbpHostSys, std.Unsafe } {
     if !mh.needs_bridge() {
+        if !mh.worker_sources.is_empty() {
+            return provide { WorkerSourceBridge(mh.worker_sources) } {
+                bbp.vm.jit_method_rt.call_fn_method_jit_session_bridged(
+                    mut mh.vm,
+                    callee,
+                    recv,
+                    args,
+                    MACRO_STEP_LIMIT,
+                    mut mh.jit_cache,
+                    mut mh.jit_loops
+                )
+            }
+        }
         return provide { bbp.vm.eval_core.HostStringBridge.None } {
             bbp.vm.jit_method_rt.call_fn_method_jit_session_bridged(
                 mut mh.vm,
@@ -7804,7 +7984,7 @@ pub fn MacroHost.call_fn_jit_io(
         }
     }
     let shared = mh.take_bridge_state()
-    let res = provide { BuildHostBridge(shared) } {
+    let res = provide { BuildHostBridge(mh.worker_sources, shared) } {
         bbp.vm.jit_method_rt.call_fn_method_jit_session_bridged(
             mut mh.vm,
             callee,
@@ -7886,7 +8066,7 @@ priv fn MacroHost.apply_helper_op_sh(
 ) -> Result<(), str> needs { light_cljs.build_services.ResourceIo, light_cljs.host_evaluator.ScriptHost } {
     if mh.host_session.is_some() {
         return match op {
-            .DefineLazy { ns, names, triggers, unit_js, once } => {
+            .DefineLazy { ns, names, triggers, unit_js, once, .. } => {
                 let b = std.bytes.Bytes.new()
                 b.push_byte('[')
                 light_cljs.host_evaluator.write_json_str(mut b, ns)
@@ -7995,8 +8175,29 @@ priv fn MacroHost.apply_helper_op_io(
 ) -> Result<(), str> needs { light_cljs.build_services.ResourceIo } {
     mh.ensure_handles()
     match op {
-        .DefineLazy { ns, names, triggers, unit_js, once } => {
-            if triggers.is_empty() {
+        .DefineLazy { ns, names, triggers, unit_js, once, registry } => {
+            if registry && mh.guard_lazy_triggers && !mh.uses_ns_reg {
+                // A registry-dependent helper may never be forced. A real
+                // read, even inside try/catch, restarts with full registration.
+                mh.has_guarded_trigger = true
+                return mh.apply_helper_op_io(.DefineLazy {
+                    ns: ns.clone(), names: clone_str_vec(names.view_of()), triggers: clone_str_vec(triggers.view_of()), once, registry: false,
+                    unit_js: r"() => { const h = globalThis.__lightMacroHost; h.neededDef = '__light_registry_demand__'; throw { __lightNeedDef: h.neededDef }; }"
+                })
+            }
+            if (mh.compact_replay || mh.guard_lazy_triggers) && triggers.is_empty() && !once && names.len() == 1 {
+                let f = mh.vm.heap.get_prop(mh.mh_val, "defineWorkerLazy")
+                mh.vm.heap.gc_inhibit += 1
+                let ns_v = mh.vm.heap.intern_str(ns)
+                let key_v = mh.vm.heap.intern_str(names[0])
+                let id_v = bbp.vm.value.number(mh.worker_sources.len().to_f64())
+                mh.worker_sources.push(unit_js.clone())
+                mh.vm.heap.gc_inhibit -= 1
+                let res = mh.call_fn_io(f, mh.mh_val, [ns_v, key_v, id_v])
+                if res.status != .Returned {
+                    return .Err(format_vm_err(mut mh, res, "macro helper sync fault"))
+                }
+            } else if triggers.is_empty() {
                 mh.vm.heap.gc_inhibit += 1
                 let ns_v = mh.vm.heap.intern_str(ns)
                 let names_v = intern_str_arr(mut mh.vm.heap, names.view_of())
@@ -8264,7 +8465,21 @@ priv fn MacroHost.sync_definitions_impl_sh(
                         for hi in 0..cross_hits.len() {
                             let (child_ei, tkeys) = cross_hits[hi]
                             let matched_dep = mh.has_macro_dep_trigger(tkeys.view_of())
-                            if matched_dep {
+                            if matched_dep && mh.guard_lazy_triggers && !mh.uses_classify && !mh.macro_dep_ns.contains(ns_s) {
+                                // A runtime extension can target a multimethod in a
+                                // macro provider without that method ever being read.
+                                // Arm a sticky demand on the key rather than making
+                                // the extension's whole dependency graph eager.
+                                let op = MacroDeltaOp.AddTrigger {
+                                    ns: ns_s.clone()
+                                    triggers: clone_str_vec(tkeys.view_of())
+                                    unit_js: r"() => { const m = globalThis.__lightMacroHost; m.neededDef = '__light_extension_demand__'; throw { __lightNeedDef: m.neededDef }; }"
+                                }
+                                if eval_now { mh.apply_helper_op_sh(op)? }
+                                else { mh.pending_delta_ops.push((clone_delta_op(op), true)) }
+                                if mh.record_deltas { mh.delta_log.push(move op) }
+                                mh.has_guarded_trigger = true
+                            } else if matched_dep {
                                 stack.push((ns_s.clone(), child_ei))
                                 mh.add_macro_dep_ns(ns_s)
                                 if mh.parked_ns_roots_by_ns.remove(ns_s) is .Some(peis) {
@@ -8548,11 +8763,12 @@ priv fn MacroHost.sync_definitions_impl_sh(
                         if !mh.uses_build_services && (unit.contains("lightCljsBuild") || info.ns == "light.build") {
                             mh.uses_build_services = true
                         }
-                        mh.note_unit_ns_reg(unit)
+                        let registry = mh.note_lazy_ns_reg(unit)
                         let op = MacroDeltaOp.DefineLazy {
                             ns: info.ns.clone()
                             names: clone_str_vec(active_names.view_of())
                             triggers: move info.trigger_keys
+                            registry
                             unit_js: move unit
                             once: info.once
                         }
@@ -8572,6 +8788,20 @@ priv fn MacroHost.sync_definitions_impl_sh(
                     }
                 }
                 if info.has_side_effect {
+                    if mh.direct_only.contains(info.ns) {
+                        let external = for key in info.trigger_keys.view_of() {
+                            let (target, _) = split_macro_key(key)
+                            if target != info.ns { break true }
+                        } else { false }
+                        if info.trigger_keys.is_empty() || external {
+                            // A defmulti initializer writes its own Var. Only
+                            // reads, including reads of a local helper, require
+                            // its transitive dependencies at expansion time.
+                            let (deps, pending) = collect_expr_global_ns_deps(prog, cur_ei, "", mh.deferred_placeholders, true)
+                            for dep in deps.view_of() { mh.add_macro_dep_ns(dep) }
+                            if !pending.is_empty() { mh.add_macro_dep_ns(info.ns) }
+                        }
+                    }
                     let se_key = "__top__:$cur_ei"
                     if mh.synced_defs.contains(se_key) {
                         let _ = mh.synced_unit_eis.insert(cur_ei)
@@ -8691,6 +8921,15 @@ pub fn MacroHost.apply_delta_slice(mut mh: MacroHost, ops: [MacroDeltaOp]) -> Re
 }
 
 pub fn MacroHost.apply_delta_slice_io(mut mh: MacroHost, ops: [MacroDeltaOp]) -> Result<(), str> {
+    mh.replay_deltas(ops, false)
+}
+
+pub fn MacroHost.apply_worker_deltas(mut mh: MacroHost, ops: [MacroDeltaOp], uses_classify: bool) -> Result<(), str> {
+    mh.compact_replay = !uses_classify
+    mh.replay_deltas(ops, !uses_classify)
+}
+
+priv fn MacroHost.replay_deltas(mut mh: MacroHost, ops: [MacroDeltaOp], worker: bool) -> Result<(), str> {
     if ops.is_empty() { return .Ok(()) }
     for i in 0..ops.len() {
         match ops[i] {
@@ -8755,13 +8994,22 @@ pub fn MacroHost.apply_delta_slice_io(mut mh: MacroHost, ops: [MacroDeltaOp]) ->
                     let _ = mh.pending_macro_gsp.remove(key)
                 }
             }
-            .DefineLazy { ns, names, triggers, unit_js, once } => {
+            .DefineLazy { ns, names, triggers, unit_js, once, registry } => {
                 if !mh.uses_build_services && (ns == "light.build" || unit_js.contains("lightCljsBuild")) {
                     mh.uses_build_services = true
                 }
-                mh.note_unit_ns_reg(unit_js)
+                if worker && registry {
+                    // Use the same sticky demand signal as an undrained def.
+                    // Even if user code catches it the result cannot publish.
+                    for j in 0..names.len() {
+                        let keys = if j == 0 { clone_str_vec(triggers.view_of()) } else { [] }
+                        mh.pending_delta_ops.push((.DefineDemand { key: names[j].clone(), triggers: move keys }, true))
+                    }
+                    continue
+                }
+                if registry && !mh.guard_lazy_triggers { mh.enable_ns_reg() }
                 mh.pending_delta_ops.push((.DefineLazy {
-                    ns: ns.clone(), names: clone_str_vec(names.view_of()), triggers: clone_str_vec(triggers.view_of()), unit_js: unit_js.clone(), once
+                    ns: ns.clone(), names: clone_str_vec(names.view_of()), triggers: clone_str_vec(triggers.view_of()), unit_js: unit_js.clone(), once, registry
                 }, true))
             }
             .DefineDemand { key, triggers } => {
@@ -8788,6 +9036,7 @@ pub fn MacroHost.apply_delta_slice_io(mut mh: MacroHost, ops: [MacroDeltaOp]) ->
                 }, true))
             }
             .SyncReaderNs { ns, aliases, refers, excludes, bindings, added } => {
+                if worker { continue }
                 mh.pending_delta_ops.push((.SyncReaderNs {
                     ns: ns.clone(),
                     aliases: clone_str_vec(aliases.view_of()),
@@ -9206,9 +9455,9 @@ pub fn MacroHost.register_macro_at(
     }
     let (m_ns, _) = split_macro_key(key)
     if !m_ns.is_empty() {
-        mh.add_macro_dep_ns(m_ns)
+        mh.add_macro_provider(m_ns, unit)
     }
-    let (ir_deps, _) = collect_expr_global_ns_deps(prog, fn_expr.index, m_ns, mh.deferred_placeholders)
+    let (ir_deps, _) = collect_expr_global_ns_deps(prog, fn_expr.index, m_ns, mh.deferred_placeholders, false)
     for di in 0..ir_deps.len() {
         mh.add_macro_dep_ns(ir_deps[di])
     }
@@ -9282,7 +9531,7 @@ pub fn MacroHost.register_cached_macro(
     }
     let (m_ns, _) = split_macro_key(key)
     if !m_ns.is_empty() {
-        mh.add_macro_dep_ns(m_ns)
+        mh.add_macro_provider(m_ns, unit_js)
     }
     let js_deps = collect_unit_js_global_ns_deps(unit_js, m_ns)
     for di in 0..js_deps.len() {
@@ -9451,12 +9700,7 @@ priv fn MacroHost.expand_macro_fast_at_bbp_io(
         mh.vm.heap.gc_inhibit += 1
         let ns_v = mh.vm.heap.intern_str(env_static.ns)
         let file_v = mh.vm.heap.intern_str(env_static.file)
-        let req_elems: Vec<bbp.vm.value.Value> = Vec.with_capacity(env_static.req_pairs.len() * 2)
-        for i in 0..env_static.req_pairs.len() {
-            req_elems.push(mh.vm.heap.intern_str(env_static.req_pairs[i].0))
-            req_elems.push(mh.vm.heap.intern_str(env_static.req_pairs[i].1))
-        }
-        let req_arr = push_arr(mut mh.vm.heap, move req_elems)
+        let (req_arr, req_map) = mh.env_requires(env_static)
         let ref_elems: Vec<bbp.vm.value.Value> = Vec.with_capacity(env_static.refers.len() * 3)
         for i in 0..env_static.refers.len() {
             ref_elems.push(mh.vm.heap.intern_str(env_static.refers[i].0))
@@ -9470,7 +9714,7 @@ priv fn MacroHost.expand_macro_fast_at_bbp_io(
         }
         let excl_arr = push_arr(mut mh.vm.heap, move excl_elems)
         mh.vm.heap.gc_inhibit -= 1
-        let env_args: [bbp.vm.value.Value] = [ns_v, file_v, req_arr, ref_arr, excl_arr]
+        let env_args: [bbp.vm.value.Value] = [ns_v, file_v, req_arr, ref_arr, excl_arr, req_map]
         let env_res = mh.vm.call_fn(mh.set_env_base_fn, mh.mh_val, env_args, MACRO_STEP_LIMIT)
         if env_res.status != .Returned {
             return .Err(format_vm_err(mut mh, env_res, "macro env init fault"))
@@ -9502,7 +9746,7 @@ priv fn MacroHost.expand_macro_fast_at_bbp_io(
             mh.analyzing_ns = env_static.ns.clone()
         }
         let (m_ns_trig, _) = split_macro_key(key)
-        if mh.run_pending_triggers_and_se_io(m_ns_trig) is .Err(e) {
+        if mh.prepare_macro_call(m_ns_trig, mut f_val) is .Err(e) {
             mh.in_macro_expansion = prev_exp
             mh.analyzing_ns = move prev_ns
             mh.restore_current_ns()
@@ -9760,7 +10004,7 @@ pub fn MacroHost.expand_macro_fast_at_jit_io(
     line: u64
     col: u64
     flags: MacroEnvFlags
-) -> Result<light_cljs.compiler_data.Form, str> needs { light_cljs.build_services.ResourceIo, bbp.host.sys.BbpHostSys, std.Unsafe } {
+) -> Result<light_cljs.compiler_data.Form, str> needs { light_cljs.build_services.ResourceIo, light_cljs.bbp.host.sys.BbpHostSys, std.Unsafe } {
     mh.ensure_booted()?
     mh.sync_definitions_io(prog)?
     mh.ensure_macro_installed_io(key)?
@@ -9770,12 +10014,7 @@ pub fn MacroHost.expand_macro_fast_at_jit_io(
         mh.vm.heap.gc_inhibit += 1
         let ns_v = mh.vm.heap.intern_str(env_static.ns)
         let file_v = mh.vm.heap.intern_str(env_static.file)
-        let req_elems: Vec<bbp.vm.value.Value> = Vec.with_capacity(env_static.req_pairs.len() * 2)
-        for i in 0..env_static.req_pairs.len() {
-            req_elems.push(mh.vm.heap.intern_str(env_static.req_pairs[i].0))
-            req_elems.push(mh.vm.heap.intern_str(env_static.req_pairs[i].1))
-        }
-        let req_arr = push_arr(mut mh.vm.heap, move req_elems)
+        let (req_arr, req_map) = mh.env_requires(env_static)
         let ref_elems: Vec<bbp.vm.value.Value> = Vec.with_capacity(env_static.refers.len() * 3)
         for i in 0..env_static.refers.len() {
             ref_elems.push(mh.vm.heap.intern_str(env_static.refers[i].0))
@@ -9789,7 +10028,7 @@ pub fn MacroHost.expand_macro_fast_at_jit_io(
         }
         let excl_arr = push_arr(mut mh.vm.heap, move excl_elems)
         mh.vm.heap.gc_inhibit -= 1
-        let env_args: [bbp.vm.value.Value] = [ns_v, file_v, req_arr, ref_arr, excl_arr]
+        let env_args: [bbp.vm.value.Value] = [ns_v, file_v, req_arr, ref_arr, excl_arr, req_map]
         let env_res = mh.vm.call_fn(mh.set_env_base_fn, mh.mh_val, env_args, MACRO_STEP_LIMIT)
         if env_res.status != .Returned {
             return .Err(format_vm_err(mut mh, env_res, "macro env init fault"))
@@ -9821,7 +10060,7 @@ pub fn MacroHost.expand_macro_fast_at_jit_io(
             mh.analyzing_ns = env_static.ns.clone()
         }
         let (m_ns_trig, _) = split_macro_key(key)
-        if mh.run_pending_triggers_and_se_io(m_ns_trig) is .Err(e) {
+        if mh.prepare_macro_call(m_ns_trig, mut f_val) is .Err(e) {
             mh.in_macro_expansion = prev_exp
             mh.analyzing_ns = move prev_ns
             mh.restore_current_ns()
@@ -9921,7 +10160,7 @@ pub fn MacroHost.expand_macro_jit_io(
     form: light_cljs.compiler_data.Form
     env_arena: light_cljs.compiler_data.DatumArena
     env_id: light_cljs.compiler_data.DatumId
-) -> Result<light_cljs.compiler_data.Form, str> needs { light_cljs.build_services.ResourceIo, bbp.host.sys.BbpHostSys, std.Unsafe } {
+) -> Result<light_cljs.compiler_data.Form, str> needs { light_cljs.build_services.ResourceIo, light_cljs.bbp.host.sys.BbpHostSys, std.Unsafe } {
     mh.ensure_booted()?
     mh.sync_definitions_io(prog)?
     mh.ensure_macro_installed_io(key)?
@@ -9936,7 +10175,7 @@ pub fn MacroHost.expand_macro_jit_io(
         let prev_exp = mh.in_macro_expansion
         mh.in_macro_expansion = true
         let (m_ns_trig, _) = split_macro_key(key)
-        if mh.run_pending_triggers_and_se_io(m_ns_trig) is .Err(e) {
+        if mh.prepare_macro_call(m_ns_trig, mut f_val) is .Err(e) {
             mh.in_macro_expansion = prev_exp
             mh.restore_current_ns()
             mh.clear_ids_and_literals()
@@ -9950,6 +10189,8 @@ pub fn MacroHost.expand_macro_jit_io(
             .Ok(t) => move t
             .Err(e) => { mh.in_macro_expansion = prev_exp; mh.restore_current_ns(); mh.clear_ids_and_literals(); return .Err(move e) }
         }
+        // The form and environment are only rooted once the call begins.
+        mh.vm.heap.gc_inhibit += 1
         let env_ns_r = mh.vm.call_fn(mh.fn_core_get, bbp.vm.value.js_undefined(), [env_val, mh.kw_ns], MACRO_STEP_LIMIT)
         if env_ns_r.status == .Returned && !bbp.vm.value.is_null(env_ns_r.value) && !bbp.vm.value.is_undefined(env_ns_r.value) {
             let sym_r = mh.vm.call_fn(mh.fn_core_get, bbp.vm.value.js_undefined(), [env_ns_r.value, mh.kw_name], MACRO_STEP_LIMIT)
@@ -9960,6 +10201,7 @@ pub fn MacroHost.expand_macro_jit_io(
                 }
             }
         }
+        mh.vm.heap.gc_inhibit -= 1
         let call_args = match mh.extract_form_call_args(form_val, env_val, list_items_opt) {
             .Ok(ca) => move ca
             .Err(e) => { mh.in_macro_expansion = prev_exp; mh.restore_current_ns(); mh.clear_ids_and_literals(); return .Err(move e) }
@@ -10082,7 +10324,7 @@ priv fn MacroHost.expand_macro_bbp_io(
         let prev_exp = mh.in_macro_expansion
         mh.in_macro_expansion = true
         let (m_ns_trig, _) = split_macro_key(key)
-        if mh.run_pending_triggers_and_se_io(m_ns_trig) is .Err(e) {
+        if mh.prepare_macro_call(m_ns_trig, mut f_val) is .Err(e) {
             mh.in_macro_expansion = prev_exp
             mh.restore_current_ns()
             mh.clear_ids_and_literals()
@@ -10096,6 +10338,8 @@ priv fn MacroHost.expand_macro_bbp_io(
             .Ok(t) => move t
             .Err(e) => { mh.in_macro_expansion = prev_exp; mh.restore_current_ns(); mh.clear_ids_and_literals(); return .Err(move e) }
         }
+        // The form and environment are only rooted once the call begins.
+        mh.vm.heap.gc_inhibit += 1
         let env_ns_r = mh.vm.call_fn(mh.fn_core_get, bbp.vm.value.js_undefined(), [env_val, mh.kw_ns], MACRO_STEP_LIMIT)
         if env_ns_r.status == .Returned && !bbp.vm.value.is_null(env_ns_r.value) && !bbp.vm.value.is_undefined(env_ns_r.value) {
             let sym_r = mh.vm.call_fn(mh.fn_core_get, bbp.vm.value.js_undefined(), [env_ns_r.value, mh.kw_name], MACRO_STEP_LIMIT)
@@ -10106,6 +10350,7 @@ priv fn MacroHost.expand_macro_bbp_io(
                 }
             }
         }
+        mh.vm.heap.gc_inhibit -= 1
         let call_args = match mh.extract_form_call_args(form_val, env_val, list_items_opt) {
             .Ok(ca) => move ca
             .Err(e) => { mh.in_macro_expansion = prev_exp; mh.restore_current_ns(); mh.clear_ids_and_literals(); return .Err(move e) }
@@ -10549,7 +10794,7 @@ test "parse_data_readers_cljc selects lcljs reader conditionals" {
     assert light_cljs.compiler_data.utf16_to_utf8_lossy(entries[1].1.name.view_of()) == "l"
 }
 
-pub fn stage9_jit_smoke_test() -> bool needs { bbp.host.sys.BbpHostSys, std.Unsafe } {
+pub fn stage9_jit_smoke_test() -> bool needs { light_cljs.bbp.host.sys.BbpHostSys, std.Unsafe } {
     let mh = MacroHost.new()
     if !mh.ensure_booted().is_ok() { return false }
     let r_setup = mh.vm.eval_script(
@@ -10582,6 +10827,36 @@ pub fn stage9_jit_smoke_test() -> bool needs { bbp.host.sys.BbpHostSys, std.Unsa
     match_ok && (!bbp.host.jit.native_jit_supported() || did_mmap) && !mh.jit_mmap_allocated()
 }
 
+test "macro closure survives a collecting namespace trigger" {
+    let mh = MacroHost.new()
+    assert mh.ensure_booted().is_ok()
+    let init = mh.vm.eval_script(r"
+        (function () {
+            const host = globalThis.__lightMacroHost;
+            host.addNsSideEffect('demo', () => {
+                for (let i = 0; i < 1024; i++) ({i});
+            });
+            for (let i = 0; i < 128; i++) ({i});
+            return () => 42;
+        })()
+    ", 100000)
+    assert init.status == .Returned
+    mh.ensure_handles()
+    let gc = mh.vm.heap.gc_collections
+    mh.vm.heap.gc_enabled = true
+    mh.vm.heap.gc_threshold = 1
+    let callee = init.value
+    let ready = provide { light_cljs.build_services.ResourceIo.Absent } {
+        mh.prepare_macro_call("demo", mut callee)
+    }
+    assert ready.is_ok()
+    assert mh.vm.heap.gc_collections > gc
+    assert mh.vm.heap.host_roots.is_empty()
+    let result = mh.vm.call_fn(callee, bbp.vm.value.js_undefined(), [], 10000)
+    assert result.status == .Returned
+    assert result.value.word == bbp.vm.value.number(42.0f64).word
+}
+
 test "scoped gensym resets never append per-form VM bytecode" {
     let mh = MacroHost.new()
     assert mh.ensure_booted().is_ok()
@@ -10603,7 +10878,7 @@ test "scoped gensym resets never append per-form VM bytecode" {
 
 test "watch compaction keeps stable method entries and drops moved constant offsets" {
     provide { std.Unsafe } {
-        provide { bbp.host.sys.BbpHostSys } {
+        provide { light_cljs.bbp.host.sys.BbpHostSys } {
             let mh = MacroHost.new()
             assert mh.vm.eval_script("globalThis.keep = x => x + 1;", 100000).status == .Returned
             mh.vm.track_scripts()
@@ -10651,7 +10926,7 @@ test "corrupt MacroHost bbps cache self-heals and fork_worker preserves cold cod
         }
         let dir = td.path().clone()
         let key = MacroHost.base_bbps_cache_key()
-        let path = std.path.join_in(std.path.host_flavor(), dir, bbp.vm.runtime_cache.image_filename("mh-v32", key))
+        let path = std.path.join_in(std.path.host_flavor(), dir, bbp.vm.runtime_cache.image_filename("mh-v33", key))
         let corrupt: Vec<u8> = [0x42, 0x42, 0x50, 0x53, 0xFF, 0x00, 0x11, 0x22]
         assert (try std.sys.Fs.write(path, corrupt)).is_ok()
 

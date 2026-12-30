@@ -201,7 +201,7 @@ pub fn apply(mut program: light_cljs.ir.Program, defines: [Define]) -> Vec<Defin
 
 test "defines parse and apply bool, number, string, and errors" {
     let prog = light_cljs.ir.Program.new()
-    let sp = light_cljs.tokenizer.Span { start: 0, end: 0 }
+    let sp = katamari.tokenizer.Span { start: 0, end: 0 }
     prog.globals.push(light_cljs.ir.GlobalBinding {
         type_descriptor: false,
         declared: false,

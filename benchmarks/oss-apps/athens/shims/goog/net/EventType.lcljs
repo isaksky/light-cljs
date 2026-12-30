@@ -1,0 +1,12 @@
+(ns goog.net.EventType)
+
+(def COMPLETE "complete")
+(def SUCCESS "success")
+(def ERROR "error")
+(def ABORT "abort")
+(def READY "ready")
+(def READY_STATE_CHANGE "readystatechange")
+(def TIMEOUT "timeout")
+(def PROGRESS "progress")
+(def UPLOAD_PROGRESS "uploadprogress")
+(def DOWNLOAD_PROGRESS "downloadprogress")

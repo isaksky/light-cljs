@@ -74,7 +74,7 @@ priv fn eval_with_jsc(src: str) -> Result<(Vec<u8>, Vec<u8>, str), (Vec<u8>, Vec
     )
 }
 
-priv fn eval_with_bbp(src: str) -> Result<(Vec<u8>, Vec<u8>, str), (Vec<u8>, Vec<u8>, str)> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc, std.sys.Stdio, bbp.host.sys.BbpHostSys, std.Unsafe } {
+priv fn eval_with_bbp(src: str) -> Result<(Vec<u8>, Vec<u8>, str), (Vec<u8>, Vec<u8>, str)> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc, std.sys.Stdio, light_cljs.bbp.host.sys.BbpHostSys, std.Unsafe } {
     let opts = light_cljs.eval_cli.EvalCliOptions.new(false)
     light_cljs.eval_cli.eval_cljs_source_mode(
         "<bbp-test>.cljc",
@@ -295,7 +295,7 @@ test "jsc eval parity with bbp including println stdout and macro expansion" {
             provide { std.sys.SystemProcess } {
                 provide { std.sys.Clock.Live } {
                     provide { std.Unsafe } {
-                        provide { bbp.host.sys.BbpHostSys } {
+                        provide { light_cljs.bbp.host.sys.BbpHostSys } {
                             provide { light_cljs.jsc_host.JscFfi } {
                                 let .Ok((b_out, _b_err, b_val)) = eval_with_bbp(prog) else {
                                     assert false

@@ -3,7 +3,7 @@ namespace light_cljs.stage14_flat_ir_tests
 priv fn mk_nil(source_index: u64) -> light_cljs.ir.Expr {
     light_cljs.ir.Expr {
         kind: .Nil
-        span: light_cljs.tokenizer.Span { start: 0, end: 0 }
+        span: katamari.tokenizer.Span { start: 0, end: 0 }
         context: .Value
         source_index
         compile_half: false
@@ -13,7 +13,7 @@ priv fn mk_nil(source_index: u64) -> light_cljs.ir.Expr {
 priv fn mk_num(v: f64, source_index: u64) -> light_cljs.ir.Expr {
     light_cljs.ir.Expr {
         kind: .Number(v)
-        span: light_cljs.tokenizer.Span { start: 0, end: 0 }
+        span: katamari.tokenizer.Span { start: 0, end: 0 }
         context: .Value
         source_index
         compile_half: false
@@ -25,7 +25,7 @@ priv fn eid(n: u64) -> light_cljs.ir.ExprId { light_cljs.ir.ExprId { index: n } 
 priv fn mk_local_binding(name: str) -> light_cljs.ir.LocalBinding {
     light_cljs.ir.LocalBinding {
         name: name.clone()
-        span: light_cljs.tokenizer.Span { start: 0, end: 0 }
+        span: katamari.tokenizer.Span { start: 0, end: 0 }
         source_index: 0
     }
 }
@@ -41,7 +41,7 @@ priv fn mk_global_binding(ns: str, name: str) -> light_cljs.ir.GlobalBinding {
         metadata: .None
         ns: ns.clone()
         name: name.clone()
-        span: light_cljs.tokenizer.Span { start: 0, end: 0 }
+        span: katamari.tokenizer.Span { start: 0, end: 0 }
         source_index: 0
     }
 }
@@ -193,7 +193,7 @@ test "stage14 flat ir clone_expr_kind and clone_kind_value keep unique spans" {
     let vec_sp = prog.push_expr2(light_cljs.ir.ExprId { index: 0 }, light_cljs.ir.ExprId { index: 1 })
     prog.exprs.push(light_cljs.ir.Expr {
         kind: .Vector(vec_sp)
-        span: light_cljs.tokenizer.Span { start: 0, end: 0 }
+        span: katamari.tokenizer.Span { start: 0, end: 0 }
         context: .Value
         source_index: 0
         compile_half: false

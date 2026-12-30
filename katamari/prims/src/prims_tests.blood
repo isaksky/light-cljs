@@ -1,0 +1,57 @@
+namespace katamari.prims_tests
+
+test "signed division agrees across the three-limb fast path and general division" {
+    // -(2^96 - 2), divided by 2^48 - 1 and 2^48 + 1.
+    let a = bbp.vm.integer.BigInt { negative: true, d: [65534, 65535, 65535, 65535, 65535, 65535] }
+    let small = bbp.vm.integer.BigInt { negative: false, d: [65535, 65535, 65535] }
+    let large = bbp.vm.integer.BigInt { negative: false, d: [1, 0, 0, 1] }
+    let q = bbp.vm.integer.BigInt.zero()
+    let r = bbp.vm.integer.BigInt.zero()
+    bbp.vm.integer.divide(mut q, mut r, a, small)
+    assert bbp.vm.integer.format(q, 10) == "-281474976710656"
+    assert bbp.vm.integer.format(r, 10) == "-281474976710654"
+    bbp.vm.integer.divide(mut q, mut r, a, large)
+    assert bbp.vm.integer.format(q, 10) == "-281474976710654"
+    assert bbp.vm.integer.format(r, 10) == "-281474976710656"
+    bbp.vm.integer.quotient(mut q, small, large)
+    bbp.vm.integer.remainder(mut r, large, large)
+    assert q == bbp.vm.integer.BigInt.zero() && r == q
+}
+
+test "round-trip formatting preserves signed zero, subnormals and adjacent doubles" {
+    let cases: [u64] = [0x8000000000000000, 1, 0x0010000000000000, 0x3fefffffffffffff, 0x3ff0000000000001, 0x7fefffffffffffff]
+    for bits in cases {
+        let out = std.bytes.Bytes.new()
+        katamari.fmt.fmt_f64(mut out, std.f64.from_bits(bits))
+        let value = std.num.parse_f64(out.to_str() ?? "")?
+        assert value.to_bits() == bits
+    }
+    let single = std.bytes.Bytes.new()
+    katamari.fmt.fmt_f32(mut single, std.f32.from_bits(1))
+    assert single.to_str()? == "1e-45"
+}
+
+test "regex programs retain UTF-16 offsets, Unicode folds and failure diagnostics" {
+    let pattern: [u16] = [0xfb05]
+    let flags: [u16] = [105, 117] // iu
+    let text: [u16] = [0xd83d, 0xde00, 0xfb06]
+    let program = katamari.regex.compile(pattern, flags, katamari.regex.parser.max_compile_steps())
+    assert program.pattern.failure == 0
+    let m = katamari.regex.matcher.Matcher.with_allowance(katamari.regex.matcher.max_match_steps())
+    assert katamari.regex.matcher.search_u16(mut m, program.ops.view_of(), program.pattern, text, 0) == 1
+    assert m.caps[0] == 2 && m.caps[1] == 3
+    let broken: [u16] = [40] // (
+    let invalid = katamari.regex.compile(broken, flags, katamari.regex.parser.max_compile_steps())
+    assert invalid.pattern.failure != 0 && invalid.ops.is_empty() && !invalid.units.is_empty()
+
+    // A second pattern in a packed image shares its predecessors' limits.
+    let named: [u16] = [40, 63, 60, 120, 62, 46, 41] // (?<x>.)
+    let last = katamari.regex.emit(named, flags, 1000000, 0, 1048575)
+    assert last.pattern.failure == 0 && last.units == [120] && last.pattern.names == 1
+    let name = last.op(last.len() - 1)
+    assert name.kind == 20 && name.a == 0 && name.b == 1
+    let full = katamari.regex.emit(named, flags, 1000000, 0, 1048576)
+    assert full.pattern.failure != 0 && full.len() == 0 && !full.units.is_empty()
+    let no_ops = katamari.regex.emit(named, flags, 1000000, 1048576, 0)
+    assert no_ops.pattern.failure != 0 && no_ops.len() == 0
+}

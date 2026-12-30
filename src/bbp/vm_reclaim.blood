@@ -484,6 +484,7 @@ priv fn mark_roots(mut g: GcState, h: bbp.vm.eval_core.VmHeap, extra_roots: [bbp
         if ci.proto_empty_list != 0 { mark_root_obj(mut g, ci.proto_empty_list) }
         if ci.proto_cons != 0 { mark_root_obj(mut g, ci.proto_cons) }
         if ci.proto_vec != 0 { mark_root_obj(mut g, ci.proto_vec) }
+        if ci.proto_entry != 0 { mark_root_obj(mut g, ci.proto_entry) }
         if ci.proto_arr_map != 0 { mark_root_obj(mut g, ci.proto_arr_map) }
         if ci.proto_hash_map != 0 { mark_root_obj(mut g, ci.proto_hash_map) }
         if ci.proto_hash_set != 0 { mark_root_obj(mut g, ci.proto_hash_set) }
@@ -513,6 +514,7 @@ priv fn mark_roots(mut g: GcState, h: bbp.vm.eval_core.VmHeap, extra_roots: [bbp
     for fr in h.frames { mark_root_frame(mut g, fr) }
     for lv in h.locals { mark_root_val(mut g, lv) }
     for ov in h.operands { mark_root_val(mut g, ov) }
+    for rv in h.host_roots { mark_root_val(mut g, rv) }
     for hd in h.handlers { mark_root_val(mut g, hd.value) }
     if h.threw { mark_root_val(mut g, h.thrown_val) }
     for (_, toid) in h.templates { mark_root_obj(mut g, toid) }
@@ -1520,7 +1522,10 @@ priv fn compact_and_remap_objs(g: GcState, mut h: bbp.vm.eval_core.VmHeap) {
     h.prop_indices = move new_pi
     h.priv_prop_tables = move new_pp
     let low_mem = h.gc_worker_mode || h.gc_min_objs <= 131072
-    if (n > 16384 && low_mem && write * 3 < n) || (n > 2097152 && write * 8 < n) {
+    // A worker grows back to its collection threshold every cycle.
+    // Keep the working slab for those cycles, trimming exceptional peaks.
+    let reusable = h.gc_worker_mode && h.gc_min_objs >= 65536 && h.objs.cap() <= 2 * h.gc_min_objs
+    if (n > 16384 && low_mem && !reusable && write * 3 < n) || (n > 2097152 && write * 8 < n) {
         let shrunk: Vec<bbp.vm.eval_core.Obj> = Vec.with_capacity(write)
         for i in 0..write {
             shrunk.push(std.mem.replace(mut h.objs[i], empty_obj()))
@@ -1879,6 +1884,7 @@ priv fn remap_roots(g: GcState, mut h: bbp.vm.eval_core.VmHeap, mut extra_roots:
         if h.cljs_intrin.proto_empty_list != 0 { h.cljs_intrin.proto_empty_list = remap_obj_id(g, h.cljs_intrin.proto_empty_list) }
         if h.cljs_intrin.proto_cons != 0 { h.cljs_intrin.proto_cons = remap_obj_id(g, h.cljs_intrin.proto_cons) }
         if h.cljs_intrin.proto_vec != 0 { h.cljs_intrin.proto_vec = remap_obj_id(g, h.cljs_intrin.proto_vec) }
+        if h.cljs_intrin.proto_entry != 0 { h.cljs_intrin.proto_entry = remap_obj_id(g, h.cljs_intrin.proto_entry) }
         if h.cljs_intrin.proto_arr_map != 0 { h.cljs_intrin.proto_arr_map = remap_obj_id(g, h.cljs_intrin.proto_arr_map) }
         if h.cljs_intrin.proto_hash_map != 0 { h.cljs_intrin.proto_hash_map = remap_obj_id(g, h.cljs_intrin.proto_hash_map) }
         if h.cljs_intrin.proto_hash_set != 0 { h.cljs_intrin.proto_hash_set = remap_obj_id(g, h.cljs_intrin.proto_hash_set) }
@@ -1913,6 +1919,7 @@ priv fn remap_roots(g: GcState, mut h: bbp.vm.eval_core.VmHeap, mut extra_roots:
     }
     remap_vals(g, mut h.locals)
     remap_vals(g, mut h.operands)
+    remap_vals(g, mut h.host_roots)
     remap_handlers(g, mut h.handlers)
     if h.threw {
         h.thrown_val = remap_val(g, h.thrown_val)

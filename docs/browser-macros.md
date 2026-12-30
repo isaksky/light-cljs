@@ -159,4 +159,4 @@ helpers 0.14 MB and the Rust that only drives QuickJS (rquickjs,
 
 After the playground switched to its browser host, the module measured
 5,535,568 bytes (1,657,208 gzip -9), 17.9% (22.2%) smaller than the
-comparison build. [Compiler benchmarks](../benchmarks/compiler.md)
+comparison build. See the [benchmark index](../benchmarks/README.md).

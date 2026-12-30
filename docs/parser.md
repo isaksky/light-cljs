@@ -1,32 +1,33 @@
 # Syntax parser
 
-`parse(&str) -> Result<SyntaxTree, ParseError>` constructs syntax from the
-borrowing tokenizer. It is handwritten recursive descent with one cached token,
-loops for siblings, and recursion only for nested forms. It never buffers the
-entire token stream. Production code uses safe Rust and the standard library.
+[Katamari](https://github.com/jolt-lang/compiler-playground/blob/main/katamari/syntax/src/parser.blood) provides the Blood parser
+for light-cljs and Blood Jolt. It reads tokens on demand, loops over siblings
+and recurses only for nested forms. The light-cljs entry point selects the
+`:lcljs` and `:cljs` reader features.
 
 ## Ownership and streaming
 
-The caller owns the UTF-8 source. `SyntaxTree` owns `Vec<Node>` and `Vec<NodeId>`
-roots. Each node contains a kind and half-open byte span; collection children
-live in ordinary `Vec<NodeId>`s. IDs are `usize` indices local to one arena and
-stay valid across vector growth. Children precede their parents in the arena.
-Keep the exact source buffer alongside the tree for slicing spans.
+Keep the exact UTF-8 source alongside the syntax tree. Each node holds a kind
+and a half-open byte span. The tree owns the nodes, roots, child IDs and
+decoded UTF-16 units. Node IDs and ranges belong to one tree and remain valid
+across vector growth. Children precede their parents in the node arena.
+Use `tree.child_slice(range)` to borrow a collection's direct children.
+When copying a subtree into a different tree, remap its child IDs and copy
+its decoded units into the destination.
 
-Symbols, keywords, numbers, and regexes retain spelling by span. Ordinary strings
-store an interior source span. Strings requiring escapes or CR normalization
-store decoded `Vec<u16>` values; UTF-16 preserves unpaired surrogate escapes
-legal in JVM and JavaScript strings. `StringValue::to_utf16(source)` materializes
-a copy on request. That method is not used during parsing or benchmarking.
-Character literals decode to a BMP Rust `char`; surrogate character escapes and
-supplementary character literals are rejected to match the JVM reader.
+Symbols, keywords, numbers and regexes retain their source spelling. Ordinary
+strings store an interior source span. Escapes and CR normalization produce a
+range in the string arena, preserving unpaired surrogates. Calling
+`sv.to_utf16(bytes, tree.strings)` materializes either kind of string.
+Character literals are BMP code points.
+The parser rejects surrogate escapes and supplementary characters in character
+literals to match the JVM reader.
 
-For a compiler driver, use `Parser::new(source)` and call `read_form()` repeatedly.
-Each successful call returns one root ID; inspect it through `nodes()`, perform
-analysis/update namespace context, then request another form. The parser itself
-does not yet accept or apply namespace context. `into_nodes()` transfers its
-arena when finished. Reading multiple forms retains their nodes; it does not
-implement per-form arena recycling.
+For incremental reading, initialize `p` with
+`katamari.syntax.Parser.new(light_cljs.parser.features())`. Each successful
+`p.read_form(bytes)` returns one root ID. Inspect it through `p.tree` before
+requesting another form. The parser retains earlier forms. Call
+`p.into_tree(move roots)` to transfer the arenas and the roots you collected.
 
 ## Supported construction
 
@@ -60,10 +61,8 @@ implement per-form arena recycling.
 Comments disappear. `#_` reads and validates one complete following form, then
 removes that subtree from the arena. For `#_#_a b c`, only `c` remains. Discarded
 collections/literals can allocate temporarily; their arena capacity is reused.
-An opt-in `Parser::retaining_discards()` builder retains discarded subtrees in
-a `discarded()` root side table for semantic validation. Ordinary children and
-roots still omit them. Default `parse` and `Parser::new` retain their existing
-discard-removal behavior.
+Call `retaining_discards()` on a new parser to keep discarded subtrees in
+`p.discarded` for semantic validation. Ordinary children and roots still omit them.
 The tree is not a lossless concrete syntax tree, although enclosing spans retain
 the original whitespace/comments/discards between their delimiters.
 
@@ -78,8 +77,9 @@ end of the source; all spans are valid UTF-8 slicing boundaries.
 The default and hard maximum nesting limit is 128, counting nested collections,
 prefixes, and discard operands. `with_nesting_limit` can lower it (larger requests
 are clamped). A flat vector may have any number of siblings subject to memory.
-On the first error, the current top-level subtree is rolled back; earlier forms
-remain intact. Subsequent `read_form()` calls return `Ok(None)`, as after EOF.
+On the first error the parser rolls back nodes, children, decoded units and
+retained discards for the current form. Earlier forms remain intact. Subsequent
+`read_form(bytes)` calls return `.None`, as after EOF.
 There is no error recovery. `LineIndex` builds newline offsets separately and
 reports 1-based line and **byte** column positions; the CLI constructs it only
 when reporting a parser error.
@@ -134,5 +134,5 @@ and `parser_corpus::parse_clojurescript_checkout` in `cargo test --release --tes
 frontend -- --ignored`) parse every `.clj`, `.cljs` and `.cljc` file in the
 gitignored `research/clojurescript` checkout pinned at
 `a5e94c988fd0b50ffcff1ce6add12ffbb7839a3e`. This is structural coverage, not
-proof of semantic equivalence. See [benchmark results](../benchmarks/parser.md)
+proof of semantic equivalence. See [benchmark results](https://github.com/isaksky/light-cljs/blob/7a729fefb1f609020e36c598264a8da059a60ed2/benchmarks/parser.md)
 for allocation and construction measurements.

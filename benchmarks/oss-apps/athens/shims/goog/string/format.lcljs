@@ -1,0 +1,2 @@
+(ns goog.string.format
+  (:require [goog.string]))

@@ -33,7 +33,7 @@ test "stage8c MacroHost.sync_definitions skips non-macro runtime namespaces and 
     })
     // Add 100 runtime defs containing a bogus un-emittable shape (Global init with unbound runtime var).
     // If sync_definitions ever evaluated demo.runtime, macro expansion would fault or explode.
-    let sp = light_cljs.tokenizer.Span { start: 0, end: 0 }
+    let sp = katamari.tokenizer.Span { start: 0, end: 0 }
     for i in 0..100 {
         let gid = light_cljs.ir.GlobalId { index: prog.globals.len() }
         prog.globals.push(light_cljs.ir.GlobalBinding {

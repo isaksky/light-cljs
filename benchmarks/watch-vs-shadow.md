@@ -2,10 +2,12 @@
 
 This answers "developers use `shadow-cljs watch`, not cold builds" (shadow-comparison-credibility group, light-cljs-972). Both tools run their watch with their own dev server and their own reload client, one tool at a time, and the same edits are saved into the same sources.
 
-Everything here is rerun with `benchmarks/watch-vs-shadow.bb` (and its browser side, `benchmarks/watch-vs-shadow.mjs`):
+The watch runner uses pre-staged projects under `research/`. For TodoMVC,
+install the example's npm dependencies in `research/re-frame/examples/todomvc`,
+place its light-cljs port in `research/todomvc-port` and install esbuild and
+playwright-core in `research/npm-tools`. See the [original setup script](https://github.com/isaksky/light-cljs/blob/7a729fefb1f609020e36c598264a8da059a60ed2/benchmarks/re-frame.bb).
 
 ```sh
-bb benchmarks/re-frame.bb setup                     # TodoMVC: npm install, shadow-cljs 3.5.3, esbuild, playwright-core
 bb benchmarks/watch-vs-shadow.bb prepare todomvc     # light-cljs's dev page (React bundle + index.js)
 bb benchmarks/watch-vs-shadow.bb prepare re-frame-200k   # copy of the generated app, a shadow :browser build, both dev pages
 bb benchmarks/watch-vs-shadow.bb run todomvc --tools shadow,light --raw A.edn --light BIN

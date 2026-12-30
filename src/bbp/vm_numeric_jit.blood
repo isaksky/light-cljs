@@ -60,7 +60,7 @@ pub fn JitCache.new() -> JitCache {
     }
 }
 
-pub fn JitCache.destroy(mut c: JitCache) needs { bbp.host.sys.BbpHostSys } {
+pub fn JitCache.destroy(mut c: JitCache) needs { light_cljs.bbp.host.sys.BbpHostSys } {
     c.pool.destroy()
     if c.bank_addr != 0 {
         bbp.host.jit.drop_page(c.bank_addr, BANK_BYTES.to_i64())
@@ -70,12 +70,12 @@ pub fn JitCache.destroy(mut c: JitCache) needs { bbp.host.sys.BbpHostSys } {
     c.keys.clear()
 }
 
-priv fn ensure_bank(mut c: JitCache) -> bool needs { bbp.host.sys.BbpHostSys } {
+priv fn ensure_bank(mut c: JitCache) -> bool needs { light_cljs.bbp.host.sys.BbpHostSys } {
     if c.bank_addr != 0 { return true }
-    let prot = bbp.host.sys.PROT_READ | bbp.host.sys.PROT_WRITE
-    let flags = bbp.host.sys.MAP_PRIVATE | bbp.host.sys.map_anon_flag()
-    let p = bbp.host.sys.BbpHostSys.mmap(0, BANK_BYTES, prot, flags, -1, 0)
-    if p == 0 || p == bbp.host.sys.MAP_FAILED {
+    let prot = light_cljs.bbp.host.sys.PROT_READ | light_cljs.bbp.host.sys.PROT_WRITE
+    let flags = light_cljs.bbp.host.sys.MAP_PRIVATE | light_cljs.bbp.host.sys.map_anon_flag()
+    let p = light_cljs.bbp.host.sys.BbpHostSys.mmap(0, BANK_BYTES, prot, flags, -1, 0)
+    if p == 0 || p == light_cljs.bbp.host.sys.MAP_FAILED {
         return false
     }
     c.bank_addr = p
@@ -152,7 +152,7 @@ priv fn compile_trace(
     h: bbp.vm.eval_core.VmHeap,
     t: bbp.vm.numeric_loop_types.NumericTrace,
     force_float: bool
-) -> i64 needs { bbp.host.sys.BbpHostSys, std.Unsafe } {
+) -> i64 needs { light_cljs.bbp.host.sys.BbpHostSys, std.Unsafe } {
     if !bbp.host.jit.native_jit_supported() { return -1 }
     if !ensure_bank(mut c) { return -1 }
     let is_arm = bbp.host.jit.is_arm64()
@@ -236,7 +236,7 @@ pub fn advance(
     mut lc: bbp.vm.numeric_loop.LoopCache,
     mut h: bbp.vm.eval_core.VmHeap,
     step_limit: i64
-) -> bool needs { bbp.host.sys.BbpHostSys, std.Unsafe } {
+) -> bool needs { light_cljs.bbp.host.sys.BbpHostSys, std.Unsafe } {
     if !bbp.host.jit.native_jit_supported() {
         lc.native_failed = true
         lc.native_ready = false
@@ -381,7 +381,7 @@ pub fn evaluate_jit(
     mut h: bbp.vm.eval_core.VmHeap,
     mut code: bbp.vm.code.Code,
     step_limit: i64
-) -> bbp.vm.eval_core.EvalResult needs { bbp.host.sys.BbpHostSys, std.Unsafe } {
+) -> bbp.vm.eval_core.EvalResult needs { light_cljs.bbp.host.sys.BbpHostSys, std.Unsafe } {
     let lc = bbp.vm.numeric_loop.LoopCache.new()
     loop {
         if lc.native_ready && !h.frames.is_empty() {
@@ -418,7 +418,7 @@ pub fn run_code_jit(
     mut code: bbp.vm.code.Code,
     step_limit: i64,
     mut c: JitCache
-) -> (bbp.vm.eval_core.VmHeap, bbp.vm.eval_core.EvalResult) needs { bbp.host.sys.BbpHostSys, std.Unsafe } {
+) -> (bbp.vm.eval_core.VmHeap, bbp.vm.eval_core.EvalResult) needs { light_cljs.bbp.host.sys.BbpHostSys, std.Unsafe } {
     let (h, ok) = bbp.vm.eval_core.prepare_run_code(mut code, step_limit)
     if !ok {
         return (move h, bbp.vm.eval_core.EvalResult {
@@ -436,7 +436,7 @@ pub fn eval_js_jit(
     source: [u8],
     step_limit: i64,
     mut c: JitCache
-) -> (bbp.vm.eval_core.VmHeap, bbp.vm.eval_core.EvalResult) needs { bbp.host.sys.BbpHostSys, std.Unsafe } {
+) -> (bbp.vm.eval_core.VmHeap, bbp.vm.eval_core.EvalResult) needs { light_cljs.bbp.host.sys.BbpHostSys, std.Unsafe } {
     let p = bbp.vm.js_syntax.Tree.new()
     p.mode = .Script
     p.inherited_strict = false
@@ -466,7 +466,7 @@ pub fn eval_script_jit(
     source: [u8],
     step_limit: i64,
     mut c: JitCache
-) -> bbp.vm.eval_core.EvalResult needs { bbp.host.sys.BbpHostSys, std.Unsafe } {
+) -> bbp.vm.eval_core.EvalResult needs { light_cljs.bbp.host.sys.BbpHostSys, std.Unsafe } {
     let (ok, limit) = bbp.vm.eval_core.prepare_session_script(mut s, source, step_limit)
     if !ok {
         return bbp.vm.eval_core.EvalResult {

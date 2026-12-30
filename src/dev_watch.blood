@@ -177,7 +177,7 @@ priv fn build_dev_once_compiled(
     opts: light_cljs.dev_watch_cli.WatchOptions,
     eff_roots: [str],
     slots: light_cljs.scheduler.Slots
-) -> Result<(DevBuildOutput, light_cljs.compiler.CompiledProgram, str), str> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, bbp.host.sys.BbpHostSys, std.Unsafe } {
+) -> Result<(DevBuildOutput, light_cljs.compiler.CompiledProgram, str), str> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, light_cljs.bbp.host.sys.BbpHostSys, std.Unsafe } {
     let cfg = light_cljs.compiler.CompileConfig {
         options: light_cljs.analyzer.default_options()
         slots
@@ -283,7 +283,7 @@ pub fn build_dev_once(
     opts: light_cljs.dev_watch_cli.WatchOptions,
     eff_roots: [str],
     slots: light_cljs.scheduler.Slots
-) -> Result<DevBuildOutput, str> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, bbp.host.sys.BbpHostSys, std.Unsafe } {
+) -> Result<DevBuildOutput, str> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, light_cljs.bbp.host.sys.BbpHostSys, std.Unsafe } {
     let (out, _, _) = build_dev_once_compiled(opts, eff_roots, slots)?
     .Ok(move out)
 }
@@ -597,7 +597,7 @@ pub fn WatchBuildState.init(
     opts: light_cljs.dev_watch_cli.WatchOptions,
     eff_roots: [str],
     slots: light_cljs.scheduler.Slots
-) -> Result<(WatchBuildState, DevBuildOutput), str> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, bbp.host.sys.BbpHostSys, std.Unsafe } {
+) -> Result<(WatchBuildState, DevBuildOutput), str> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, light_cljs.bbp.host.sys.BbpHostSys, std.Unsafe } {
     let t_b0 = std.perf.now_ns()
     let (init_out, compiled, base_dir) = build_dev_once_compiled(opts, eff_roots, slots)?
     let build_ns = std.perf.now_ns() - t_b0
@@ -723,11 +723,11 @@ priv fn WatchBuildState.step_with_session(
     mut session: light_cljs.dev_session.DevSession,
     changed: [str],
     deleted: [str]
-) -> StepResult needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, bbp.host.sys.BbpHostSys } {
+) -> StepResult needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, light_cljs.bbp.host.sys.BbpHostSys } {
     w.step_with_session_inner(mut session, changed, deleted, true)
 }
 
-priv fn next_token(mut t: light_cljs.tokenizer.Tokenizer, src: str) -> Option<light_cljs.tokenizer.Token> {
+priv fn next_token(mut t: katamari.tokenizer.Tokenizer, src: str) -> Option<katamari.tokenizer.Token> {
     while t.next(src) is .Some(tok) {
         if tok.kind != .Comment { return .Some(tok) }
     }
@@ -738,8 +738,8 @@ priv fn next_token(mut t: light_cljs.tokenizer.Tokenizer, src: str) -> Option<li
 // regex or character and whitespace joining two symbols remain significant.
 priv fn same_tokens(a: str, b: str) -> bool {
     if a == b { return true }
-    let left = light_cljs.tokenizer.Tokenizer.new()
-    let right = light_cljs.tokenizer.Tokenizer.new()
+    let left = katamari.tokenizer.Tokenizer.new()
+    let right = katamari.tokenizer.Tokenizer.new()
     loop {
         let .Some(x) = next_token(mut left, a) else { return next_token(mut right, b).is_none() }
         let .Some(y) = next_token(mut right, b) else { return false }
@@ -761,7 +761,7 @@ priv fn WatchBuildState.step_with_session_inner(
     changed: [str],
     deleted: [str],
     include_server_state: bool
-) -> StepResult needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, bbp.host.sys.BbpHostSys } {
+) -> StepResult needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, light_cljs.bbp.host.sys.BbpHostSys } {
     w.provider.invalidate_dir_index()
     let recompile_deleted: Vec<str> = []
     for i in 0..deleted.len() {
@@ -1123,7 +1123,7 @@ pub fn WatchBuildState.step(
     changed: [str],
     deleted: [str],
     mode: WatchStepMode
-) -> StepResult needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, bbp.host.sys.BbpHostSys } {
+) -> StepResult needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, light_cljs.bbp.host.sys.BbpHostSys } {
     let session = w.take_session()
     let res = match mode {
         .Server => w.step_with_session(mut session, changed, deleted)
@@ -1171,11 +1171,11 @@ priv fn run_watch_autorun(opts: light_cljs.dev_watch_cli.WatchOptions) needs { s
     }
 }
 
-pub fn run_watch(move opts: light_cljs.dev_watch_cli.WatchOptions) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Net, std.sys.Poll, std.tasks.Tasks, std.os.Libc, std.sys.Process, std.sys.Stdio, bbp.host.sys.BbpHostSys, std.Unsafe } {
+pub fn run_watch(move opts: light_cljs.dev_watch_cli.WatchOptions) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Net, std.sys.Poll, std.tasks.Tasks, std.os.Libc, std.sys.Process, std.sys.Stdio, light_cljs.bbp.host.sys.BbpHostSys, std.Unsafe } {
     run_watch_many([move opts])
 }
 
-pub fn run_watch_many(opts_list: Vec<light_cljs.dev_watch_cli.WatchOptions>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Net, std.sys.Poll, std.tasks.Tasks, std.os.Libc, std.sys.Process, std.sys.Stdio, bbp.host.sys.BbpHostSys, std.Unsafe } {
+pub fn run_watch_many(opts_list: Vec<light_cljs.dev_watch_cli.WatchOptions>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Net, std.sys.Poll, std.tasks.Tasks, std.os.Libc, std.sys.Process, std.sys.Stdio, light_cljs.bbp.host.sys.BbpHostSys, std.Unsafe } {
     if opts_list.is_empty() { return 1 }
     let eff_roots_all: Vec<Vec<str>> = Vec.with_capacity(opts_list.len())
     let all_roots: Vec<str> = []

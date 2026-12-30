@@ -93,7 +93,7 @@ pub fn JsonDoc.write(doc: JsonDoc, id: JsonId, mut out: std.bytes.Bytes) {
                 out.push_str("null")
             } else {
                 let tmp = std.bytes.Bytes.new()
-                bbp.rt.fmt.fmt_f64(mut tmp, v)
+                katamari.fmt.fmt_f64(mut tmp, v)
                 let tb: [u8] = tmp
                 let n = tb.len()
                 if n >= 2 && tb[n - 2] == '.' && tb[n - 1] == '0' {

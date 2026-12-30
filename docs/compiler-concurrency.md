@@ -1020,7 +1020,7 @@ skips discovery, so it says nothing about the pipeline's batching policy or
 about whole-build scaling.
 
 The earlier whole-build numbers in
-[benchmarks/results/compiler-2026-10-16/penpot-phase112](../benchmarks/results/compiler-2026-10-16/penpot-phase112/README.md)
+[benchmarks/results/compiler-2026-10-16/penpot-phase112](https://github.com/isaksky/light-cljs/blob/7a729fefb1f609020e36c598264a8da059a60ed2/benchmarks/results/compiler-2026-10-16/penpot-phase112/README.md)
 (render 3.73 s, main none 21.97 s, main advanced 28.24 s) are the production
 baseline. Advanced mode costs about 6 s more than none there, so the
 preparation passes are worth a later look, but the two commands also differ
@@ -1179,7 +1179,7 @@ per-thread hint +1.2%. `Datum` identity is `Arc::as_ptr`. So `Program`,
 are now `Send + Sync`, and a `const` assertion at the end of
 `src/compiler_data.rs` fails every build, not only test builds, if one of
 them stops being so. Output is byte-identical; the Penpot numbers are in
-[benchmarks/compiler-concurrency.md](../benchmarks/compiler-concurrency.md).
+[benchmarks/compiler-concurrency.md](https://github.com/isaksky/light-cljs/blob/7a729fefb1f609020e36c598264a8da059a60ed2/benchmarks/compiler-concurrency.md).
 
 What still blocks `Send` on the analysis path, for the host-split and
 session pellets (light-cljs-334, 335). Function-local `RefCell`s (in
@@ -1803,7 +1803,7 @@ On Penpot main the serial build measured +2.7% median wall in a noisy set
 (+1.7% on paired differences) and -0.4% peak RSS; the load phase itself is
 103 ms before and 105 ms after, of a 26 s build, and at `--jobs 8` the
 load phase takes 35 ms; see
-[benchmarks/compiler-concurrency.md](../benchmarks/compiler-concurrency.md).
+[benchmarks/compiler-concurrency.md](https://github.com/isaksky/light-cljs/blob/7a729fefb1f609020e36c598264a8da059a60ed2/benchmarks/compiler-concurrency.md).
 
 ## Building it in stages
 
@@ -3162,7 +3162,7 @@ output changes once, when stage A lands.
     first seed always running. With three seeds the twelve tests take 0.1
     to 20 s each, 20 s of wall time together under nextest at load 4 to
     9; twelve seeds took 76 s for the longest
-    ([benchmarks](../benchmarks/compiler-concurrency.md)). QuickJS-only
+    ([benchmarks](https://github.com/isaksky/light-cljs/blob/7a729fefb1f609020e36c598264a8da059a60ed2/benchmarks/compiler-concurrency.md)). QuickJS-only
     builds skipped each test with a note until light-cljs-436, and run
     them on their QuickJS runtimes since. Synthetic tests next to the
     scheduler check that a perturbed pool runs every job once in each
@@ -3554,7 +3554,7 @@ in detail.
    trace reproduces the probe totals at the same commit (drains exactly,
    top-level passes within 0.8%, 13,361 units), and the serial build is
    within the gate; see
-   [benchmarks/compiler-concurrency.md](../benchmarks/compiler-concurrency.md).
+   [benchmarks/compiler-concurrency.md](https://github.com/isaksky/light-cljs/blob/7a729fefb1f609020e36c598264a8da059a60ed2/benchmarks/compiler-concurrency.md).
 
    *As built (light-cljs-359):* reads of roots that are already ready, which
    never leave JavaScript, are read edges in the trace too, so a stage A
@@ -3600,7 +3600,7 @@ in detail.
    alternating rounds, Penpot `app.main` (`none`: the rebased set at load
    2 to 3, and the first set at load 3 to 5 where marked; `advanced`: load
    4 to 14; full tables in
-   [benchmarks/compiler-concurrency.md](../benchmarks/compiler-concurrency.md#stage-a-gate-light-cljs-343-october-19-2026)):
+   [benchmarks/compiler-concurrency.md](https://github.com/isaksky/light-cljs/blob/7a729fefb1f609020e36c598264a8da059a60ed2/benchmarks/compiler-concurrency.md#stage-a-gate-light-cljs-343-october-19-2026)):
 
    | Build | `none` wall | vs `--jobs 1` | Peak RSS vs `--jobs 1` | `advanced` wall | vs `--jobs 1` |
    | --- | ---: | ---: | ---: | ---: | ---: |
@@ -3655,7 +3655,7 @@ in detail.
    six namespaces ("As built (light-cljs-391)" under "Stage A"), three
    alternating rounds of `benchmarks/jobs.bb` against the parent `8ee35b7`
    (load 4 to 6; source maps written; full tables in
-   [benchmarks/compiler-concurrency.md](../benchmarks/compiler-concurrency.md#the-coordinator-past-a-drain-light-cljs-391-october-19-2026)):
+   [benchmarks/compiler-concurrency.md](https://github.com/isaksky/light-cljs/blob/7a729fefb1f609020e36c598264a8da059a60ed2/benchmarks/compiler-concurrency.md#the-coordinator-past-a-drain-light-cljs-391-october-19-2026)):
 
    | Build | `none` wall | vs `--jobs 1` | Peak RSS vs `--jobs 1` | `advanced` wall | vs `--jobs 1` |
    | --- | ---: | ---: | ---: | ---: | ---: |
@@ -3856,7 +3856,7 @@ is part of the stage A gate.
 
 As built (light-cljs-330): the probe patch and module, the `Arc`
 experiment patch, the bb models, the probe data and the parse harness are
-retained in [benchmarks/concurrency/](../benchmarks/concurrency/README.md),
+retained in [benchmarks/concurrency/](https://github.com/isaksky/light-cljs/blob/7a729fefb1f609020e36c598264a8da059a60ed2/benchmarks/concurrency/README.md),
 with their hashes and a portable driver, `run.bb`. The 3.2 MB main-thread
 sample stays in the gitignored `research/concurrency-opus/` of the main
 checkout; its hash is recorded there.

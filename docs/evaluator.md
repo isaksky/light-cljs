@@ -387,7 +387,7 @@ poll limit followed by reset and successful evaluation.
 is a focused cold-session startup/heap measurement; it is deliberately not a
 flaky timing gate. `node tests/support/js_runtime.test.js` exercises the same
 canonical runtime source and bootstrap hooks directly in Node. A past measurement
-run is recorded in [benchmarks/results](../benchmarks/results/evaluator-2026-10-10.md).
+run is recorded in [benchmarks/results](https://github.com/isaksky/light-cljs/blob/7a729fefb1f609020e36c598264a8da059a60ed2/benchmarks/results/evaluator-2026-10-10.md).
 
 ## Deferred compiler units
 

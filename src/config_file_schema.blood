@@ -199,7 +199,7 @@ priv fn place_owner_phrase(p: Place) -> str {
     }
 }
 
-priv fn place_error(p: Place, span: light_cljs.tokenizer.Span, msg: str) -> LocatedError {
+priv fn place_error(p: Place, span: katamari.tokenizer.Span, msg: str) -> LocatedError {
     LocatedError { span, message: msg.clone(), build: p.build.clone(), mode: p.mode, source: .None }
 }
 
@@ -214,7 +214,7 @@ priv fn to_kebab(text: str) -> str {
     let idx: u64 = 0
     let last_dash = false
     while i < tb.len() {
-        let (cp, step) = light_cljs.tokenizer.decode_utf8(tb, i)
+        let (cp, step) = katamari.tokenizer.decode_utf8(tb, i)
         i += step
         if cp == '_' {
             out.push_byte('-')
@@ -395,11 +395,11 @@ pub struct ValidatedDoc {
     pub top: Layer
     pub builds: Vec<BuildDefinition>
     pub has_builds_span: bool
-    pub builds_span: light_cljs.tokenizer.Span
+    pub builds_span: katamari.tokenizer.Span
 }
 
 priv struct KeyedVal {
-    key_span: light_cljs.tokenizer.Span
+    key_span: katamari.tokenizer.Span
     name: str
     kind: Key
     value: Value
@@ -426,7 +426,7 @@ priv fn validate_entries(map_v: Value, place: Place) -> Vec<KeyedVal> fails { Lo
     out
 }
 
-priv fn release_only(name: str, reason: str, key_span: light_cljs.tokenizer.Span, place: Place) fails { LocatedError } {
+priv fn release_only(name: str, reason: str, key_span: katamari.tokenizer.Span, place: Place) fails { LocatedError } {
     if place.build.is_none() || place.mode == .Some(.Release) { return }
     fail LocatedError {
         span: key_span
@@ -607,7 +607,7 @@ priv fn validate_closure_defines(v: Value, place: Place) fails { LocatedError } 
     }
 }
 
-priv fn validate_setting(s: Setting, key_span: light_cljs.tokenizer.Span, v: Value, place: Place) fails { LocatedError } {
+priv fn validate_setting(s: Setting, key_span: katamari.tokenizer.Span, v: Value, place: Place) fails { LocatedError } {
     if v.is_unset_environment() { return }
     let name = s.key()
     match s {
@@ -703,7 +703,7 @@ priv fn validate_setting(s: Setting, key_span: light_cljs.tokenizer.Span, v: Val
     }
 }
 
-priv fn validate_key(kind: Key, key_span: light_cljs.tokenizer.Span, name: str, v: Value, place: Place, mut layer: Layer) fails { LocatedError } {
+priv fn validate_key(kind: Key, key_span: katamari.tokenizer.Span, name: str, v: Value, place: Place, mut layer: Layer) fails { LocatedError } {
     match kind {
         .Setting(s) => {
             validate_setting(s, key_span, v, place)?
@@ -722,11 +722,11 @@ priv fn validate_key(kind: Key, key_span: light_cljs.tokenizer.Span, name: str, 
     }
 }
 
-priv fn no_builds_err(span: light_cljs.tokenizer.Span) -> LocatedError {
+priv fn no_builds_err(span: katamari.tokenizer.Span) -> LocatedError {
     located_at(span, ":builds must hold at least one build, such as {:app {:target :esm :output-dir \"out\" :modules {:main {:entries [app.main]}}}}")
 }
 
-priv fn validate_build(name: str, span: light_cljs.tokenizer.Span, v: Value, overlay: bool, origin: ConfigSource) -> BuildDefinition fails { LocatedError } {
+priv fn validate_build(name: str, span: katamari.tokenizer.Span, v: Value, overlay: bool, origin: ConfigSource) -> BuildDefinition fails { LocatedError } {
     let place = Place { map: .Build, build: .Some(name.clone()), mode: .None, module: .None, is_merge: false }
     if !(v.kind is .Map(_)) {
         fail place_error(place, v.span, "build :$name must be a map of build keys, got ${v.to_edn()}")
@@ -830,7 +830,7 @@ priv fn build_enables_deps_in_mode(b: BuildDefinition, mode: BuildMode) -> bool 
     }
 }
 
-pub fn check_complete(doc: ValidatedDoc, span: light_cljs.tokenizer.Span) fails { LocatedError } {
+pub fn check_complete(doc: ValidatedDoc, span: katamari.tokenizer.Span) fails { LocatedError } {
     let top_deps = match doc.top.get(.Deps) {
         .Some(e) => value_enables_deps(e.value)
         .None => false
@@ -1287,7 +1287,7 @@ pub fn ConfigMerge.parse(
             }
         }
     }
-    let lines = light_cljs.parser.LineIndex.new(text)
+    let lines = katamari.syntax.LineIndex.new(text)
     let origin: ConfigSource = .ConfigMerge(index)
     let val_opt = read_document(text, lines, env, origin) catch {
         err => {

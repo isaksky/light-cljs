@@ -1,0 +1,280 @@
+namespace katamari.text
+
+/// UTF-8 string to UTF-16 code units (encoding supplementary code points as surrogate pairs).
+@overflow(wrap)
+pub fn utf8_to_utf16(text: str) -> Vec<u16> {
+    let bytes: [u8] = text
+    let n = bytes.len()
+    if n == 0 { return [] }
+    let out: Vec<u16> = Vec.with_capacity(n)
+    let i: u64 = 0
+    while i < n {
+        let b = bytes[i]
+        if b < 0x80 {
+            out.push(b.to_u16())
+            i += 1
+        } else {
+            break
+        }
+    }
+    while i < n {
+        let b = bytes[i]
+        if b < 0x80 {
+            out.push(b.to_u16())
+            i += 1
+        } else {
+            let (cp, byte_len) = katamari.tokenizer.decode_utf8(bytes, i)
+            katamari.literals.push_utf16(mut out, cp)
+            i += byte_len
+        }
+    }
+    out
+}
+
+priv fn push_utf8_cp(mut out: std.bytes.Bytes, cp: u32) {
+    if cp < 0x80 {
+        out.push_byte(cp.to_u8())
+    } else if cp < 0x800 {
+        out.push_byte((0xC0 | (cp >> 6)).to_u8())
+        out.push_byte((0x80 | (cp & 0x3F)).to_u8())
+    } else if cp < 0x10000 {
+        out.push_byte((0xE0 | (cp >> 12)).to_u8())
+        out.push_byte((0x80 | ((cp >> 6) & 0x3F)).to_u8())
+        out.push_byte((0x80 | (cp & 0x3F)).to_u8())
+    } else {
+        out.push_byte((0xF0 | (cp >> 18)).to_u8())
+        out.push_byte((0x80 | ((cp >> 12) & 0x3F)).to_u8())
+        out.push_byte((0x80 | ((cp >> 6) & 0x3F)).to_u8())
+        out.push_byte((0x80 | (cp & 0x3F)).to_u8())
+    }
+}
+
+/// UTF-16 code units to UTF-8, replacing lone surrogates with U+FFFD.
+@overflow(wrap)
+pub fn utf16_to_utf8_lossy(units: [u16]) -> str {
+    let n = units.len()
+    if n == 0 { return "" }
+    if n <= 64 {
+        let buf: [u8; 64] = [0; 64]
+        let i: u64 = 0
+        while i < n {
+            let u = units[i]
+            if u < 0x80 {
+                buf[i] = u.to_u8()
+                i += 1
+            } else {
+                break
+            }
+        }
+        if i == n {
+            return std.text.from_utf8_slice(buf[..n]) ?? ""
+        }
+        let out = std.bytes.Bytes.with_capacity(n)
+        if i > 0 { out.push_bytes(buf[..i]) }
+        while i < n {
+            let u = units[i]
+            if u < 0x80 {
+                out.push_byte(u.to_u8())
+                i += 1
+            } else if u >= 0xD800 && u <= 0xDBFF {
+                if i + 1 < n {
+                    let lo = units[i + 1]
+                    if lo >= 0xDC00 && lo <= 0xDFFF {
+                        let cp: u32 = 0x10000 + ((u.to_u32() - 0xD800) << 10) + (lo.to_u32() - 0xDC00)
+                        push_utf8_cp(mut out, cp)
+                        i += 2
+                        continue
+                    }
+                }
+                push_utf8_cp(mut out, 0xFFFD)
+                i += 1
+            } else if u >= 0xDC00 && u <= 0xDFFF {
+                push_utf8_cp(mut out, 0xFFFD)
+                i += 1
+            } else {
+                push_utf8_cp(mut out, u.to_u32())
+                i += 1
+            }
+        }
+        return std.bytes.Bytes.into_str(move out) ?? ""
+    }
+    let out = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0
+    while i < n {
+        let u = units[i]
+        if u < 0x80 {
+            out.push_byte(u.to_u8())
+            i += 1
+        } else {
+            break
+        }
+    }
+    while i < n {
+        let u = units[i]
+        if u < 0x80 {
+            out.push_byte(u.to_u8())
+            i += 1
+        } else if u >= 0xD800 && u <= 0xDBFF {
+            if i + 1 < n {
+                let lo = units[i + 1]
+                if lo >= 0xDC00 && lo <= 0xDFFF {
+                    let cp: u32 = 0x10000 + ((u.to_u32() - 0xD800) << 10) + (lo.to_u32() - 0xDC00)
+                    push_utf8_cp(mut out, cp)
+                    i += 2
+                    continue
+                }
+            }
+            push_utf8_cp(mut out, 0xFFFD)
+            i += 1
+        } else if u >= 0xDC00 && u <= 0xDFFF {
+            push_utf8_cp(mut out, 0xFFFD)
+            i += 1
+        } else {
+            push_utf8_cp(mut out, u.to_u32())
+            i += 1
+        }
+    }
+    std.bytes.Bytes.into_str(move out) ?? ""
+}
+
+/// UTF-16 code units to UTF-8, rejecting lone surrogates.
+@overflow(wrap)
+pub fn utf16_to_utf8_strict(units: [u16]) -> Option<str> {
+    let n = units.len()
+    if n == 0 { return .Some("") }
+    if n <= 64 {
+        let buf: [u8; 64] = [0; 64]
+        let i: u64 = 0
+        while i < n {
+            let u = units[i]
+            if u < 0x80 {
+                buf[i] = u.to_u8()
+                i += 1
+            } else {
+                break
+            }
+        }
+        if i == n {
+            return (try std.text.from_utf8_slice(buf[..n])).ok()
+        }
+        let out = std.bytes.Bytes.with_capacity(n)
+        if i > 0 { out.push_bytes(buf[..i]) }
+        while i < n {
+            let u = units[i]
+            if u < 0x80 {
+                out.push_byte(u.to_u8())
+                i += 1
+            } else if u >= 0xD800 && u <= 0xDBFF {
+                if i + 1 >= n {
+                    return .None
+                }
+                let lo = units[i + 1]
+                if lo < 0xDC00 || lo > 0xDFFF {
+                    return .None
+                }
+                let cp: u32 = 0x10000 + ((u.to_u32() - 0xD800) << 10) + (lo.to_u32() - 0xDC00)
+                push_utf8_cp(mut out, cp)
+                i += 2
+            } else if u >= 0xDC00 && u <= 0xDFFF {
+                return .None
+            } else {
+                push_utf8_cp(mut out, u.to_u32())
+                i += 1
+            }
+        }
+        return (try std.bytes.Bytes.into_str(move out)).ok()
+    }
+    let out = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0
+    while i < n {
+        let u = units[i]
+        if u < 0x80 {
+            out.push_byte(u.to_u8())
+            i += 1
+        } else {
+            break
+        }
+    }
+    while i < n {
+        let u = units[i]
+        if u < 0x80 {
+            out.push_byte(u.to_u8())
+            i += 1
+        } else if u >= 0xD800 && u <= 0xDBFF {
+            if i + 1 >= n {
+                return .None
+            }
+            let lo = units[i + 1]
+            if lo < 0xDC00 || lo > 0xDFFF {
+                return .None
+            }
+            let cp: u32 = 0x10000 + ((u.to_u32() - 0xD800) << 10) + (lo.to_u32() - 0xDC00)
+            push_utf8_cp(mut out, cp)
+            i += 2
+        } else if u >= 0xDC00 && u <= 0xDFFF {
+            return .None
+        } else {
+            push_utf8_cp(mut out, u.to_u32())
+            i += 1
+        }
+    }
+    (try std.bytes.Bytes.into_str(move out)).ok()
+}
+
+/// Append valid scalars. On a lone surrogate, return false and leave the valid prefix.
+@overflow(wrap)
+pub fn push_utf16_strict_into(units: [u16], mut out: std.bytes.Bytes) -> bool {
+    let n = units.len()
+    let i: u64 = 0
+    while i < n {
+        let u = units[i]
+        if u < 0x80 {
+            out.push_byte(u.to_u8())
+            i += 1
+        } else {
+            break
+        }
+    }
+    while i < n {
+        let u = units[i]
+        if u < 0x80 {
+            out.push_byte(u.to_u8())
+            i += 1
+        } else if u >= 0xD800 && u <= 0xDBFF {
+            if i + 1 >= n { return false }
+            let lo = units[i + 1]
+            if lo < 0xDC00 || lo > 0xDFFF { return false }
+            let cp: u32 = 0x10000 + ((u.to_u32() - 0xD800) << 10) + (lo.to_u32() - 0xDC00)
+            push_utf8_cp(mut out, cp)
+            i += 2
+        } else if u >= 0xDC00 && u <= 0xDFFF {
+            return false
+        } else {
+            push_utf8_cp(mut out, u.to_u32())
+            i += 1
+        }
+    }
+    true
+}
+
+/// Zero-alloc check for lone UTF-16 surrogates.
+@inline
+@overflow(wrap)
+pub fn has_lone_surrogate(units: [u16]) -> bool {
+    let n = units.len()
+    let i: u64 = 0
+    while i < n {
+        let u = units[i]
+        if u < 0xD800 || u > 0xDFFF {
+            i += 1
+        } else if u <= 0xDBFF {
+            if i + 1 >= n { return true }
+            let lo = units[i + 1]
+            if lo < 0xDC00 || lo > 0xDFFF { return true }
+            i += 2
+        } else {
+            return true
+        }
+    }
+    false
+}

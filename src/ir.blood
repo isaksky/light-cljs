@@ -69,7 +69,7 @@ pub struct GlobalBinding {
     pub metadata: Option<ExprId>
     pub ns: str
     pub name: str
-    pub span: light_cljs.tokenizer.Span
+    pub span: katamari.tokenizer.Span
     pub source_index: u64
 }
 
@@ -453,7 +453,7 @@ pub enum ExprKind {
 @derive(Copy, Show)
 pub struct Expr {
     pub kind: ExprKind
-    pub span: light_cljs.tokenizer.Span
+    pub span: katamari.tokenizer.Span
     pub source_index: u64
     pub context: ExprContext
     pub compile_half: bool
@@ -462,7 +462,7 @@ pub struct Expr {
 @derive(Eq, Show)
 pub struct LocalBinding {
     pub name: str
-    pub span: light_cljs.tokenizer.Span
+    pub span: katamari.tokenizer.Span
     pub source_index: u64
 }
 
@@ -497,7 +497,7 @@ pub enum AnalysisErrorKind {
 @derive(Eq, Show)
 pub struct AnalysisError {
     pub kind: AnalysisErrorKind
-    pub span: light_cljs.tokenizer.Span
+    pub span: katamari.tokenizer.Span
 }
 
 pub fn AnalysisError.message(err: AnalysisError) -> str {
@@ -518,7 +518,7 @@ pub fn AnalysisError.message(err: AnalysisError) -> str {
 pub struct AnalysisWarning {
     pub kind: str
     pub message: str
-    pub span: light_cljs.tokenizer.Span
+    pub span: katamari.tokenizer.Span
     pub source_index: u64
     pub file: Option<str>
     pub line: u64

@@ -1,0 +1,5 @@
+Package {
+    name: "katamari.prims"
+    src: "src"
+    caps: []
+}

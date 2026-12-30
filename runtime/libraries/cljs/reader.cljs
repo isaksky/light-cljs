@@ -36,11 +36,13 @@
 (defn input-provider [name f] (compiler-reader-input-provider name f))
 (defn close [rdr] (compiler-reader-close rdr))
 (defn register-tag-parser! [tag f]
-  (let [previous (get @*tag-table* tag)]
+  (let [tag (if (and (string? tag) (pos? (count tag))) (symbol tag) tag)
+        previous (get @*tag-table* tag)]
     (compiler-reader-register-tag-parser tag f)
     (swap! *tag-table* assoc tag f) previous))
 (defn deregister-tag-parser! [tag]
-  (let [previous (get @*tag-table* tag)]
+  (let [tag (if (and (string? tag) (pos? (count tag))) (symbol tag) tag)
+        previous (get @*tag-table* tag)]
     (compiler-reader-deregister-tag-parser tag)
     (swap! *tag-table* dissoc tag) previous))
 (defn register-default-tag-parser! [f]

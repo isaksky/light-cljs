@@ -403,7 +403,7 @@ pub fn parse_f64_compat(s: str) -> Option<f64> {
 }
 
 /// Port of `src/analyzer.rs::number(text, kind)`.
-pub fn parse_number_f64(text: str, kind: light_cljs.literals.NumberKind) -> Option<f64> {
+pub fn parse_number_f64(text: str, kind: katamari.literals.NumberKind) -> Option<f64> {
     match kind {
         .Float | .Decimal => {
             let s: view str = if text.len() > 0 && text.byte(text.len() - 1) == 'M' {
@@ -851,7 +851,7 @@ pub fn ratio_f64(n: str, d: str) -> f64 {
 }
 
 /// Port of `src/reader_literals.rs::number_key`.
-pub fn number_key(text: str, kind: light_cljs.literals.NumberKind) -> Option<NumberKey> {
+pub fn number_key(text: str, kind: katamari.literals.NumberKind) -> Option<NumberKey> {
     match kind {
         .Integer => .Some(NumberKey { category: 0, key: integer_key(text) })
         .BigInteger => {

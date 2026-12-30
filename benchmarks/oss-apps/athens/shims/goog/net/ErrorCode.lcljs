@@ -1,0 +1,12 @@
+(ns goog.net.ErrorCode)
+
+(def NO_ERROR 0)
+(def ACCESS_DENIED 1)
+(def FILE_NOT_FOUND 2)
+(def FF_SILENT_ERROR 3)
+(def CUSTOM_ERROR 4)
+(def EXCEPTION 5)
+(def HTTP_ERROR 6)
+(def ABORT 7)
+(def TIMEOUT 8)
+(def OFFLINE 9)

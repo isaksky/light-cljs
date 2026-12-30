@@ -99,7 +99,7 @@ priv fn mk_desc(
     src: str
     move reqs: Vec<str>
     move aliases: Vec<light_cljs.analyzer.AliasPair>
-) -> light_cljs.parallel_top_level.TopLevelFileDesc fails { light_cljs.parser.ParseError } {
+) -> light_cljs.parallel_top_level.TopLevelFileDesc fails { katamari.syntax.ParseError } {
     let tree = light_cljs.parser.parse(src)?
     light_cljs.parallel_top_level.TopLevelFileDesc.from_syntax(
         name, src, tree, move aliases, move reqs, [], [], []
@@ -451,12 +451,12 @@ test "stage13 InstallIndex take_globals_base into NameIndexStore seed_base prese
     prog.globals.push(light_cljs.ir.GlobalBinding {
         type_descriptor: false, declared: true, unbound: false, constant: false, define: false, boolean_tag: false,
         metadata: .None, ns: "core.a", name: "alpha",
-        span: light_cljs.tokenizer.Span { start: 0, end: 0 }, source_index: 0
+        span: katamari.tokenizer.Span { start: 0, end: 0 }, source_index: 0
     })
     prog.globals.push(light_cljs.ir.GlobalBinding {
         type_descriptor: false, declared: true, unbound: false, constant: false, define: false, boolean_tag: false,
         metadata: .None, ns: "app.b", name: "beta",
-        span: light_cljs.tokenizer.Span { start: 0, end: 0 }, source_index: 1
+        span: katamari.tokenizer.Span { start: 0, end: 0 }, source_index: 1
     })
     idx.extend_globals(prog)
     assert idx.indexed_globals_len() == 2

@@ -1,4 +1,0 @@
-(() => {
-  const truth = (value) => value != null && value !== false;
-  return 42;
-})()

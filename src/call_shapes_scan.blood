@@ -68,6 +68,7 @@ pub struct DirectCall {
 
 @derive(Copy, Eq, Show)
 pub struct Implementation {
+    pub arity: u64
     pub global: light_cljs.ir.GlobalId
     pub owner: light_cljs.ir.ExprId
     pub method: u64
@@ -85,9 +86,9 @@ pub fn Implementation.method_of(imp: Implementation, prog: light_cljs.ir.Program
 
 pub fn Implementation.params_len(imp: Implementation, prog: light_cljs.ir.Program) -> u64 {
     let methods: [light_cljs.ir.DispatchMethod] = match prog.exprs[imp.owner.index].kind {
-        .DefType(dtid) => prog.def_type_data(dtid).methods
-        .Reify(rid) => prog.reify_data(rid).methods
-        .ExtendType(etid) => prog.extend_type_data(etid).methods
+        .DefType(dtid) => prog.def_type_data(dtid).methods.view_of()
+        .Reify(rid) => prog.reify_data(rid).methods.view_of()
+        .ExtendType(etid) => prog.extend_type_data(etid).methods.view_of()
         _ => return 0
     }
     if imp.method < methods.len() { methods[imp.method].method.params.len() } else { 0 }
@@ -95,9 +96,9 @@ pub fn Implementation.params_len(imp: Implementation, prog: light_cljs.ir.Progra
 
 pub fn Implementation.body_of(imp: Implementation, prog: light_cljs.ir.Program) -> Option<light_cljs.ir.ExprId> {
     let methods: [light_cljs.ir.DispatchMethod] = match prog.exprs[imp.owner.index].kind {
-        .DefType(dtid) => prog.def_type_data(dtid).methods
-        .Reify(rid) => prog.reify_data(rid).methods
-        .ExtendType(etid) => prog.extend_type_data(etid).methods
+        .DefType(dtid) => prog.def_type_data(dtid).methods.view_of()
+        .Reify(rid) => prog.reify_data(rid).methods.view_of()
+        .ExtendType(etid) => prog.extend_type_data(etid).methods.view_of()
         _ => return .None
     }
     if imp.method < methods.len() { .Some(methods[imp.method].method.body) } else { .None }
@@ -105,9 +106,9 @@ pub fn Implementation.body_of(imp: Implementation, prog: light_cljs.ir.Program) 
 
 pub fn Implementation.params_of(imp: Implementation, prog: light_cljs.ir.Program) -> Option<Vec<light_cljs.ir.LocalId>> {
     let methods: [light_cljs.ir.DispatchMethod] = match prog.exprs[imp.owner.index].kind {
-        .DefType(dtid) => prog.def_type_data(dtid).methods
-        .Reify(rid) => prog.reify_data(rid).methods
-        .ExtendType(etid) => prog.extend_type_data(etid).methods
+        .DefType(dtid) => prog.def_type_data(dtid).methods.view_of()
+        .Reify(rid) => prog.reify_data(rid).methods.view_of()
+        .ExtendType(etid) => prog.extend_type_data(etid).methods.view_of()
         _ => return .None
     }
     if imp.method < methods.len() {
@@ -514,7 +515,7 @@ priv fn build_scan_from_order(
                 }
             }
             .DefType(dtid) => {
-                let methods = prog.def_type_data(dtid).methods
+                let methods = prog.def_type_data(dtid).methods.view_of()
                 for mi in 0..methods.len() {
                     let caps = methods[mi].method.captures
                     for ci in 0..caps.len() {
@@ -523,7 +524,7 @@ priv fn build_scan_from_order(
                 }
             }
             .ExtendType(etid) => {
-                let methods = prog.extend_type_data(etid).methods
+                let methods = prog.extend_type_data(etid).methods.view_of()
                 for mi in 0..methods.len() {
                     let caps = methods[mi].method.captures
                     for ci in 0..caps.len() {
@@ -673,9 +674,8 @@ priv fn build_scan_from_order(
         let .Some(init) = init_opt.to_opt() else { continue }
         let function = light_cljs.ir.unwrap_do(prog, init)
         let .Fn(fid) = prog.exprs[function.index].kind else { continue }
-        let fdata = prog.fn_data(fid)
-        let name = fdata.name
-        let methods = fdata.methods
+        let name = prog.fn_data(fid).name
+        let methods = prog.fn_data(fid).methods.view_of()
         if prog.macro_functions.contains(function) { continue }
         if !is_single_fixed(methods) {
             if name is .Some(n) {
@@ -745,7 +745,7 @@ priv fn build_scan_from_order(
         let site = sites[si]
         let .Some(function) = known[site.global.index] else { continue }
         let .Fn(fid) = prog.exprs[function.index].kind else { continue }
-        let methods = prog.fn_data(fid).methods
+        let methods = prog.fn_data(fid).methods.view_of()
         match method_for_arity(methods, site.arity) {
             .Some(method) => resolved.push(ResolvedCall { call: site.call, global: site.global, method })
             .None => {
@@ -760,9 +760,8 @@ priv fn build_scan_from_order(
     for g in 0..g_len {
         let .Some(function) = known[g] else { continue }
         let .Fn(fid) = prog.exprs[function.index].kind else { continue }
-        let fdata = prog.fn_data(fid)
-        let name = fdata.name
-        let methods = fdata.methods
+        let name = prog.fn_data(fid).name
+        let methods = prog.fn_data(fid).methods.view_of()
         let n_closed = match name {
             .Some(n) => !local_escapes[n.index]
             .None => true
@@ -1256,7 +1255,7 @@ priv fn finish_protocol_methods(
     for di in 0..def_protocols.len() {
         let id = def_protocols[di]
         let .DefProtocol(dpid) = prog.exprs[id.index].kind else { continue }
-        let methods = prog.def_protocol_data(dpid).methods
+        let methods = prog.def_protocol_data(dpid).methods.view_of()
         for mi in 0..methods.len() {
             any_declared = true
             let mg = methods[mi].global
@@ -1396,16 +1395,16 @@ priv fn finish_protocol_methods(
     for oi in 0..proto_owners.len() {
         let oid = proto_owners[oi]
         let meths: [light_cljs.ir.DispatchMethod] = match prog.exprs[oid.index].kind {
-            .DefType(dtid) => prog.def_type_data(dtid).methods
-            .Reify(rid) => prog.reify_data(rid).methods
-            .ExtendType(etid) => prog.extend_type_data(etid).methods
+            .DefType(dtid) => prog.def_type_data(dtid).methods.view_of()
+            .Reify(rid) => prog.reify_data(rid).methods.view_of()
+            .ExtendType(etid) => prog.extend_type_data(etid).methods.view_of()
             _ => continue
         }
         for mi in 0..meths.len() {
             if meths[mi].dispatch is .Protocol(key) {
                 if keys.get_cloned(key) is .Some(.Some(global)) {
                     if !open[global.index] && meths[mi].method.rest.is_none() {
-                        implementations.push(Implementation { global, owner: oid, method: mi })
+                        implementations.push(Implementation { global, owner: oid, method: mi, arity: meths[mi].method.params.len() })
                     }
                 }
             }
@@ -1425,7 +1424,7 @@ priv fn finish_protocol_methods(
         if open[cs.global.index] { continue }
         let .Some((def_idx, mi)) = declared_owner[cs.global.index] else { continue }
         let .DefProtocol(dpid) = prog.exprs[def_idx].kind else { continue }
-        let methods = prog.def_protocol_data(dpid).methods
+        let methods = prog.def_protocol_data(dpid).methods.view_of()
         let .Some(arity) = dispatched_arity(methods[mi].arities, cs.arity) else { continue }
         let start = impl_lower_bound(prog, implementations, cs.global.index, arity)
         let end = impl_upper_bound(prog, implementations, cs.global.index, arity)

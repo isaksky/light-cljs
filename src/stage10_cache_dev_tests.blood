@@ -267,6 +267,66 @@ test "coarse source-macro consumer hits on plain body edit and misses on shadowi
     }
 }
 
+priv fn run_data_view_case(base: str) -> Result<(), str> needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    let flavor = std.path.host_flavor()
+    let root = std.path.join_in(flavor, base, "src")
+    let dir = std.path.join_in(flavor, root, "app")
+    let cache_dir = std.path.join_in(flavor, base, "cache")
+    mkdir_err(dir)?
+    write_text_err(std.path.join_in(flavor, dir, "macros.cljs"), "(ns app.macros) (defmacro value [x] x)")?
+    write_text_err(std.path.join_in(flavor, dir, "consumer.cljs"),
+        "(ns app.consumer (:require [app.macros :as m])) (def v (m/value 7))")?
+    write_text_err(std.path.join_in(flavor, dir, "main.cljs"),
+        "(ns app.main (:require [app.data :as d] [app.consumer :as c])) (def out [d/opts c/v])")?
+    let data = std.path.join_in(flavor, dir, "data.cljs")
+    for (source, hit) in [
+        ("(def opts {:ui [#{:ok} \"hello\"]})", false),
+        ("(def opts {:ui [#{:ok} \"edited\"]})", true),
+        ("(def opts [:ui])", false),
+        ("(def opts [(inc 1)])", false),
+        ("(def opts [(inc 2)])", false),
+        ("(def ^:const opts {:x 1})", false),
+        ("(def ^:const opts {:x 2})", false),
+        ("(def opts {:x 1}) (defprotocol P (p [this])) (defrecord R [] P (p [_] opts))", false),
+        ("(def opts {:x 2}) (defprotocol P (p [this])) (defrecord R [] P (p [_] opts))", false)
+    ] {
+        write_text_err(data, "(ns app.data)\n$source\n")?
+        let (_, counts) = compile_cached(root, cache_dir, "app.main", 4)?
+        assert find_miss_kind(counts, "app.data").is_some()
+        assert find_miss_kind(counts, "app.consumer").is_none() == hit
+    }
+    // app.consumer only requires the macro. Its protocol dispatch can
+    // still reach app.data through a method installed in app.bundle.
+    let dispatch_cache = std.path.join_in(flavor, base, "dispatch-cache")
+    write_text_err(std.path.join_in(flavor, dir, "macros.cljs"),
+        "(ns app.macros) (defprotocol P (p [this])) (defmacro value [] (p \"test\"))")?
+    write_text_err(std.path.join_in(flavor, dir, "bundle.cljs"),
+        "(ns app.bundle (:require [app.macros :as m] [app.data :as d])) (extend-type string m/P (p [_] (:x d/opts)))")?
+    write_text_err(std.path.join_in(flavor, dir, "consumer.cljs"),
+        "(ns app.consumer (:require [app.macros :as m])) (def v (m/value))")?
+    write_text_err(std.path.join_in(flavor, dir, "main.cljs"),
+        "(ns app.main (:require [app.bundle] [app.consumer :as c])) (js/console.log c/v)")?
+    write_text_err(data, "(ns app.data) (def opts {:x 1})")?
+    let _ = compile_cached(root, dispatch_cache, "app.main", 4)?
+    write_text_err(data, "(ns app.data) (def opts {:x 2})")?
+    let (_, counts) = compile_cached(root, dispatch_cache, "app.main", 4)?
+    let reason = find_miss_kind(counts, "app.consumer") ?? "hit"
+    if reason != "view" { return .Err("expected a view miss after editing a method dependency, got $reason") }
+    .Ok(())
+}
+
+test "declaration cache hides only closed data and retains values visible to methods" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("blood-cljs-data-view")?
+        let result = run_data_view_case(tmp.path())
+        tmp.close()?
+        match result {
+            .Ok(()) => ()
+            .Err(msg) => { dbg(msg); assert false }
+        }
+    }
+}
+
 priv fn list_dir_sorted(dir: str) -> Result<Vec<str>, str> needs { std.sys.Fs } {
     let entries = std.sys.Fs.list(dir) catch {
         std.sys.IoError { kind, .. } => return .Err("list $dir: ${kind.message()}")
@@ -364,11 +424,11 @@ test "streaming write_dev_build_on is byte-exact across j=1 and j=4, cleans stal
     }
 }
 
-priv fn emit_js(move prog: light_cljs.ir.Program) -> str {
+priv fn emit_js(move prog: light_cljs.ir.Program, level: light_cljs.opt_level.OptimizationLevel) -> str {
     let ctx = light_cljs.application.PrepareContext.embedded()
     let prep = light_cljs.application.prepare_owned_application_ctx(
         move prog,
-        light_cljs.application.ApplicationOptions.new(.None),
+        light_cljs.application.ApplicationOptions.new(level),
         ctx
     )
     prep.emit_js_ctx(ctx)
@@ -418,7 +478,7 @@ priv fn run_leaf_admission_case(base: str) -> Result<(), str> needs { std.sys.Fs
         .Ok(c) => move c
         .Err(e) => return .Err(e.format())
     }
-    if emit_js(move cascade.program) != emit_js(move serial.program) {
+    if emit_js(move cascade.program, .None) != emit_js(move serial.program, .None) {
         return .Err("declaration edit differs from uncached serial output")
     }
     .Ok(())
@@ -428,7 +488,7 @@ test "refreshing a header replaces barrier waits and preserves running work" {
     let files: Vec<light_cljs.parallel_top_level.TopLevelFileDesc> = []
     for name in ["base", "provider", "consumer", "independent"] {
         files.push(light_cljs.parallel_top_level.TopLevelFileDesc.from_syntax(
-            name, "", light_cljs.parser.SyntaxTree { nodes: [], roots: [] }, [], [], [], [], []
+            name, "", katamari.syntax.SyntaxTree.new(), [], [], [], [], []
         ))
     }
     files[1].has_coordinator_form = true
@@ -479,7 +539,7 @@ priv fn run_bodies_parallel_cache_case(base: str) -> Result<(), str> needs { std
     }
     write_text_err(
         std.path.join_in(flavor, root, "app/main.cljs"),
-        "(ns app.main (:require [app.n0 :as z] [app.n9 :as last]))\n(defn run [] [(z/label (z/->Item 3)) last/v9])\n(run)\n"
+        "(ns app.main (:require [app.n0 :as z] [app.n9 :as last]))\n(defn run [x] [(z/label x) (:v x) last/v9])\n(js/console.log run (run (z/->Item 3)))\n"
     )?
 
     let prov_nc = match try light_cljs.source_provider.FileSourceProvider.from_roots([root.clone()]) {
@@ -494,13 +554,14 @@ priv fn run_bodies_parallel_cache_case(base: str) -> Result<(), str> needs { std
         .Ok(c) => move c
         .Err(e) => return .Err("nc: ${e.format()}")
     }
-    let js_nc = emit_js(move nc.program)
+    let advanced = emit_js(nc.program.clone(), .Advanced)
+    let js_nc = emit_js(move nc.program, .None)
 
     let (cold, c_cold) = compile_cached(root, cache_dir, "app.main", 4)?
     if c_cold.hits != 0 || c_cold.published < 11 || !c_cold.unpublished.is_empty() {
         return .Err("cold unexpected counts: hits=${c_cold.hits} pub=${c_cold.published} unpub=${c_cold.unpublished.len()}")
     }
-    let js_cold = emit_js(move cold.program)
+    let js_cold = emit_js(move cold.program, .None)
     if js_cold != js_nc {
         return .Err("cold cached parallel JS differs from --no-cache JS")
     }
@@ -509,7 +570,12 @@ priv fn run_bodies_parallel_cache_case(base: str) -> Result<(), str> needs { std
     if !c_warm.misses.is_empty() || c_warm.hits < 11 {
         return .Err("warm unexpected counts: hits=${c_warm.hits} misses=${c_warm.misses.len()}")
     }
-    let js_warm = emit_js(move warm.program)
+    // A record's pre-declaration has no methods. It must not change the
+    // decision to specialize (:v x) when only its final definition replays.
+    if emit_js(warm.program.clone(), .Advanced) != advanced {
+        return .Err("warm cached advanced JS differs from --no-cache JS")
+    }
+    let js_warm = emit_js(move warm.program, .None)
     if js_warm != js_nc {
         return .Err("warm cached parallel JS differs from --no-cache JS")
     }

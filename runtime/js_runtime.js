@@ -993,6 +993,12 @@
   const hostExtPrintEscaped = null;
   //@unit hostExtPrintEscaped.on effect: hostExtPrintEscaped when: hostExt requires: hostExt
   hostExt.p0 = hostExt.p0 | -2147483648;
+  //@unit hostExtRecordEscaped
+  // IRecord is a marker. Publishing its host table affects record? alone,
+  // so sequence operations and metadata reads can still use their slots.
+  const hostExtRecordEscaped = null;
+  //@unit hostExtRecordEscaped.on effect: hostExtRecordEscaped when: hostExt requires: hostExt
+  hostExt.p0 = hostExt.p0 | 67108864;
   //@unit tabledKind
   // Whether a keyed kind is one whose type had a kind table number until
   // light-cljs-1015 removed the tables: vectors, subvectors and map entries
@@ -7115,17 +7121,17 @@
   //@ countSlot requires: transientCountSlot, TransientHashSetType
   TransientHashSetType.prototype.cljs$core$ICounted$_count$arity$1$LKEY = transientCountSlot;
   //@unit TransientArrayMapType.nth effect: TransientArrayMapType when: mapConj, nth, nthOf,
-  //@ nthProtocolSite2, nthSite, nthSite3, ownEntryItems, treeMapConjSlot
+  //@ nthSite, nthSite3, ownEntryItems, treeMapConjSlot
   //@ requires: TransientArrayMapType, transientNthSlots
   TransientArrayMapType.prototype.cljs$core$IIndexed$_nth$arity$2$LKEY = transientNthSlots[0];
   TransientArrayMapType.prototype.cljs$core$IIndexed$_nth$arity$3$LKEY = transientNthSlots[1];
   //@unit TransientHashMapType.nth effect: TransientHashMapType when: mapConj, nth, nthOf,
-  //@ nthProtocolSite2, nthSite, nthSite3, ownEntryItems, treeMapConjSlot
+  //@ nthSite, nthSite3, ownEntryItems, treeMapConjSlot
   //@ requires: TransientHashMapType, transientNthSlots
   TransientHashMapType.prototype.cljs$core$IIndexed$_nth$arity$2$LKEY = transientNthSlots[0];
   TransientHashMapType.prototype.cljs$core$IIndexed$_nth$arity$3$LKEY = transientNthSlots[1];
   //@unit TransientHashSetType.nth effect: TransientHashSetType when: mapConj, nth, nthOf,
-  //@ nthProtocolSite2, nthSite, nthSite3, ownEntryItems, treeMapConjSlot
+  //@ nthSite, nthSite3, ownEntryItems, treeMapConjSlot
   //@ requires: TransientHashSetType, transientNthSlots
   TransientHashSetType.prototype.cljs$core$IIndexed$_nth$arity$2$LKEY = transientNthSlots[0];
   TransientHashSetType.prototype.cljs$core$IIndexed$_nth$arity$3$LKEY = transientNthSlots[1];
@@ -9157,8 +9163,16 @@
   //@unit nthSite3 requires: nth
   const nthSite3 = (value, index, notFound) => value != null && typeof index === "number" && value.cljs$core$IIndexed$_nth$arity$3$LKEY
     ? value.cljs$core$IIndexed$_nth$arity$3$LKEY(value, index, notFound) : nth(value, index, notFound);
-  //@unit nthProtocolSite2 requires: nthProtocol
-  const nthProtocolSite2 = (v, i) => typeof i === "number" && v != null && v.cljs$core$IIndexed$_nth$arity$2$LKEY ? v.cljs$core$IIndexed$_nth$arity$2$LKEY(v, i) : nthProtocol(v, i);
+  //@unit nthProtocolSite2 requires: nthProtocol, slotFirst
+  function nthProtocolSite2(value, index) {
+    // Transient maps and sets have nth slots but do not implement IIndexed.
+    if (typeof index === "number" && value != null && slotFirst.on && value.cljs$lang$kind$$LKEY !== undefined
+        && (value.cljs$lang$protocol_mask$partition0$$LKEY & 16)) {
+      const method = value.cljs$core$IIndexed$_nth$arity$2$LKEY;
+      if (method) return method.call(value, value, index);
+    }
+    return nthProtocol(value, index);
+  }
   //@unit getSite requires: get
   const getSite = (value, key) => value != null && value.cljs$core$ILookup$_lookup$arity$2$LKEY
     ? value.cljs$core$ILookup$_lookup$arity$2$LKEY(value, key) : get(value, key);
@@ -10229,8 +10243,9 @@
   // its identity's, a counter's next value it keeps weakly. Weak identity
   // bookkeeping never reads or mutates foreign object fields.
   function objectHash(value) {
-    if (!identityHashes.has(value)) identityHashes.set(value, ++identityCounter);
-    return identityHashes.get(value);
+    let hash = identityHashes.get(value);
+    if (hash === undefined) identityHashes.set(value, hash = ++identityCounter);
+    return hash;
   }
   //@unit hashPath requires: hashStructural, methodKeys, protocolHooks, protocolSentinel, slotFirst
   // `hash`'s own path over the runtime's classes (`operationPaths`).
@@ -11626,6 +11641,19 @@
   //@unit PersistentVectorValue.withMetaSlot effect: PersistentVectorValue when: withMetaProtocol,
   //@ withMetaSlot requires: PersistentVectorValue, withMetaSlot
   PersistentVectorValue.prototype.cljs$core$IWithMeta$_with_meta$arity$2$LKEY = withMetaSlot;
+  //@unit SymbolValue.withMetaSlot effect: SymbolValue when: withMetaProtocol, collectionWithMeta
+  //@ requires: copyWithMeta, ifnValues, protocolImplementations, SymbolCell, symbolOf, SymbolValue
+  // A symbol always gets a fresh cell, even when the metadata is equal.
+  // Keep the general copier for decorated and reflected values.
+  SymbolValue.prototype.cljs$core$IWithMeta$_with_meta$arity$2$LKEY = function (self, metadata) {
+    const inherited = Object.prototype.cljs$core$IWithMeta$_with_meta$arity$2$LKEY;
+    if (inherited) return inherited.call(self, self, metadata);
+    if (metadata !== undefined && symbolOf(self) !== undefined && Object.getPrototypeOf(self) === SymbolCell.prototype
+        && !("slots$LKEY" in self) && !("v$LKEY" in self) && !("token$LKEY" in self)
+        && !protocolImplementations.has(self) && !ifnValues.has(self))
+      return new SymbolCell(self.ns$LKEY, self.name$LKEY, self.str$LKEY, self.hash$LKEY, metadata);
+    return copyWithMeta(self, metadata);
+  };
   //@unit PersistentArrayMapValue.withMetaSlot effect: PersistentArrayMapValue when: withMetaProtocol,
   //@ withMetaSlot requires: PersistentArrayMapValue, withMetaSlot
   PersistentArrayMapValue.prototype.cljs$core$IWithMeta$_with_meta$arity$2$LKEY = withMetaSlot;
@@ -17647,7 +17675,12 @@
       : sequential(value) || maps.has(value) || sets.has(value) ? kindHooks.strCollection(value) : String(value);
   }
   //@unit str requires: strOne
-  function str(...values) { let text = ""; for (let i = 0; i < values.length; i++) text += strOne(values[i]); return text; }
+  function str(...values) {
+    if (values.length === 2 && typeof values[0] === "string" && typeof values[1] === "string") return values[0] + values[1];
+    let text = "";
+    for (let i = 0; i < values.length; i++) text += strOne(values[i]);
+    return text;
+  }
   //@unit str.collections effect: applyDirect, arrayMapSeq, arrayMapSeqNext, bSetCursor, hashMapSeq,
   //@ hashMapSeqNext, makeVector, mapEntry, emptyList, Cons, ListValue, EmptyListValue, RepeatValue,
   //@ cons, listFromArray, compilerFormBridge, mapProjection, cycleNode, treeMapSeqConstructor,
@@ -17838,27 +17871,51 @@
   function jsKeys(object) { const keys = []; for (const key in object) keys.push(key); return keys; }
   //@unit jsInvoke
   function jsInvoke(object, key, ...args) { return object[key].apply(object, args); }
-  //@unit keyToJs requires: cljToJs, encodeJsProtocol, methodKeys, namedOf, protocolHooks, prStr
+  //@unit encodesJs requires: methodKeys, ownedKind, protocolHooks
+  // IEncodeJS has no mask bit or native implementation. For values owned
+  // by the runtime only the marker (including specify!) can supply it.
+  function encodesJs(value) {
+    const p = protocolHooks.pred;
+    if (p && p.slot.on && value != null && ownedKind(value.cljs$lang$kind$$LKEY))
+      return value.cljs$core$IEncodeJS$$LKEY === p.sentinel;
+    return protocolHooks.satisfies?.(methodKeys(17), value);
+  }
+  //@unit keyToJs requires: cljToJs, encodeJsProtocol, encodesJs, namedOf, prStr
   function keyToJs(key, primitive = cljToJs) {
-    if (protocolHooks.satisfies?.(methodKeys(17), key)) return encodeJsProtocol(key);
+    if (encodesJs(key)) return encodeJsProtocol(key);
     return typeof key === "string" || typeof key === "number" || namedOf(key) !== undefined ? primitive.call(null, key) : prStr(key);
   }
-  //@unit cljToJs requires: encodeJsProtocol, first, get, isColl, isMap, keyToJs, keyword,
-  //@ keywordOf, listFromArray, mapSeq, methodKeys, name, next, nth, protocolHooks, seq, seqToMap,
-  //@ str, symbolOf, toArray
+  //@unit cljToJs requires: chunkFirst, chunkItem, chunkRest, chunkStore, count, encodeJsProtocol,
+  //@ encodesJs, first, get, isChunkedSeq, isColl, isMap, keyToJs, keyword, keywordOf, listFromArray,
+  //@ name, next, nth, rest, seq, seqToMap, symbolOf
   function cljToJs(value, ...options) {
     const opts = seqToMap(listFromArray(options)), keywordFn = get(opts, keyword(null, "keyword-fn"), name);
     const convert = value => {
       if (value == null) return null;
-      if (protocolHooks.satisfies?.(methodKeys(17), value)) return encodeJsProtocol(value);
+      if (encodesJs(value)) return encodeJsProtocol(value);
       if (keywordOf(value) !== undefined) return keywordFn.call(null, value);
-      if (symbolOf(value) !== undefined) return str(value);
+      if (symbolOf(value) !== undefined) return String(value);
       if (isMap(value)) {
         const result = {};
         for (let s = seq(value); s !== null; s = next(s)) { const entry = first(s); result[keyToJs(nth(entry, 0), convert)] = convert(nth(entry, 1)); }
         return result;
       }
-      if (isColl(value)) return toArray(mapSeq(convert, value));
+      if (isColl(value)) {
+        // Fuse mapSeq1 with its eager consumer, keeping chunk and rest
+        // dispatch in the same order without allocating an intermediate seq.
+        const result = [];
+        for (let s = seq(value); s !== null;) {
+          if (isChunkedSeq(s)) {
+            const chunk = chunkFirst(s), store = chunkStore(chunk), size = count(chunk);
+            for (let i = 0; i < size; i++) result.push(convert(chunkItem(chunk, store, i)));
+            s = seq(chunkRest(s));
+          } else {
+            result.push(convert(first(s)));
+            s = seq(rest(s));
+          }
+        }
+        return result;
+      }
       return value;
     };
     return convert(value);
@@ -19491,7 +19548,7 @@
       }
       if (opts.profile === 'code' && ch === '"') return rePattern(quoted(s, true));
       if (opts.profile === 'code' && ch === "'") { take(s); return rt.listFromArray([rt.symbol(null, 'var'), required(depth + 1)]); }
-      if (ch == null || whitespace(ch) || /[=!?('"+\-]/.test(ch)) fail(s, 'Unsupported dispatch syntax');
+      if (ch == null || whitespace(ch) || (/[=!?('"+\-]/.test(ch) && !(ch === '=' && opts.profile === 'reader' && (opts.readers.has('=') || opts.fallback != null)))) fail(s, 'Unsupported dispatch syntax');
       const tag = token(s, opts.profile === 'code'); if (tag.startsWith(':')) fail(s, 'Invalid data tag');
       const symbol = named(s, tag), value = required(depth + 1);
       if (suppressTags) return value;

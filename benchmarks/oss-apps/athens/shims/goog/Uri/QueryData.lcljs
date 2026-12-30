@@ -1,0 +1,4 @@
+(ns goog.Uri.QueryData)
+
+(defn createFromMap [m]
+  (js/URLSearchParams. m))

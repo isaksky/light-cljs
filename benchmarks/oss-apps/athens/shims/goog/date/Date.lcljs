@@ -1,0 +1,4 @@
+(ns goog.date.Date)
+
+(defn create [y m d]
+  (js/Date. y m d))

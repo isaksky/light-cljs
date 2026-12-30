@@ -31,16 +31,6 @@ pub struct Pattern {
     pub unit_count: u32
 }
 
-@derive(Copy, Eq)
-pub struct PatternOp {
-    pub kind: u8
-    pub flags: u8
-    pub a: u32
-    pub b: u32
-    pub c: u32
-    pub d: u32
-}
-
 pub struct Image {
     pub bytes: Vec<u8>
     pub valid: bool
@@ -222,10 +212,10 @@ pub fn pattern_at(bytes: [u8], p: PatternLayout, r: i64) -> Pattern {
     }
 }
 
-pub fn pattern_op(bytes: [u8], p: PatternLayout, i: i64) -> PatternOp {
+pub fn pattern_op(bytes: [u8], p: PatternLayout, i: i64) -> katamari.regex.PatternOp {
     let at = p.ops + (i * 20)
     let head = word(bytes, at)
-    PatternOp {
+    katamari.regex.PatternOp {
         kind: (head & 255).to_u8()
         flags: ((head >> 8) & 255).to_u8()
         a: word(bytes, at + 4).to_u32()
@@ -247,7 +237,7 @@ priv fn op_flags(kind: i64) -> i64 {
     }
 }
 
-priv fn valid_set(ops: [PatternOp], start: u64, count: u64, mut set_rows: Vec<bool>, own_offset: u64) -> bool {
+priv fn valid_set(ops: [katamari.regex.PatternOp], start: u64, count: u64, mut set_rows: Vec<bool>, own_offset: u64) -> bool {
     for j in 0..count {
         if set_rows[own_offset + j] {
             return false
@@ -335,7 +325,7 @@ priv fn valid_set(ops: [PatternOp], start: u64, count: u64, mut set_rows: Vec<bo
     strings.len() == 1
 }
 
-pub fn pattern_valid(p: Pattern, ops: [PatternOp], units: [u16]) -> bool {
+pub fn pattern_valid(p: Pattern, ops: [katamari.regex.PatternOp], units: [u16]) -> bool {
     if (p.flags & 32) != 0 && (p.flags & 64) != 0 {
         return false
     }
@@ -461,7 +451,7 @@ pub fn validate_patterns(bytes: [u8], p: PatternLayout, ni: i64, image: bool) ->
     let ops: i64 = 0
     let units: i64 = 0
     let previous: i64 = -1
-    let run: Vec<PatternOp> = []
+    let run: Vec<katamari.regex.PatternOp> = []
     let text: Vec<u16> = []
     for i in 0..nops {
         if word(bytes, p.ops + (i * 20)) > 65535 {

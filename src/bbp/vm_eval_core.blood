@@ -306,9 +306,9 @@ priv fn prop_key_bit31(key: str) -> u32 {
 }
 
 pub struct CompiledRegExp {
-    pub pat: bbp.vm.program.Pattern
-    pub ops: Vec<bbp.vm.program.PatternOp>
-    pub fast_plan: bbp.vm.regexp_match.FastRegexPlan
+    pub pat: katamari.regex.Pattern
+    pub ops: Vec<katamari.regex.PatternOp>
+    pub fast_plan: katamari.regex.matcher.FastRegexPlan
 }
 
 @derive(Copy)
@@ -374,11 +374,11 @@ priv fn make_prop_ic(
     }
 }
 
-const PROP_IC_LEN_WORKER: u64 = 2048
+const PROP_IC_LEN_WORKER: u64 = 8192
 const PROP_IC_LEN_MAIN: u64 = 32768
-const SET_PROP_IC_LEN_WORKER: u64 = 512
+const SET_PROP_IC_LEN_WORKER: u64 = 2048
 const SET_PROP_IC_LEN_MAIN: u64 = 16384
-const SHAPE_IC_LEN_WORKER: u64 = 512
+const SHAPE_IC_LEN_WORKER: u64 = 4096
 const SHAPE_IC_LEN_MAIN: u64 = 16384
 const INDEXED_IC_LEN_WORKER: u64 = 2048
 const INDEXED_IC_LEN_MAIN: u64 = 16384
@@ -478,6 +478,7 @@ pub const CLJS_OP_IS_FALSE: u8 = 90
 pub const CLJS_OP_IS_UNDEF: u8 = 91
 pub const CLJS_OP_IS_ARRAY: u8 = 92
 pub const CLJS_OP_NOT_EMPTY: u8 = 93
+pub const CLJS_OP_DROP: u8 = 94
 
 pub struct ShapeTrans {
     pub from_shape: u32
@@ -558,6 +559,7 @@ pub struct CljsIntrinsics {
     pub proto_empty_list: u32
     pub proto_cons: u32
     pub proto_vec: u32
+    pub proto_entry: u32
     pub proto_arr_map: u32
     pub proto_hash_map: u32
     pub proto_hash_set: u32
@@ -578,6 +580,7 @@ pub struct CljsIntrinsics {
     pub str_array_map_val: bbp.vm.value.Value
     pub str_hash_map_val: bbp.vm.value.Value
     pub shape_kw: u32
+    pub record_override_mask: u64
     pub mask_kw: u64
     pub shape_sym: u32
     pub mask_sym: u64
@@ -623,6 +626,7 @@ pub fn CljsIntrinsics.empty() -> CljsIntrinsics {
         proto_empty_list: 0
         proto_cons: 0
         proto_vec: 0
+        proto_entry: 0
         proto_arr_map: 0
         proto_hash_map: 0
         proto_hash_set: 0
@@ -643,6 +647,10 @@ pub fn CljsIntrinsics.empty() -> CljsIntrinsics {
         str_array_map_val: bbp.vm.value.js_undefined()
         str_hash_map_val: bbp.vm.value.js_undefined()
         shape_kw: 0
+        record_override_mask: (prop_key_bit31("cljs$$core$$ILookup$$_lookup$$arity$$2$$LKEY")
+            | prop_key_bit31("cljs$$core$$ILookup$$_lookup$$arity$$3$$LKEY")
+            | prop_key_bit31("cljs$$lang$$kind$$$$LKEY")
+            | prop_key_bit31("cljs$$lang$$record$$$$LKEY")).to_u64()
         mask_kw: 0
         shape_sym: 0
         mask_sym: 0
@@ -671,7 +679,7 @@ priv fn is_watched_cljs_proto(ci: CljsIntrinsics, h: VmHeap, oid: u64) -> bool {
     let u = oid.to_u32()
     u == h.str_proto || u == h.arr_proto || u == h.obj_proto || u == h.fn_proto
         || u == ci.proto_kw || u == ci.proto_sym || u == ci.proto_list
-        || u == ci.proto_empty_list || u == ci.proto_cons || u == ci.proto_vec
+        || u == ci.proto_empty_list || u == ci.proto_cons || u == ci.proto_vec || u == ci.proto_entry
         || u == ci.proto_arr_map || u == ci.proto_hash_map || u == ci.proto_hash_set
         || u == ci.proto_idx_seq || u == ci.proto_lazy_seq
         || u == ci.proto_kw_base || u == ci.proto_map_base
@@ -903,6 +911,9 @@ pub struct VmHeap {
     pub eval_fn_oid: u32
     pub locals: Vec<bbp.vm.value.Value>
     pub operands: Vec<bbp.vm.value.Value>
+    // Native values held across a nested session call. Its prologue
+    // clears operands and locals, but must leave these roots intact.
+    pub host_roots: Vec<bbp.vm.value.Value> = []
     pub frames: Vec<CallFrame>
     pub handlers: Vec<ExHandler>
     pub steps: i64
@@ -1154,7 +1165,7 @@ pub fn VmHeap.alloc_plain_with_props(mut h: VmHeap, proto: Option<u32>, cap: u64
         []
     } else if !h.prop_vec_pool.is_empty() {
         let pv = h.prop_vec_pool.pop() catch { std.NotFound { .. } => Vec.with_capacity(cap) }
-        if pv.cap() < cap { pv.reserve(cap - pv.cap()) }
+        if pv.cap() < cap { pv.reserve(cap) }
         move pv
     } else {
         Vec.with_capacity(cap)
@@ -1189,7 +1200,7 @@ pub fn VmHeap.alloc_array_with_elems(mut h: VmHeap, cap: u64) -> u64 {
         []
     } else if !h.elem_vec_pool.is_empty() {
         let ev = h.elem_vec_pool.pop() catch { std.NotFound { .. } => Vec.with_capacity(cap) }
-        if ev.cap() < cap { ev.reserve(cap - ev.cap()) }
+        if ev.cap() < cap { ev.reserve(cap) }
         move ev
     } else {
         Vec.with_capacity(cap)
@@ -1616,8 +1627,8 @@ pub fn to_number(h: VmHeap, v: bbp.vm.value.Value) -> f64 {
         let e = h.strings[bbp.vm.value.sid(v).to_u64()]
         let s = e.start
         let end = e.start + e.len
-        while s < end && bbp.vm.date_strings.str_white_space(h.units[s]) { s += 1 }
-        while end > s && bbp.vm.date_strings.str_white_space(h.units[end - 1]) { end -= 1 }
+        while s < end && katamari.ecma.str_white_space(h.units[s]) { s += 1 }
+        while end > s && katamari.ecma.str_white_space(h.units[end - 1]) { end -= 1 }
         if s == end { return 0.0f64 }
         let ascii: Vec<u8> = Vec.with_capacity(end - s)
         for i in s..end {
@@ -1681,7 +1692,7 @@ pub fn to_str_utf8(h: VmHeap, v: bbp.vm.value.Value) -> str {
     if bbp.vm.value.is_bool(v) { return if bbp.vm.value.flag(v) { "true" } else { "false" } }
     if bbp.vm.value.is_number(v) { return fmt_js_number(bbp.vm.value.num(v)) }
     if bbp.vm.value.is_string(v) { return h.str_as_utf8(v) }
-    if bbp.vm.value.is_bigint(v) { return bbp.vm.bigint_core.format_bigint(h.read_bigint(v), 10) }
+    if bbp.vm.value.is_bigint(v) { return bbp.vm.integer.format(h.read_bigint(v), 10) }
     if bbp.vm.value.is_symbol(v) {
         let desc = h.symbol_desc(v)
         return "Symbol($desc)"
@@ -2015,7 +2026,7 @@ priv fn bigint_cmp_val(h: VmHeap, a: bbp.vm.integer.BigInt, v: bbp.vm.value.Valu
     }
     if bbp.vm.value.is_string(v) {
         let units = h.str_u16_vec(v)
-        match bbp.vm.bigint_core.parse_bigint_u16(units) {
+        match bbp.vm.integer.parse_ecma_utf16(units) {
             .Some(b) => return (bbp.vm.integer.compare(a, b), true)
             .None => return (0, false)
         }
@@ -2931,6 +2942,36 @@ pub fn VmHeap.set_prop_val(mut h: VmHeap, mut code: bbp.vm.code.Code, step_limit
     h.set_prop_own_flags(oid, key, val, true)
 }
 
+// Removing a lazy binding from a large root table moves at most one
+// property. Updating those two index entries avoids a full rebuild on each
+// first read. The mask is a negative filter, so a retained bit is harmless.
+// Clear the old shape, just as recompute_own_mask does.
+priv fn VmHeap.remove_own_prop(mut h: VmHeap, oid: u64, pi: u64) {
+    let last = h.objs[oid].props.len() - 1
+    let pid = h.objs[oid].prop_idx_id
+    let indexed = pid != NONE_OID && last >= 16
+    if indexed && h.objs[oid].props[pi].sym < 0 {
+        let _ = h.prop_indices[pid.to_u64()].remove(h.objs[oid].props[pi].key)
+    }
+    let moved = h.objs[oid].props.pop() catch { std.NotFound { .. } => return }
+    if pi != last {
+        if indexed && moved.sym < 0 {
+            h.prop_indices[pid.to_u64()].insert(moved.key.clone(), pi)
+        }
+        h.objs[oid].props[pi] = move moved
+    }
+    if indexed {
+        if (h.objs[oid].iter_idx & OWN_MASK_VALID) != 0 {
+            h.objs[oid].iter_idx = h.objs[oid].iter_idx & 0xFFFFFFFF
+        }
+    } else {
+        if pid != NONE_OID { h.rebuild_prop_idx(oid) }
+        h.objs[oid].recompute_own_mask()
+    }
+    h.note_prop_write(oid)
+    h.invalidate_prop_ics()
+}
+
 pub fn VmHeap.delete_prop(mut h: VmHeap, obj: bbp.vm.value.Value, key: str) -> bool {
     if bbp.vm.value.is_string(obj) {
         if key == "length" { return false }
@@ -2973,30 +3014,7 @@ pub fn VmHeap.delete_prop(mut h: VmHeap, obj: bbp.vm.value.Value, key: str) -> b
         if !h.objs[oid].props[pi].configurable || h.objs[oid].is_frozen() || h.objs[oid].is_sealed() {
             return false
         }
-        let last = h.objs[oid].props.len() - 1
-        if pi != last {
-            let moved_k = h.objs[oid].props[last].key.clone()
-            let moved_sym = h.objs[oid].props[last].sym
-            let moved_v = h.objs[oid].props[last].value
-            let moved_g = h.objs[oid].props[last].getter
-            let moved_s = h.objs[oid].props[last].setter
-            let moved_w = h.objs[oid].props[last].writable
-            let moved_e = h.objs[oid].props[last].enumerable
-            let moved_c = h.objs[oid].props[last].configurable
-            h.objs[oid].props[pi] = Prop {
-                key: moved_k, sym: moved_sym, value: moved_v, getter: moved_g, setter: moved_s,
-                writable: moved_w, enumerable: moved_e, configurable: moved_c
-            }
-        }
-        let _ = h.objs[oid].props.pop() catch {
-            std.NotFound { .. } => make_prop("", -1, bbp.vm.value.js_undefined(), PropAttrs { writable: true, enumerable: true, configurable: true })
-        }
-        if h.objs[oid].prop_idx_id != NONE_OID {
-            h.rebuild_prop_idx(oid)
-        }
-        h.objs[oid].recompute_own_mask()
-        h.note_prop_write(oid)
-        h.invalidate_prop_ics()
+        h.remove_own_prop(oid, pi)
     }
     true
 }
@@ -3009,30 +3027,7 @@ pub fn VmHeap.delete_prop_sym(mut h: VmHeap, obj: bbp.vm.value.Value, sym_id: i6
         if !h.objs[oid].props[pi].configurable || h.objs[oid].is_frozen() || h.objs[oid].is_sealed() {
             return false
         }
-        let last = h.objs[oid].props.len() - 1
-        if pi != last {
-            let moved_k = h.objs[oid].props[last].key.clone()
-            let moved_sym = h.objs[oid].props[last].sym
-            let moved_v = h.objs[oid].props[last].value
-            let moved_g = h.objs[oid].props[last].getter
-            let moved_s = h.objs[oid].props[last].setter
-            let moved_w = h.objs[oid].props[last].writable
-            let moved_e = h.objs[oid].props[last].enumerable
-            let moved_c = h.objs[oid].props[last].configurable
-            h.objs[oid].props[pi] = Prop {
-                key: moved_k, sym: moved_sym, value: moved_v, getter: moved_g, setter: moved_s,
-                writable: moved_w, enumerable: moved_e, configurable: moved_c
-            }
-        }
-        let _ = h.objs[oid].props.pop() catch {
-            std.NotFound { .. } => make_prop("", -1, bbp.vm.value.js_undefined(), PropAttrs { writable: true, enumerable: true, configurable: true })
-        }
-        if h.objs[oid].prop_idx_id != NONE_OID {
-            h.rebuild_prop_idx(oid)
-        }
-        h.objs[oid].recompute_own_mask()
-        h.note_prop_write(oid)
-        h.invalidate_prop_ics()
+        h.remove_own_prop(oid, pi)
     }
     true
 }
@@ -8942,6 +8937,46 @@ priv fn cljs_fast_equal(h: VmHeap, a: bbp.vm.value.Value, b: bbp.vm.value.Value,
     .None
 }
 
+// Destructuring also indexes MapEntry and the array views used for
+// rest parameters. Only read their built-in dense storage. An override,
+// accessor, hole or out-of-range throwing lookup takes the JS path.
+priv fn cljs_view_nth(h: VmHeap, oid: u64, idx: i64, nf: bbp.vm.value.Value, has_nf: bool) -> Option<bbp.vm.value.Value> {
+    if idx < 0 || !(h.objs[oid].kind is .Plain) { return .None }
+    let proto = h.objs[oid].proto ?? 0u32
+    let pos = idx.to_u64()
+    let array = if proto != 0 && proto == h.cljs_intrin.proto_entry && h.objs[oid].props.len() == 6 {
+        if pos >= 2 { return if has_nf { .Some(nf) } else { .None } }
+        let .Some(c) = cljs_own_prop(h, oid, "cnt$$LKEY") else { return .None }
+        if !bbp.vm.value.is_number(c) || bbp.vm.value.num(c) != 2.0f64 { return .None }
+        let .Some(a) = cljs_own_prop(h, oid, "tail$$LKEY") else { return .None }
+        a
+    } else if proto != 0 && proto == h.cljs_intrin.proto_idx_seq && h.objs[oid].props.len() == 4 {
+        let shaped = h.cljs_intrin.shape_idx_seq != 0 && (h.objs[oid].iter_idx >> 32).to_u32() == h.cljs_intrin.shape_idx_seq
+        let iv = if shaped { h.objs[oid].props[1].value } else {
+            let .Some(i) = cljs_own_prop(h, oid, "i$$LKEY") else { return .None }
+            let .Some(indexed) = cljs_own_prop(h, oid, "indexed$$LKEY") else { return .None }
+            let .Some(_) = cljs_own_prop(h, oid, "view$$LKEY") else { return .None }
+            if indexed != bbp.vm.value.boolean(true) && indexed != bbp.vm.value.number(2.0f64) { return .None }
+            i
+        }
+        if !bbp.vm.value.is_number(iv) { return .None }
+        let i = bbp.vm.value.num(iv)
+        if !(i >= 0.0f64 && i <= 2147483647.0f64 && bbp.rt.math.trunc_f64(i) == i) { return .None }
+        pos += i.to_u64()
+        if shaped { h.objs[oid].props[0].value } else {
+            let .Some(a) = cljs_own_prop(h, oid, "arr$$LKEY") else { return .None }
+            a
+        }
+    } else { return .None }
+    if !bbp.vm.value.is_object(array) { return .None }
+    let a = bbp.vm.value.id(array).to_u64()
+    if a >= h.objs.len() || !(h.objs[a].kind is .Array) || !h.objs[a].props.is_empty()
+        || h.objs[a].proto != .Some(h.arr_proto) { return .None }
+    if pos >= h.objs[a].elems.len() { return if has_nf { .Some(nf) } else { .None } }
+    let v = h.objs[a].elems[pos]
+    if bbp.vm.value.is_hole(v) { .None } else { .Some(v) }
+}
+
 priv fn cljs_vector_nth(h: VmHeap, oid: u64, idx: i64, nf: bbp.vm.value.Value, has_nf: bool) -> Option<bbp.vm.value.Value> {
     let sh = (h.objs[oid].iter_idx >> 32).to_u32()
     let is_shaped = sh != 0 && sh == h.cljs_intrin.shape_vec
@@ -9476,6 +9511,23 @@ priv fn record_field_cache_slot(proto_oid: u32, kw_oid: u32, len: u64) -> u64 {
     ((proto_oid * 2654435761u32) ^ (kw_oid * 2246822519u32)).to_u64() & (len - 1)
 }
 
+// Record classes can share the runtime's RecordBase. Its method table
+// exceeds the small-object cutoff used by cljs_own_prop. Inspect data
+// descriptors on the class and its base only, never invoking a getter.
+priv fn cljs_record_slot(h: VmHeap, proto: u64, key: str) -> Option<bbp.vm.value.Value> {
+    let oid = proto
+    for _ in 0..2 {
+        if oid >= h.objs.len() || !(h.objs[oid].kind is .Plain) { return .None }
+        if h.get_prop_own_idx(oid, key) is .Some(pi) {
+            if !bbp.vm.value.is_hole(h.objs[oid].props[pi].getter) { return .None }
+            return .Some(h.objs[oid].props[pi].value)
+        }
+        let .Some(p) = h.objs[oid].proto else { return .None }
+        oid = p.to_u64()
+    }
+    .None
+}
+
 priv fn cljs_fast_record_get(mut h: VmHeap, oid: u64, p: u32, key: bbp.vm.value.Value, nf: bbp.vm.value.Value) -> Option<bbp.vm.value.Value> {
     let fid_rl3 = h.cljs_intrin.fid_record_lookup3
     if fid_rl3 == 0 || !bbp.vm.value.is_object(key) { return .None }
@@ -9497,9 +9549,19 @@ priv fn cljs_fast_record_get(mut h: VmHeap, oid: u64, p: u32, key: bbp.vm.value.
     let kw_u32 = koid.to_u32()
     let slot = record_field_cache_slot(p, kw_u32, h.record_field_cache.len())
     let epoch = h.prop_ic_epoch
-    if h.record_field_cache[slot].epoch == epoch
+    let hit = h.record_field_cache[slot].epoch == epoch
         && h.record_field_cache[slot].proto_oid == p
-        && h.record_field_cache[slot].kw_oid == kw_u32 {
+        && h.record_field_cache[slot].kw_oid == kw_u32
+    // Adding an own override or accessor changes the shape. A nonzero
+    // matching shape has already passed the four property checks below.
+    let shape = (h.objs[oid].iter_idx >> 32).to_u32()
+    if !(hit && shape != 0 && shape == h.record_field_cache[slot].shape_id)
+        && (h.objs[oid].iter_idx & (h.cljs_intrin.record_override_mask | OWN_MASK_VALID)) != OWN_MASK_VALID
+        && (!no_own_prop(h, oid, "cljs$$core$$ILookup$$_lookup$$arity$$2$$LKEY")
+        || !no_own_prop(h, oid, "cljs$$core$$ILookup$$_lookup$$arity$$3$$LKEY")
+        || !no_own_prop(h, oid, "cljs$$lang$$kind$$$$LKEY")
+        || !no_own_prop(h, oid, "cljs$$lang$$record$$$$LKEY")) { return .None }
+    if hit {
         let fkind = h.record_field_cache[slot].found
         let cshape = h.record_field_cache[slot].shape_id
         let oshape = (h.objs[oid].iter_idx >> 32).to_u32()
@@ -9541,15 +9603,21 @@ priv fn cljs_fast_record_get(mut h: VmHeap, oid: u64, p: u32, key: bbp.vm.value.
     }
     let poid = p.to_u64()
     if poid >= h.objs.len() { return .None }
-    let .Some(kind_v) = cljs_own_prop(h, poid, "cljs$$lang$$kind$$$$LKEY") else { return .None }
+    let .Some(kind_v) = cljs_record_slot(h, poid, "cljs$$lang$$kind$$$$LKEY") else { return .None }
     if !bbp.vm.value.is_number(kind_v) || bbp.vm.value.num(kind_v) != 65.0f64 { return .None }
-    let .Some(lk_v) = cljs_own_prop(h, poid, "cljs$$core$$ILookup$$_lookup$$arity$$3$$LKEY") else { return .None }
+    let .Some(lk2_v) = cljs_record_slot(h, poid, "cljs$$core$$ILookup$$_lookup$$arity$$2$$LKEY") else { return .None }
+    if !bbp.vm.value.is_object(lk2_v) { return .None }
+    let lk2_oid = bbp.vm.value.id(lk2_v).to_u64()
+    if lk2_oid >= h.objs.len() || !(h.objs[lk2_oid].kind is .Closure) || h.objs[lk2_oid].func_id != h.cljs_intrin.fid_record_lookup2 {
+        return .None
+    }
+    let .Some(lk_v) = cljs_record_slot(h, poid, "cljs$$core$$ILookup$$_lookup$$arity$$3$$LKEY") else { return .None }
     if !bbp.vm.value.is_object(lk_v) { return .None }
     let lk_oid = bbp.vm.value.id(lk_v).to_u64()
     if lk_oid >= h.objs.len() || !(h.objs[lk_oid].kind is .Closure) || h.objs[lk_oid].func_id != fid_rl3 {
         return .None
     }
-    let .Some(ctor_v) = cljs_own_prop(h, poid, "cljs$$lang$$record$$$$LKEY") else { return .None }
+    let .Some(ctor_v) = cljs_record_slot(h, poid, "cljs$$lang$$record$$$$LKEY") else { return .None }
     if !bbp.vm.value.is_object(ctor_v) { return .None }
     let ctor_oid = bbp.vm.value.id(ctor_v).to_u64()
     if ctor_oid >= h.objs.len() || !(h.objs[ctor_oid].kind is .Closure) { return .None }
@@ -9579,7 +9647,7 @@ priv fn cljs_fast_record_get(mut h: VmHeap, oid: u64, p: u32, key: bbp.vm.value.
         let mv = h.objs[mem_oid].elems[matched.to_u64()]
         if !bbp.vm.value.is_string(mv) { return .None }
         let mkey = h.str_as_utf8(mv)
-        if cljs_own_prop_idx(h, oid, mkey) is .Some(mpi) {
+        if h.get_prop_own_idx(oid, mkey) is .Some(mpi) && bbp.vm.value.is_hole(h.objs[oid].props[mpi].getter) {
             if mpi <= 65535 {
                 h.record_field_cache[slot] = RecordFieldCacheEntry {
                     epoch
@@ -9596,7 +9664,7 @@ priv fn cljs_fast_record_get(mut h: VmHeap, oid: u64, p: u32, key: bbp.vm.value.
         }
         return .None
     }
-    if cljs_own_prop_idx(h, oid, "__extmap") is .Some(epi) {
+    if h.get_prop_own_idx(oid, "__extmap") is .Some(epi) && bbp.vm.value.is_hole(h.objs[oid].props[epi].getter) {
         if epi <= 65535 {
             h.record_field_cache[slot] = RecordFieldCacheEntry {
                 epoch
@@ -9980,6 +10048,92 @@ priv fn cljs_alloc_hash_node(mut h: VmHeap, kind_v: bbp.vm.value.Value, slots_v:
     bbp.vm.value.object(oid.to_i64())
 }
 
+// The native macro bridge supplies fresh symbol or interned keyword keys.
+// Match the transient capacities of mapFromArray. All references to a
+// literal entry point to the same leaf, even after local shadowing.
+pub fn cljs_env_hash_map(mut h: VmHeap, pairs: [bbp.vm.value.Value]) -> Option<bbp.vm.value.Value> {
+    let n = pairs.len() / 2
+    if !h.cljs_intrin.enabled || n <= 8 || n > 96 { return .None }
+    let hashes: Vec<u32> = Vec.with_capacity(n)
+    let lit = h.alloc_array_with_elems(n)
+    for i in 0..n {
+        let key = pairs[2 * i]
+        let val = pairs[2 * i + 1]
+        if bbp.vm.value.is_null(key) || bbp.vm.value.is_undefined(key) { return .None }
+        let .Some(kh) = cljs_fast_hash(mut h, key, 0) else { return .None }
+        let shadow = for j in 0..hashes.len() {
+            if kh.to_u32() == hashes[j] {
+                let leaf = bbp.vm.value.id(h.objs[lit].elems[j]).to_u64()
+                if cljs_fast_equal(h, key, h.objs[leaf].props[0].value, 0) != .Some(true) {
+                    // A genuine hash collision needs the JS collision node.
+                    return .None
+                }
+                h.objs[leaf].props[1].value = val
+                break true
+            }
+        } else { false }
+        if shadow { continue }
+        hashes.push(kh.to_u32())
+        let leaf = cljs_alloc_hash_entry(mut h, key, val, kh)
+        h.objs[lit].elems.push(leaf)
+    }
+    let edit = bbp.vm.value.object(h.alloc_plain_with_props(.Some(h.obj_proto), 0).to_i64())
+    let root = cljs_env_trie(mut h, lit, hashes.view_of(), edit, 0, 0)
+    let map = cljs_alloc_hash_map(mut h, hashes.len().to_i64(), root, bbp.vm.value.js_null())
+    h.objs[bbp.vm.value.id(map).to_u64()].props[3].value = bbp.vm.value.object(lit.to_i64())
+    .Some(map)
+}
+
+priv fn cljs_env_trie(
+    mut h: VmHeap,
+    lit: u64,
+    hashes: [u32],
+    edit: bbp.vm.value.Value,
+    prefix: u32,
+    shift: u32
+) -> bbp.vm.value.Value {
+    let mask = (1u32 << shift) - 1u32
+    let slots = h.alloc_array_with_elems(32)
+    let cnt: u64 = 0
+    let children: u32 = 0
+    for i in 0..hashes.len() {
+        let kh = hashes[i]
+        if (kh & mask) != prefix { continue }
+        let idx = ((kh >> shift) & 31u32).to_u64()
+        while h.objs[slots].elems.len() <= idx { h.objs[slots].elems.push(bbp.vm.value.js_hole()) }
+        if bbp.vm.value.is_hole(h.objs[slots].elems[idx]) {
+            h.objs[slots].elems[idx] = h.objs[lit].elems[i]
+            cnt += 1
+        } else if (children & (1u32 << idx.to_u32())) == 0 {
+            children |= 1u32 << idx.to_u32()
+            let child = cljs_env_trie(mut h, lit, hashes, edit, prefix | (idx.to_u32() << shift), shift + 5)
+            h.objs[slots].elems[idx] = child
+        }
+    }
+    // On the seventeenth distinct branch the JS builder expands a bitmap
+    // node to an array, wrapping each remaining leaf in a singleton bitmap.
+    let expanded = cnt > 16
+    if expanded {
+        for i in 0..h.objs[slots].elems.len() {
+            let entry = h.objs[slots].elems[i]
+            if bbp.vm.value.is_hole(entry) || (children & (1u32 << i.to_u32())) != 0 { continue }
+            let hash = bbp.vm.value.num(h.objs[bbp.vm.value.id(entry).to_u64()].props[2].value).to_i64().to_u32()
+            let sub = ((hash >> (shift + 5)) & 31u32).to_u64()
+            let arr = h.alloc_array_with_elems(sub + 1)
+            for _ in 0..sub { h.objs[arr].elems.push(bbp.vm.value.js_hole()) }
+            h.objs[arr].elems.push(entry)
+            let child = cljs_alloc_hash_node(mut h, h.cljs_intrin.str_bitmap_val, bbp.vm.value.object(arr.to_i64()), 4, 1)
+            h.objs[bbp.vm.value.id(child).to_u64()].props[2].value = edit
+            h.objs[slots].elems[i] = child
+        }
+    }
+    let kind = if expanded { h.cljs_intrin.str_array_val } else { h.cljs_intrin.str_bitmap_val }
+    let cap = if expanded { 0 } else { ((cnt + 3) / 4) * 4 }
+    let node = cljs_alloc_hash_node(mut h, kind, bbp.vm.value.object(slots.to_i64()), cap, cnt)
+    h.objs[bbp.vm.value.id(node).to_u64()].props[2].value = edit
+    node
+}
+
 priv fn cljs_alloc_hash_set_arr(mut h: VmHeap, entries_v: bbp.vm.value.Value) -> bbp.vm.value.Value {
     let oid = h.alloc_plain_with_props(.Some(h.cljs_intrin.proto_hash_set), 2)
     h.objs[oid].iter_idx = h.cljs_intrin.mask_hash_set
@@ -10131,6 +10285,36 @@ priv fn cljs_split_leaves(
     .Some(cljs_alloc_hash_node(mut h, h.cljs_intrin.str_bitmap_val, bbp.vm.value.object(naid.to_i64()), 1, 1))
 }
 
+// At the seventeenth occupied branch a persistent bitmap node becomes
+// an array of subtries. Reuse existing subtries, wrap each leaf at the
+// next shift, and keep the runtime's ascending order of key hashes.
+priv fn cljs_promote_bitmap(
+    mut h: VmHeap, soid: u64, idx: u64, shift: u32, count: u64, incoming: bbp.vm.value.Value, hash: u32
+) -> Option<bbp.vm.value.Value> {
+    let slots = cljs_clone_slots_set(mut h, soid, idx, incoming)
+    let out = bbp.vm.value.id(slots).to_u64()
+    for i in 0..h.objs[out].elems.len() {
+        let old = h.objs[out].elems[i]
+        if bbp.vm.value.is_hole(old) || bbp.vm.value.is_null(old) || bbp.vm.value.is_undefined(old) { continue }
+        if !bbp.vm.value.is_object(old) { return .None }
+        let entry = bbp.vm.value.id(old).to_u64()
+        if entry >= h.objs.len() || !(h.objs[entry].kind is .Plain) { return .None }
+        if cljs_own_prop(h, entry, "kind").is_some() { continue }
+        let kh = if i == idx { hash } else {
+            let .Some(k) = cljs_own_prop(h, entry, "key") else { return .None }
+            let .Some(hv) = cljs_fast_hash(mut h, k, 0) else { return .None }
+            hv.to_u32()
+        }
+        let pos = ((kh >> shift) & 31u32).to_u64()
+        let a = h.alloc_array_with_elems(pos + 1)
+        for _ in 0..pos { h.objs[a].elems.push(bbp.vm.value.js_hole()) }
+        h.objs[a].elems.push(old)
+        let child = cljs_alloc_hash_node(mut h, h.cljs_intrin.str_bitmap_val, bbp.vm.value.object(a.to_i64()), 1, 1)
+        h.objs[out].elems[i] = child
+    }
+    .Some(cljs_alloc_hash_node(mut h, h.cljs_intrin.str_array_val, slots, 0, count + 1))
+}
+
 priv fn cljs_hash_node_assoc(
     mut h: VmHeap,
     node: bbp.vm.value.Value,
@@ -10193,8 +10377,11 @@ priv fn cljs_hash_node_assoc(
     let cap_v = if n_shaped { h.objs[noid].props[3].value } else { cljs_own_prop(h, noid, "capacity") ?? bbp.vm.value.number(n.to_f64()) }
     let cap = if bbp.vm.value.is_number(cap_v) { bbp.vm.value.num(cap_v).to_u64() } else { n }
     if slot_empty {
-        if n >= 16 { return .None }
         let entry = cljs_alloc_hash_entry(mut h, key, val, kh.to_i32())
+        if n >= 16 {
+            let .Some(promoted) = cljs_promote_bitmap(mut h, soid, idx, shift + 5, n, entry, kh) else { return .None }
+            return .Some((promoted, true))
+        }
         let nslots = cljs_clone_slots_set(mut h, soid, idx, entry)
         return .Some((cljs_alloc_hash_node(mut h, h.cljs_intrin.str_bitmap_val, nslots, n + 1, n + 1), true))
     }
@@ -10695,6 +10882,52 @@ priv fn cljs_alloc_idx_seq(mut h: VmHeap, arr: bbp.vm.value.Value, idx: f64, ind
     h.objs[oid].props.push(make_prop("indexed$$LKEY", -1, indexed, attr))
     h.objs[oid].props.push(make_prop("view$$LKEY", -1, h.cljs_intrin.str_indexed_val, attr))
     bbp.vm.value.object(oid.to_i64())
+}
+
+// The runtime implements IDrop directly for a single-leaf vector
+// and for the indexed views used by destructuring. Keep the distinction
+// between an owned tail (2) and a caller-supplied array (true).
+priv fn cljs_drop_indexed(mut h: VmHeap, n: bbp.vm.value.Value, coll: bbp.vm.value.Value) -> Option<bbp.vm.value.Value> {
+    if !bbp.vm.value.is_object(coll) || !bbp.vm.value.is_number(n) { return .None }
+    let offset = bbp.vm.value.num(n)
+    if !(offset > 0.0f64 && offset < 2147483648.0f64 && bbp.rt.math.trunc_f64(offset) == offset) { return .None }
+    let oid = bbp.vm.value.id(coll).to_u64()
+    if oid >= h.objs.len() || !(h.objs[oid].kind is .Plain) { return .None }
+    let .Some(p) = h.objs[oid].proto else { return .None }
+    let ci = h.cljs_intrin
+    let shape = (h.objs[oid].iter_idx >> 32).to_u32()
+    let indexed = bbp.vm.value.number(2.0f64)
+    let cnt: Option<u64> = .None
+    let arr = if p == ci.proto_vec && shape == ci.shape_vec && shape != 0 && h.objs[oid].props.len() == 6 {
+        let cv = h.objs[oid].props[1].value
+        if !bbp.vm.value.is_number(cv) { return .None }
+        let c = bbp.vm.value.num(cv)
+        if !(c >= 0.0f64 && c <= 32.0f64 && c == bbp.rt.math.trunc_f64(c)) { return .None }
+        cnt = .Some(c.to_u64())
+        h.objs[oid].props[4].value
+    } else if p == ci.proto_idx_seq && h.objs[oid].props.len() == 4 {
+        // IndexedSeqCell values constructed by JS have a dynamic shape.
+        if (shape == 0 || shape != ci.shape_idx_seq) && (
+            cljs_own_prop_idx(h, oid, "arr$$LKEY") != .Some(0)
+            || cljs_own_prop_idx(h, oid, "i$$LKEY") != .Some(1)
+            || cljs_own_prop_idx(h, oid, "indexed$$LKEY") != .Some(2)
+            || cljs_own_prop_idx(h, oid, "view$$LKEY") != .Some(3)) { return .None }
+        let iv = h.objs[oid].props[1].value
+        indexed = h.objs[oid].props[2].value
+        if !bbp.vm.value.is_number(iv) || (indexed != bbp.vm.value.boolean(true) && indexed != bbp.vm.value.number(2.0f64))
+            || !is_str_eq_ascii(h, h.objs[oid].props[3].value, "indexed") { return .None }
+        let i = bbp.vm.value.num(iv)
+        if !(i >= 0.0f64 && i < 2147483648.0f64 && i == bbp.rt.math.trunc_f64(i)) { return .None }
+        offset += i
+        h.objs[oid].props[0].value
+    } else { return .None }
+    if !bbp.vm.value.is_object(arr) { return .None }
+    let a = bbp.vm.value.id(arr).to_u64()
+    if a >= h.objs.len() || !(h.objs[a].kind is .Array) { return .None }
+    let length = h.objs[a].elems.len()
+    if cnt is .Some(c) && c != length { return .None }
+    if offset >= length.to_f64() { return .Some(ci.empty_list_val) }
+    .Some(cljs_alloc_idx_seq(mut h, arr, offset, indexed))
 }
 
 priv fn cljs_is_ascii_str(h: VmHeap, v: bbp.vm.value.Value) -> bool {
@@ -11202,6 +11435,17 @@ priv fn try_cljs_intrinsic(
                                     }
                                 }
                             }
+                            if p_opt == .Some(ci.proto_hash_set)
+                                && cljs_own_prop_idx(h, oid, "slots$$LKEY").is_none()
+                                && cljs_own_prop_idx(h, oid, "cljs$$core$$ISeqable$$_seq$$arity$$1$$LKEY").is_none()
+                                && cljs_own_prop(h, oid, "entries$$LKEY") is .Some(entries) && bbp.vm.value.is_object(entries) {
+                                let eid = bbp.vm.value.id(entries).to_u64()
+                                if eid < h.objs.len() && h.objs[eid].kind is .Array && h.objs[eid].elems.is_empty() {
+                                    h.operands.truncate(trunc_base)
+                                    h.operands.push(bbp.vm.value.js_null())
+                                    return true
+                                }
+                            }
                             if p_opt == .Some(ci.proto_hash_map) {
                                 let sh = (h.objs[oid].iter_idx >> 32).to_u32()
                                 let cv_opt: Option<bbp.vm.value.Value> = if sh != 0 && sh == ci.shape_hash_map { .Some(h.objs[oid].props[0].value) } else { cljs_own_prop(h, oid, "cnt$$LKEY") }
@@ -11235,7 +11479,8 @@ priv fn try_cljs_intrinsic(
                     if toid < h.objs.len() && (h.objs[toid].kind is .Plain) {
                         let tp = h.objs[toid].proto
                         if tp == .Some(ci.proto_list) || tp == .Some(ci.proto_empty_list)
-                            || tp == .Some(ci.proto_cons) || tp == .Some(ci.proto_idx_seq) {
+                            || tp == .Some(ci.proto_cons) || tp == .Some(ci.proto_idx_seq)
+                            || tp == .Some(ci.proto_lazy_seq) {
                             let cv = cljs_alloc_cons(mut h, head, tail)
                             h.operands.truncate(trunc_base)
                             h.operands.push(cv)
@@ -11416,6 +11661,10 @@ priv fn try_cljs_intrinsic(
                                         h.operands.push(rv)
                                         return true
                                     }
+                                } else if cljs_view_nth(h, oid, idx, nf, has_nf) is .Some(rv) {
+                                    h.operands.truncate(trunc_base)
+                                    h.operands.push(rv)
+                                    return true
                                 } else if (h.objs[oid].kind is .Array) && h.objs[oid].props.is_empty() && h.objs[oid].proto == .Some(h.arr_proto) {
                                     if idx >= 0 && idx.to_u64() < h.objs[oid].elems.len() {
                                         let ev = h.objs[oid].elems[idx.to_u64()]
@@ -11524,7 +11773,7 @@ priv fn try_cljs_intrinsic(
                     return true
                 }
             }
-            if n <= 4 {
+            if n <= 64 {
                 let out: Vec<u16> = []
                 let ok = for i in 0..n {
                     if !cljs_append_str_u16(mut h, h.operands[arg_base + i], mut out) {
@@ -13241,6 +13490,13 @@ priv fn try_cljs_intrinsic(
                 let x = h.operands[arg_base]
                 h.operands.truncate(trunc_base)
                 h.operands.push(bbp.vm.value.boolean(bbp.vm.value.is_undefined(x)))
+                return true
+            }
+        }
+        CLJS_OP_DROP => {
+            if n == 2 && ci.proto_idx_seq != 0 && cljs_drop_indexed(mut h, h.operands[arg_base], h.operands[arg_base + 1]) is .Some(result) {
+                h.operands.truncate(trunc_base)
+                h.operands.push(result)
                 return true
             }
         }

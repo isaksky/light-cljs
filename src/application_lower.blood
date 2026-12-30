@@ -96,7 +96,7 @@ pub fn VaryMetaManifestInfo.new(
 priv fn push_expr(
     mut prog: light_cljs.ir.Program
     move kind: light_cljs.ir.ExprKind
-    span: light_cljs.tokenizer.Span
+    span: katamari.tokenizer.Span
     context: light_cljs.ir.ExprContext
     source_index: u64
     compile_half: bool
@@ -115,7 +115,7 @@ priv fn push_expr(
 priv fn push_local(
     mut prog: light_cljs.ir.Program
     name: str
-    span: light_cljs.tokenizer.Span
+    span: katamari.tokenizer.Span
     source_index: u64
 ) -> light_cljs.ir.LocalId {
     let id = light_cljs.ir.LocalId { index: prog.locals.len() }
@@ -1341,13 +1341,21 @@ priv struct PoolStep {
     repeatable: bool
 }
 
-pub fn collect_pooled_var_symbols(
+@derive(Copy)
+priv struct SymbolUse {
+    symbol: light_cljs.ir.NamedLiteralId
+    is_var: bool
+    repeatable: bool
+}
+
+priv fn symbol_uses(
     prog: light_cljs.ir.Program
     entry_lookups: Map<light_cljs.ir.ExprId, u64>
-) -> Set<light_cljs.ir.NamedLiteralId> {
-    let counts: Map<SymbolKey, (u64, bool)> = Map.new()
-    let var_symbols: Vec<(light_cljs.ir.NamedLiteralId, SymbolKey)> = []
-    let stack: Vec<PoolStep> = [PoolStep { id: prog.root, repeatable: false }]
+    roots: [light_cljs.ir.ExprId]
+) -> Vec<SymbolUse> {
+    let uses: Vec<SymbolUse> = []
+    let stack: Vec<PoolStep> = Vec.with_capacity(roots.len() + 32)
+    for id in roots { stack.push(PoolStep { id, repeatable: false }) }
     let children_buf: Vec<light_cljs.ir.ExprId> = []
 
     while stack.len() > 0 {
@@ -1356,22 +1364,17 @@ pub fn collect_pooled_var_symbols(
         let repeatable = st.repeatable
         match prog.exprs[id.index].kind {
             .Var { value, symbol, metadata, .. } => {
-                let key = symbol_key_of(prog, symbol)
-                let (prev_n, prev_r) = counts.lookup(clone_symbol_key(key)) ?? (0, false)
-                counts.insert(clone_symbol_key(key), (prev_n + 1, prev_r || repeatable))
-                var_symbols.push((symbol, move key))
+                uses.push(SymbolUse { symbol, is_var: true, repeatable })
                 stack.push(PoolStep { id: value, repeatable: true })
                 if metadata.to_opt() is .Some(m) {
                     stack.push(PoolStep { id: m, repeatable })
                 }
             }
             .Symbol(symbol) => {
-                let key = symbol_key_of(prog, symbol)
-                let (prev_n, prev_r) = counts.lookup(clone_symbol_key(key)) ?? (0, false)
-                counts.insert(move key, (prev_n + 1, prev_r))
+                uses.push(SymbolUse { symbol, is_var: false, repeatable: false })
             }
             .Fn(fid) => {
-                let methods = prog.fn_data(fid).methods
+                let methods = prog.fn_data(fid).methods.view_of()
                 for mi in 0..methods.len() {
                     stack.push(PoolStep { id: methods[mi].body, repeatable: true })
                 }
@@ -1444,6 +1447,43 @@ pub fn collect_pooled_var_symbols(
         }
     }
 
+    move uses
+}
+
+// Pool membership depends on total occurrences across all top-level forms.
+// Keep the walk parallel, and combine only the sparse symbol hits. These
+// counts deliberately include multiple paths to the same expression.
+pub fn collect_pooled_var_symbols_with_slots(
+    prog: light_cljs.ir.Program
+    entry_lookups: Map<light_cljs.ir.ExprId, u64>
+    slots: light_cljs.scheduler.Slots
+) -> Set<light_cljs.ir.NamedLiteralId> needs { std.tasks.Tasks } {
+    let roots: Vec<light_cljs.ir.ExprId> = []
+    if slots.count > 1 && prog.exprs.len() >= 16384 {
+        light_cljs.ir.flatten_top_level(prog, prog.root, mut roots)
+    }
+    let parts: Vec<Vec<SymbolUse>> = if roots.len() < 64 {
+        [symbol_uses(prog, entry_lookups, [prog.root])]
+    } else {
+        let n = light_cljs.scheduler.slice_count(slots, roots.len(), 32, slots.count * 3)
+        let chunk = (roots.len() + n - 1) / n
+        let actual = (roots.len() + chunk - 1) / chunk
+        std.tasks.for_n_bounded(actual, slots.count) { i =>
+            let hi = roots.len() - i * chunk
+            let lo = if hi > chunk { hi - chunk } else { 0 }
+            symbol_uses(prog, entry_lookups, roots[lo..hi])
+        }
+    }
+    let counts: Map<SymbolKey, (u64, bool)> = Map.new()
+    let var_symbols: Vec<(light_cljs.ir.NamedLiteralId, SymbolKey)> = []
+    for part in parts.view_of() {
+        for hit in part.view_of() {
+            let key = symbol_key_of(prog, hit.symbol)
+            let (prev_n, prev_r) = counts.lookup(clone_symbol_key(key)) ?? (0, false)
+            if hit.is_var { var_symbols.push((hit.symbol, clone_symbol_key(key))) }
+            counts.insert(move key, (prev_n + 1, prev_r || hit.repeatable))
+        }
+    }
     let out: Set<light_cljs.ir.NamedLiteralId> = Set.new()
     for i in 0..var_symbols.len() {
         let (lit, key) = var_symbols[i]

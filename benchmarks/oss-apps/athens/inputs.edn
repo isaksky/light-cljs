@@ -1,0 +1,161 @@
+;; Pinned inputs for Athens Research browser (:app) comparison.
+;; Archive SHA-256 digests are verified before extraction.
+{:athens
+ {:repo "athensresearch/athens"
+  :commit "b463a97a0d28cbc0a29bec55feebcbe54c20de54"
+  :url "https://codeload.github.com/athensresearch/athens/tar.gz/b463a97a0d28cbc0a29bec55feebcbe54c20de54"
+  :sha256 "47676bd2d5aebafa648dd35d45f42bf7211c3bd1c430bcd7e8a2d73779ec79fb"
+  :licenses [["Eclipse Public License 1.0" "LICENSE"]]}
+ :shadow-cljs-version "3.5.15"
+ ;; Pinned library archives used by the light-cljs build (matching shadow-cljs 3.5.15's
+ ;; resolved classpath for Athens's :app build; excludes JVM-only backend deps such as
+ ;; Fluree, Clerk, Ring, Logback, Electron, and Karma).
+ :libraries
+ {borkdude/dynaload
+  {:version "0.2.2"
+   :url "https://repo.clojars.org/borkdude/dynaload/0.2.2/dynaload-0.2.2.jar"
+   :sha256 "df19eca6ef9d3c9fa3157b01c88a1ae3f5d8e76be2eb1824538c69815877a491"}
+  cljc.java-time/cljc.java-time
+  {:version "0.1.9"
+   :url "https://repo.clojars.org/cljc/java-time/cljc.java-time/0.1.9/cljc.java-time-0.1.9.jar"
+   :sha256 "8e13d4db9555b81962d4ff494bb445062c2a95b56888f401910263aa5582b8ce"}
+  cljs.java-time/cljs.java-time
+  {:version "0.1.16"
+   :url "https://repo.clojars.org/cljs/java-time/cljs.java-time/0.1.16/cljs.java-time-0.1.16.jar"
+   :sha256 "7c74e1d9965692ad77b690885c4fd0146d5ce3a95f867df60acbbfdb72e0523f"}
+  cljs-http/cljs-http
+  {:version "0.1.46"
+   :url "https://repo.clojars.org/cljs-http/cljs-http/0.1.46/cljs-http-0.1.46.jar"
+   :sha256 "7564dd116caa1b536c82f6038f277097c053321a2f2af6fa9c008d750a357b93"}
+  com.andrewmcveigh/cljs-time
+  {:version "0.5.2"
+   :url "https://repo.clojars.org/com/andrewmcveigh/cljs-time/0.5.2/cljs-time-0.5.2.jar"
+   :sha256 "3d547adf2d403a06e559e3ee1703dc78b10df9d2b9d5b2cb8af362a304942c18"}
+  com.cognitect/transit-cljs
+  {:version "0.8.280"
+   :url "https://repo.maven.apache.org/maven2/com/cognitect/transit-cljs/0.8.280/transit-cljs-0.8.280.jar"
+   :sha256 "157ad4c30e416214c29997baf26ded277d05c4b43219677d2b1003c801681c1a"}
+  com.cognitect/transit-js
+  {:version "0.8.874"
+   :url "https://repo.maven.apache.org/maven2/com/cognitect/transit-js/0.8.874/transit-js-0.8.874.jar"
+   :sha256 "ad6e4bd2d695565da79eb58020c9665d22850d6b39cb86f8330bb6da3bbf0909"}
+  com.rpl/specter
+  {:version "1.1.3"
+   :url "https://repo.clojars.org/com/rpl/specter/1.1.3/specter-1.1.3.jar"
+   :sha256 "85edef2357c34c73a41013b40add9c8b0223b2325f26b2e647ff9fbcf5be295d"}
+  com.stuartsierra/component
+  {:version "1.0.0"
+   :url "https://repo.clojars.org/com/stuartsierra/component/1.0.0/component-1.0.0.jar"
+   :sha256 "42fa2f1138f3e8a74e29405eab8460974cbf168fb5bb845966fcd2af3da5454b"}
+  com.stuartsierra/dependency
+  {:version "1.0.0"
+   :url "https://repo.clojars.org/com/stuartsierra/dependency/1.0.0/dependency-1.0.0.jar"
+   :sha256 "c3307480b6e2096dc3b4a7a907e20f8c8b55bdeefaa235e7262f1be4c89604dc"}
+  datascript/datascript
+  {:version "1.3.10"
+   :url "https://repo.clojars.org/datascript/datascript/1.3.10/datascript-1.3.10.jar"
+   :sha256 "3cae69ab466bfcfc4c4a56772d9c5f852652b871d89a2669052d3541ddc11aaf"}
+  datascript-transit/datascript-transit
+  {:version "0.3.0"
+   :url "https://repo.clojars.org/datascript-transit/datascript-transit/0.3.0/datascript-transit-0.3.0.jar"
+   :sha256 "b8c8df984fa6e7917bf6e4224731946ac3ac7294f67d3f857df0367189a5c0e2"}
+  day8.re-frame/async-flow-fx
+  {:version "0.3.0"
+   :url "https://repo.clojars.org/day8/re-frame/async-flow-fx/0.3.0/async-flow-fx-0.3.0.jar"
+   :sha256 "be0d1118e86b74ef680dd4d669ee05d25f4b9770e117161a468ac7ce01e209f0"}
+  day8.re-frame/forward-events-fx
+  {:version "0.0.6"
+   :url "https://repo.clojars.org/day8/re-frame/forward-events-fx/0.0.6/forward-events-fx-0.0.6.jar"
+   :sha256 "a60a3dff2ae6c737de45d8348a346ebf0f9ada6f23eb1e5a72572c739cd88378"}
+  day8.re-frame/tracing
+  {:version "0.6.2"
+   :url "https://repo.clojars.org/day8/re-frame/tracing/0.6.2/tracing-0.6.2.jar"
+   :sha256 "28ed3fd0fd362a2a89220a78d7cacb00a0d0b552eaf1325967d8e969e1e06d28"}
+  denistakeda/posh
+  {:version "0.5.8"
+   :url "https://repo.clojars.org/denistakeda/posh/0.5.8/posh-0.5.8.jar"
+   :sha256 "f266dc0b8e42a1de25c774331c5ff7f83af9ddef2307200a6d71eadf4ed78694"}
+  instaparse/instaparse
+  {:version "1.4.10"
+   :url "https://repo.clojars.org/instaparse/instaparse/1.4.10/instaparse-1.4.10.jar"
+   :sha256 "a1d3258809d2f327376c9168a5677f6347eb999079cce99e014c926ab1d15e48"}
+  io.homebase/datalog-console
+  {:version "0.3.2"
+   :url "https://repo.clojars.org/io/homebase/datalog-console/0.3.2/datalog-console-0.3.2.jar"
+   :sha256 "3006242aa9f9f4b35d3ad9184f08021d8c0279784d89c021a08859c79fdaa105"}
+  meta-merge/meta-merge
+  {:version "1.0.0"
+   :url "https://repo.clojars.org/meta-merge/meta-merge/1.0.0/meta-merge-1.0.0.jar"
+   :sha256 "d7fee2e3e3d706e0e54562e72aa3712108d70186a12cbc090e10680582eb02c7"}
+  metosin/komponentit
+  {:version "0.3.10"
+   :url "https://repo.clojars.org/metosin/komponentit/0.3.10/komponentit-0.3.10.jar"
+   :sha256 "d633536a4cd4dbca1a6650b18c5d6b18e3e6fb208ecf452e73b556647d805e0d"}
+  metosin/malli
+  {:version "0.5.1"
+   :url "https://repo.clojars.org/metosin/malli/0.5.1/malli-0.5.1.jar"
+   :sha256 "1906bd804cd03a1409d10de3a00adfc4fafdf5eb6bcfb76fb9aa8b5a3ee6ef7d"}
+  metosin/reitit-core
+  {:version "0.5.13"
+   :url "https://repo.clojars.org/metosin/reitit-core/0.5.13/reitit-core-0.5.13.jar"
+   :sha256 "26450cfe9047a03a315e83fcd75f35f5965fc236e6868010d5eef66816286c56"}
+  metosin/reitit-frontend
+  {:version "0.5.13"
+   :url "https://repo.clojars.org/metosin/reitit-frontend/0.5.13/reitit-frontend-0.5.13.jar"
+   :sha256 "d54eded5619a653d9966f07bf7c43b11cbd8d1cb535436d7c5c9489d419027ba"}
+  metosin/reitit-spec
+  {:version "0.5.13"
+   :url "https://repo.clojars.org/metosin/reitit-spec/0.5.13/reitit-spec-0.5.13.jar"
+   :sha256 "62aa62b108b0e7f4d2c6cd67689bf9bf173a58f96139d8913f297f2d57a77105"}
+  metosin/spec-tools
+  {:version "0.10.5"
+   :url "https://repo.clojars.org/metosin/spec-tools/0.10.5/spec-tools-0.10.5.jar"
+   :sha256 "1c42c190d170a68008422fb01cc32b8064d56fbfd092e038d8f1c5932d0a3daf"}
+  net.cgrand/macrovich
+  {:version "0.2.1"
+   :url "https://repo.clojars.org/net/cgrand/macrovich/0.2.1/macrovich-0.2.1.jar"
+   :sha256 "0711ca642c609e2cf36f2944ebdc5d1ab399da6c089084876b616a37edaf3985"}
+  noencore/noencore
+  {:version "0.3.4"
+   :url "https://repo.clojars.org/noencore/noencore/0.3.4/noencore-0.3.4.jar"
+   :sha256 "1a550fa3ed3f3a3f8cd2e2379c22a552df41f01d471aceeecf00cb7f7811dcd0"}
+  org.clojure/clojurescript
+  {:version "1.12.145"
+   :url "https://repo.maven.apache.org/maven2/org/clojure/clojurescript/1.12.145/clojurescript-1.12.145.jar"
+   :sha256 "cc8795a3f7a0238d4a7b69413b969cb12ed8ccb7a9991e9e06d107743f8d55e7"}
+  org.clojure/core.async
+  {:version "1.9.865"
+   :url "https://repo.maven.apache.org/maven2/org/clojure/core.async/1.9.865/core.async-1.9.865.jar"
+   :sha256 "550de4244265f9e79a9a8682630c681a10102b2bf519fd64661e3e9f192b8284"}
+  org.clojure/core.specs.alpha
+  {:version "0.4.74"
+   :url "https://repo.maven.apache.org/maven2/org/clojure/core.specs.alpha/0.4.74/core.specs.alpha-0.4.74.jar"
+   :sha256 "eb73ac08cf49ba840c88ba67beef11336ca554333d9408808d78946e0feb9ddb"}
+  org.clojure/tools.reader
+  {:version "1.6.0"
+   :url "https://repo.maven.apache.org/maven2/org/clojure/tools.reader/1.6.0/tools.reader-1.6.0.jar"
+   :sha256 "036dc155f3b62548df3da934791aa9d8ec36572a9c664ce2cc7f6551856436be"}
+  org.flatland/ordered
+  {:version "1.15.10"
+   :url "https://repo.clojars.org/org/flatland/ordered/1.15.10/ordered-1.15.10.jar"
+   :sha256 "299133c27b764ae302a0c9c82fd47ddeccb13482c1d48c679cc618ba556002a0"}
+  persistent-sorted-set/persistent-sorted-set
+  {:version "0.1.4"
+   :url "https://repo.clojars.org/persistent-sorted-set/persistent-sorted-set/0.1.4/persistent-sorted-set-0.1.4.jar"
+   :sha256 "20b912caffff10d3dd9ed0583007b0ba9b53f22f996a1a6b5d2a2d05a318b3c7"}
+  re-frame/re-frame
+  {:version "1.2.0"
+   :url "https://repo.clojars.org/re-frame/re-frame/1.2.0/re-frame-1.2.0.jar"
+   :sha256 "004e18baf03b0f6672405cae4da1fd3a307aaef009c957203b38d9a390d3290c"}
+  reagent/reagent
+  {:version "1.0.0"
+   :url "https://repo.clojars.org/reagent/reagent/1.0.0/reagent-1.0.0.jar"
+   :sha256 "caa13056a8da3a5414e8bdca8031f69f150fa4ce1cee35442a48dbea833ec0bc"}
+  tick/tick
+  {:version "0.5.0-RC5"
+   :url "https://repo.clojars.org/tick/tick/0.5.0-RC5/tick-0.5.0-RC5.jar"
+   :sha256 "980f643aebf9ba2bcc74193637c2a762d160fe2bdffd47090aa7113ea34f42b0"}
+  time-literals/time-literals
+  {:version "0.1.5"
+   :url "https://repo.clojars.org/time-literals/time-literals/0.1.5/time-literals-0.1.5.jar"
+   :sha256 "a18276d5770597ade2e78493b68e051b9bfdc6381da76f4d36bb967f2007b4d9"}}}

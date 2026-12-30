@@ -1,0 +1,8 @@
+(ns goog.Uri)
+
+(defn parse [s]
+  (try (js/URL. (str s) "http://localhost")
+       (catch :default _ #js {:href (str s) :pathname (str s) :search "" :hash ""})))
+
+(defn create [& _]
+  (js/URL. "http://localhost"))

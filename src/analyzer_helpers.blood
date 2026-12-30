@@ -178,7 +178,7 @@ pub fn munge_js_member(name: str) -> str {
             push_munged_cp(mut out, b.to_u32())
             i += 1
         } else {
-            let (cp, len) = light_cljs.tokenizer.decode_utf8(bytes, i)
+            let (cp, len) = katamari.tokenizer.decode_utf8(bytes, i)
             push_munged_cp(mut out, cp)
             i += len
         }
@@ -214,7 +214,7 @@ priv fn protocol_segments_ok_bytes(bytes: [u8], at_least: u64) -> bool {
                     if !ok { return false }
                     j += 1
                 } else {
-                    let (_, len) = light_cljs.tokenizer.decode_utf8(bytes, j)
+                    let (_, len) = katamari.tokenizer.decode_utf8(bytes, j)
                     j += len
                 }
             }
@@ -476,7 +476,7 @@ priv fn find_byte_opt(s: str, b1: u8, b2: u8) -> Option<u64> {
     .None
 }
 
-pub fn analyze_number(text: str, kind: light_cljs.literals.NumberKind) -> Option<f64> {
+pub fn analyze_number(text: str, kind: katamari.literals.NumberKind) -> Option<f64> {
     if kind == .Float || kind == .Decimal {
         let trimmed = if text.ends_with("M") { text[..(text.len() - 1)].clone() } else { text.clone() }
         return light_cljs.reader_literals.parse_f64_compat(trimmed)

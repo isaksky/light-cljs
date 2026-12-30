@@ -197,7 +197,6 @@
   "Is set1 a subset of set2?"
   {:arglists '([set1 set2])}
   ([set1 set2]
-    (require-set set1) (require-set set2)
     (and (<= (count set1) (count set2))
          (every? #(contains? set2 %) set1)))
   ([_ _ _] (throw (js/Error. "Invalid arity: 3"))))
@@ -206,7 +205,6 @@
   "Is set1 a superset of set2?"
   {:arglists '([set1 set2])}
   ([set1 set2]
-    (require-set set1) (require-set set2)
     (and (>= (count set1) (count set2))
          (every? #(contains? set1 %) set2)))
   ([_ _ _] (throw (js/Error. "Invalid arity: 3"))))

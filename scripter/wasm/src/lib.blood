@@ -142,7 +142,7 @@ priv fn push_unit_json(
     unit_key: light_cljs.runtime_key.RuntimeKey
 ) {
     let (js, sm_opt) = unit.apply_key_with_source_map(unit_key)
-    let idx = light_cljs.parser.LineIndex.new(unit.source_text)
+    let idx = katamari.syntax.LineIndex.new(unit.source_text)
     let (ln, col) = idx.line_column(unit.span_start) ?? (1, 1)
     out.push_str("{\"namespace\":")
     light_cljs.host_evaluator.write_json_str(mut out, unit.ns_name)
@@ -231,7 +231,7 @@ priv fn encode_actions_json(
     light_cljs.host_evaluator.write_json_str(mut out, ns_name)
     out.push_str(",\"millis\":")
     let ms = if bbp.rt.math.is_finite(millis) { millis } else { 0.0f64 }
-    bbp.rt.fmt.fmt_f64(mut out, ms)
+    katamari.fmt.fmt_f64(mut out, ms)
     out.push_byte('}')
     out.to_str() ?? "{}"
 }

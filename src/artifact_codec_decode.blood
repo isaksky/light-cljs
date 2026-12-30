@@ -879,7 +879,7 @@ priv fn r_protocol_method(mut inp: Input, data: [u8], mut strings: StringTable, 
     light_cljs.namespace_artifact.ProtocolMethod { global, key, arities, variadic }
 }
 
-priv fn r_collection_kind(mut inp: Input, data: [u8]) -> light_cljs.parser.CollectionKind fails { light_cljs.artifact_codec.DecodeError } {
+priv fn r_collection_kind(mut inp: Input, data: [u8]) -> katamari.syntax.CollectionKind fails { light_cljs.artifact_codec.DecodeError } {
     match inp_byte(mut inp, data)? {
         0 => .List
         1 => .Vector
@@ -2850,7 +2850,7 @@ pub fn decode_body_exprs_direct_into(
         let kind = rd_kind(mut inp, d2, remap, mut shell.strings, mut budget, mut extra_exprs_out, mut extra_local_inits_out, mut extra_expr_pairs_out, mut pools_out)?
         exprs_out.push(light_cljs.ir.Expr {
             kind
-            span: light_cljs.tokenizer.Span { start: span.start.to_u64(), end: span.end.to_u64() }
+            span: katamari.tokenizer.Span { start: span.start.to_u64(), end: span.end.to_u64() }
             context
             source_index
             compile_half

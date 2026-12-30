@@ -48,7 +48,7 @@ jobs:
       - name: Fetch Blood dependencies
         run: blood pkg fetch
       - name: Build release binary
-        run: blood build -o target/${{ matrix.bin }}
+        run: blood build light_cljs.cli.main -o target/${{ matrix.bin }}
       - name: Smoke-test embedded BBP binary
         shell: bash
         run: |

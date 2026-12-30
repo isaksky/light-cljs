@@ -212,7 +212,7 @@ priv fn driver(m: Schedule) -> Driver {
     let files: Vec<light_cljs.parallel_top_level.TopLevelFileDesc> = []
     for name in ["base", "provider", "consumer", "other"] {
         files.push(light_cljs.parallel_top_level.TopLevelFileDesc.from_syntax(
-            name, "", light_cljs.parser.SyntaxTree { nodes: [], roots: [] }, [], [], [], [], []
+            name, "", katamari.syntax.SyntaxTree.new(), [], [], [], [], []
         ))
     }
     // The forward reference and duplicate must never introduce extra waits.

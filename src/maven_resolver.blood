@@ -432,7 +432,7 @@ priv fn validate_repository_base_url(repo: MavenRepository) -> str fails { Maven
     let rb: [u8] = raw
     let i: u64 = 0
     while i < rb.len() {
-        let (cp, step) = light_cljs.tokenizer.decode_utf8(rb, i)
+        let (cp, step) = katamari.tokenizer.decode_utf8(rb, i)
         i += step
         if cp <= 0x20 || cp == 0x7f || (cp >= 0x80 && cp <= 0x9f) || cp == 0x00a0 || cp == 0x2028 || cp == 0x2029 {
             fail .InvalidRepository {

@@ -56,9 +56,27 @@ Read [Why light-cljs exists](docs/rationale.md) for the full design rationale.
 
 ## Benchmarks
 
-On December 28, 2026, we compared `:advanced` releases of a generated 200,000-line ClojureScript project on an Apple M3 Ultra VM. These figures compare light-cljs using its default single job with shadow-cljs.
+### Real-world open-source applications (`light-cljs` vs. `shadow-cljs 3.5.15`)
 
-- **22.7× faster** clean release builds (`1.89 s` vs. `43.02 s`)
+Our primary comparison suite ([`benchmarks/oss-apps/`](benchmarks/oss-apps/README.md)) builds three real-world ClojureScript applications head-to-head against `shadow-cljs 3.5.15` with matched single-bundle release configs, no release source maps, external JS, and real production-code leaf edits. Parallelism is matched with `--jobs N` on `light-cljs` and `-J-XX:ActiveProcessorCount=N` on `shadow-cljs`.
+
+Each build starts a fresh process on an Apple M3 Ultra VM. Athens and Logseq show one run without profile-guided optimization (PGO). Calva shows the median of three alternating rounds with PGO enabled for light-cljs on December 30, 2026.
+
+| Application | Jobs | Clean release (`light` / `shadow`) | Peak RSS (`light` / `shadow`) | Real-code leaf edit (`light` / `shadow`) | `gzip -9` bundle | Verification |
+| --- | ---: | --- | --- | --- | --- | --- |
+| **Athens Research** (322 ns) | 1 / 12 | **3.16 s / 2.81 s** vs. 33.93 s / 20.25 s (**10.7× / 7.2×**) | **0.90 / 1.22 GB** vs. 1.40 / 2.27 GB | **0.48 s / 0.32 s** vs. 23.02 s / 17.12 s | **414 KB** vs. 470 KB (**-12.0%**) | Node ESM parse |
+| **Logseq** (669 ns) | 1 / 12 | **4.51 s / 3.64 s** vs. 68.13 s / 42.79 s (**15.1× / 11.8×**) | **1.25 / 2.10 GB** vs. 3.25 / 3.11 GB | **1.43 s / 0.84 s** vs. 48.48 s / 33.34 s | **1,687 KB** vs. 1,931 KB (**-12.6%**) | Node ESM parse |
+| **Calva** (238 ns) | 12 | **1.64 s** vs. 17.44 s (**10.6×**) | **0.83 GB** vs. 1.66 GB | **0.15 s** vs. 15.13 s | **384 KiB** vs. 420 KiB (**-8.5%**) | **509 / 509** Node tests (2,161 assertions) |
+
+Both Calva bundles build the Dart parser at module load. That work falls outside the build and steady-state timings. In nine fresh Node processes per compiler, median load time was 486 ms for light-cljs and 439 ms for shadow-cljs. See [Calva’s staging and timing notes](benchmarks/oss-apps/calva/README.md#parser-initialization-and-timing).
+
+All three apps produce byte-identical JavaScript across `--jobs 1`, `--jobs 8`, and `--jobs 12`.
+
+### Synthetic 50k & 200k projects (+ Clojurific & Node runtime)
+
+On December 28, 2026, we also compared `:advanced` releases, dead-code elimination, startup, and steady-state Node throughput of generated 50,000- and 200,000-line ClojureScript projects on the same M3 Ultra VM (default single job for light-cljs, PGO build):
+
+- **22.7× faster** clean release builds at 200k (`1.89 s` vs. `43.02 s`)
 - **76% less peak build memory** (`0.96 GB` vs. `4.04 GB`)
 - **30.3% smaller** gzipped output (`699 KB` vs. `1,003 KB`)
 - **17.1% less time per iteration** in steady state (`20.04 ms/iter` vs. `24.17 ms/iter` on Node 26)
@@ -80,8 +98,6 @@ Comparisons use unrounded medians. The warm-JVM time is the best of four shadow-
 
 **Startup.** In a fresh Node process, light-cljs produced its first output after 283 ms at 200k, compared with 311 ms for shadow-cljs. At 50k the medians were close (124 ms vs. 127 ms) and the ranges overlapped.
 
-**Penpot.** A release took 11.29 s for the light-cljs port with caching off and 13.89 s when filling an empty cache. Upstream Penpot took 65.13 s with shadow-cljs, including cache writes. Unchanged rebuilds took 0.37 s and 41.19 s, respectively. The port compiles `app.main` into one module. Upstream includes extra entry points and release source maps. See the [Penpot comparison](benchmarks/penpot-comparison.md) for development builds, edits, peak memory and output sizes.
-
 **Small apps.** We [optimize bundle size for projects with 50k+ lines](docs/rationale.md#which-projects-do-we-optimize-for-size). In the separate [November 2026 Chromium benchmarks](benchmarks/runtime-vs-shadow.md#2026-11-24-the-real-workloads-after-the-second-round-light-cljs-1126), TodoMVC was 13% larger gzipped and took 23% longer to become interactive, but added 1,000 todos in `753 ms` vs. `935 ms`. Some lazy-seq pipelines also remain slower than upstream ClojureScript.
 
 ## What's included
@@ -95,13 +111,14 @@ Comparisons use unrounded medians. The warm-JVM time is the best of four shadow-
 
 ### Build
 
-light-cljs is written in [Blood](https://github.com/anomalyco/blood) (`0.0.26`) and embeds big-boy-pants-js directly. With Blood `0.0.26` and Clang 16+ installed:
+light-cljs is written in [Blood](https://github.com/anomalyco/blood) (`0.0.26`) and embeds big-boy-pants-js directly.
+Standalone builds use the local workspace and `katamari/`. In compiler-playground,
+the workspace and Katamari are one directory up. With Blood `0.0.26` and Clang
+16+ installed, run the following from this directory in either checkout.
 
 ```sh
-git clone https://github.com/isaksky/light-cljs.git
-cd light-cljs
 blood pkg fetch
-blood build -o target/light-cljs
+blood build light_cljs.cli.main -o target/light-cljs
 ./target/light-cljs -e '(mapv inc [1 2 3])'
 # [2 3 4]
 ```
@@ -184,9 +201,9 @@ Dive deeper in [Compiler optimizations](https://isaksky.github.io/light-cljs/opt
 The test suite requires Node.js (optional upstream checkouts under `research/` are detected automatically and skip cleanly when absent):
 
 ```sh
-blood check
-blood test --all-reaching
-blood lint
+blood check src/ cli/src/
+blood test src/ cli/src/ --all-reaching
+blood lint src/ cli/src/
 node tests/support/js_runtime.test.js
 bb scripts/conformance.bb --suite namespaces,boundaries,sci
 ```

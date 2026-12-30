@@ -146,7 +146,7 @@ pub fn parse_alias_name(raw: str) -> str fails { ManifestMsg } {
     }
     let formatted = ":$name"
     let dq = light_cljs.build_config.debug_quote(raw)
-    let p = light_cljs.parser.Parser.new()
+    let p = katamari.syntax.Parser.new(light_cljs.parser.features())
     let fbs: [u8] = formatted
     let first_res = try p.read_form(fbs)
     let .Ok(first_opt) = first_res else {
@@ -158,7 +158,7 @@ pub fn parse_alias_name(raw: str) -> str fails { ManifestMsg } {
     let second_res = try p.read_form(fbs)
     if second_res is .Ok(sec_opt) {
         if sec_opt.is_none() {
-            let node = p.nodes[first.index]
+            let node = p.tree.nodes[first.index]
             if node.kind is .Keyword { auto_resolve } {
                 if !auto_resolve && node.span.start == 0 && node.span.end == formatted.len() {
                     return name
@@ -239,7 +239,7 @@ pub fn print_string_into(text: str, mut out: std.bytes.Bytes) {
     let bs: [u8] = text
     let i: u64 = 0
     while i < bs.len() {
-        let (cp, blen) = light_cljs.tokenizer.decode_utf8(bs, i)
+        let (cp, blen) = katamari.tokenizer.decode_utf8(bs, i)
         print_char_into(cp, mut out)
         i += blen
     }
@@ -454,7 +454,7 @@ pub fn LibraryManifest.from_source_with_aliases(path: str, source: str, aliases:
     }
     let active_set: Set<str> = Set.new()
     for i in 0..active_aliases.len() { active_set.insert(active_aliases[i].clone()) }
-    let lines = light_cljs.parser.LineIndex.new(source)
+    let lines = katamari.syntax.LineIndex.new(source)
     let doc_opt = read_document(source, lines, active_set) catch {
         err => {
             let (ln, col) = lines.line_column(err.span.start) ?? (1, 1)
@@ -484,15 +484,15 @@ pub fn LibraryManifest.error(m: LibraryManifest, sp: ManifestSpan, message: str)
 // Internal EDN representation and reading
 
 struct Located {
-    span: light_cljs.tokenizer.Span
+    span: katamari.tokenizer.Span
     message: str
 }
 
-priv fn loc_at(span: light_cljs.tokenizer.Span, move message: str) -> Located {
+priv fn loc_at(span: katamari.tokenizer.Span, move message: str) -> Located {
     Located { span, message }
 }
 
-priv fn make_span(lines: light_cljs.parser.LineIndex, span: light_cljs.tokenizer.Span) -> ManifestSpan {
+priv fn make_span(lines: katamari.syntax.LineIndex, span: katamari.tokenizer.Span) -> ManifestSpan {
     let (ln, col) = lines.line_column(span.start) ?? (1, 1)
     ManifestSpan { start: span.start, end: span.end, line: ln, column: col }
 }
@@ -500,8 +500,8 @@ priv fn make_span(lines: light_cljs.parser.LineIndex, span: light_cljs.tokenizer
 enum ValueKind {
     Nil
     Boolean(bool)
-    Number { kind: light_cljs.literals.NumberKind, text: str }
-    Symbolic(light_cljs.parser.SymbolicValue)
+    Number { kind: katamari.literals.NumberKind, text: str }
+    Symbolic(katamari.syntax.SymbolicValue)
     String(str)
     Utf16String(Vec<u16>)
     Keyword(str)
@@ -516,7 +516,7 @@ enum ValueKind {
 
 struct Value {
     kind: ValueKind
-    span: light_cljs.tokenizer.Span
+    span: katamari.tokenizer.Span
 }
 
 priv fn clone_value(v: Value) -> Value {
@@ -713,22 +713,22 @@ priv fn val_identity(v: Value) -> str {
 
 struct Reader {
     source: str
-    lines: light_cljs.parser.LineIndex
-    nodes: [light_cljs.parser.Node]
+    lines: katamari.syntax.LineIndex
+    tree: view katamari.syntax.SyntaxTree
     active_aliases: Set<str>
 }
 
-priv fn rd_slice(r: Reader, sp: light_cljs.tokenizer.Span) -> str {
+priv fn rd_slice(r: Reader, sp: katamari.tokenizer.Span) -> str {
     let sb: [u8] = r.source
     let sr = try std.text.from_utf8_slice(sb[sp.start..sp.end])
     if sr is .Ok(v) { move v } else { "" }
 }
 
-priv fn rd_spelled(r: Reader, id: light_cljs.parser.NodeId) -> str {
-    rd_slice(r, r.nodes[id.index].span)
+priv fn rd_spelled(r: Reader, id: katamari.syntax.NodeId) -> str {
+    rd_slice(r, r.tree.nodes[id.index].span)
 }
 
-priv fn rd_pos(r: Reader, sp: light_cljs.tokenizer.Span) -> str {
+priv fn rd_pos(r: Reader, sp: katamari.tokenizer.Span) -> str {
     let (ln, col) = r.lines.line_column(sp.start) ?? (1, 1)
     "$ln:$col"
 }
@@ -804,9 +804,9 @@ priv fn push_utf8_cp(mut out: std.bytes.Bytes, cp: u32) {
     }
 }
 
-priv fn rd_check_map_children(r: Reader, span: light_cljs.tokenizer.Span, children: [light_cljs.parser.NodeId]) fails { Located } {
+priv fn rd_check_map_children(r: Reader, span: katamari.tokenizer.Span, children: [katamari.syntax.NodeId]) fails { Located } {
     for i in 0..children.len() {
-        let cn = r.nodes[children[i].index]
+        let cn = r.tree.nodes[children[i].index]
         if cn.kind is .Conditional { splicing, .. } {
             let prefix = if splicing { "#?@" } else { "#?" }
             fail loc_at(cn.span, "$prefix: deps.edn is EDN, which has no reader conditionals")
@@ -817,21 +817,24 @@ priv fn rd_check_map_children(r: Reader, span: light_cljs.tokenizer.Span, childr
     }
 }
 
-priv fn rd_top_value(r: Reader, id: light_cljs.parser.NodeId) -> Value fails { Located } {
-    let node = r.nodes[id.index]
+priv fn rd_top_value(r: Reader, id: katamari.syntax.NodeId) -> Value fails { Located } {
+    let node = r.tree.nodes[id.index]
     match node.kind {
-        .Collection { kind, children } => {
+        .Collection { kind, children: range } => {
+            let children = r.tree.child_slice(range)
             if kind == .Map {
-                return rd_map(r, node.span, children.view_of(), .None, true, false)?
+                return rd_map(r, node.span, children, .None, true, false)?
             }
         }
-        .NamespacedMap { auto_resolve, namespace_span, map } => {
+        .NamespacedMap { auto_resolve, namespace_end, map } => {
+            let namespace_span = katamari.syntax.namespace_span(node.span, auto_resolve, namespace_end)
             if !auto_resolve {
                 let ns = rd_slice(r, namespace_span)
-                let mn = r.nodes[map.index]
-                if mn.kind is .Collection { kind, children } {
+                let mn = r.tree.nodes[map.index]
+                if mn.kind is .Collection { kind, children: range } {
+                    let children = r.tree.child_slice(range)
                     if kind == .Map {
-                        return rd_map(r, node.span, children.view_of(), .Some(ns), true, false)?
+                        return rd_map(r, node.span, children, .Some(ns), true, false)?
                     }
                 }
                 fail loc_at(node.span, "expected a map after namespaced map prefix")
@@ -842,24 +845,27 @@ priv fn rd_top_value(r: Reader, id: light_cljs.parser.NodeId) -> Value fails { L
     rd_value(r, id, false)?
 }
 
-priv fn rd_aliases_value(r: Reader, id: light_cljs.parser.NodeId) -> Value fails { Located } {
+priv fn rd_aliases_value(r: Reader, id: katamari.syntax.NodeId) -> Value fails { Located } {
     if r.active_aliases.len() == 0 {
         return rd_value(r, id, true)?
     }
-    let node = r.nodes[id.index]
+    let node = r.tree.nodes[id.index]
     match node.kind {
-        .Collection { kind, children } => {
+        .Collection { kind, children: range } => {
+            let children = r.tree.child_slice(range)
             if kind == .Map {
-                return rd_aliases_map(r, node.span, children.view_of(), .None)?
+                return rd_aliases_map(r, node.span, children, .None)?
             }
         }
-        .NamespacedMap { auto_resolve, namespace_span, map } => {
+        .NamespacedMap { auto_resolve, namespace_end, map } => {
+            let namespace_span = katamari.syntax.namespace_span(node.span, auto_resolve, namespace_end)
             if !auto_resolve {
                 let ns = rd_slice(r, namespace_span)
-                let mn = r.nodes[map.index]
-                if mn.kind is .Collection { kind, children } {
+                let mn = r.tree.nodes[map.index]
+                if mn.kind is .Collection { kind, children: range } {
+                    let children = r.tree.child_slice(range)
                     if kind == .Map {
-                        return rd_aliases_map(r, node.span, children.view_of(), .Some(ns))?
+                        return rd_aliases_map(r, node.span, children, .Some(ns))?
                     }
                 }
                 fail loc_at(node.span, "expected a map after namespaced map prefix")
@@ -872,8 +878,8 @@ priv fn rd_aliases_value(r: Reader, id: light_cljs.parser.NodeId) -> Value fails
 
 priv fn rd_aliases_map(
     r: Reader,
-    span: light_cljs.tokenizer.Span,
-    children: [light_cljs.parser.NodeId],
+    span: katamari.tokenizer.Span,
+    children: [katamari.syntax.NodeId],
     ns: Option<str>
 ) -> Value fails { Located } {
     rd_check_map_children(r, span, children)?
@@ -897,8 +903,8 @@ priv fn rd_aliases_map(
 
 priv fn rd_map(
     r: Reader,
-    span: light_cljs.tokenizer.Span,
-    children: [light_cljs.parser.NodeId],
+    span: katamari.tokenizer.Span,
+    children: [katamari.syntax.NodeId],
     ns: Option<str>,
     is_top_level: bool,
     inactive: bool
@@ -924,8 +930,8 @@ priv fn rd_map(
     Value { kind: .Map(move entries), span }
 }
 
-priv fn rd_value(r: Reader, id: light_cljs.parser.NodeId, inactive: bool) -> Value fails { Located } {
-    let node = r.nodes[id.index]
+priv fn rd_value(r: Reader, id: katamari.syntax.NodeId, inactive: bool) -> Value fails { Located } {
+    let node = r.tree.nodes[id.index]
     let span = node.span
     let spelled = rd_spelled(r, id)
     let kind: ValueKind = match node.kind {
@@ -945,7 +951,7 @@ priv fn rd_value(r: Reader, id: light_cljs.parser.NodeId, inactive: bool) -> Val
         .SymbolicValue(sv) => .Symbolic(sv)
         .String(sv) => {
             let sb: [u8] = r.source
-            let units = sv.to_utf16(sb)
+            let units = sv.to_utf16(sb, r.tree.strings)
             let b = std.bytes.Bytes.new()
             let i: u64 = 0
             let has_lone = false
@@ -970,12 +976,13 @@ priv fn rd_value(r: Reader, id: light_cljs.parser.NodeId, inactive: bool) -> Val
             if has_lone { .Utf16String(move units) } else { .String(b.to_str() ?? "") }
         }
         .Regex | .Character(_) | .Discard { .. } | .Argument { .. } => .Other(move spelled)
-        .Collection { kind, children } => {
+        .Collection { kind, children: range } => {
+            let children = r.tree.child_slice(range)
             if kind == .AnonymousFn {
                 fail loc_at(span, "#(...) is code; deps.edn holds EDN data")
             }
             if kind == .Map {
-                return rd_map(r, span, children.view_of(), .None, false, inactive)?
+                return rd_map(r, span, children, .None, false, inactive)?
             }
             let values: Vec<Value> = Vec.with_capacity(children.len())
             for i in 0..children.len() {
@@ -990,15 +997,17 @@ priv fn rd_value(r: Reader, id: light_cljs.parser.NodeId, inactive: bool) -> Val
                 }
             }
         }
-        .NamespacedMap { auto_resolve, namespace_span, map } => {
+        .NamespacedMap { auto_resolve, namespace_end, map } => {
+            let namespace_span = katamari.syntax.namespace_span(node.span, auto_resolve, namespace_end)
             if auto_resolve {
                 fail loc_at(span, "EDN has no auto-resolved namespaced maps; write the namespace in full")
             }
             let ns = rd_slice(r, namespace_span)
-            let mn = r.nodes[map.index]
-            if mn.kind is .Collection { kind, children } {
+            let mn = r.tree.nodes[map.index]
+            if mn.kind is .Collection { kind, children: range } {
+                let children = r.tree.child_slice(range)
                 if kind == .Map {
-                    return rd_map(r, span, children.view_of(), .Some(ns), false, inactive)?
+                    return rd_map(r, span, children, .Some(ns), false, inactive)?
                 }
             }
             fail loc_at(span, "expected a map after namespaced map prefix")
@@ -1040,10 +1049,10 @@ priv fn rd_value(r: Reader, id: light_cljs.parser.NodeId, inactive: bool) -> Val
     Value { kind: move kind, span }
 }
 
-priv fn read_document(source: str, lines: light_cljs.parser.LineIndex, active_aliases: Set<str>) -> Option<Value> fails { Located } {
-    let p = light_cljs.parser.Parser.new()
+priv fn read_document(source: str, lines: katamari.syntax.LineIndex, active_aliases: Set<str>) -> Option<Value> fails { Located } {
+    let p = katamari.syntax.Parser.new(light_cljs.parser.features())
     let bs: [u8] = source
-    let roots: Vec<light_cljs.parser.NodeId> = []
+    let roots: Vec<katamari.syntax.NodeId> = []
     loop {
         let next = p.read_form(bs) catch {
             err => fail loc_at(err.span, err.message().replace("ErrorKind.", ""))
@@ -1056,7 +1065,7 @@ priv fn read_document(source: str, lines: light_cljs.parser.LineIndex, active_al
     let r = Reader {
         source: source.clone()
         lines: lines.clone()
-        nodes: p.nodes.view_of()
+        tree: p.tree
         active_aliases: active_aliases.clone()
     }
     if roots.is_empty() {
@@ -1064,7 +1073,7 @@ priv fn read_document(source: str, lines: light_cljs.parser.LineIndex, active_al
     } else if roots.len() == 1 {
         .Some(rd_top_value(r, roots[0])?)
     } else {
-        fail loc_at(r.nodes[roots[1].index].span, "deps.edn holds one map; this is a second form")
+        fail loc_at(r.tree.nodes[roots[1].index].span, "deps.edn holds one map; this is a second form")
     }
 }
 
@@ -1153,7 +1162,7 @@ priv fn has_bad_maven_char(v: str) -> bool {
     let vb: [u8] = v
     let i: u64 = 0
     while i < vb.len() {
-        let (cp, blen) = light_cljs.tokenizer.decode_utf8(vb, i)
+        let (cp, blen) = katamari.tokenizer.decode_utf8(vb, i)
         if cp == '/' || cp == '\\' || cp == 0 { return true }
         if std.text.Char.check(cp) is .Some(ch) {
             if std.text.is_whitespace(ch) { return true }
@@ -1163,7 +1172,7 @@ priv fn has_bad_maven_char(v: str) -> bool {
     false
 }
 
-priv fn decode_paths(lines: light_cljs.parser.LineIndex, value: Value, context: str, alias: Option<str>) -> Vec<PathEntry> fails { Located } {
+priv fn decode_paths(lines: katamari.syntax.LineIndex, value: Value, context: str, alias: Option<str>) -> Vec<PathEntry> fails { Located } {
     let .Vector(items) = value.kind else {
         fail loc_at(value.span, "$context must be a vector of path strings, got ${val_to_edn(value)}")
     }
@@ -1195,7 +1204,7 @@ priv fn decode_library_name(value: Value, context: str) -> LibraryName fails { L
     }
 }
 
-priv fn decode_exclusions(lines: light_cljs.parser.LineIndex, lib_s: str, value: Value) -> Vec<Exclusion> fails { Located } {
+priv fn decode_exclusions(lines: katamari.syntax.LineIndex, lib_s: str, value: Value) -> Vec<Exclusion> fails { Located } {
     let .Vector(items) = value.kind else {
         fail loc_at(value.span, ":exclusions for $lib_s must be a vector of qualified library symbols, got ${val_to_edn(value)}")
     }
@@ -1235,7 +1244,7 @@ priv fn claim_coord_family(
     mut family_key: str,
     next: CoordFamily,
     key_name: str,
-    key_span: light_cljs.tokenizer.Span,
+    key_span: katamari.tokenizer.Span,
     lib_s: str
 ) fails { Located } {
     if family == .None {
@@ -1246,7 +1255,7 @@ priv fn claim_coord_family(
     }
 }
 
-priv fn decode_coordinate(lines: light_cljs.parser.LineIndex, library: LibraryName, value: Value) -> (Coordinate, Vec<Exclusion>) fails { Located } {
+priv fn decode_coordinate(lines: katamari.syntax.LineIndex, library: LibraryName, value: Value) -> (Coordinate, Vec<Exclusion>) fails { Located } {
     let lib_s = library.format()
     let .Map(entries) = value.kind else {
         fail loc_at(value.span, "coordinate for $lib_s must be a map, got ${val_to_edn(value)}")
@@ -1375,7 +1384,7 @@ priv fn decode_coordinate(lines: light_cljs.parser.LineIndex, library: LibraryNa
     (move coord, move exclusions)
 }
 
-priv fn decode_deps(lines: light_cljs.parser.LineIndex, value: Value, context: str) -> Vec<Dependency> fails { Located } {
+priv fn decode_deps(lines: katamari.syntax.LineIndex, value: Value, context: str) -> Vec<Dependency> fails { Located } {
     let .Map(entries) = value.kind else {
         fail loc_at(value.span, "$context must be a map of library symbols to coordinates, got ${val_to_edn(value)}")
     }
@@ -1415,7 +1424,7 @@ struct DecodedAlias {
     override_deps: Vec<Dependency>
 }
 
-priv fn decode_alias(lines: light_cljs.parser.LineIndex, alias_name: str, value: Value) -> DecodedAlias fails { Located } {
+priv fn decode_alias(lines: katamari.syntax.LineIndex, alias_name: str, value: Value) -> DecodedAlias fails { Located } {
     let .Map(entries) = value.kind else {
         fail loc_at(value.span, "selected alias :$alias_name must be a map, got ${val_to_edn(value)}")
     }
@@ -1443,7 +1452,7 @@ priv fn decode_alias(lines: light_cljs.parser.LineIndex, alias_name: str, value:
 
 priv fn decode_manifest(
     path: str,
-    lines: light_cljs.parser.LineIndex,
+    lines: katamari.syntax.LineIndex,
     document: Value,
     move active_aliases: Vec<str>
 ) -> LibraryManifest fails { Located } {

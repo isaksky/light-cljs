@@ -496,8 +496,14 @@ priv fn JsRegexValidator.class_atom(mut v: JsRegexValidator, body: [u16]) -> (bo
 }
 
 pub fn is_known_valid_js_regex(pattern: [u16]) -> bool {
+    validated_regex_body_start(pattern).is_some()
+}
+
+// The emitter and the purity check must agree about inline flags and which
+// patterns can be parsed eagerly without changing when SyntaxError is thrown.
+pub fn validated_regex_body_start(pattern: [u16]) -> Option<u64> {
     if pattern.len() > 4096 {
-        return false
+        return .None
     }
     let flags_start: u64 = 0
     let flags_end: u64 = 0
@@ -517,17 +523,17 @@ pub fn is_known_valid_js_regex(pattern: [u16]) -> bool {
     }
     let seen: u8 = 0
     for fi in flags_start..flags_end {
-        let .Some(b) = regex_ascii(pattern[fi]) else { return false }
-        let .Some(idx) = flag_index(b) else { return false }
+        let .Some(b) = regex_ascii(pattern[fi]) else { return .None }
+        let .Some(idx) = flag_index(b) else { return .None }
         let bit: u8 = 1u8 << idx
         if (seen & bit) != 0 {
-            return false
+            return .None
         }
         seen = seen | bit
     }
     let body = pattern[body_start..pattern.len()]
     let v = JsRegexValidator { pos: 0, depth: 0 }
-    v.disjunction(body) && v.pos == body.len()
+    if v.disjunction(body) && v.pos == body.len() { .Some(body_start) } else { .None }
 }
 
 pub struct Inert {

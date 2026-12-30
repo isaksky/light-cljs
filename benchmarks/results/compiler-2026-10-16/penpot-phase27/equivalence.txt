@@ -1,3 +1,0 @@
-render: complete output matches phase25 byte for byte; node --check passes.
-main-none: complete output matches phase25 byte for byte; node --check passes.
-main-advanced: complete output matches phase25 byte for byte; node --check passes.

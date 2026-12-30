@@ -648,7 +648,7 @@ priv fn sort_ranges(mut rs: Vec<ByteRange>) {
     rs.sort_by({ a, b => cmp_range_start(a, b) })
 }
 
-pub fn scanned_names(source: str, skipped_in: [ByteRange]) -> Vec<ScannedName> {
+priv fn ordered_skips(skipped_in: [ByteRange]) -> Vec<ByteRange> {
     let skipped: Vec<ByteRange> = []
     for r in skipped_in {
         if r.start < r.end {
@@ -656,12 +656,20 @@ pub fn scanned_names(source: str, skipped_in: [ByteRange]) -> Vec<ScannedName> {
         }
     }
     sort_ranges(mut skipped)
+    move skipped
+}
+
+priv struct NameCursor {
+    at: u64 = 0
+    sk_pos: u64 = 0
+    tbraces: Vec<bool> = []
+}
+
+priv fn NameCursor.next_name(mut it: NameCursor, source: str, skipped: [ByteRange]) -> Option<ByteRange> {
     let bs: [u8] = source
     let n = bs.len()
-    let names: Vec<ScannedName> = []
-    let tbraces: Vec<bool> = []
-    let sk_pos: u64 = 0
-    let at: u64 = 0
+    let at = it.at
+    let sk_pos = it.sk_pos
     while at < n {
         if sk_pos < skipped.len() && skipped[sk_pos].start <= at {
             if skipped[sk_pos].end > at {
@@ -695,20 +703,20 @@ pub fn scanned_names(source: str, skipped_in: [ByteRange]) -> Vec<ScannedName> {
                     break
                 } else if c == '$' && at + 1 < limit && bs[at + 1] == '{' {
                     at += 2
-                    tbraces.push(true)
+                    it.tbraces.push(true)
                     break
                 } else {
                     at += 1
                 }
             }
         } else if b == '{' {
-            if !tbraces.is_empty() {
-                tbraces.push(false)
+            if !it.tbraces.is_empty() {
+                it.tbraces.push(false)
             }
             at += 1
         } else if b == '}' {
             at += 1
-            let popped = tbraces.pop() catch { std.NotFound { .. } => false }
+            let popped = it.tbraces.pop() catch { std.NotFound { .. } => false }
             if popped {
                 while at < limit {
                     let c = bs[at]
@@ -719,7 +727,7 @@ pub fn scanned_names(source: str, skipped_in: [ByteRange]) -> Vec<ScannedName> {
                         break
                     } else if c == '$' && at + 1 < limit && bs[at + 1] == '{' {
                         at += 2
-                        tbraces.push(true)
+                        it.tbraces.push(true)
                         break
                     } else {
                         at += 1
@@ -731,15 +739,80 @@ pub fn scanned_names(source: str, skipped_in: [ByteRange]) -> Vec<ScannedName> {
             while at < limit && (is_ascii_alnum(bs[at]) || bs[at] == '_' || bs[at] == '$') {
                 at += 1
             }
-            let word = slice_str(source, start, at)
-            if compiler_name(word) {
-                names.push(ScannedName { start, end: at, word })
+            if compiler_name(source[start..at]) {
+                it.at = at
+                it.sk_pos = sk_pos
+                return .Some(ByteRange { start, end: at })
             }
         } else {
             at += 1
         }
     }
-    names
+    .None
+}
+
+pub fn scanned_names(source: str, skipped_in: [ByteRange]) -> Vec<ScannedName> {
+    let skipped = ordered_skips(skipped_in)
+    let names: Vec<ScannedName> = []
+    let c = NameCursor {}
+    while c.next_name(source, skipped.view_of()) is .Some(r) {
+        names.push(ScannedName { start: r.start, end: r.end, word: slice_str(source, r.start, r.end) })
+    }
+    move names
+}
+
+priv fn slice_constant_number(s: str) -> Option<u64> {
+    let n: Option<u64> = try std.num.parse_u64(s)
+    n
+}
+
+// Prefix and renumber in the same scan. Large non-terse builds otherwise
+// materialize every identifier and two source-map anchors per occurrence.
+pub fn prefix_slice_names(
+    source: str
+    raw: [ByteRange]
+    prefix: str
+    constant_prefix: str
+    remap: [u64]
+    mapped: bool
+) -> (str, Vec<Anchor>) {
+    let out = std.bytes.Bytes.with_capacity(source.len() + source.len() / 2)
+    let anchors = prefix_names_into(mut out, source, raw, prefix, constant_prefix, remap, mapped)
+    (std.bytes.Bytes.into_str(move out) ?? "", move anchors)
+}
+
+pub fn prefix_names_into(
+    mut out: std.bytes.Bytes
+    source: str
+    raw: [ByteRange]
+    prefix: str
+    constant_prefix: str
+    remap: [u64]
+    mapped: bool
+) -> Vec<Anchor> {
+    let skipped = ordered_skips(raw)
+    let c = NameCursor {}
+    let anchors: Vec<Anchor> = []
+    let at: u64 = 0
+    let bs: [u8] = source
+    while c.next_name(source, skipped.view_of()) is .Some(r) {
+        out.push_bytes(bs[at..r.start])
+        if mapped { anchors.push(Anchor { old_off: r.start, new_off: out.len() }) }
+        out.push_str(prefix)
+        let word: view str = source[r.start..r.end]
+        if !constant_prefix.is_empty() && word.starts_with(constant_prefix)
+            && slice_constant_number(word[constant_prefix.len()..word.len()]) is .Some(local)
+            && local < remap.len() {
+            out.push_byte('k')
+            out.push_u64(remap[local])
+        } else {
+            out.push_bytes(bs[r.start..r.end])
+        }
+        if mapped { anchors.push(Anchor { old_off: r.end, new_off: out.len() }) }
+        at = r.end
+    }
+    out.push_bytes(bs[at..bs.len()])
+    move anchors
 }
 
 @derive(Copy, Eq, Show)

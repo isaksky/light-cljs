@@ -1,0 +1,357 @@
+namespace katamari.regex
+
+@derive(Copy, Eq)
+priv struct EmitFrame {
+    branch: i64
+    term: i64
+    split: i64
+    exits: i64
+    started: bool
+    reverse: bool
+    close_kind: katamari.regex.parser.Atom
+    close_id: i64
+    repeat_head: i64
+}
+
+priv fn instruction(mut p: katamari.regex.parser.Parser, kind: i64, a: i64, b: i64, c: i64, d: i64, flags: i64) -> i64 {
+    if !katamari.regex.parser.spend(mut p, 1) {
+        return 0
+    }
+    let i = p.ops.len().to_i64()
+    if i >= 1048576 {
+        katamari.regex.parser.problem(mut p, "Regular expression program limit exceeded", 2)
+        return 0
+    }
+    p.ops.push(katamari.regex.parser.Op { kind, flags, a, b, c, d })
+    i
+}
+
+priv fn begin_repeat(mut p: katamari.regex.parser.Parser, term_idx: i64) -> i64 {
+    let tu = term_idx.to_u64()
+    let min_c = p.terms[tu].min_count
+    if min_c < 0 {
+        return -1
+    }
+    let max_c = p.terms[tu].max_count
+    let greedy = p.terms[tu].greedy
+    let first_g = p.terms[tu].first_group
+    let last_g = p.terms[tu].last_group
+    let slot = p.repeats
+    p.repeats += 1
+    let _ = instruction(mut p, 10, slot, 0, 0, 0, 0)
+    let head = instruction(mut p, 11, slot, min_c, max_c, 0, if greedy { 16 } else { 0 })
+    let _ = instruction(mut p, 12, slot, 0, 0, 0, 0)
+    if first_g <= last_g {
+        let _ = instruction(mut p, 7, first_g, last_g, 0, 0, 0)
+    }
+    head
+}
+
+priv fn end_repeat(mut p: katamari.regex.parser.Parser, head: i64) {
+    if head < 0 || p.failure != 0 {
+        return
+    }
+    let hu = head.to_u64()
+    let ra = p.ops[hu].a
+    let rb = p.ops[hu].b
+    let _ = instruction(mut p, 13, ra, rb, head, 0, 0)
+    if p.failure == 0 {
+        p.ops[hu].d = p.ops.len().to_i64()
+    }
+}
+
+priv fn reverse_terms(mut p: katamari.regex.parser.Parser, first: i64) -> i64 {
+    let current = first
+    let head: i64 = 0
+    while current != 0 {
+        if !katamari.regex.parser.spend(mut p, 1) {
+            return head
+        }
+        let cu = current.to_u64()
+        let next = p.terms[cu].next
+        p.terms[cu].next = head
+        head = current
+        current = next
+    }
+    head
+}
+
+priv fn reference(mut p: katamari.regex.parser.Parser, term_idx: i64, reverse: bool) {
+    let tu = term_idx.to_u64()
+    let ta = p.terms[tu].a
+    let tb = p.terms[tu].b
+    let tflags = p.terms[tu].flags
+    let first = p.members.len().to_i64()
+    if tb == 0 {
+        katamari.regex.parser.member(mut p, 19, ta, 0)
+    } else {
+        let g_idx: u64 = 0
+        while g_idx < p.groups.len() {
+            let group = p.groups[g_idx]
+            let id = g_idx.to_i64()
+            g_idx += 1
+            if !katamari.regex.parser.spend(mut p, 1) {
+                return
+            }
+            if group.count != tb {
+                continue
+            }
+            if !katamari.regex.parser.spend(mut p, tb) {
+                return
+            }
+            let gs = group.start.to_u64()
+            let tau = ta.to_u64()
+            let tbu = tb.to_u64()
+            let eq = for k in 0..tbu {
+                if p.names[gs + k] != p.names[tau + k] {
+                    break false
+                }
+            } else {
+                true
+            }
+            if eq {
+                katamari.regex.parser.member(mut p, 19, id, 0)
+                if p.failure != 0 {
+                    return
+                }
+            }
+        }
+    }
+    if p.failure != 0 {
+        return
+    }
+    if first == p.members.len().to_i64() {
+        katamari.regex.parser.problem(mut p, "Invalid named capture referenced", 1)
+        return
+    }
+    let _ = instruction(mut p, if reverse { 24 } else { 4 }, first, p.members.len().to_i64() - first, 0, 0, tflags)
+}
+
+priv fn emit_leaf_atom(mut p: katamari.regex.parser.Parser, term_idx: i64, reverse: bool) {
+    let tu = term_idx.to_u64()
+    let kind = p.terms[tu].kind
+    let ta = p.terms[tu].a
+    let tb = p.terms[tu].b
+    let tflags = p.terms[tu].flags
+    match kind {
+        .Char => {
+            let _ = instruction(mut p, if reverse { 21 } else { 0 }, ta, 0, 0, 0, tflags)
+        }
+        .Class => {
+            let _ = instruction(mut p, if reverse { 23 } else { 2 }, ta, tb, 0, 0, tflags)
+        }
+        .Set => {
+            let _ = instruction(mut p, if reverse { 27 } else { 26 }, ta, tb, 0, 0, tflags)
+        }
+        .Assert => {
+            let _ = instruction(mut p, 3, ta, 0, 0, 0, tflags)
+        }
+        .Dot => {
+            let _ = instruction(mut p, if reverse { 22 } else { 1 }, 0, 0, 0, 0, tflags)
+        }
+        .Backreference => {
+            reference(mut p, term_idx, reverse)
+        }
+        _ => {
+            katamari.regex.parser.problem(mut p, "Invalid regular expression alternative", 1)
+        }
+    }
+}
+
+priv fn emit_branches(mut p: katamari.regex.parser.Parser, first: i64, reverse: bool) {
+    let stack: Vec<EmitFrame> = [
+        EmitFrame { branch: first, term: 0, split: -1, exits: -1, started: false, reverse, close_kind: .Alternative, close_id: 0, repeat_head: -1 }
+    ]
+    while stack.len() > 0 && p.failure == 0 {
+        if !katamari.regex.parser.spend(mut p, 1) {
+            break
+        }
+        let top = stack.len() - 1
+        if stack[top].branch == 0 {
+            let f = stack.pop() catch { std.NotFound { .. } => break }
+            let exits = f.exits
+            while exits >= 0 && p.failure == 0 {
+                if !katamari.regex.parser.spend(mut p, 1) {
+                    break
+                }
+                let eu = exits.to_u64()
+                let prev = p.ops[eu].a
+                p.ops[eu].a = p.ops.len().to_i64()
+                exits = prev
+            }
+            if p.failure != 0 {
+                break
+            }
+            if f.close_kind == .Group {
+                if f.close_id > 0 {
+                    let _ = instruction(mut p, if f.reverse { 25 } else { 6 }, f.close_id, 0, 0, 0, 0)
+                }
+            } else if f.close_kind == .Look || f.close_kind == .Behind {
+                let _ = instruction(mut p, 15, 0, 0, 0, 0, 0)
+                if p.failure == 0 {
+                    p.ops[f.close_id.to_u64()].a = p.ops.len().to_i64()
+                }
+            }
+            end_repeat(mut p, f.repeat_head)
+            continue
+        }
+        if !stack[top].started {
+            let branch = stack[top].branch
+            let rev = stack[top].reverse
+            let bu = branch.to_u64()
+            let bt_next = p.terms[bu].next
+            let bt_a = p.terms[bu].a
+            let split: i64 = -1
+            if bt_next != 0 {
+                split = instruction(mut p, 8, 0, 0, 0, 0, 0)
+            }
+            if p.failure != 0 {
+                break
+            }
+            let term = if rev { reverse_terms(mut p, bt_a) } else { bt_a }
+            if p.failure != 0 {
+                break
+            }
+            stack[top].started = true
+            stack[top].split = split
+            stack[top].term = term
+        }
+        let term_idx = stack[top].term
+        if term_idx == 0 {
+            let split = stack[top].split
+            if split >= 0 {
+                let jump = instruction(mut p, 9, stack[top].exits, 0, 0, 0, 0)
+                if p.failure != 0 {
+                    break
+                }
+                stack[top].exits = jump
+                p.ops[split.to_u64()].a = p.ops.len().to_i64()
+            }
+            let next_branch = p.terms[stack[top].branch.to_u64()].next
+            stack[top].branch = next_branch
+            stack[top].started = false
+            continue
+        }
+        let item_u = term_idx.to_u64()
+        let item_next = p.terms[item_u].next
+        let item_kind = p.terms[item_u].kind
+        let item_a = p.terms[item_u].a
+        let item_b = p.terms[item_u].b
+        let item_flags = p.terms[item_u].flags
+        stack[top].term = item_next
+        let rev = stack[top].reverse
+        let head = begin_repeat(mut p, term_idx)
+        if p.failure != 0 {
+            break
+        }
+        if item_kind == .Group || item_kind == .Look || item_kind == .Behind {
+            let close_id: i64 = 0
+            let child_reverse = rev
+            if item_kind == .Group {
+                close_id = item_b
+                if item_b > 0 {
+                    let _ = instruction(mut p, 5, item_b, 0, 0, 0, 0)
+                }
+            } else {
+                close_id = instruction(mut p, 14, 0, 0, 0, 0, item_flags)
+                child_reverse = item_kind == .Behind
+            }
+            if p.failure != 0 {
+                break
+            }
+            stack.push(EmitFrame {
+                branch: item_a
+                term: 0
+                split: -1
+                exits: -1
+                started: false
+                reverse: child_reverse
+                close_kind: item_kind
+                close_id
+                repeat_head: head
+            })
+        } else {
+            emit_leaf_atom(mut p, term_idx, rev)
+            end_repeat(mut p, head)
+        }
+    }
+}
+
+/// An image writer can stream the same operations as the direct matcher
+/// without a second vector or any knowledge of the parser's internal layout.
+pub struct Emission {
+    pub pattern: Pattern
+    pub units: Vec<u16>
+    pub work: i64
+    instructions: Vec<katamari.regex.parser.Op>
+    members: Vec<katamari.regex.parser.Op>
+    groups: Vec<katamari.regex.parser.Name>
+}
+
+pub fn Emission.len(e: Emission) -> u64 {
+    (e.pattern.instructions + e.pattern.members + e.pattern.names).to_u64()
+}
+
+pub fn Emission.op(e: Emission, index: u64) -> PatternOp {
+    assert index < e.len()
+    let ins = e.instructions.len()
+    let end = ins + e.members.len()
+    if index >= end {
+        // Group zero is the entire match and has no name record.
+        let group = e.groups[index - end + 1]
+        return PatternOp {
+            kind: 20, flags: 0, a: group.start.to_u32(), b: group.count.to_u32()
+            c: if group.count != 0 { 1 } else { 0 }, d: 0
+        }
+    }
+    let op = if index < ins { e.instructions[index] } else { e.members[index - ins] }
+    let a = match op.kind {
+        2 | 4 | 23 | 24 | 26 | 27 => op.a + ins.to_i64()
+        _ => op.a
+    }
+    PatternOp {
+        kind: op.kind.to_u8(), flags: op.flags.to_u8(), a: a.to_u32()
+        b: op.b.to_u32(), c: op.c.to_u32(), d: op.d.to_u32()
+    }
+}
+
+/// Account for preceding patterns when compiling into a bounded image.
+pub fn emit(input: [u16], flags: [u16], allowance: i64, used_ops: u64, used_units: u64) -> Emission {
+    let p = katamari.regex.parser.Parser.with_allowance(allowance)
+    let root = katamari.regex.parser.parse(mut p, input, flags)
+    if p.failure == 0 {
+        emit_branches(mut p, root, false)
+        let _ = instruction(mut p, 16, 0, 0, 0, 0, 0)
+    }
+    if p.failure == 0 {
+        let count = p.ops.len() + p.members.len() + p.groups.len() - 1
+        if used_ops > 1048576 || count > 1048576 - used_ops
+            || used_units > 1048576 || p.names.len() > 1048576 - used_units {
+            katamari.regex.parser.problem(mut p, "Regular expression size limit exceeded", 2)
+        }
+    }
+    let ok = p.failure == 0
+    let pattern = Pattern {
+        flags: p.flags.to_u8()
+        failure: p.failure.to_u8()
+        captures: if ok { p.groups.len().to_u32() } else { 0 }
+        repeats: if ok { p.repeats.to_u32() } else { 0 }
+        instructions: if ok { p.ops.len().to_u32() } else { 0 }
+        members: if ok { p.members.len().to_u32() } else { 0 }
+        names: if ok { p.groups.len().to_u32() - 1 } else { 0 }
+    }
+    let units = if ok { std.mem.take(mut p.names) } else { std.mem.take(mut p.message) }
+    Emission {
+        pattern, units: move units, work: p.work
+        instructions: std.mem.take(mut p.ops)
+        members: std.mem.take(mut p.members)
+        groups: std.mem.take(mut p.groups)
+    }
+}
+
+pub fn compile(input: [u16], flags: [u16], allowance: i64) -> Program {
+    let e = emit(input, flags, allowance, 0, 0)
+    let ops: Vec<PatternOp> = Vec.with_capacity(e.len())
+    for i in 0..e.len() { ops.push(e.op(i)) }
+    Program { pattern: e.pattern, ops: move ops, units: std.mem.take(mut e.units), work: e.work }
+}

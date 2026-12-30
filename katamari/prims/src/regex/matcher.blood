@@ -1,0 +1,1448 @@
+namespace katamari.regex.matcher
+
+pub const MATCH_NONE: i64 = 0
+pub const MATCH_MATCHED: i64 = 1
+pub const MATCH_LIMIT: i64 = 2
+pub const MATCH_INVALID: i64 = 4
+pub const CHOICE_CHOICE: u8 = 0
+pub const CHOICE_POSITIVE: u8 = 1
+pub const CHOICE_NEGATIVE: u8 = 2
+
+@derive(Copy, Eq)
+pub struct Choice {
+    pub pc: u32
+    pub pos: u32
+    pub trail: u32
+    pub kind: u8
+}
+
+@derive(Copy, Eq)
+pub struct Undo {
+    pub index: u32
+    pub repeat: bool
+    pub a: i64
+    pub b: i64
+}
+
+pub struct Matcher {
+    pub caps: Vec<i64>
+    pub reps: Vec<i64>
+    pub trail: Vec<Undo>
+    pub stack: Vec<Choice>
+    pub used: i64
+    pub allowance: i64
+}
+
+pub fn max_match_steps() -> i64 {
+    1000000
+}
+
+pub fn Matcher.with_allowance(allowance: i64) -> Matcher {
+    Matcher { caps: [], reps: [], trail: [], stack: [], used: 0, allowance }
+}
+
+pub fn Matcher.reset(mut m: Matcher, allowance: i64) {
+    m.caps.clear()
+    m.reps.clear()
+    m.trail.clear()
+    m.stack.clear()
+    m.used = 0
+    m.allowance = allowance
+}
+
+pub enum FastRegexPlan {
+    LiteralU16 { units: Vec<u16> }
+    AsciiClassSingle { table: Vec<u8>, negated: bool, include_space: bool }
+    AsciiClassPlus { table: Vec<u8>, negated: bool, include_space: bool }
+    SpaceSingle { negated: bool }
+    SpacePlus { negated: bool }
+    General
+}
+
+@inline(always)
+priv fn is_non_surrogate_bmp(c: i64) -> bool {
+    (c >= 0 && c < 0xd800) || (c > 0xdfff && c < 0x10000)
+}
+
+priv fn new_ascii_table() -> Vec<u8> {
+    let tbl: Vec<u8> = Vec.with_capacity(128)
+    for _ in 0..128 {
+        tbl.push(0)
+    }
+    move tbl
+}
+
+priv fn mark_ascii_digits(mut tbl: Vec<u8>) {
+    for c in 48..=57 {
+        tbl[c] = 1
+    }
+}
+
+priv fn mark_ascii_word(mut tbl: Vec<u8>) {
+    for c in 48..=57 { tbl[c] = 1 }
+    for c in 65..=90 { tbl[c] = 1 }
+    tbl[95] = 1
+    for c in 97..=122 { tbl[c] = 1 }
+}
+
+priv fn mark_ascii_space(mut tbl: Vec<u8>) {
+    for c in 9..=13 { tbl[c] = 1 }
+    tbl[32] = 1
+}
+
+priv fn classify_class_op(
+    ops: [katamari.regex.PatternOp]
+    op: katamari.regex.PatternOp
+    unicode: bool
+    is_plus: bool
+) -> FastRegexPlan {
+    if (op.flags & 1) != 0 {
+        return .General
+    }
+    let negated = (op.flags & 8) != 0
+    let first = op.a.to_u64()
+    let count = op.b.to_u64()
+    if count == 0 || first + count > ops.len() {
+        return .General
+    }
+    if count == 1 {
+        let m0 = ops[first]
+        if m0.kind == 18 {
+            let esc = m0.a.to_i64()
+            if esc == 4 {
+                if negated && unicode {
+                    return .General
+                }
+                return if is_plus { .SpacePlus { negated } } else { .SpaceSingle { negated } }
+            }
+            if esc == 5 {
+                let eff_neg = !negated
+                if eff_neg && unicode {
+                    return .General
+                }
+                return if is_plus { .SpacePlus { negated: eff_neg } } else { .SpaceSingle { negated: eff_neg } }
+            }
+            if esc == 1 || esc == 3 {
+                let eff_neg = !negated
+                if eff_neg && unicode {
+                    return .General
+                }
+                let tbl = new_ascii_table()
+                if esc == 1 {
+                    mark_ascii_digits(mut tbl)
+                } else {
+                    mark_ascii_word(mut tbl)
+                }
+                return if is_plus {
+                    .AsciiClassPlus { table: move tbl, negated: eff_neg, include_space: false }
+                } else {
+                    .AsciiClassSingle { table: move tbl, negated: eff_neg, include_space: false }
+                }
+            }
+        }
+    }
+    if negated && unicode {
+        return .General
+    }
+    let tbl = new_ascii_table()
+    let include_space = false
+    for idx in 0..count {
+        let mem = ops[first + idx]
+        let mk = mem.kind.to_i64()
+        if mk == 17 {
+            let lo = mem.a.to_i64()
+            let hi = mem.b.to_i64()
+            if lo < 0 || lo > hi || hi >= 128 {
+                return .General
+            }
+            for c in lo.to_u64()..=hi.to_u64() {
+                tbl[c] = 1
+            }
+        } else if mk == 18 {
+            let esc = mem.a.to_i64()
+            if esc == 0 {
+                mark_ascii_digits(mut tbl)
+            } else if esc == 2 {
+                mark_ascii_word(mut tbl)
+            } else if esc == 4 {
+                mark_ascii_space(mut tbl)
+                include_space = true
+            } else {
+                return .General
+            }
+        } else {
+            return .General
+        }
+    }
+    if is_plus {
+        .AsciiClassPlus { table: move tbl, negated, include_space }
+    } else {
+        .AsciiClassSingle { table: move tbl, negated, include_space }
+    }
+}
+
+pub fn analyze_fast_plan(p: katamari.regex.Pattern, ops: [katamari.regex.PatternOp]) -> FastRegexPlan {
+    if p.failure != 0 || p.captures > 1 || (p.flags & 4) != 0 {
+        return .General
+    }
+    let ins = p.instructions.to_u64()
+    if ins < 2 || ins > ops.len() || ops[ins - 1].kind != 16 {
+        return .General
+    }
+    let unicode = (p.flags & 96) != 0
+    // 1. Pure non-surrogate BMP literal sequence (including single BMP char)
+    let all_bmp_lit = for i in 0..(ins - 1) {
+        let op = ops[i]
+        if op.kind != 0 || (op.flags & 1) != 0 || !is_non_surrogate_bmp(op.a.to_i64()) {
+            break false
+        }
+    } else {
+        true
+    }
+    if all_bmp_lit {
+        let units: Vec<u16> = Vec.with_capacity(ins - 1)
+        for i in 0..(ins - 1) {
+            units.push(ops[i].a.to_u16())
+        }
+        return .LiteralU16 { units: move units }
+    }
+    // 2. Single character class: \d, \w, \s, [a-z0-9_], etc.
+    if ins == 2 && ops[0].kind == 2 {
+        return classify_class_op(ops, ops[0], unicode, false)
+    }
+    // 3. Greedy one-or-more (+) character class or ASCII char
+    if ins == 6
+        && ops[0].kind == 10
+        && ops[1].kind == 11
+        && ops[2].kind == 12
+        && ops[4].kind == 13
+        && ops[0].a == ops[1].a
+        && ops[1].a == ops[2].a
+        && ops[2].a == ops[4].a
+        && ops[1].b == 1
+        && ops[1].c == 4294967295
+        && ops[1].d == 5
+        && (ops[1].flags & 16) != 0
+        && ops[4].b == 1
+        && ops[4].c == 1
+    {
+        let body = ops[3]
+        if body.kind == 2 {
+            return classify_class_op(ops, body, unicode, true)
+        }
+        if body.kind == 0 && (body.flags & 1) == 0 && body.a < 128 {
+            let tbl = new_ascii_table()
+            tbl[body.a.to_u64()] = 1
+            return .AsciiClassPlus { table: move tbl, negated: false, include_space: false }
+        }
+    }
+    .General
+}
+
+@inline(always)
+priv fn fast_class_matches(tbl: [u8], negated: bool, include_space: bool, u: u16) -> bool {
+    let matched = if u < 128 {
+        tbl[u.to_u64()] != 0
+    } else if include_space {
+        space_char(u.to_i64())
+    } else {
+        false
+    }
+    matched != negated
+}
+
+pub fn fast_search_u16(plan: FastRegexPlan, p: katamari.regex.Pattern, input: [u16], from: i64) -> Option<(i64, i64)> {
+    let len = input.len().to_i64()
+    if from < 0 || from > len {
+        return .None
+    }
+    let unicode = (p.flags & 96) != 0
+    let sticky = (p.flags & 128) != 0
+    let index = from
+    if unicode && index > 0 && index < len && trail_surrogate(input[index.to_u64()].to_i64()) && lead_surrogate(input[(index - 1).to_u64()].to_i64()) {
+        index -= 1
+    }
+    let n = input.len()
+    let start_u = index.to_u64()
+    if start_u >= n {
+        return .None
+    }
+    match plan {
+        .LiteralU16 { units } => {
+            let mlen = units.len()
+            if mlen == 0 || mlen > n - start_u {
+                return .None
+            }
+            let u0 = units[0]
+            if sticky {
+                if input[start_u] != u0 {
+                    return .None
+                }
+                for k in 1..mlen {
+                    if input[start_u + k] != units[k] {
+                        return .None
+                    }
+                }
+                return .Some((start_u.to_i64(), (start_u + mlen).to_i64()))
+            }
+            if mlen == 1 {
+                let i = start_u
+                while i < n {
+                    if input[i] == u0 {
+                        return .Some((i.to_i64(), (i + 1).to_i64()))
+                    }
+                    i += 1
+                }
+                return .None
+            }
+            let limit = n - mlen
+            let i = start_u
+            while i <= limit {
+                if input[i] == u0 {
+                    let ok = for k in 1..mlen {
+                        if input[i + k] != units[k] {
+                            break false
+                        }
+                    } else {
+                        true
+                    }
+                    if ok {
+                        return .Some((i.to_i64(), (i + mlen).to_i64()))
+                    }
+                }
+                i += 1
+            }
+            .None
+        }
+        .SpaceSingle { negated } => {
+            if sticky {
+                if space_char(input[start_u].to_i64()) != negated {
+                    return .Some((start_u.to_i64(), (start_u + 1).to_i64()))
+                }
+                return .None
+            }
+            let i = start_u
+            while i < n {
+                if space_char(input[i].to_i64()) != negated {
+                    return .Some((i.to_i64(), (i + 1).to_i64()))
+                }
+                i += 1
+            }
+            .None
+        }
+        .SpacePlus { negated } => {
+            if sticky {
+                if space_char(input[start_u].to_i64()) == negated {
+                    return .None
+                }
+                let j = start_u + 1
+                while j < n && (space_char(input[j].to_i64()) != negated) {
+                    j += 1
+                }
+                return .Some((start_u.to_i64(), j.to_i64()))
+            }
+            let i = start_u
+            while i < n {
+                if space_char(input[i].to_i64()) != negated {
+                    let j = i + 1
+                    while j < n && (space_char(input[j].to_i64()) != negated) {
+                        j += 1
+                    }
+                    return .Some((i.to_i64(), j.to_i64()))
+                }
+                i += 1
+            }
+            .None
+        }
+        .AsciiClassSingle { table, negated, include_space } => {
+            let tbl = table.view_of()
+            if tbl.len() < 128 {
+                return .None
+            }
+            if sticky {
+                if fast_class_matches(tbl, negated, include_space, input[start_u]) {
+                    return .Some((start_u.to_i64(), (start_u + 1).to_i64()))
+                }
+                return .None
+            }
+            let i = start_u
+            while i < n {
+                if fast_class_matches(tbl, negated, include_space, input[i]) {
+                    return .Some((i.to_i64(), (i + 1).to_i64()))
+                }
+                i += 1
+            }
+            .None
+        }
+        .AsciiClassPlus { table, negated, include_space } => {
+            let tbl = table.view_of()
+            if tbl.len() < 128 {
+                return .None
+            }
+            if sticky {
+                if !fast_class_matches(tbl, negated, include_space, input[start_u]) {
+                    return .None
+                }
+                let j = start_u + 1
+                while j < n && fast_class_matches(tbl, negated, include_space, input[j]) {
+                    j += 1
+                }
+                return .Some((start_u.to_i64(), j.to_i64()))
+            }
+            let i = start_u
+            while i < n {
+                if fast_class_matches(tbl, negated, include_space, input[i]) {
+                    let j = i + 1
+                    while j < n && fast_class_matches(tbl, negated, include_space, input[j]) {
+                        j += 1
+                    }
+                    return .Some((i.to_i64(), j.to_i64()))
+                }
+                i += 1
+            }
+            .None
+        }
+        .General => .None
+    }
+}
+
+pub fn search_u16_with_plan(
+    mut m: Matcher
+    plan: FastRegexPlan
+    ops: [katamari.regex.PatternOp]
+    p: katamari.regex.Pattern
+    input: [u16]
+    from: i64
+) -> (i64, i64, i64, bool) {
+    if !(plan is .General) {
+        match fast_search_u16(plan, p, input, from) {
+            .Some((s, e)) => return (MATCH_MATCHED, s, e, true)
+            .None => return (MATCH_NONE, 0, 0, true)
+        }
+    }
+    Matcher.reset(mut m, max_match_steps())
+    let st = search_u16(mut m, ops, p, input, from)
+    if st == MATCH_MATCHED {
+        (st, m.caps[0], m.caps[1], false)
+    } else {
+        (st, 0, 0, false)
+    }
+}
+
+@inline(always)
+priv fn trail_surrogate(c: i64) -> bool {
+    c >= 56320 && c <= 57343
+}
+
+@inline(always)
+priv fn lead_surrogate(c: i64) -> bool {
+    c >= 55296 && c <= 56319
+}
+
+@inline(always)
+pub fn spend(mut m: Matcher, n: i64) -> bool {
+    m.used = m.used.wrapping_add(n)
+    m.used <= m.allowance
+}
+
+@inline(always)
+priv fn line_terminator(c: i64) -> bool {
+    c == 10 || c == 13 || c == 8232 || c == 8233
+}
+
+@inline(always)
+priv fn word_unit(c: i64, folded: bool) -> bool {
+    (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || c == 95 || (c >= 97 && c <= 122) || (folded && (c == 383 || c == 8490))
+}
+
+pub fn space_char(c: i64) -> bool {
+    line_terminator(c) || c == 9 || c == 11 || c == 12 || c == 32 || c == 160 || c == 5760 || (c >= 8192 && c <= 8202) || c == 8239 || c == 8287 || c == 12288 || c == 65279
+}
+
+pub fn class_escape(escape: i64, c: i64, folded: bool) -> bool {
+    match escape {
+        0 => c >= 48 && c <= 57
+        1 => !(c >= 48 && c <= 57)
+        2 => word_unit(c, folded)
+        3 => !word_unit(c, folded)
+        4 => space_char(c)
+        _ => !space_char(c)
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn character_u16(input: [u16], i: i64, unicode: bool) -> (i64, i64) {
+    let iu = i.to_u64()
+    let c = input[iu].to_i64()
+    if unicode && lead_surrogate(c) && iu + 1 < input.len() {
+        let d = input[iu + 1].to_i64()
+        if trail_surrogate(d) {
+            return (((65536 + ((c - 55296) << 10)) + d) - 56320, 2)
+        }
+    }
+    (c, 1)
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn previous_character_u16(input: [u16], i: i64, unicode: bool) -> (i64, i64) {
+    let iu = i.to_u64()
+    let c = input[iu - 1].to_i64()
+    if unicode && trail_surrogate(c) && i >= 2 {
+        let d = input[iu - 2].to_i64()
+        if lead_surrogate(d) {
+            return (((65536 + ((d - 55296) << 10)) + c) - 56320, 2)
+        }
+    }
+    (c, 1)
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn character_u8(input: [u8], i: i64, unicode: bool) -> (i64, i64) {
+    let iu = i.to_u64()
+    let c = input[iu].to_i64()
+    if unicode && lead_surrogate(c) && iu + 1 < input.len() {
+        let d = input[iu + 1].to_i64()
+        if trail_surrogate(d) {
+            return (((65536 + ((c - 55296) << 10)) + d) - 56320, 2)
+        }
+    }
+    (c, 1)
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn previous_character_u8(input: [u8], i: i64, unicode: bool) -> (i64, i64) {
+    let iu = i.to_u64()
+    let c = input[iu - 1].to_i64()
+    if unicode && trail_surrogate(c) && i >= 2 {
+        let d = input[iu - 2].to_i64()
+        if lead_surrogate(d) {
+            return (((65536 + ((d - 55296) << 10)) + c) - 56320, 2)
+        }
+    }
+    (c, 1)
+}
+
+@inline(always)
+priv fn class_match(mut m: Matcher, ops: [katamari.regex.PatternOp], op: katamari.regex.PatternOp, c: i64, unicode: bool) -> i64 {
+    let ignore_case = (op.flags & 1) != 0
+    let first = op.a.to_u64()
+    let count = op.b.to_u64()
+    let found = false
+    for idx in 0..count {
+        if !spend(mut m, 1) {
+            return 2
+        }
+        let member = ops[first + idx]
+        let mk = member.kind.to_i64()
+        found = if mk == 17 {
+            if ignore_case {
+                katamari.regex.case_fold.in_range(c, member.a.to_i64(), member.b.to_i64(), unicode)
+            } else {
+                c >= member.a.to_i64() && c <= member.b.to_i64()
+            }
+        } else {
+            class_escape(member.a.to_i64(), c, ignore_case && unicode)
+        }
+        if found {
+            break
+        }
+    }
+    if found != ((op.flags & 8) != 0) { 1 } else { 0 }
+}
+
+pub fn save(mut m: Matcher, pc: i64, pos: i64, kind: u8) -> bool {
+    if !spend(mut m, 1) {
+        return false
+    }
+    m.stack.push(Choice { pc: pc.to_u32(), pos: pos.to_u32(), trail: m.trail.len().to_u32(), kind })
+    true
+}
+
+priv fn set_group(mut m: Matcher, g: i64, start: i64, end: i64) -> bool {
+    if !spend(mut m, 1) {
+        return false
+    }
+    let idx = (2 * g).to_u64()
+    m.trail.push(Undo { index: g.to_u32(), repeat: false, a: m.caps[idx], b: m.caps[idx + 1] })
+    m.caps[idx] = start
+    m.caps[idx + 1] = end
+    true
+}
+
+priv fn set_repeat(mut m: Matcher, r: i64, count: i64, start: i64) -> bool {
+    if !spend(mut m, 1) {
+        return false
+    }
+    let idx = (2 * r).to_u64()
+    m.trail.push(Undo { index: r.to_u32(), repeat: true, a: m.reps[idx], b: m.reps[idx + 1] })
+    m.reps[idx] = count
+    m.reps[idx + 1] = start
+    true
+}
+
+priv fn rewind(mut m: Matcher, to: i64) -> bool {
+    let target = to.to_u64()
+    while m.trail.len() > target {
+        if !spend(mut m, 1) {
+            return false
+        }
+        let u = m.trail.pop() catch { std.NotFound { .. } => return false }
+        let idx = (2 * u.index.to_i64()).to_u64()
+        if u.repeat {
+            m.reps[idx] = u.a
+            m.reps[idx + 1] = u.b
+        } else {
+            m.caps[idx] = u.a
+            m.caps[idx + 1] = u.b
+        }
+    }
+    true
+}
+
+priv fn reverse_read_u16(mut m: Matcher, ops: [katamari.regex.PatternOp], op: katamari.regex.PatternOp, input: [u16], pos: i64, unicode: bool) -> (i64, i64) {
+    let kind = op.kind.to_i64()
+    let ok = true
+    let here = pos
+    match kind {
+        21 | 22 | 23 => {
+            ok = false
+            if here > 0 {
+                let (c, w) = previous_character_u16(input, here, unicode)
+                if kind == 21 {
+                    ok = c == op.a.to_i64() || ((op.flags & 1) != 0 && katamari.regex.case_fold.canonical(c, unicode) == katamari.regex.case_fold.canonical(op.a.to_i64(), unicode))
+                } else if kind == 22 {
+                    ok = (op.flags & 4) != 0 || !line_terminator(c)
+                } else {
+                    let result = class_match(mut m, ops, op, c, unicode)
+                    if result == 2 {
+                        return (result, pos)
+                    }
+                    ok = result == 1
+                }
+                if ok {
+                    here -= w
+                }
+            }
+        }
+        25 => {
+            let g = op.a.to_i64()
+            let end = m.caps[(2 * g).to_u64()]
+            if end < here {
+                return (4, pos)
+            }
+            if !set_group(mut m, g, here, end) {
+                return (2, pos)
+            }
+        }
+        24 => {
+            let ignore_case = (op.flags & 1) != 0
+            let first = op.a.to_u64()
+            let count = op.b.to_u64()
+            let start: i64 = -1
+            let end: i64 = -1
+            for idx in 0..count {
+                if !spend(mut m, 1) {
+                    return (2, pos)
+                }
+                let g = ops[first + idx].a.to_u64()
+                if m.caps[2 * g] >= 0 {
+                    start = m.caps[2 * g]
+                    end = m.caps[2 * g + 1]
+                    break
+                }
+            }
+            let i = end
+            while i > start {
+                if !spend(mut m, 1) {
+                    return (2, pos)
+                }
+                if here == 0 {
+                    ok = false
+                    break
+                }
+                let (expected, width) = previous_character_u16(input, i, unicode)
+                let (actual, actual_width) = previous_character_u16(input, here, unicode)
+                if actual != expected && (!ignore_case || katamari.regex.case_fold.canonical(actual, unicode) != katamari.regex.case_fold.canonical(expected, unicode)) {
+                    ok = false
+                    break
+                }
+                here -= actual_width
+                i -= width
+            }
+        }
+        _ => return (4, pos)
+    }
+    (if ok { 1 } else { 0 }, here)
+}
+
+priv fn advance_index_u16(input: [u16], i: i64, unicode: bool) -> i64 {
+    if i >= input.len().to_i64() {
+        return i + 1
+    }
+    let (_, w) = character_u16(input, i, unicode)
+    i + w
+}
+
+priv fn reverse_read_u8(mut m: Matcher, ops: [katamari.regex.PatternOp], op: katamari.regex.PatternOp, input: [u8], pos: i64, unicode: bool) -> (i64, i64) {
+    let kind = op.kind.to_i64()
+    let ok = true
+    let here = pos
+    match kind {
+        21 | 22 | 23 => {
+            ok = false
+            if here > 0 {
+                let (c, w) = previous_character_u8(input, here, unicode)
+                if kind == 21 {
+                    ok = c == op.a.to_i64() || ((op.flags & 1) != 0 && katamari.regex.case_fold.canonical(c, unicode) == katamari.regex.case_fold.canonical(op.a.to_i64(), unicode))
+                } else if kind == 22 {
+                    ok = (op.flags & 4) != 0 || !line_terminator(c)
+                } else {
+                    let result = class_match(mut m, ops, op, c, unicode)
+                    if result == 2 {
+                        return (result, pos)
+                    }
+                    ok = result == 1
+                }
+                if ok {
+                    here -= w
+                }
+            }
+        }
+        25 => {
+            let g = op.a.to_i64()
+            let end = m.caps[(2 * g).to_u64()]
+            if end < here {
+                return (4, pos)
+            }
+            if !set_group(mut m, g, here, end) {
+                return (2, pos)
+            }
+        }
+        24 => {
+            let ignore_case = (op.flags & 1) != 0
+            let first = op.a.to_u64()
+            let count = op.b.to_u64()
+            let start: i64 = -1
+            let end: i64 = -1
+            for idx in 0..count {
+                if !spend(mut m, 1) {
+                    return (2, pos)
+                }
+                let g = ops[first + idx].a.to_u64()
+                if m.caps[2 * g] >= 0 {
+                    start = m.caps[2 * g]
+                    end = m.caps[2 * g + 1]
+                    break
+                }
+            }
+            let i = end
+            while i > start {
+                if !spend(mut m, 1) {
+                    return (2, pos)
+                }
+                if here == 0 {
+                    ok = false
+                    break
+                }
+                let (expected, width) = previous_character_u8(input, i, unicode)
+                let (actual, actual_width) = previous_character_u8(input, here, unicode)
+                if actual != expected && (!ignore_case || katamari.regex.case_fold.canonical(actual, unicode) != katamari.regex.case_fold.canonical(expected, unicode)) {
+                    ok = false
+                    break
+                }
+                here -= actual_width
+                i -= width
+            }
+        }
+        _ => return (4, pos)
+    }
+    (if ok { 1 } else { 0 }, here)
+}
+
+priv fn advance_index_u8(input: [u8], i: i64, unicode: bool) -> i64 {
+    if i >= input.len().to_i64() {
+        return i + 1
+    }
+    let (_, w) = character_u8(input, i, unicode)
+    i + w
+}
+
+pub fn search_u16(mut m: Matcher, ops: [katamari.regex.PatternOp], p: katamari.regex.Pattern, input: [u16], from: i64) -> i64 {
+    let unicode = (p.flags & 96) != 0
+    let sticky = (p.flags & 128) != 0
+    let len = input.len().to_i64()
+    m.used = 0
+    if from > len {
+        return 0
+    }
+    let index = from
+    if unicode && index > 0 && index < len && trail_surrogate(input[index.to_u64()].to_i64()) && lead_surrogate(input[(index - 1).to_u64()].to_i64()) {
+        index -= 1
+    }
+    let groups = p.captures.to_i64()
+    let slots = p.repeats.to_i64()
+    if !spend(mut m, groups) || !spend(mut m, slots) {
+        return 2
+    }
+    let cap_n = (2 * groups).to_u64()
+    m.caps.clear()
+    m.caps.reserve(cap_n)
+    for _ in 0..cap_n {
+        m.caps.push(-1)
+    }
+    let rep_n = (2 * slots).to_u64()
+    m.reps.clear()
+    m.reps.reserve(rep_n)
+    for _ in 0..rep_n {
+        m.reps.push(0)
+    }
+    m.trail.clear()
+    m.stack.clear()
+    let prefilter_kind: u8 = 0
+    let prefilter_lo: u16 = 0
+    let prefilter_hi: u16 = 0
+    if !sticky && ops.len() > 0 {
+        let k: u64 = 0
+        let ops_n = ops.len()
+        let ins_n = p.instructions.to_u64()
+        let scan_n = if ins_n < ops_n { ins_n } else { ops_n }
+        while k < scan_n {
+            let opk = ops[k]
+            let kk = opk.kind.to_i64()
+            if kk == 5 || kk == 7 {
+                k += 1
+            } else if kk == 10 && k + 2 < scan_n {
+                let op11 = ops[k + 1]
+                let op12 = ops[k + 2]
+                if op11.kind.to_i64() == 11
+                    && op12.kind.to_i64() == 12
+                    && opk.a == op11.a
+                    && op11.a == op12.a
+                    && op11.b >= 1
+                    && (op11.c == 4294967295 || op11.c >= 1)
+                {
+                    k += 3
+                } else {
+                    break
+                }
+            } else {
+                break
+            }
+        }
+        if k < scan_n {
+            let op0 = ops[k]
+            let k0 = op0.kind.to_i64()
+            if k0 == 0 && (op0.flags & 1) == 0 {
+                let ch = op0.a.to_i64()
+                if is_non_surrogate_bmp(ch) {
+                    prefilter_kind = 1
+                    prefilter_lo = ch.to_u16()
+                }
+            } else if k0 == 2 && (op0.flags & 9) == 0 && op0.b == 1 {
+                let mem_idx = op0.a.to_u64()
+                if mem_idx < ops_n {
+                    let mem = ops[mem_idx]
+                    if mem.kind.to_i64() == 17 {
+                        let lo = mem.a.to_i64()
+                        let hi = mem.b.to_i64()
+                        if lo >= 0 && lo <= hi && (hi < 0xd800 || (lo > 0xdfff && hi < 0x10000)) {
+                            prefilter_kind = 2
+                            prefilter_lo = lo.to_u16()
+                            prefilter_hi = hi.to_u16()
+                        }
+                    }
+                }
+            }
+        }
+    }
+    loop {
+        if prefilter_kind == 1 {
+            while index < len && input[index.to_u64()] != prefilter_lo {
+                index += 1
+            }
+            if index >= len {
+                return 0
+            }
+        } else if prefilter_kind == 2 {
+            while index < len {
+                let u = input[index.to_u64()]
+                if u >= prefilter_lo && u <= prefilter_hi {
+                    break
+                }
+                index += 1
+            }
+            if index >= len {
+                return 0
+            }
+        }
+        if !spend(mut m, 1) {
+            return 2
+        }
+        let pc: i64 = 0
+        let pos = index
+        let matched = false
+        loop {
+            if !spend(mut m, 1) {
+                return 2
+            }
+            let op = ops[pc.to_u64()]
+            let kind = op.kind.to_i64()
+            pc += 1
+            let ok = true
+            match kind {
+                0 => {
+                    let ignore_case = (op.flags & 1) != 0
+                    ok = false
+                    if pos < len {
+                        let (c, w) = character_u16(input, pos, unicode)
+                        if c == op.a.to_i64() || (ignore_case && katamari.regex.case_fold.canonical(c, unicode) == katamari.regex.case_fold.canonical(op.a.to_i64(), unicode)) {
+                            pos += w
+                            ok = true
+                        }
+                    }
+                }
+                1 => {
+                    ok = false
+                    if pos < len {
+                        let (c, w) = character_u16(input, pos, unicode)
+                        if (op.flags & 4) != 0 || !line_terminator(c) {
+                            pos += w
+                            ok = true
+                        }
+                    }
+                }
+                2 => {
+                    ok = false
+                    if pos < len {
+                        let (c, w) = character_u16(input, pos, unicode)
+                        let result = class_match(mut m, ops, op, c, unicode)
+                        if result == 2 {
+                            return result
+                        }
+                        if result == 1 {
+                            pos += w
+                            ok = true
+                        }
+                    }
+                }
+                26 | 27 => {
+                    let (result, next) = katamari.regex.set_match.set_match_u16(mut m, ops, op, input, pos, pc)
+                    if result == 2 {
+                        return result
+                    }
+                    ok = result == 1
+                    pos = next
+                }
+                3 => {
+                    let a = op.a.to_i64()
+                    let folded = (op.flags & 1) != 0 && unicode
+                    let previous: i64 = if pos > 0 { input[(pos - 1).to_u64()].to_i64() } else { -1 }
+                    let next: i64 = if pos < len { input[pos.to_u64()].to_i64() } else { -1 }
+                    let multiline = (op.flags & 2) != 0
+                    ok = match a {
+                        0 => pos == 0 || (multiline && line_terminator(previous))
+                        1 => pos == len || (multiline && line_terminator(next))
+                        2 => word_unit(previous, folded) != word_unit(next, folded)
+                        _ => word_unit(previous, folded) == word_unit(next, folded)
+                    }
+                }
+                4 => {
+                    let ignore_case = (op.flags & 1) != 0
+                    let first = op.a.to_u64()
+                    let count = op.b.to_u64()
+                    let start: i64 = -1
+                    let end: i64 = -1
+                    for idx in 0..count {
+                        if !spend(mut m, 1) {
+                            return 2
+                        }
+                        let g = ops[first + idx].a.to_u64()
+                        if m.caps[2 * g] >= 0 {
+                            start = m.caps[2 * g]
+                            end = m.caps[2 * g + 1]
+                            break
+                        }
+                    }
+                    let i = start
+                    while i < end {
+                        if !spend(mut m, 1) {
+                            return 2
+                        }
+                        let (expected, width) = character_u16(input, i, unicode)
+                        if pos >= len {
+                            ok = false
+                            break
+                        }
+                        let (actual, actual_width) = character_u16(input, pos, unicode)
+                        if actual != expected && (!ignore_case || katamari.regex.case_fold.canonical(actual, unicode) != katamari.regex.case_fold.canonical(expected, unicode)) {
+                            ok = false
+                            break
+                        }
+                        pos += actual_width
+                        i += width
+                    }
+                }
+                5 => {
+                    if !set_group(mut m, op.a.to_i64(), pos, pos) {
+                        return 2
+                    }
+                }
+                6 => {
+                    let g = op.a.to_i64()
+                    let gs = m.caps[(2 * g).to_u64()]
+                    if gs < 0 || gs > pos {
+                        return 4
+                    }
+                    if !set_group(mut m, g, gs, pos) {
+                        return 2
+                    }
+                }
+                7 => {
+                    let last = op.b.to_i64()
+                    let g = op.a.to_i64()
+                    while g <= last {
+                        if !set_group(mut m, g, -1, -1) {
+                            return 2
+                        }
+                        g += 1
+                    }
+                }
+                8 => {
+                    if !save(mut m, op.a.to_i64(), pos, 0) {
+                        return 2
+                    }
+                }
+                9 => {
+                    pc = op.a.to_i64()
+                }
+                10 => {
+                    if !set_repeat(mut m, op.a.to_i64(), 0, 0) {
+                        return 2
+                    }
+                }
+                11 => {
+                    let slot = op.a.to_i64()
+                    let count = m.reps[(2 * slot).to_u64()]
+                    if op.c != 4294967295 && count >= op.c.to_i64() {
+                        pc = op.d.to_i64()
+                    } else if count < op.b.to_i64() {
+                    } else if (op.flags & 16) != 0 {
+                        if !save(mut m, op.d.to_i64(), pos, 0) {
+                            return 2
+                        }
+                    } else {
+                        if !save(mut m, pc, pos, 0) {
+                            return 2
+                        }
+                        pc = op.d.to_i64()
+                    }
+                }
+                12 => {
+                    let slot = op.a.to_i64()
+                    let count = m.reps[(2 * slot).to_u64()]
+                    if !set_repeat(mut m, slot, count, pos) {
+                        return 2
+                    }
+                }
+                13 => {
+                    let slot = op.a.to_i64()
+                    let ru = (2 * slot).to_u64()
+                    let count = m.reps[ru]
+                    let rstart = m.reps[ru + 1]
+                    if count >= op.b.to_i64() && rstart == pos {
+                        ok = false
+                    } else {
+                        if !set_repeat(mut m, slot, count + 1, rstart) {
+                            return 2
+                        }
+                        pc = op.c.to_i64()
+                    }
+                }
+                14 => {
+                    if !save(mut m, op.a.to_i64(), pos, if (op.flags & 32) != 0 { 2 } else { 1 }) {
+                        return 2
+                    }
+                }
+                15 => loop {
+                    if !spend(mut m, 1) {
+                        return 2
+                    }
+                    let f = m.stack.pop() catch { std.NotFound { .. } => return 4 }
+                    if f.kind == 0 {
+                        continue
+                    }
+                    pc = f.pc.to_i64()
+                    pos = f.pos.to_i64()
+                    if f.kind == 2 {
+                        if !rewind(mut m, f.trail.to_i64()) {
+                            return 2
+                        }
+                        ok = false
+                    }
+                    break
+                }
+                16 => {
+                    if pos < index {
+                        return 4
+                    }
+                    matched = true
+                }
+                _ => {
+                    let (result, next) = reverse_read_u16(mut m, ops, op, input, pos, unicode)
+                    if result == 2 || result == 4 {
+                        return result
+                    }
+                    ok = result == 1
+                    pos = next
+                }
+            }
+            if matched {
+                break
+            }
+            if ok {
+                continue
+            }
+            let resumed = false
+            while m.stack.len() > 0 {
+                if !spend(mut m, 1) {
+                    return 2
+                }
+                let f = m.stack.pop() catch { std.NotFound { .. } => break }
+                if !rewind(mut m, f.trail.to_i64()) {
+                    return 2
+                }
+                pc = f.pc.to_i64()
+                pos = f.pos.to_i64()
+                if f.kind != 1 {
+                    resumed = true
+                    break
+                }
+            }
+            if !resumed {
+                break
+            }
+        }
+        if matched {
+            if !spend(mut m, groups) {
+                return 2
+            }
+            if (p.flags & 1) != 0 && !spend(mut m, groups * 5) {
+                return 2
+            }
+            m.caps[0] = index
+            m.caps[1] = pos
+            return 1
+        }
+        if !rewind(mut m, 0) {
+            return 2
+        }
+        if sticky || index == len {
+            return 0
+        }
+        index = advance_index_u16(input, index, unicode)
+    }
+}
+
+pub fn search_u8(mut m: Matcher, ops: [katamari.regex.PatternOp], p: katamari.regex.Pattern, input: [u8], from: i64) -> i64 {
+    let unicode = (p.flags & 96) != 0
+    let sticky = (p.flags & 128) != 0
+    let len = input.len().to_i64()
+    m.used = 0
+    if from > len {
+        return 0
+    }
+    let index = from
+    if unicode && index > 0 && index < len && trail_surrogate(input[index.to_u64()].to_i64()) && lead_surrogate(input[(index - 1).to_u64()].to_i64()) {
+        index -= 1
+    }
+    let groups = p.captures.to_i64()
+    let slots = p.repeats.to_i64()
+    if !spend(mut m, groups) || !spend(mut m, slots) {
+        return 2
+    }
+    let cap_n = (2 * groups).to_u64()
+    m.caps.clear()
+    m.caps.reserve(cap_n)
+    for _ in 0..cap_n {
+        m.caps.push(-1)
+    }
+    let rep_n = (2 * slots).to_u64()
+    m.reps.clear()
+    m.reps.reserve(rep_n)
+    for _ in 0..rep_n {
+        m.reps.push(0)
+    }
+    m.trail.clear()
+    m.stack.clear()
+    loop {
+        if !spend(mut m, 1) {
+            return 2
+        }
+        let pc: i64 = 0
+        let pos = index
+        let matched = false
+        loop {
+            if !spend(mut m, 1) {
+                return 2
+            }
+            let op = ops[pc.to_u64()]
+            let kind = op.kind.to_i64()
+            pc += 1
+            let ok = true
+            match kind {
+                0 => {
+                    let ignore_case = (op.flags & 1) != 0
+                    ok = false
+                    if pos < len {
+                        let (c, w) = character_u8(input, pos, unicode)
+                        if c == op.a.to_i64() || (ignore_case && katamari.regex.case_fold.canonical(c, unicode) == katamari.regex.case_fold.canonical(op.a.to_i64(), unicode)) {
+                            pos += w
+                            ok = true
+                        }
+                    }
+                }
+                1 => {
+                    ok = false
+                    if pos < len {
+                        let (c, w) = character_u8(input, pos, unicode)
+                        if (op.flags & 4) != 0 || !line_terminator(c) {
+                            pos += w
+                            ok = true
+                        }
+                    }
+                }
+                2 => {
+                    ok = false
+                    if pos < len {
+                        let (c, w) = character_u8(input, pos, unicode)
+                        let result = class_match(mut m, ops, op, c, unicode)
+                        if result == 2 {
+                            return result
+                        }
+                        if result == 1 {
+                            pos += w
+                            ok = true
+                        }
+                    }
+                }
+                26 | 27 => {
+                    let (result, next) = katamari.regex.set_match.set_match_u8(mut m, ops, op, input, pos, pc)
+                    if result == 2 {
+                        return result
+                    }
+                    ok = result == 1
+                    pos = next
+                }
+                3 => {
+                    let a = op.a.to_i64()
+                    let folded = (op.flags & 1) != 0 && unicode
+                    let previous: i64 = if pos > 0 { input[(pos - 1).to_u64()].to_i64() } else { -1 }
+                    let next: i64 = if pos < len { input[pos.to_u64()].to_i64() } else { -1 }
+                    let multiline = (op.flags & 2) != 0
+                    ok = match a {
+                        0 => pos == 0 || (multiline && line_terminator(previous))
+                        1 => pos == len || (multiline && line_terminator(next))
+                        2 => word_unit(previous, folded) != word_unit(next, folded)
+                        _ => word_unit(previous, folded) == word_unit(next, folded)
+                    }
+                }
+                4 => {
+                    let ignore_case = (op.flags & 1) != 0
+                    let first = op.a.to_u64()
+                    let count = op.b.to_u64()
+                    let start: i64 = -1
+                    let end: i64 = -1
+                    for idx in 0..count {
+                        if !spend(mut m, 1) {
+                            return 2
+                        }
+                        let g = ops[first + idx].a.to_u64()
+                        if m.caps[2 * g] >= 0 {
+                            start = m.caps[2 * g]
+                            end = m.caps[2 * g + 1]
+                            break
+                        }
+                    }
+                    let i = start
+                    while i < end {
+                        if !spend(mut m, 1) {
+                            return 2
+                        }
+                        let (expected, width) = character_u8(input, i, unicode)
+                        if pos >= len {
+                            ok = false
+                            break
+                        }
+                        let (actual, actual_width) = character_u8(input, pos, unicode)
+                        if actual != expected && (!ignore_case || katamari.regex.case_fold.canonical(actual, unicode) != katamari.regex.case_fold.canonical(expected, unicode)) {
+                            ok = false
+                            break
+                        }
+                        pos += actual_width
+                        i += width
+                    }
+                }
+                5 => {
+                    if !set_group(mut m, op.a.to_i64(), pos, pos) {
+                        return 2
+                    }
+                }
+                6 => {
+                    let g = op.a.to_i64()
+                    let gs = m.caps[(2 * g).to_u64()]
+                    if gs < 0 || gs > pos {
+                        return 4
+                    }
+                    if !set_group(mut m, g, gs, pos) {
+                        return 2
+                    }
+                }
+                7 => {
+                    let last = op.b.to_i64()
+                    let g = op.a.to_i64()
+                    while g <= last {
+                        if !set_group(mut m, g, -1, -1) {
+                            return 2
+                        }
+                        g += 1
+                    }
+                }
+                8 => {
+                    if !save(mut m, op.a.to_i64(), pos, 0) {
+                        return 2
+                    }
+                }
+                9 => {
+                    pc = op.a.to_i64()
+                }
+                10 => {
+                    if !set_repeat(mut m, op.a.to_i64(), 0, 0) {
+                        return 2
+                    }
+                }
+                11 => {
+                    let slot = op.a.to_i64()
+                    let count = m.reps[(2 * slot).to_u64()]
+                    if op.c != 4294967295 && count >= op.c.to_i64() {
+                        pc = op.d.to_i64()
+                    } else if count < op.b.to_i64() {
+                    } else if (op.flags & 16) != 0 {
+                        if !save(mut m, op.d.to_i64(), pos, 0) {
+                            return 2
+                        }
+                    } else {
+                        if !save(mut m, pc, pos, 0) {
+                            return 2
+                        }
+                        pc = op.d.to_i64()
+                    }
+                }
+                12 => {
+                    let slot = op.a.to_i64()
+                    let count = m.reps[(2 * slot).to_u64()]
+                    if !set_repeat(mut m, slot, count, pos) {
+                        return 2
+                    }
+                }
+                13 => {
+                    let slot = op.a.to_i64()
+                    let ru = (2 * slot).to_u64()
+                    let count = m.reps[ru]
+                    let rstart = m.reps[ru + 1]
+                    if count >= op.b.to_i64() && rstart == pos {
+                        ok = false
+                    } else {
+                        if !set_repeat(mut m, slot, count + 1, rstart) {
+                            return 2
+                        }
+                        pc = op.c.to_i64()
+                    }
+                }
+                14 => {
+                    if !save(mut m, op.a.to_i64(), pos, if (op.flags & 32) != 0 { 2 } else { 1 }) {
+                        return 2
+                    }
+                }
+                15 => loop {
+                    if !spend(mut m, 1) {
+                        return 2
+                    }
+                    let f = m.stack.pop() catch { std.NotFound { .. } => return 4 }
+                    if f.kind == 0 {
+                        continue
+                    }
+                    pc = f.pc.to_i64()
+                    pos = f.pos.to_i64()
+                    if f.kind == 2 {
+                        if !rewind(mut m, f.trail.to_i64()) {
+                            return 2
+                        }
+                        ok = false
+                    }
+                    break
+                }
+                16 => {
+                    if pos < index {
+                        return 4
+                    }
+                    matched = true
+                }
+                _ => {
+                    let (result, next) = reverse_read_u8(mut m, ops, op, input, pos, unicode)
+                    if result == 2 || result == 4 {
+                        return result
+                    }
+                    ok = result == 1
+                    pos = next
+                }
+            }
+            if matched {
+                break
+            }
+            if ok {
+                continue
+            }
+            let resumed = false
+            while m.stack.len() > 0 {
+                if !spend(mut m, 1) {
+                    return 2
+                }
+                let f = m.stack.pop() catch { std.NotFound { .. } => break }
+                if !rewind(mut m, f.trail.to_i64()) {
+                    return 2
+                }
+                pc = f.pc.to_i64()
+                pos = f.pos.to_i64()
+                if f.kind != 1 {
+                    resumed = true
+                    break
+                }
+            }
+            if !resumed {
+                break
+            }
+        }
+        if matched {
+            if !spend(mut m, groups) {
+                return 2
+            }
+            if (p.flags & 1) != 0 && !spend(mut m, groups * 5) {
+                return 2
+            }
+            m.caps[0] = index
+            m.caps[1] = pos
+            return 1
+        }
+        if !rewind(mut m, 0) {
+            return 2
+        }
+        if sticky || index == len {
+            return 0
+        }
+        index = advance_index_u8(input, index, unicode)
+    }
+}

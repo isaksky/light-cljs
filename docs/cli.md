@@ -453,12 +453,12 @@ The flags `--macro-expansions`, `--macro-nodes`, `--macro-timeout-ms` and `--mac
 
 - **Namespace caching:** a namespace whose source, resolution, dependencies, `light.build` inputs, compiler options, `--config` map, and compiler version are unchanged is installed from its cached artifact without re-running its macros.
 - **Output caching:** when every namespace has a cached artifact and emission options match (chunked builds, or single-file builds without source maps or `--size-report`), the cached JS output is written directly without re-running preparation or emission.
-- **Output identity.** A full output hit reuses the previously emitted bytes. A separate build with `--no-cache` can assign different names to generated variables, as in the [Penpot output checks](../benchmarks/penpot-comparison.md#javascript-output).
+- **Output identity.** A full output hit reuses the previously emitted bytes. Clean builds with `--no-cache` are deterministic across `--jobs 1` and `--jobs N`.
 - **Opting out.** Macros with cross-namespace compile-time side effects do not re-run on a hit. See the [cache contract](compiler-cache.md#cache-contract). Use `--cache-blocker NS` (repeatable) to bypass caching for `NS` and its compilation dependents. Namespace metadata `^:dev/always` bypasses caching for the namespace and its consumers. `^:light-cljs/no-cache` bypasses only that namespace.
 - **Retention:** the cache directory is disposable derived data (add `.light-cljs/` to `.gitignore`), bounded by default to 3 artifacts per namespace, 3 cached outputs, and 1 GiB total. Pass `--cache-retention N` (positive integer) when sharing one cache across more than 3 build configurations.
 - **Interactive vs. clean isolation:** cache keys distinguish interactive (`watch`) from clean (`compile`/`release`) builds so both can safely share one cache directory.
 
-In the [Penpot port benchmark](../benchmarks/penpot-comparison.md), a release took 11.29 s with `--no-cache`, 13.89 s to populate an empty cache and 0.37 s to rebuild with no changes.
+See the [OSS application comparisons](../benchmarks/oss-apps/README.md) for uncached, cache-populating, warm unchanged, and incremental leaf-edit timings on Athens Research, Logseq, and Calva.
 
 Embedders can use [`light_cljs.compiler.analyze_module_from_roots_cached`](../src/compiler.blood).
 
@@ -478,7 +478,7 @@ Passing `--stats` to `compile`, `release`, or `watch` prints structured diagnost
   - `memory.live.artifacts`, `memory.live.engines`, `memory.live.engine-handles`, `memory.live.bridge-payloads` — live counts at report time (all `0` after `compile`/`release` drops its macro host; also readable via `light_cljs::compile_stats::live_counts`). In `watch --stats`, each step prints a `live ... value-roots=N` line after a full GC of session engines.
 - **`cache.*` counters:** `cache.hits`, `cache.misses` (broken down by `cache.miss.KIND`), `cache.bypasses` (by `cache.bypass.REASON`), bytes read/written, validation/decode/write timings, `cache.output.reused` / `cache.output.stored`, and a `[cache-misses-and-bypasses]` table (up to 20 rows).
 - **`pool.*` counters (with `--jobs`):** worker count, workers with JavaScript engines, engine-less units analyzed, pool time/utilization, jobs, claims, steals, parks, peak queue depth, and lock contention.
-- **`--stats-file PATH`** (implies `--stats`) writes the exclusive trace as TSV (`stage`, `namespace`, `unit`, `execute`, `read` rows) for `benchmarks/concurrency/dag.bb` ([docs/compiler-concurrency.md](compiler-concurrency.md)).
+- **`--stats-file PATH`** (implies `--stats`) writes the exclusive trace as TSV (`stage`, `namespace`, `unit`, `execute`, `read` rows) ([docs/compiler-concurrency.md](compiler-concurrency.md)).
 
 ---
 
@@ -486,7 +486,7 @@ Passing `--stats` to `compile`, `release`, or `watch` prints structured diagnost
 
 Use `--jobs N` with `compile`, `release`, or `debug compile` to set the number of CPU work slots. The default is one. The calling thread uses one slot, so `--jobs 8` allows up to seven worker threads. In `light-cljs.edn`, use [`:compile-threads`](build-configuration.md#top-level-keys) to set the project default.
 
-The speedup depends on how much work can run independently. See the [generated project measurements](../benchmarks/three-way-comparison.md#parallel-builds) and the [Penpot comparison](../benchmarks/penpot-comparison.md#parallel-builds).
+The speedup depends on how much work can run independently. See the [OSS application comparisons](../benchmarks/oss-apps/README.md) and the [generated project measurements](../benchmarks/three-way-comparison.md#parallel-builds).
 
 - **Parallel work** includes reading and parsing sources, analyzing deferred definition bodies and, when eligible, analyzing later namespaces speculatively. The coordinator merges results in source order.
 - **Determinism & stateful macros:** warnings and errors (first failing unit in source order; remaining work cancelled) match `--jobs 1`. Because each worker isolate has its own compile-time state, cross-namespace macro side effects are invisible across isolates unless the provider is declared with `--cache-blocker NS` (which pins `NS` and all namespaces referencing it to the coordinator isolate in source order; `^:light-cljs/no-cache` does not provide this affinity).

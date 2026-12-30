@@ -2,14 +2,14 @@ namespace light_cljs.stage6_perf_tests
 
 // Track 4 (Stages 4A–4C) hot-path parser, emitter, cache key & codec tests.
 
-priv fn check_atom(s: str, expected: light_cljs.literals.AtomKind) {
+priv fn check_atom(s: str, expected: katamari.literals.AtomKind) {
     let bs: [u8] = s
-    assert light_cljs.literals.classify_atom(bs, 0, bs.len()) == expected
+    assert katamari.literals.classify_atom(bs, 0, bs.len()) == expected
 }
 
 priv fn check_sym(s: str, expected: bool) {
     let bs: [u8] = s
-    assert light_cljs.literals.symbol(bs, 0, bs.len()) == expected
+    assert katamari.literals.symbol(bs, 0, bs.len()) == expected
 }
 
 test "stage4a literals hot-cold split edge cases" {
@@ -62,14 +62,16 @@ test "stage4a literals hot-cold split edge cases" {
 
     let plain: str = "hello world"
     let pbs: [u8] = plain
-    let psp = light_cljs.tokenizer.Span { start: 0, end: pbs.len() }
-    assert light_cljs.literals.string(pbs, psp)? == .Source(psp)
+    let psp = katamari.tokenizer.Span { start: 0, end: pbs.len() }
+    let strings: Vec<u16> = []
+    assert katamari.literals.string(pbs, psp, mut strings)? == .Source(psp)
 
     let esc: str = "a\\nb\\r\\t\\u0041"
     let ebs: [u8] = esc
-    let esp = light_cljs.tokenizer.Span { start: 0, end: ebs.len() }
-    match light_cljs.literals.string(ebs, esp)? {
-        .Decoded(us) => {
+    let esp = katamari.tokenizer.Span { start: 0, end: ebs.len() }
+    match katamari.literals.string(ebs, esp, mut strings)? {
+        .Decoded(range) => {
+            let us = strings.view_of()[range.start..range.end]
             assert us.len() == 6
             assert us[0] == 'a'
             assert us[1] == '\n'
@@ -189,13 +191,13 @@ test "stage4b rust_f64_into integer fast path parity" {
 
 test "stage4b original_name zero-alloc ASCII parser" {
     let prog = light_cljs.ir.Program.new()
-    prog.globals.push(light_cljs.ir.GlobalBinding { type_descriptor: false, declared: true, unbound: false, constant: false, define: false, boolean_tag: false, metadata: .None, ns: "app.core", name: "hello", span: light_cljs.tokenizer.Span { start: 0, end: 0 }, source_index: 0 })
+    prog.globals.push(light_cljs.ir.GlobalBinding { type_descriptor: false, declared: true, unbound: false, constant: false, define: false, boolean_tag: false, metadata: .None, ns: "app.core", name: "hello", span: katamari.tokenizer.Span { start: 0, end: 0 }, source_index: 0 })
     assert light_cljs.emitter.original_name(prog, "g0") == .Some("hello")
     assert light_cljs.emitter.original_name(prog, "g1") == .None
     assert light_cljs.emitter.original_name(prog, "g0x") == .None
     assert light_cljs.emitter.original_name(prog, "g") == .None
     assert light_cljs.emitter.original_name(prog, "g0_1") == .Some("hello")
-    prog.locals.push(light_cljs.ir.LocalBinding { name: "x", span: light_cljs.tokenizer.Span { start: 0, end: 0 }, source_index: 0 })
+    prog.locals.push(light_cljs.ir.LocalBinding { name: "x", span: katamari.tokenizer.Span { start: 0, end: 0 }, source_index: 0 })
     assert light_cljs.emitter.original_name(prog, "l0") == .Some("x")
     assert light_cljs.emitter.original_name(prog, "l0_2") == .Some("x")
     assert light_cljs.emitter.original_name(prog, "l1") == .None

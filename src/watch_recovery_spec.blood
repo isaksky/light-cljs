@@ -153,7 +153,7 @@ priv fn replay(
     mut ws: light_cljs.dev_watch.WatchBuildState,
     w: Watch,
     e: Edit
-) -> Watch needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, bbp.host.sys.BbpHostSys, std.test.Asserts } fails { std.sys.IoError, std.Malformed } {
+) -> Watch needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, light_cljs.bbp.host.sys.BbpHostSys, std.test.Asserts } fails { std.sys.IoError, std.Malformed } {
     let expected = expect_batch(w, e)
     let changed: Vec<str> = []
     // Notify in reverse dependency order, with a duplicate event for A.
@@ -207,7 +207,7 @@ priv fn replay(
 // shortest traces against a real watch session outside verify.Sut.
 test "watch step publishes the latest units once after recovery" {
     provide { std.sys.Host, std.tasks.PoolTasks, std.Unsafe } {
-        provide { std.sys.MemFs, bbp.host.sys.BbpHostSys } {
+        provide { std.sys.MemFs, light_cljs.bbp.host.sys.BbpHostSys } {
             std.sys.Fs.make_dir_all("src/watch")?
             let _ = write_source("a", .Original, false)?
             let _ = write_source("b", .Original, false)?

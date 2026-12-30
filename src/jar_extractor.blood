@@ -51,7 +51,7 @@ pub fn debug_quote(s: str) -> str {
     out.push_byte('"')
     let i: u64 = 0
     while i < sb.len() {
-        let (cp, step) = light_cljs.tokenizer.decode_utf8(sb, i)
+        let (cp, step) = katamari.tokenizer.decode_utf8(sb, i)
         i += step
         if cp == 0 { out.push_str("\\0") }
         else if cp == 0x09 { out.push_str("\\t") }

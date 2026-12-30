@@ -171,7 +171,7 @@ priv fn encode_compile_response(
     light_cljs.host_evaluator.write_json_str(mut b, size_report)
     b.push_str(",\"millis\":")
     let ms = if bbp.rt.math.is_finite(millis) { millis } else { 0.0f64 }
-    bbp.rt.fmt.fmt_f64(mut b, ms)
+    katamari.fmt.fmt_f64(mut b, ms)
     b.push_byte('}')
     b.to_str() ?? "{}"
 }

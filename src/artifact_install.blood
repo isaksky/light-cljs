@@ -143,8 +143,8 @@ priv fn clone_strs(src: [str]) -> Vec<str> {
     out
 }
 
-priv fn to_span(b: light_cljs.namespace_artifact.Bytes) -> light_cljs.tokenizer.Span {
-    light_cljs.tokenizer.Span { start: b.start.to_u64(), end: b.end.to_u64() }
+priv fn to_span(b: light_cljs.namespace_artifact.Bytes) -> katamari.tokenizer.Span {
+    katamari.tokenizer.Span { start: b.start.to_u64(), end: b.end.to_u64() }
 }
 
 priv fn check_warning_kind(kind: str) -> Result<str, str> {
@@ -1515,7 +1515,7 @@ pub fn install_bodies(
                     metadata: .None
                     ns: ext.ns_name.clone()
                     name: ext.name.clone()
-                    span: light_cljs.tokenizer.Span { start: 0, end: 0 }
+                    span: katamari.tokenizer.Span { start: 0, end: 0 }
                     source_index
                 })
                 let ir = store.insert(names, ext.ns_name, ext.name, next)
@@ -2250,7 +2250,7 @@ priv fn install_bodies_owned(
                     metadata: .None
                     ns: move gns
                     name: move gnm
-                    span: light_cljs.tokenizer.Span { start: 0, end: 0 }
+                    span: katamari.tokenizer.Span { start: 0, end: 0 }
                     source_index
                 })
                 next
@@ -3232,7 +3232,7 @@ pub fn install_owned_batch_validated_len_with_macros(
                             metadata: .None
                             ns: move gns
                             name: move gnm
-                            span: light_cljs.tokenizer.Span { start: 0, end: 0 }
+                            span: katamari.tokenizer.Span { start: 0, end: 0 }
                             source_index: src_idx
                         })
                         next
@@ -4438,7 +4438,7 @@ pub fn install_owned_batch_shells_with_macros(
                             metadata: .None
                             ns: move gns
                             name: move gnm
-                            span: light_cljs.tokenizer.Span { start: 0, end: 0 }
+                            span: katamari.tokenizer.Span { start: 0, end: 0 }
                             source_index: src_idx
                         })
                         next

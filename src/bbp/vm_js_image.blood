@@ -288,12 +288,12 @@ pub fn numeric_value(mut p: bbp.vm.js_syntax.Tree, tok: bbp.vm.js_lexer.Token, s
     let leading_zero_strict = false
     {
         let s = bbp.vm.js_syntax.text(p, tok)
-        if s.len() > 1 && s[0] == 48 && bbp.vm.js_lexer.digit(s[1].to_i64()) < 10 {
+        if s.len() > 1 && s[0] == 48 && katamari.ecma.digit(s[1].to_i64()) < 10 {
             if strict {
                 leading_zero_strict = true
             } else {
                 let octal = for c in s {
-                    if bbp.vm.js_lexer.digit(c.to_i64()) >= 8 {
+                    if katamari.ecma.digit(c.to_i64()) >= 8 {
                         break false
                     }
                 } else {
@@ -403,7 +403,7 @@ pub fn bigint_literal(p: bbp.vm.js_syntax.Tree, mut o: Output, t: bbp.vm.js_lexe
         if c == 95 {
             continue
         }
-        let carry: i64 = bbp.vm.js_lexer.digit(c.to_i64())
+        let carry: i64 = katamari.ecma.digit(c.to_i64())
         let first_next = (first + 1).to_u64()
         for i in first_next..o.units.len() {
             carry += base * o.units[i].to_i64()

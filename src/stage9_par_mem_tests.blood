@@ -173,7 +173,7 @@ test "stage9 two-tier compact snapshot and delta overlay resolution" {
     let g0 = light_cljs.analyzer.CompactGlobal {
         ns: "demo.core"
         name: "alpha"
-        span: light_cljs.tokenizer.Span { start: 0, end: 5 }
+        span: katamari.tokenizer.Span { start: 0, end: 5 }
         source_index: 0
         metadata: .None
         flags: base_flags
@@ -217,7 +217,7 @@ test "stage9 two-tier compact snapshot and delta overlay resolution" {
     delta.mutated_globals.insert(0u64, light_cljs.analyzer.CompactGlobal {
         ns: "demo.core"
         name: "alpha"
-        span: light_cljs.tokenizer.Span { start: 0, end: 5 }
+        span: katamari.tokenizer.Span { start: 0, end: 5 }
         source_index: 0
         metadata: .None
         flags: mut_flags
@@ -226,7 +226,7 @@ test "stage9 two-tier compact snapshot and delta overlay resolution" {
     delta.added_globals.push(light_cljs.analyzer.CompactGlobal {
         ns: "demo.core"
         name: "beta"
-        span: light_cljs.tokenizer.Span { start: 6, end: 10 }
+        span: katamari.tokenizer.Span { start: 6, end: 10 }
         source_index: 0
         metadata: .None
         flags: base_flags
@@ -234,7 +234,7 @@ test "stage9 two-tier compact snapshot and delta overlay resolution" {
     delta.added_globals.push(light_cljs.analyzer.CompactGlobal {
         ns: "demo.extra"
         name: "gamma"
-        span: light_cljs.tokenizer.Span { start: 0, end: 5 }
+        span: katamari.tokenizer.Span { start: 0, end: 5 }
         source_index: 1
         metadata: .None
         flags: base_flags

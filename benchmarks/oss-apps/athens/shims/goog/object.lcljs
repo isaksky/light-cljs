@@ -1,0 +1,29 @@
+(ns goog.object)
+
+(defn get
+  ([obj k] (when (some? obj) (aget obj k)))
+  ([obj k default]
+   (if (and (some? obj) (js* "Object.prototype.hasOwnProperty.call(~{}, ~{})" obj k))
+     (aget obj k)
+     default)))
+
+(defn getValueByKeys [obj & ks]
+  (reduce (fn [acc k]
+            (if (some? acc) (aget acc k) nil))
+          obj ks))
+
+(defn set [obj k v]
+  (aset obj k v)
+  v)
+
+(defn extend [target & sources]
+  (doseq [src sources :when (some? src)]
+    (js/Object.assign target src))
+  target)
+
+(defn clone [obj]
+  (js/Object.assign (js-obj) obj))
+
+(defn forEach [obj f opt-this]
+  (doseq [k (js/Object.keys obj)]
+    (.call f opt-this (aget obj k) k obj)))

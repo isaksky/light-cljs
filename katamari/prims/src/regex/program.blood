@@ -1,0 +1,31 @@
+namespace katamari.regex
+
+/// Execution metadata. Offsets into serialized images belong to their codecs.
+@derive(Copy, Eq)
+pub struct Pattern {
+    pub flags: u8
+    pub failure: u8
+    pub captures: u32
+    pub repeats: u32
+    pub instructions: u32
+    pub members: u32
+    pub names: u32
+}
+
+@derive(Copy, Eq)
+pub struct PatternOp {
+    pub kind: u8
+    pub flags: u8
+    pub a: u32
+    pub b: u32
+    pub c: u32
+    pub d: u32
+}
+
+/// Units contain capture names on success or the diagnostic on failure.
+pub struct Program {
+    pub pattern: Pattern
+    pub ops: Vec<PatternOp>
+    pub units: Vec<u16>
+    pub work: i64
+}

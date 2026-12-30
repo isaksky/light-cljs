@@ -1,0 +1,37 @@
+(ns goog.events)
+
+(def EventType
+  #js {:CLICK "click"
+       :DBLCLICK "dblclick"
+       :MOUSEDOWN "mousedown"
+       :MOUSEUP "mouseup"
+       :MOUSEMOVE "mousemove"
+       :KEYDOWN "keydown"
+       :KEYUP "keyup"
+       :KEYPRESS "keypress"
+       :CHANGE "change"
+       :INPUT "input"
+       :FOCUS "focus"
+       :BLUR "blur"
+       :RESIZE "resize"
+       :SCROLL "scroll"
+       :LOAD "load"
+       :UNLOAD "unload"
+       :POPSTATE "popstate"
+       :HASHCHANGE "hashchange"
+       :DOMCONTENTLOADED "DOMContentLoaded"})
+
+(defn listen
+  ([src type listener] (listen src type listener false))
+  ([src type listener opt-capt]
+   (.addEventListener src type listener (boolean opt-capt))
+   #js {:src src :type type :listener listener :capture (boolean opt-capt)}))
+
+(defn unlisten
+  ([src type listener] (unlisten src type listener false))
+  ([src type listener opt-capt]
+   (.removeEventListener src type listener (boolean opt-capt))))
+
+(defn unlistenByKey [key]
+  (when key
+    (.removeEventListener (.-src key) (.-type key) (.-listener key) (.-capture key))))

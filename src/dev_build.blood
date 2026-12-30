@@ -994,7 +994,7 @@ pub fn order_dev_bindings(mut prog: light_cljs.ir.Program) -> Vec<(u64, u64)> {
     let locals = std.mem.take(mut prog.locals)
     for i in ids.local_order {
         prog.locals.push(std.mem.replace(mut locals[i], light_cljs.ir.LocalBinding {
-            name: "", span: light_cljs.tokenizer.Span { start: 0, end: 0 }, source_index: 0
+            name: "", span: katamari.tokenizer.Span { start: 0, end: 0 }, source_index: 0
         }))
     }
     let targets = std.mem.take(mut prog.recur_targets)

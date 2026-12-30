@@ -35,8 +35,9 @@ pub fn dev_host_ext_flag(binding: str, protocol_operand: bool) -> u8 {
     if !protocol_operand {
         match binding {
             "ICounted" | "ICollection" | "ISeq" | "ISeqable" | "INext" | "IMap" | "ISet"
-            | "IVector" | "IReduce" | "ISequential" | "IList" | "IRecord" | "IPrintWithWriter"
+            | "IVector" | "IReduce" | "ISequential" | "IList" | "IPrintWithWriter"
             | "IComparable" | "IEquiv" | "IMeta" | "Fn" => return 1
+            "IRecord" => return 8
             _ => ()
         }
     }
@@ -119,7 +120,7 @@ pub fn empty_inference(_prog: light_cljs.ir.Program) -> light_cljs.inference.Inf
     let dummy = light_cljs.ir.Program.new()
     dummy.exprs.push(light_cljs.ir.Expr {
         kind: .Nil
-        span: light_cljs.tokenizer.Span { start: 0, end: 0 }
+        span: katamari.tokenizer.Span { start: 0, end: 0 }
         context: .Return
         source_index: 0
         compile_half: false
@@ -731,6 +732,7 @@ pub fn DevKeywordPool.new() -> DevKeywordPool {
 
 pub struct SharedTables {
     pub local_watches: Set<light_cljs.ir.LocalId>
+    pub record_fields: Set<Vec<u16>>
     pub literal_factories: Set<light_cljs.ir.GlobalId>
     pub reify_sites: Map<light_cljs.ir.ExprId, u64>
     pub js_exposed_locals: Vec<bool>
@@ -748,6 +750,7 @@ pub fn SharedTables.empty() -> SharedTables {
         js_exposed_locals: []
         assignable_locals: []
         local_watches: Set.new()
+        record_fields: Set.new()
         literal_factories: Set.new()
         has_dispatchers: false
         dispatchers: Map.new()
@@ -924,6 +927,7 @@ pub struct Emitter {
     pub demand_roots: bool
     pub application_roots: bool
     pub register_namespaces: bool
+    pub reads_current_ns: bool = false
     pub needs_host: bool
     pub needs_package: bool
     pub has_imports: bool
@@ -1525,7 +1529,7 @@ pub fn str_to_utf16(s: str) -> Vec<u16> {
     let out: Vec<u16> = Vec.with_capacity(bs.len())
     let i: u64 = 0
     while i < bs.len() {
-        let (cp, ln) = light_cljs.tokenizer.decode_utf8(bs, i)
+        let (cp, ln) = katamari.tokenizer.decode_utf8(bs, i)
         if cp <= 0xFFFF {
             out.push(cp.to_u16())
         } else {
@@ -1583,7 +1587,7 @@ priv fn write_string_body(mut out: std.bytes.Bytes, text: str, start: u64, value
             push_hex4(mut out, b.to_u16())
             i += 1
         } else {
-            let (cp, step) = light_cljs.tokenizer.decode_utf8(bs, i)
+            let (cp, step) = katamari.tokenizer.decode_utf8(bs, i)
             if cp <= 0xFFFF {
                 push_hex4(mut out, cp.to_u16())
             } else {
@@ -1636,6 +1640,9 @@ pub fn record_kit_parts(
     has_inf: bool
     inf: light_cljs.inference.Inference
 ) -> light_cljs.runtime_slice.RecordKits {
+    if has_inf && !inf.facts().protocol_members_named() {
+        return light_cljs.runtime_slice.RecordKits { equiv: false, hash: false, lookup: kits.lookup, assoc: false }
+    }
     let out = kits
     out.hash = out.hash && has_inf && inf.facts().core_protocols_intact()
     out
@@ -2418,21 +2425,17 @@ pub fn is_non_fn_with_meta_target(
 
 // Arena positions vary with fragment merging and artifact installation. Number
 // reachable sites once in IR preorder, before splitting work among emitters.
-priv fn release_reify_sites(prog: light_cljs.ir.Program) -> Map<light_cljs.ir.ExprId, u64> {
-    let sites: Map<light_cljs.ir.ExprId, u64> = Map.new()
-    if prog.extra_reifies.is_empty() { return sites }
-    let seen = std.Vec.filled(prog.exprs.len(), false)
-    let stack: Vec<light_cljs.ir.ExprId> = [prog.root]
+priv fn collect_reify_sites(prog: light_cljs.ir.Program, roots: [light_cljs.ir.ExprId]) -> Vec<light_cljs.ir.ExprId> {
+    let sites: Vec<light_cljs.ir.ExprId> = []
+    let seen = light_cljs.bitset.BitSet.new(prog.exprs.len())
+    let stack: Vec<light_cljs.ir.ExprId> = Vec.with_capacity(roots.len() + 32)
+    for i in 0..roots.len() { stack.push(roots[roots.len() - i - 1]) }
     let kids: Vec<light_cljs.ir.ExprId> = []
     while !stack.is_empty() {
         let id = stack.pop() catch { std.NotFound { .. } => break }
-        if seen[id.index] { continue }
-        seen[id.index] = true
+        if seen.set(id.index) { continue }
         let kind = prog.exprs[id.index].kind
-        if kind is .Reify(_) {
-            let site = sites.len()
-            sites.insert(id, site)
-        }
+        if kind is .Reify(_) { sites.push(id) }
         kids.clear()
         light_cljs.ir.push_children(prog, kind, mut kids)
         let i = kids.len()
@@ -2441,5 +2444,41 @@ priv fn release_reify_sites(prog: light_cljs.ir.Program) -> Map<light_cljs.ir.Ex
             stack.push(kids[i])
         }
     }
-    sites
+    move sites
+}
+
+priv fn release_reify_sites(prog: light_cljs.ir.Program) -> Map<light_cljs.ir.ExprId, u64> {
+    let sites: Map<light_cljs.ir.ExprId, u64> = Map.new()
+    if prog.extra_reifies.is_empty() { return sites }
+    let ids = collect_reify_sites(prog, [prog.root])
+    for i in 0..ids.len() { sites.insert(ids[i], i) }
+    move sites
+}
+
+priv fn release_reify_sites_with_slots(
+    prog: light_cljs.ir.Program
+    slots: light_cljs.scheduler.Slots
+) -> Map<light_cljs.ir.ExprId, u64> needs { std.tasks.Tasks } {
+    if prog.extra_reifies.is_empty() || slots.count < 2 || prog.exprs.len() < 8192 {
+        return release_reify_sites(prog)
+    }
+    // A Do spine does not introduce any sites. Each slice walks its
+    // descendants in preorder. The first occurrence of a shared site
+    // in the concatenated lists is its serial DFS number.
+    let roots: Vec<light_cljs.ir.ExprId> = []
+    light_cljs.ir.flatten_top_level(prog, prog.root, mut roots)
+    if roots.len() < 64 { return release_reify_sites(prog) }
+    let n = light_cljs.scheduler.slice_count(slots, roots.len(), 32, slots.count * 3)
+    let chunk = (roots.len() + n - 1) / n
+    let parts = std.tasks.for_n_bounded((roots.len() + chunk - 1) / chunk, slots.count) { si =>
+        let a = si * chunk
+        collect_reify_sites(prog, roots.view_of()[a..std.num.min(a + chunk, roots.len())])
+    }
+    let sites: Map<light_cljs.ir.ExprId, u64> = Map.new()
+    for part in parts.view_of() {
+        for id in part.view_of() {
+            let _ = sites.ensure(id, sites.len())
+        }
+    }
+    move sites
 }

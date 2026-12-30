@@ -44,21 +44,21 @@ test "vm_uri encode, decode, surrogate pairs, and legacy escape" {
 
 test "vm_bigint_core parse, format, narrow, binary, and unary" {
     let u1 = light_cljs.compiler_data.utf8_to_utf16("  0xdeadBEEF  ")
-    let .Some(b1) = bbp.vm.bigint_core.parse_bigint_u16(u1) else { assert false; return }
-    assert bbp.vm.bigint_core.format_bigint(b1, 16) == "deadbeef"
+    let .Some(b1) = bbp.vm.integer.parse_ecma_utf16(u1) else { assert false; return }
+    assert bbp.vm.integer.format(b1, 16) == "deadbeef"
     let u2 = light_cljs.compiler_data.utf8_to_utf16("-1")
-    let .Some(b2) = bbp.vm.bigint_core.parse_bigint_u16(u2) else { assert false; return }
-    assert bbp.vm.bigint_core.format_bigint(bbp.vm.bigint_core.bigint_as_uint_n(8, b2), 10) == "255"
-    assert bbp.vm.bigint_core.format_bigint(bbp.vm.bigint_core.bigint_as_int_n(8, b2), 10) == "-1"
+    let .Some(b2) = bbp.vm.integer.parse_ecma_utf16(u2) else { assert false; return }
+    assert bbp.vm.integer.format(bbp.vm.bigint_core.bigint_as_uint_n(8, b2), 10) == "255"
+    assert bbp.vm.integer.format(bbp.vm.bigint_core.bigint_as_int_n(8, b2), 10) == "-1"
     let u_bad = light_cljs.compiler_data.utf8_to_utf16("0x")
-    assert bbp.vm.bigint_core.parse_bigint_u16(u_bad).is_none()
+    assert bbp.vm.integer.parse_ecma_utf16(u_bad).is_none()
     let u_empty = light_cljs.compiler_data.utf8_to_utf16("   ")
-    let .Some(bz) = bbp.vm.bigint_core.parse_bigint_u16(u_empty) else { assert false; return }
-    assert bbp.vm.bigint_core.format_bigint(bz, 10) == "0"
+    let .Some(bz) = bbp.vm.integer.parse_ecma_utf16(u_empty) else { assert false; return }
+    assert bbp.vm.integer.format(bz, 10) == "0"
     let neg_b1 = bbp.vm.bigint_core.bigint_unary(35, b1)
-    assert bbp.vm.bigint_core.format_bigint(neg_b1, 16) == "-deadbeef"
+    assert bbp.vm.integer.format(neg_b1, 16) == "-deadbeef"
     if bbp.vm.bigint_core.bigint_binary(7, b1, neg_b1) is .Some(z) {
-        assert bbp.vm.bigint_core.format_bigint(z, 10) == "0"
+        assert bbp.vm.integer.format(z, 10) == "0"
     } else {
         assert false
     }

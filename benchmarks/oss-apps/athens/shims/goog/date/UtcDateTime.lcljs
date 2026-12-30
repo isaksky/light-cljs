@@ -1,0 +1,4 @@
+(ns goog.date.UtcDateTime)
+
+(defn fromIsoString [s]
+  (js/Date. (str s)))

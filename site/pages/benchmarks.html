@@ -1,7 +1,27 @@
-<p>We measured release builds, output size, startup and runtime for <strong>light-cljs</strong> (embedding <a href="runtime/#bbp">big-boy-pants-js</a>), <strong>shadow-cljs</strong> and <strong>clojurific</strong> on generated 50,000- and 200,000-line projects. The separate <a href="#penpot">Penpot comparison</a> covers development and release builds of the light-cljs port and the upstream shadow-cljs frontend.</p>
+<p>Our primary comparison measures <strong>light-cljs</strong> (embedding <a href="runtime/#bbp">big-boy-pants-js</a>) against <strong>shadow-cljs 3.5.15</strong> on three real-world open-source applications: <a href="#oss-apps"><strong>Athens Research</strong>, <strong>Logseq</strong>, and <strong>Calva</strong></a>. Below that, the <a href="#summary">generated 50,000- and 200,000-line comparison</a> also includes <strong>clojurific</strong>, strict dead-code elimination checks, startup, and steady-state Node throughput.</p>
+
+<section id="oss-apps">
+  <h2>Real-world open-source apps (Athens, Logseq, Calva)</h2>
+  <p>Each app is staged offline from pinned upstream commits with matched single-bundle release configs, no release source maps, external JS, and real production-code leaf edits. Concurrency is matched via <code>--jobs N</code> on light-cljs and <code>-J-XX:ActiveProcessorCount=N</code> on shadow-cljs (capping both <code>:build-executor</code> and Closure <code>:closure-threads</code>).</p>
+  <p>Each build starts a fresh process on an Apple M3 Ultra VM. Athens and Logseq show one run without profile-guided optimization (PGO). Calva shows the median of three alternating rounds with PGO enabled for light-cljs on December 30, 2026.</p>
+  <table>
+    <thead><tr><th>Application</th><th>Jobs</th><th>Clean release (<code>light</code> / <code>shadow</code>)</th><th>Clean speedup</th><th>Peak RSS (<code>light</code> / <code>shadow</code>)</th><th>Real-code leaf edit (<code>light</code> / <code>shadow</code>)</th><th><code>gzip -9</code> bundle</th></tr></thead>
+    <tbody>
+      <tr><td><strong>Athens Research</strong> (322 ns)</td><td>1</td><td><strong>3.16 s</strong> / 33.93 s</td><td><strong>10.7×</strong></td><td><strong>0.90 GB</strong> / 1.40 GB</td><td><strong>0.48 s</strong> / 23.02 s (48.0×)</td><td><strong>414 KB</strong> / 470 KB (-12.0%)</td></tr>
+      <tr><td><strong>Athens Research</strong> (322 ns)</td><td>2</td><td><strong>3.02 s</strong> / 24.50 s</td><td><strong>8.1×</strong></td><td><strong>1.05 GB</strong> / 2.22 GB</td><td><strong>0.41 s</strong> / 18.81 s (45.9×)</td><td>—</td></tr>
+      <tr><td><strong>Athens Research</strong> (322 ns)</td><td>12</td><td><strong>2.81 s</strong> / 20.25 s</td><td><strong>7.2×</strong></td><td><strong>1.22 GB</strong> / 2.27 GB</td><td><strong>0.32 s</strong> / 17.12 s (53.5×)</td><td>—</td></tr>
+      <tr><td><strong>Logseq</strong> (669 ns)</td><td>1</td><td><strong>4.51 s</strong> / 68.13 s</td><td><strong>15.1×</strong></td><td><strong>1.25 GB</strong> / 3.25 GB</td><td><strong>1.43 s</strong> / 48.48 s (33.9×)</td><td><strong>1,687 KB</strong> / 1,931 KB (-12.6%)</td></tr>
+      <tr><td><strong>Logseq</strong> (669 ns)</td><td>2</td><td><strong>4.91 s</strong> / 52.84 s</td><td><strong>10.8×</strong></td><td><strong>1.55 GB</strong> / 4.17 GB</td><td><strong>3.38 s</strong> / 39.43 s (11.7×)</td><td>—</td></tr>
+      <tr><td><strong>Logseq</strong> (669 ns)</td><td>12</td><td><strong>3.64 s</strong> / 42.79 s</td><td><strong>11.8×</strong></td><td><strong>2.10 GB</strong> / 3.11 GB</td><td><strong>0.84 s</strong> / 33.34 s (39.7×)</td><td>—</td></tr>
+      <tr><td><strong>Calva</strong> (238 ns)</td><td>12</td><td><strong>1.64 s</strong> / 17.44 s</td><td><strong>10.6×</strong></td><td><strong>0.83 GB</strong> / 1.66 GB</td><td><strong>0.15 s</strong> / 15.13 s (101×)</td><td><strong>384 KiB</strong> / 420 KiB (-8.5%)</td></tr>
+    </tbody>
+  </table>
+  <p>Both Calva bundles build the Dart parser at module load. That work falls outside the build and steady-state timings. In nine fresh Node processes per compiler, median load time was 486 ms for light-cljs and 439 ms for shadow-cljs.</p>
+  <p>Every output is parsed in Node (<code>vm.SourceTextModule</code> / <code>vm.Script</code>), Calva’s <code>:node-test</code> suite passes all <strong>509 tests / 2,161 assertions</strong> identically on both compilers, and light-cljs emits byte-identical JavaScript across <code>--jobs 1</code>, <code>--jobs 8</code>, and <code>--jobs 12</code>. See <a href="https://github.com/isaksky/light-cljs/blob/master/benchmarks/oss-apps/README.md"><code>benchmarks/oss-apps/README.md</code></a> for pinned commits, fairness contract, and staging commands.</p>
+</section>
 
 <section id="summary">
-  <h2>Executive summary</h2>
+  <h2>Generated 50k &amp; 200k projects (3-way comparison)</h2>
   <p>All three compilers built the same generated <code>.cljs</code> and <code>.cljc</code> sources (50,073 and 199,128 nonblank lines, seed 42). Every timed Node run matched an independent Babashka model. <a href="https://github.com/WhimsicalCode/clojurific">Clojurific</a> is a fork of ClojureScript 1.12.145 that emits ES modules and uses Vite 8 (Rolldown + oxc) to bundle and minify them.</p>
   <p>The main comparison uses one light-cljs job, the default. Speedups use unrounded medians. Percentages compare elapsed time, memory or size against each alternative. The warm-JVM figure is the fastest of four shadow-cljs releases in one process.</p>
   <table>
@@ -150,25 +170,4 @@
   </ul>
   <p>All 144 timed Node runs matched the independent <code>oracle.bb</code> checksums. For input 42 and three iterations, all three compilers returned <code>183853</code> at 50k and <code>484264</code> at 200k.</p>
   <p>See the <a href="https://github.com/isaksky/light-cljs/blob/master/benchmarks/three-way-comparison.md">report and reproduction steps</a>, <a href="https://github.com/isaksky/light-cljs/blob/master/benchmarks/results/three-way-2026-12-28.edn">individual samples</a>, <a href="https://github.com/isaksky/light-cljs/blob/master/benchmarks/generated-project/compare-three-way.bb">Babashka harness</a> and <a href="https://github.com/isaksky/light-cljs/blob/master/benchmarks/generated-project/README.md">project generator</a>.</p>
-</section>
-
-<section id="penpot">
-  <h2>Penpot builds</h2>
-  <p>On December 28, 2026 we built the Penpot port with light-cljs and the upstream frontend with shadow-cljs. The port compiles <code>app.main</code> into one ES module and uses library shims. Penpot’s own <code>:main</code> build emits ten modules, including the renderer and rasterizer, and generates release source maps.</p>
-  <p>Each cell shows the median of three fresh processes on the same M3 Ultra VM. Times include JVM startup for shadow-cljs. The edit added a comment in the workspace palette namespace.</p>
-  <table>
-    <thead><tr><th>Build</th><th>Scenario</th><th>light-cljs time</th><th>light-cljs peak RSS</th><th>shadow-cljs time</th><th>shadow-cljs peak RSS</th></tr></thead>
-    <tbody>
-      <tr><td>Release</td><td>Clean</td><td>11.29 s</td><td>1.580 GB</td><td>65.13 s</td><td>4.887 GB</td></tr>
-      <tr><td>Release</td><td>Unchanged</td><td>0.37 s</td><td>0.401 GB</td><td>41.19 s</td><td>4.447 GB</td></tr>
-      <tr><td>Release</td><td>Comment edit</td><td>1.83 s</td><td>0.741 GB</td><td>41.29 s</td><td>3.852 GB</td></tr>
-      <tr><td>Development</td><td>Clean</td><td>10.27 s</td><td>1.497 GB</td><td>32.82 s</td><td>2.373 GB</td></tr>
-      <tr><td>Development</td><td>Unchanged</td><td>0.38 s</td><td>0.395 GB</td><td>13.05 s</td><td>2.123 GB</td></tr>
-      <tr><td>Development</td><td>Comment edit</td><td>0.88 s</td><td>0.697 GB</td><td>13.24 s</td><td>2.331 GB</td></tr>
-    </tbody>
-  </table>
-  <p>Clean light-cljs builds used one job and <code>--no-cache</code>. Building with an empty cache and writing it took 13.89 s for release and 11.39 s for development. The clean shadow-cljs builds also wrote their caches.</p>
-  <p>After fixing a bug in parallel analysis, we <a href="https://github.com/isaksky/light-cljs/blob/master/benchmarks/penpot-comparison.md#parallel-builds">repeated clean builds with one and eight jobs</a> on the same compiler. Median release time was 10.59 s with one job and 11.72 s with eight. Both produced identical JavaScript.</p>
-  <p>The clean release JavaScript totaled 2,720,745 bytes gzipped for the port and 3,564,422 bytes for upstream Penpot. We compressed each file separately and excluded source maps and npm packages. These totals include lazy modules and cover different entry points.</p>
-  <p>See the <a href="https://github.com/isaksky/light-cljs/blob/master/benchmarks/penpot-comparison.md">Penpot report and reproduction steps</a> for time ranges, output checks and the standalone renderer. The <a href="https://github.com/isaksky/light-cljs/blob/master/benchmarks/results/penpot-2026-12-28.edn">45 samples</a> include cache counters and JavaScript sizes.</p>
 </section>

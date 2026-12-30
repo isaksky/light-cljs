@@ -352,6 +352,7 @@ pub struct PrepareScratch {
     pub bs_f: light_cljs.bitset.BitSet
     pub wave_slots: Vec<RetainWaveSlot>
     pub sweep_slots: Vec<light_cljs.folding.SweepReachSlot>
+    indexed: bool = false
     pub fold_reach_slots: Vec<light_cljs.folding.FoldReachSlice>
     pub inline_scratch: light_cljs.inlining.InlineScratch
 }
@@ -405,11 +406,10 @@ priv fn reset_bool_vec_with_slots(mut v: Vec<bool>, n: u64, val: bool, slots: li
 
 priv struct RetainWaveSlot {
     saw_jt: bool
-    dirty: light_cljs.bitset.PagedBitSet
+    dirty: light_cljs.bitset.BitSet
     seen_g: Vec<bool>
     hit_globals: Vec<u32>
     work: Vec<light_cljs.ir.ExprId>
-    kids: Vec<light_cljs.ir.ExprId>
     tmp_hits: Vec<u32>
 }
 
@@ -438,11 +438,10 @@ priv fn retain_run_wave_with_slots(
     while wave_slots.len() < actual {
         wave_slots.push(RetainWaveSlot {
             saw_jt: false,
-            dirty: light_cljs.bitset.PagedBitSet.empty(),
+            dirty: light_cljs.bitset.BitSet.new(0),
             seen_g: [],
             hit_globals: [],
             work: Vec.with_capacity(64),
-            kids: Vec.with_capacity(16),
             tmp_hits: Vec.with_capacity(8)
         })
     }
@@ -453,13 +452,12 @@ priv fn retain_run_wave_with_slots(
         let st = sidx * chunk
         let en = st + chunk
         if en > wave.len() { en = wave.len() }
-        let dirty = std.mem.replace(mut chunk_ws[0].dirty, light_cljs.bitset.PagedBitSet.empty())
+        let dirty = std.mem.replace(mut chunk_ws[0].dirty, light_cljs.bitset.BitSet.new(0))
         let seen_g = std.mem.replace(mut chunk_ws[0].seen_g, [])
         let hit_globals = std.mem.replace(mut chunk_ws[0].hit_globals, [])
         let work = std.mem.replace(mut chunk_ws[0].work, [])
-        let kids = std.mem.replace(mut chunk_ws[0].kids, [])
         let tmp_hits = std.mem.replace(mut chunk_ws[0].tmp_hits, [])
-        dirty.reset_for(e_len)
+        dirty.reset_or_resize(e_len)
         let prev_hg = hit_globals.len()
         if seen_g.len() < g_len {
             let old_len = seen_g.len()
@@ -485,6 +483,18 @@ priv fn retain_run_wave_with_slots(
             if check_raw && !raw_now && (kind is .JsTemplate(_)) {
                 saw_jt = true
             }
+            match kind {
+                .Nil | .Bool(_) | .Number(_) | .String(_) | .Keyword(_) | .Symbol(_)
+                | .CoreFn(_) | .Local(_) | .JsGlobal(_) | .JsArguments | .LoadableType => continue
+                .Global(g) => {
+                    if !seen_g[g.index] {
+                        seen_g[g.index] = true
+                        hit_globals.push(g.index.to_u32())
+                    }
+                    continue
+                }
+                _ => ()
+            }
             tmp_hits.clear()
             retain_collect_global_hits(prog, kind, mut tmp_hits)
             for ti in 0..tmp_hits.len() {
@@ -495,25 +505,17 @@ priv fn retain_run_wave_with_slots(
                     hit_globals.push(gu)
                 }
             }
-            kids.clear()
-            light_cljs.program_fragment.push_children_fast(prog, kind, mut kids)
-            for ki in 0..kids.len() {
-                let cid = kids[ki]
-                if !visited.contains(cid.index) && !dirty.set(cid.index) {
-                    work.push(cid)
-                }
-            }
+            light_cljs.program_fragment.push_children_two_bitsets(prog, kind, visited, mut dirty, mut work)
         }
         chunk_ws[0].saw_jt = saw_jt
         chunk_ws[0].dirty = move dirty
         chunk_ws[0].seen_g = move seen_g
         chunk_ws[0].hit_globals = move hit_globals
         chunk_ws[0].work = move work
-        chunk_ws[0].kids = move kids
         chunk_ws[0].tmp_hits = move tmp_hits
     }
     for oi in 0..actual {
-        wave_slots[oi].dirty.drain_into(mut visited)
+        let _ = visited.union_with(wave_slots[oi].dirty)
         if check_raw && !raw_out && wave_slots[oi].saw_jt {
             raw_out = true
             for ti in 0..top.len() {
@@ -521,7 +523,7 @@ priv fn retain_run_wave_with_slots(
                 if !visited.set(tid.index) { pending.push(tid) }
             }
         }
-        let hg = wave_slots[oi].hit_globals
+        let hg = wave_slots[oi].hit_globals.view_of()
         for hi in 0..hg.len() {
             let gi = hg[hi].to_u64()
             if !retained_g[gi] {
@@ -574,6 +576,75 @@ priv fn retain_finalize_removed_with_slots(
 }
 
 @overflow(wrap)
+// The final sweep after folding already followed the complete IR of
+// each form. Retention only needs global edges and declaration liveness
+// for these passes. Compaction on the initial pass still uses the full
+// expression graph, as do shared graphs and incomplete sweeps.
+priv fn indexed_retain_chunk(
+    top: [(light_cljs.ir.ExprId, bool)]
+    parts: [light_cljs.folding.SweepReachSlot]
+    positions: [u32]
+) -> u64 {
+    if parts.is_empty() || !parts[0].indexed || parts[0].roots.is_empty() { return 0 }
+    let width = parts[0].roots.len()
+    let idx: u64 = 0
+    for pi in 0..parts.len() {
+        if idx == top.len() { break }
+        let n = parts[pi].roots.len()
+        if !parts[pi].indexed || n != std.num.min(width, top.len() - idx) { return 0 }
+        for k in 0..n {
+            let id = top[idx].0.index
+            if positions[id].to_u64() != idx || parts[pi].roots[n - 1 - k].to_u64() != id { return 0 }
+            idx += 1
+        }
+    }
+    if idx == top.len() { width } else { 0 }
+}
+
+priv fn retain_from_sweep(
+    prog: light_cljs.ir.Program
+    parts: [light_cljs.folding.SweepReachSlot]
+    positions: [u32]
+    width: u64
+    first_def: [u32]
+    extra_defs: Map<u64, Vec<light_cljs.ir.ExprId>>
+    methods_map: Map<u64, Vec<light_cljs.ir.ExprId>>
+    mut retained_g: Vec<bool>
+    mut visited: light_cljs.bitset.BitSet
+    mut pending: Vec<light_cljs.ir.ExprId>
+) {
+    let hits: Vec<u32> = []
+    while !pending.is_empty() {
+        let id = pending.pop() catch { std.NotFound { .. } => break }
+        // A later pass may reuse the index after retention alone has
+        // replaced a dead top-level definition or method by nil.
+        if prog.exprs[id.index].kind is .Nil { continue }
+        let pos = positions[id.index].to_u64()
+        let p = pos / width
+        let local = parts[p].roots.len() - 1 - pos % width
+        let start = if local == 0 { 0 } else { parts[p].ends[local - 1].to_u64() }
+        let end = parts[p].ends[local].to_u64()
+        let edges = parts[p].edges.view_of()
+        for i in start..end {
+            let e = edges[i]
+            if e < 0x80000000u32 {
+                let gi = e.to_u64()
+                if !retained_g[gi] {
+                    mark_retained_global_sparse(light_cljs.ir.GlobalId { index: gi }, first_def, extra_defs, methods_map, mut retained_g, mut visited, mut pending)
+                }
+            } else {
+                let decl = (e & 0x7fffffffu32).to_u64()
+                let _ = visited.set(decl)
+                hits.clear()
+                retain_collect_global_hits(prog, prog.exprs[decl].kind, mut hits)
+                for h in hits.view_of() {
+                    mark_retained_global_sparse(light_cljs.ir.GlobalId { index: h.to_u64() }, first_def, extra_defs, methods_map, mut retained_g, mut visited, mut pending)
+                }
+            }
+        }
+    }
+}
+
 priv fn retain_with_slots(
     mut prog: light_cljs.ir.Program
     level: light_cljs.opt_level.OptimizationLevel
@@ -619,6 +690,7 @@ priv fn retain_with_slots(
     let visited = std.mem.replace(mut scratch.bs_a, light_cljs.bitset.BitSet.new(0))
     visited.reset_or_resize(e_len)
 
+    let after_sweep = pre_emitted.is_some()
     let facts_opt: Option<light_cljs.program_facts.ProgramFacts> = if level.is_advanced() {
         let top_ids = top_expr_ids(top.view_of())
         let tp = std.mem.replace(mut scratch.u32_b, [])
@@ -718,9 +790,17 @@ priv fn retain_with_slots(
     let raw = false
     let can_par = slots.count > 1 && e_len >= 8192
     let check_raw = !level.is_advanced()
+    let width = if can_par && after_sweep && level.is_advanced() {
+        indexed_retain_chunk(top.view_of(), scratch.sweep_slots.view_of(), scratch.u32_b.view_of())
+    } else { 0 }
+    scratch.indexed = width > 0
+    if width > 0 {
+        retain_from_sweep(prog, scratch.sweep_slots.view_of(), scratch.u32_b.view_of(), width,
+            first_def.view_of(), extra_defs, methods_map, mut retained_g, mut visited, mut pending)
+    }
     let wave_slots = std.mem.replace(mut scratch.wave_slots, [])
     while pending.len() > 0 {
-        if can_par && pending.len() >= 1024 {
+        if can_par && pending.len() >= 256 {
             raw = retain_run_wave_with_slots(
                 prog, top.view_of(), first_def.view_of(), extra_defs, methods_map,
                 check_raw, raw, mut retained_g, mut visited, mut pending, mut wave_slots, slots
@@ -810,14 +890,17 @@ priv fn retain_with_slots(
 
     if removed > 0 {
         let need_refresh = match facts_opt {
-            .Some(f) => !f.core_protocols_intact()
+            .Some(f) => f.needs_retention_refresh()
             .None => false
         }
         if need_refresh {
             let top_ids = top_expr_ids(top.view_of())
             let tp = std.mem.replace(mut scratch.u32_b, [])
+            // Only declaration liveness is consumed by the light scan.
+            // Both walks mark every reachable declaration, even inside
+            // an initializer or a method body.
             let refreshed = light_cljs.program_facts.ProgramFacts.new_light_with_emitted_scratch(
-                prog, top_ids.view_of(), .None, move tp, scratch.prev_top_valid, scratch.prev_top.view_of(), slots
+                prog, top_ids.view_of(), .Some(visited.clone_bits()), move tp, scratch.prev_top_valid, scratch.prev_top.view_of(), slots
             )
             if prefix_facts is .Some(pf) {
                 refreshed.merge_global_mask(pf)
@@ -829,7 +912,7 @@ priv fn retain_with_slots(
         }
     }
 
-    let out_live: Option<light_cljs.bitset.BitSet> = if level.is_advanced() && removed > 0 {
+    let out_live: Option<light_cljs.bitset.BitSet> = if level.is_advanced() && removed > 0 && width == 0 {
         .Some(move visited)
     } else {
         scratch.bs_a = move visited
@@ -1096,6 +1179,11 @@ pub fn prepare_owned_application_with_slots(
             let folded: u64 = if options.no_folding {
                 0
             } else {
+                // With no intervening inlining, the previous index differs
+                // only at removed roots. Keep it if this fold makes no edits.
+                let prev_index = if prev_inlined == 0 && prev_removed > 0 && scratch.indexed {
+                    std.mem.replace(mut scratch.sweep_slots, [])
+                } else { [] }
                 let fsc = light_cljs.folding.FoldScratch {
                     position: std.mem.replace(mut scratch.u32_a, []),
                     multi_parent: std.mem.replace(mut scratch.bs_a, light_cljs.bitset.BitSet.new(0)),
@@ -1119,7 +1207,9 @@ pub fn prepare_owned_application_with_slots(
                 scratch.bs_e = move fsc_out.reads
                 scratch.bs_f = move fsc_out.spine_bits
                 scratch.prev_spine_dos = move fsc_out.prev_spine_dos
-                scratch.sweep_slots = move fsc_out.sweep_slots
+                scratch.sweep_slots = if fn_res == 0 && fold_reached_exact && fsc_out.sweep_slots.is_empty() {
+                    move prev_index
+                } else { move fsc_out.sweep_slots }
                 scratch.fold_reach_slots = move fsc_out.reach_slots
                 fn_res
             }
@@ -1289,7 +1379,7 @@ pub fn prepare_owned_application_with_slots(
             Map.new()
         }
         let pooled_var_symbols: Set<light_cljs.ir.NamedLiteralId> = if inf.facts().has_var() {
-            collect_pooled_var_symbols(prog, entry_lookups)
+            collect_pooled_var_symbols_with_slots(prog, entry_lookups, slots)
         } else {
             Set.new()
         }

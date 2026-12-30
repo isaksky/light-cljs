@@ -438,17 +438,16 @@ priv fn Emitter.namespace_registration(
     ctx: light_cljs.ir.RuntimeReaderNamespace
 ) {
     let reg_start = reg.len()
-    let saved = std.mem.replace(mut e.output, std.bytes.Bytes.new())
-    let ns_u16 = str_to_utf16(ns)
-    e.string_units(ns_u16.view_of())
-    let literal_bytes = std.mem.replace(mut e.output, move saved)
-    let literal = std.bytes.Bytes.into_str(move literal_bytes) ?? "\"\""
     let register = e.runtime_read(manifest, app, light_cljs.runtime_slice.RuntimeName.core("registerReaderNamespace"), .None, .Value)
+    reg.push_str("  ")
+    reg.push_str(register)
+    reg.push_byte('(')
+    write_string_str(mut reg, ns, true)
     if !has_ctx_slot {
-        reg.push_str("  $register($literal, {bindings: [")
+        reg.push_str(", {bindings: [")
         for i in 0..bindings.len() {
             if i > 0 { reg.push_byte(',') }
-            reg.push_str(quoted(bindings[i]))
+            write_string_str(mut reg, bindings[i], true)
         }
         reg.push_str("]}, true);\n")
         if e.demand_roots {
@@ -456,19 +455,29 @@ priv fn Emitter.namespace_registration(
         }
         return
     }
-    reg.push_str("  $register($literal, {aliases: [\n")
+    reg.push_str(", {aliases: [\n")
     if has_ctx {
         for i in 0..ctx.aliases.len() {
-            reg.push_str("    [${quoted(ctx.aliases[i].0)}, ${quoted(ctx.aliases[i].1)}],\n")
+            reg.push_str("    [")
+            write_string_str(mut reg, ctx.aliases[i].0, true)
+            reg.push_str(", ")
+            write_string_str(mut reg, ctx.aliases[i].1, true)
+            reg.push_str("],\n")
         }
         reg.push_str("  ], refers: [\n")
         for i in 0..ctx.refers.len() {
-            reg.push_str("    [${quoted(ctx.refers[i].0)}, ${quoted(ctx.refers[i].1)}, ${quoted(ctx.refers[i].2)}],\n")
+            reg.push_str("    [")
+            write_string_str(mut reg, ctx.refers[i].0, true)
+            reg.push_str(", ")
+            write_string_str(mut reg, ctx.refers[i].1, true)
+            reg.push_str(", ")
+            write_string_str(mut reg, ctx.refers[i].2, true)
+            reg.push_str("],\n")
         }
         reg.push_str("  ], excludes: [")
         for i in 0..ctx.excludes.len() {
             if i > 0 { reg.push_byte(',') }
-            reg.push_str(quoted(ctx.excludes[i]))
+            write_string_str(mut reg, ctx.excludes[i], true)
         }
         reg.push_str("],\n")
     } else {
@@ -479,13 +488,13 @@ priv fn Emitter.namespace_registration(
     for i in 0..bindings.len() {
         if wrote { reg.push_byte(',') }
         wrote = true
-        reg.push_str(quoted(bindings[i]))
+        write_string_str(mut reg, bindings[i], true)
     }
     if has_ctx {
         for i in 0..ctx.macros.len() {
             if wrote { reg.push_byte(',') }
             wrote = true
-            reg.push_str(quoted(ctx.macros[i]))
+            write_string_str(mut reg, ctx.macros[i], true)
         }
     }
     reg.push_str("]});\n")
@@ -841,7 +850,7 @@ pub fn Emitter.escaped_dispatcher(
     let esc_unit = if (manifest.is_core_protocol(b) && site != e.protocol_operand && (
         b == "ICounted" || b == "ICollection" || b == "ISeq" || b == "ISeqable" || b == "INext"
         || b == "IMap" || b == "ISet" || b == "IVector" || b == "IReduce" || b == "ISequential"
-        || b == "IList" || b == "IRecord" || b == "IPrintWithWriter" || b == "IComparable"
+        || b == "IList" || b == "IPrintWithWriter" || b == "IComparable"
         || b == "IEquiv" || b == "Fn"
     )) || b == "compareProtocol" || b == "equivProtocol" {
         "hostExtEscaped"
@@ -849,6 +858,8 @@ pub fn Emitter.escaped_dispatcher(
         "hostExtSeqEscaped"
     } else if b == "prWriter" {
         "hostExtPrintEscaped"
+    } else if b == "IRecord" && is_proto_esc {
+        "hostExtRecordEscaped"
     } else {
         ""
     }

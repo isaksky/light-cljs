@@ -110,6 +110,7 @@ priv fn is_dev_skip_unit(unit: str) -> bool {
         || unit == "hostExtEscaped.on"
         || unit == "hostExtSeqEscaped.on"
         || unit == "hostExtPrintEscaped.on"
+        || unit == "hostExtRecordEscaped.on"
         || unit == "slotWrites.hostExt"
 }
 
@@ -131,7 +132,7 @@ priv const DEV_PRINT_MAP_ENTRIES: str = "  function printMapEntries(entries, wri
 
 priv const DEV_PRINT_VALUES: str = "  function printValues(values, options) {\n    if (protocolHooks.programMethod && !protocolHooks.noSeqExt()) return printHooks.seqText(values, options);\n    if (!values.length) return \"\";\n    const {buffer, writer} = stringWriter();\n    for (let i = 0; i < values.length; i++) {\n      if (i) write(writer, \" \");\n      printWriter(values[i], writer, options);\n      if (protocolHooks.programMethod && !protocolHooks.noSeqExt()) {\n        let s = printHooks.next(IndexedSeqValue(values, i, null));\n        while (s != null) {\n          write(writer, \" \");\n          printWriter(printHooks.first(s), writer, options);\n          s = printHooks.next(s);\n        }\n        break;\n      }\n    }\n    flushWriter(writer); return buffer.text;\n  }\n"
 
-priv const DEV_INIT: str = "  function markHostExt(flags) {\n    if (flags & 1) { hostExt.p0 = hostExt.p1 = -1; hostExt.fn = hostExt.seq = true; hostExt.imeta.on = true; }\n    if (flags & 2) hostExt.seq = true;\n    if (flags & 4) hostExt.p0 = hostExt.p0 | -2147483648;\n  }\n  for (const [protocol, name] of coreProtocolNames) {\n    const mask = protocolMasks.get(name);\n    Object.defineProperty(protocol, \"coreInfo$$LKEY\", {\n      value: {\n        name, mask, marker: protocolSlot(name, 0),\n        native: nativeImplementations.get(protocol),\n        storeNative: storeNativeProtocols.has(name)\n      }\n    });\n  }\n"
+priv const DEV_INIT: str = "  function markHostExt(flags) {\n    if (flags & 1) { hostExt.p0 = hostExt.p1 = -1; hostExt.fn = hostExt.seq = true; hostExt.imeta.on = true; }\n    if (flags & 2) hostExt.seq = true;\n    if (flags & 4) hostExt.p0 = hostExt.p0 | -2147483648;\n    if (flags & 8) hostExt.p0 = hostExt.p0 | 67108864;\n  }\n  for (const [protocol, name] of coreProtocolNames) {\n    const mask = protocolMasks.get(name);\n    Object.defineProperty(protocol, \"coreInfo$$LKEY\", {\n      value: {\n        name, mask, marker: protocolSlot(name, 0),\n        native: nativeImplementations.get(protocol),\n        storeNative: storeNativeProtocols.has(name)\n      }\n    });\n  }\n"
 
 /// Exact port of `build.rs::dev_runtime`.
 pub fn dev_runtime(source: str) -> str fails { GenError } {
@@ -202,8 +203,8 @@ pub fn dev_runtime(source: str) -> str fails { GenError } {
             out.push_str(line)
         }
     }
-    if skipped_count != 5 {
-        fail GenError { message: "dev_runtime expected 5 hostExt disabler units, got ${skipped_count}" }
+    if skipped_count != 6 {
+        fail GenError { message: "dev_runtime expected 6 hostExt disabler units, got ${skipped_count}" }
     }
     if !replaced_implements { fail GenError { message: "dev_runtime expected implementsProtocol unit" } }
     if !replaced_satisfies { fail GenError { message: "dev_runtime expected satisfies unit" } }

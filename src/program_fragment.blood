@@ -596,7 +596,7 @@ pub fn awaits(prog: light_cljs.ir.Program, id: light_cljs.ir.ExprId) -> bool {
 
 test "awaits detects await inside do but stops at nested fn" {
     let prog = light_cljs.ir.Program.new()
-    let sp = light_cljs.tokenizer.Span { start: 0, end: 0 }
+    let sp = katamari.tokenizer.Span { start: 0, end: 0 }
     prog.exprs.push(light_cljs.ir.Expr { kind: .Nil, span: sp, context: .Value, source_index: 0, compile_half: false })
     prog.exprs.push(light_cljs.ir.Expr { kind: .Await(light_cljs.ir.ExprId { index: 0 }), span: sp, context: .Value, source_index: 0, compile_half: false })
     let do_span = prog.push_expr1(light_cljs.ir.ExprId { index: 1 })
@@ -1422,9 +1422,8 @@ pub fn compact_expressions_in_place_scratch(
     }
 
     if ids_u32.len() < total {
-        ids_u32.reserve(total - ids_u32.len())
-        while ids_u32.len() < total { ids_u32.push(0xFFFFFFFFu32) }
-    } else if ids_u32.len() > total {
+        ids_u32 = std.Vec.filled(total, 0xFFFFFFFFu32)
+    } else {
         ids_u32.truncate(total)
     }
     let nw = live.words.len()
@@ -1522,9 +1521,7 @@ pub fn compact_expressions_in_place_scratch(
             let src = ci * id_chunk
             let cnt = wcounts[ci]
             if dst != src && cnt > 0 {
-                for k in 0..cnt {
-                    prog.exprs[dst + k] = prog.exprs[src + k]
-                }
+                prog.exprs.items.copy_within(dst, src, cnt)
             }
         }
         did_par_compact = true
@@ -1639,12 +1636,15 @@ pub fn compact_expressions_in_place_scratch(
                 } else if w == 0xFFFFFFFFFFFFFFFFu64 {
                     let base = cwi << 6
                     if base + 64 <= total {
-                        for k in 0..64 {
-                            candidates[cp_ni + k] = candidates[base + k]
-                            pinned[cp_ni + k] = pinned[base + k]
-                        }
-                        cp_ni += 64
+                        let start = cwi
                         cwi += 1
+                        while cwi < nw && (cwi + 1) * 64 <= total && live.words[cwi] == 0xFFFFFFFFFFFFFFFFu64 {
+                            cwi += 1
+                        }
+                        let n = (cwi - start) * 64
+                        candidates.items.copy_within(cp_ni, base, n)
+                        pinned.items.copy_within(cp_ni, base, n)
+                        cp_ni += n
                         continue
                     }
                 }
@@ -2619,7 +2619,7 @@ pub fn drop_program_with_slots(move prog: light_cljs.ir.Program, slots: light_cl
 
 test "compact_expressions drops dead exprs and remaps side tables" {
     let prog = light_cljs.ir.Program.new()
-    let sp = light_cljs.tokenizer.Span { start: 0, end: 0 }
+    let sp = katamari.tokenizer.Span { start: 0, end: 0 }
     // 0: dead nil
     prog.exprs.push(light_cljs.ir.Expr { kind: .Nil, span: sp, context: .Value, source_index: 0, compile_half: false })
     // 1: meta expr
@@ -4584,27 +4584,27 @@ priv fn append_delta_published(
 }
 
 priv fn pf_test_nil(source_index: u64) -> light_cljs.ir.Expr {
-    light_cljs.ir.Expr { kind: .Nil, span: light_cljs.tokenizer.Span { start: 0, end: 0 }, context: .Value, source_index, compile_half: false }
+    light_cljs.ir.Expr { kind: .Nil, span: katamari.tokenizer.Span { start: 0, end: 0 }, context: .Value, source_index, compile_half: false }
 }
 
 priv fn pf_test_num(v: f64, source_index: u64) -> light_cljs.ir.Expr {
-    light_cljs.ir.Expr { kind: .Number(v), span: light_cljs.tokenizer.Span { start: 0, end: 0 }, context: .Value, source_index, compile_half: false }
+    light_cljs.ir.Expr { kind: .Number(v), span: katamari.tokenizer.Span { start: 0, end: 0 }, context: .Value, source_index, compile_half: false }
 }
 
 priv fn pf_test_local(name: str) -> light_cljs.ir.LocalBinding {
-    light_cljs.ir.LocalBinding { name: name.clone(), span: light_cljs.tokenizer.Span { start: 0, end: 0 }, source_index: 0 }
+    light_cljs.ir.LocalBinding { name: name.clone(), span: katamari.tokenizer.Span { start: 0, end: 0 }, source_index: 0 }
 }
 
 priv fn pf_test_global(ns: str, name: str) -> light_cljs.ir.GlobalBinding {
     light_cljs.ir.GlobalBinding {
         type_descriptor: false, declared: false, unbound: false, constant: false, define: false, boolean_tag: false
-        metadata: .None, ns: ns.clone(), name: name.clone(), span: light_cljs.tokenizer.Span { start: 0, end: 0 }, source_index: 0
+        metadata: .None, ns: ns.clone(), name: name.clone(), span: katamari.tokenizer.Span { start: 0, end: 0 }, source_index: 0
     }
 }
 
 test "stage6_par1 append_delta_published propagates changed_globals and protocols" {
     let prog = light_cljs.ir.Program.new()
-    let sp = light_cljs.tokenizer.Span { start: 0, end: 0 }
+    let sp = katamari.tokenizer.Span { start: 0, end: 0 }
     prog.namespaces.push("app.a")
     prog.globals.push(light_cljs.ir.GlobalBinding {
         type_descriptor: false, declared: false, unbound: true, constant: false, define: false, boolean_tag: false
@@ -4675,7 +4675,7 @@ test "stage14 fragment append and append_delta_published shift non-empty pool of
     target.exprs.push(pf_test_num(2.0, 0))
     let t_vec_sp = target.push_expr2(light_cljs.ir.ExprId { index: 0 }, light_cljs.ir.ExprId { index: 1 })
     target.exprs.push(light_cljs.ir.Expr {
-        kind: .Vector(t_vec_sp), span: light_cljs.tokenizer.Span { start: 0, end: 0 },
+        kind: .Vector(t_vec_sp), span: katamari.tokenizer.Span { start: 0, end: 0 },
         context: .Value, source_index: 0, compile_half: false
     })
     let t_li_sp = target.push_local_init1(light_cljs.ir.LocalInit {
@@ -4684,7 +4684,7 @@ test "stage14 fragment append and append_delta_published shift non-empty pool of
     })
     target.exprs.push(light_cljs.ir.Expr {
         kind: .Let { bindings: t_li_sp, body: light_cljs.ir.ExprId { index: 2 } },
-        span: light_cljs.tokenizer.Span { start: 0, end: 0 },
+        span: katamari.tokenizer.Span { start: 0, end: 0 },
         context: .Value, source_index: 0, compile_half: false
     })
     let t_ep_sp = target.push_expr_pairs([
@@ -4697,7 +4697,7 @@ test "stage14 fragment append and append_delta_published shift non-empty pool of
             branches: t_ep_sp
             default_branch: light_cljs.ir.OptExprId.none()
         },
-        span: light_cljs.tokenizer.Span { start: 0, end: 0 },
+        span: katamari.tokenizer.Span { start: 0, end: 0 },
         context: .Value, source_index: 0, compile_half: false
     })
     target.root = light_cljs.ir.ExprId { index: 4 }
@@ -4742,7 +4742,7 @@ test "stage14 fragment append and append_delta_published shift non-empty pool of
         light_cljs.ir.ExprId { index: shared.exprs + 1 }
     )
     dfrag.exprs.push(light_cljs.ir.Expr {
-        kind: .Do(d_do_sp), span: light_cljs.tokenizer.Span { start: 0, end: 0 },
+        kind: .Do(d_do_sp), span: katamari.tokenizer.Span { start: 0, end: 0 },
         context: .Value, source_index: 0, compile_half: false
     })
     let d_li_sp = dfrag.push_local_init1(light_cljs.ir.LocalInit {
@@ -4751,7 +4751,7 @@ test "stage14 fragment append and append_delta_published shift non-empty pool of
     })
     dfrag.exprs.push(light_cljs.ir.Expr {
         kind: .Let { bindings: d_li_sp, body: light_cljs.ir.ExprId { index: shared.exprs + 2 } },
-        span: light_cljs.tokenizer.Span { start: 0, end: 0 },
+        span: katamari.tokenizer.Span { start: 0, end: 0 },
         context: .Value, source_index: 0, compile_half: false
     })
     let d_ep_sp = dfrag.push_expr_pairs([
@@ -4767,7 +4767,7 @@ test "stage14 fragment append and append_delta_published shift non-empty pool of
             branches: d_ep_sp
             default_branch: light_cljs.ir.OptExprId.none()
         },
-        span: light_cljs.tokenizer.Span { start: 0, end: 0 },
+        span: katamari.tokenizer.Span { start: 0, end: 0 },
         context: .Value, source_index: 0, compile_half: false
     })
     dfrag.root = light_cljs.ir.ExprId { index: shared.exprs + 4 }
@@ -4827,7 +4827,7 @@ test "stage14 fragment append and append_delta_published shift non-empty pool of
     let f_sp = frag.push_expr1(f_e0)
     let f_root = light_cljs.ir.ExprId { index: frag.exprs.len() }
     frag.exprs.push(light_cljs.ir.Expr {
-        kind: .Vector(f_sp), span: light_cljs.tokenizer.Span { start: 0, end: 0 },
+        kind: .Vector(f_sp), span: katamari.tokenizer.Span { start: 0, end: 0 },
         context: .Value, source_index: 0, compile_half: false
     })
     frag.root = f_root
@@ -4850,7 +4850,7 @@ test "stage14 compact_expressions serial and parallel reclaim extra pools" {
     prog.exprs.push(pf_test_num(2.0, 0))
     let dead_e = prog.push_expr2(light_cljs.ir.ExprId { index: 0 }, light_cljs.ir.ExprId { index: 1 })
     prog.exprs.push(light_cljs.ir.Expr {
-        kind: .Vector(dead_e), span: light_cljs.tokenizer.Span { start: 0, end: 0 },
+        kind: .Vector(dead_e), span: katamari.tokenizer.Span { start: 0, end: 0 },
         context: .Value, source_index: 0, compile_half: false
     })
     let dead_li = prog.push_local_init1(light_cljs.ir.LocalInit {
@@ -4859,7 +4859,7 @@ test "stage14 compact_expressions serial and parallel reclaim extra pools" {
     })
     prog.exprs.push(light_cljs.ir.Expr {
         kind: .Let { bindings: dead_li, body: light_cljs.ir.ExprId { index: 2 } },
-        span: light_cljs.tokenizer.Span { start: 0, end: 0 },
+        span: katamari.tokenizer.Span { start: 0, end: 0 },
         context: .Value, source_index: 0, compile_half: false
     })
     let dead_ep = prog.push_expr_pairs([
@@ -4872,7 +4872,7 @@ test "stage14 compact_expressions serial and parallel reclaim extra pools" {
             branches: dead_ep
             default_branch: light_cljs.ir.OptExprId.none()
         },
-        span: light_cljs.tokenizer.Span { start: 0, end: 0 },
+        span: katamari.tokenizer.Span { start: 0, end: 0 },
         context: .Value, source_index: 0, compile_half: false
     })
 
@@ -4883,7 +4883,7 @@ test "stage14 compact_expressions serial and parallel reclaim extra pools" {
     })
     prog.exprs.push(light_cljs.ir.Expr {
         kind: .Let { bindings: live_li, body: light_cljs.ir.ExprId { index: 5 } },
-        span: light_cljs.tokenizer.Span { start: 0, end: 0 },
+        span: katamari.tokenizer.Span { start: 0, end: 0 },
         context: .Value, source_index: 0, compile_half: false
     })
     let live_ep = prog.push_expr_pairs([
@@ -4896,12 +4896,12 @@ test "stage14 compact_expressions serial and parallel reclaim extra pools" {
             branches: live_ep
             default_branch: light_cljs.ir.OptExprId.none()
         },
-        span: light_cljs.tokenizer.Span { start: 0, end: 0 },
+        span: katamari.tokenizer.Span { start: 0, end: 0 },
         context: .Value, source_index: 0, compile_half: false
     })
     let live_root = prog.push_expr1(light_cljs.ir.ExprId { index: 7 })
     prog.exprs.push(light_cljs.ir.Expr {
-        kind: .Do(live_root), span: light_cljs.tokenizer.Span { start: 0, end: 0 },
+        kind: .Do(live_root), span: katamari.tokenizer.Span { start: 0, end: 0 },
         context: .Return, source_index: 0, compile_half: false
     })
     prog.root = light_cljs.ir.ExprId { index: 8 }
@@ -4938,7 +4938,7 @@ test "stage14 compact_expressions serial and parallel reclaim extra pools" {
         pprog.exprs.push(pf_test_num(i.to_f64(), 0))
         let sp = pprog.push_expr1(leaf)
         pprog.exprs.push(light_cljs.ir.Expr {
-            kind: .Vector(sp), span: light_cljs.tokenizer.Span { start: 0, end: 0 },
+            kind: .Vector(sp), span: katamari.tokenizer.Span { start: 0, end: 0 },
             context: .Value, source_index: 0, compile_half: false
         })
     }
@@ -4949,7 +4949,7 @@ test "stage14 compact_expressions serial and parallel reclaim extra pools" {
         let v_sp = pprog.push_expr1(leaf)
         let vec_id = light_cljs.ir.ExprId { index: pprog.exprs.len() }
         pprog.exprs.push(light_cljs.ir.Expr {
-            kind: .Vector(v_sp), span: light_cljs.tokenizer.Span { start: 0, end: 0 },
+            kind: .Vector(v_sp), span: katamari.tokenizer.Span { start: 0, end: 0 },
             context: .Value, source_index: 0, compile_half: false
         })
         let li_sp = pprog.push_local_init1(light_cljs.ir.LocalInit {
@@ -4959,7 +4959,7 @@ test "stage14 compact_expressions serial and parallel reclaim extra pools" {
         let let_id = light_cljs.ir.ExprId { index: pprog.exprs.len() }
         pprog.exprs.push(light_cljs.ir.Expr {
             kind: .Let { bindings: li_sp, body: vec_id },
-            span: light_cljs.tokenizer.Span { start: 0, end: 0 },
+            span: katamari.tokenizer.Span { start: 0, end: 0 },
             context: .Value, source_index: 0, compile_half: false
         })
         let ep_sp = pprog.push_expr_pairs([
@@ -4973,7 +4973,7 @@ test "stage14 compact_expressions serial and parallel reclaim extra pools" {
                 branches: ep_sp
                 default_branch: light_cljs.ir.OptExprId.none()
             },
-            span: light_cljs.tokenizer.Span { start: 0, end: 0 },
+            span: katamari.tokenizer.Span { start: 0, end: 0 },
             context: .Value, source_index: 0, compile_half: false
         })
         live_ids.push(case_id)
@@ -4981,7 +4981,7 @@ test "stage14 compact_expressions serial and parallel reclaim extra pools" {
     let root_sp = pprog.push_expr_slice(live_ids.view_of())
     pprog.root = light_cljs.ir.ExprId { index: pprog.exprs.len() }
     pprog.exprs.push(light_cljs.ir.Expr {
-        kind: .Do(root_sp), span: light_cljs.tokenizer.Span { start: 0, end: 0 },
+        kind: .Do(root_sp), span: katamari.tokenizer.Span { start: 0, end: 0 },
         context: .Return, source_index: 0, compile_half: false
     })
     assert pprog.exprs.len() >= 32768
@@ -5041,7 +5041,7 @@ test "stage14 phase2a ExprKind and Expr compact sizes and helper pools" {
         }]
     })
     prog.exprs.push(light_cljs.ir.Expr {
-        kind: .Fn(dead_fn), span: light_cljs.tokenizer.Span { start: 0, end: 0 }
+        kind: .Fn(dead_fn), span: katamari.tokenizer.Span { start: 0, end: 0 }
         context: .Value, source_index: 0, compile_half: false
     })
     prog.exprs.push(pf_test_num(99.0, 0))
@@ -5052,7 +5052,7 @@ test "stage14 phase2a ExprKind and Expr compact sizes and helper pools" {
     let .Try(cloned_tid) = cloned_try_kind else { assert false; return }
     assert cloned_tid != live_try
     prog.exprs.push(light_cljs.ir.Expr {
-        kind: .Try(cloned_tid), span: light_cljs.tokenizer.Span { start: 0, end: 0 }
+        kind: .Try(cloned_tid), span: katamari.tokenizer.Span { start: 0, end: 0 }
         context: .Value, source_index: 0, compile_half: false
     })
     let live_fn = prog.push_fn_data(light_cljs.ir.FnData {
@@ -5066,12 +5066,12 @@ test "stage14 phase2a ExprKind and Expr compact sizes and helper pools" {
     let prop_id = light_cljs.ir.ExprId { index: prog.exprs.len() }
     prog.exprs.push(light_cljs.ir.Expr {
         kind: .Property { receiver: pf_test_eid(2), property: s0 }
-        span: light_cljs.tokenizer.Span { start: 0, end: 0 }
+        span: katamari.tokenizer.Span { start: 0, end: 0 }
         context: .Value, source_index: 0, compile_half: false
     })
     let fn_id = light_cljs.ir.ExprId { index: prog.exprs.len() }
     prog.exprs.push(light_cljs.ir.Expr {
-        kind: .Fn(live_fn), span: light_cljs.tokenizer.Span { start: 0, end: 0 }
+        kind: .Fn(live_fn), span: katamari.tokenizer.Span { start: 0, end: 0 }
         context: .Value, source_index: 0, compile_half: false
     })
     let live_jt = prog.push_js_template_data(light_cljs.ir.JsTemplateData {
@@ -5080,13 +5080,13 @@ test "stage14 phase2a ExprKind and Expr compact sizes and helper pools" {
     })
     let jt_id = light_cljs.ir.ExprId { index: prog.exprs.len() }
     prog.exprs.push(light_cljs.ir.Expr {
-        kind: .JsTemplate(live_jt), span: light_cljs.tokenizer.Span { start: 0, end: 0 }
+        kind: .JsTemplate(live_jt), span: katamari.tokenizer.Span { start: 0, end: 0 }
         context: .Value, source_index: 0, compile_half: false
     })
     let r_sp = prog.push_expr3(prop_id, fn_id, jt_id)
     prog.root = light_cljs.ir.ExprId { index: prog.exprs.len() }
     prog.exprs.push(light_cljs.ir.Expr {
-        kind: .Do(r_sp), span: light_cljs.tokenizer.Span { start: 0, end: 0 }
+        kind: .Do(r_sp), span: katamari.tokenizer.Span { start: 0, end: 0 }
         context: .Return, source_index: 0, compile_half: false
     })
     provide { std.tasks.Tasks.Deterministic } {

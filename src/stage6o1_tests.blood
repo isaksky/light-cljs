@@ -234,7 +234,7 @@ priv fn run_global_patch_test() -> Result<(), str> {
     p.globals.push(light_cljs.ir.GlobalBinding {
         type_descriptor: false, declared: false, unbound: false, constant: false,
         define: false, boolean_tag: false, metadata: .None,
-        ns: "early.ns", name: "v", span: light_cljs.tokenizer.Span { start: 0, end: 1 }, source_index: 0
+        ns: "early.ns", name: "v", span: katamari.tokenizer.Span { start: 0, end: 1 }, source_index: 0
     })
     let ir = st.insert(ni, "early.ns", "v", light_cljs.ir.GlobalId { index: 0 })
     ni = ir.index
@@ -246,7 +246,7 @@ priv fn run_global_patch_test() -> Result<(), str> {
     let root = light_cljs.ir.ExprId { index: p.exprs.len() }
     p.exprs.push(light_cljs.ir.Expr {
         kind: .Global(light_cljs.ir.GlobalId { index: 0 })
-        span: light_cljs.tokenizer.Span { start: 0, end: 1 }
+        span: katamari.tokenizer.Span { start: 0, end: 1 }
         context: .Return, source_index: 1, compile_half: false
     })
     let cin = light_cljs.artifact_capture.CaptureInput {
@@ -267,7 +267,7 @@ priv fn run_global_patch_test() -> Result<(), str> {
     p2.globals.push(light_cljs.ir.GlobalBinding {
         type_descriptor: false, declared: false, unbound: false, constant: false,
         define: false, boolean_tag: false, metadata: .None,
-        ns: "early.ns", name: "v", span: light_cljs.tokenizer.Span { start: 0, end: 1 }, source_index: 0
+        ns: "early.ns", name: "v", span: katamari.tokenizer.Span { start: 0, end: 1 }, source_index: 0
     })
     let ir2 = st2.insert(ni2, "early.ns", "v", light_cljs.ir.GlobalId { index: 0 })
     ni2 = ir2.index

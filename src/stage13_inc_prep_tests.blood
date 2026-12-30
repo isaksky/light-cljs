@@ -888,9 +888,9 @@ priv fn compile_emit_cached(
     .Ok((move js, move cc.cache_counts, out_key, move inc_key))
 }
 
-priv fn run_batch4e_compiler_identity() -> Result<(), str> needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, bbp.host.sys.BbpHostSys, std.Unsafe } {
+priv fn run_batch4e_compiler_identity() -> Result<(), str> needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, light_cljs.bbp.host.sys.BbpHostSys, std.Unsafe } {
     if std.os.macos() {
-        let uuid = bbp.host.sys.read_macho_uuid()
+        let uuid = light_cljs.bbp.host.sys.read_macho_uuid()
         if uuid.is_none() { return .Err("expected read_macho_uuid() = Some on macOS") }
     }
     let d1 = light_cljs.compile_cache.detect_binary_build_id()
@@ -1046,7 +1046,7 @@ priv fn run_batch4e_ns_reg_frontier() -> Result<(), str> needs { std.sys.Env, st
 test "batch4e binary build id invalidates namespace, output, and inc-prep caches" {
     let res = provide { std.sys.Host, std.tasks.Tasks.Deterministic } {
         provide { std.Unsafe } {
-            provide { bbp.host.sys.BbpHostSys } {
+            provide { light_cljs.bbp.host.sys.BbpHostSys } {
                 run_batch4e_compiler_identity()
             }
         }

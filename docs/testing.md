@@ -115,7 +115,6 @@ See the [generator guide](../benchmarks/generated-project/README.md) for
 workload options and the [benchmark index](../benchmarks/README.md) for
 other suites and historical measurements.
 
-The [Penpot comparison](../benchmarks/penpot-comparison.md) uses the local
-light-cljs port and Penpot's own shadow-cljs build. Its
-[reproduction steps](../benchmarks/penpot-comparison.md#reproduction)
-cover the required checkouts, temporary copies and cache checks.
+The [OSS application comparison suite](../benchmarks/oss-apps/README.md) stages
+and builds pinned real-world projects (Athens Research, Logseq, and Calva) under
+both `light-cljs` and `shadow-cljs`, including Calva's full upstream test suite.

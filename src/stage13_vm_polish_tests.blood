@@ -143,7 +143,7 @@ test "stage13 P1-2 builtin constructor names, Error.name descriptor, and object 
     provide { std.sys.Host } {
         provide { std.os.Libc } {
             provide { std.Unsafe } {
-                provide { bbp.host.sys.BbpHostSys } {
+                provide { light_cljs.bbp.host.sys.BbpHostSys } {
                     let opts = light_cljs.eval_cli.EvalCliOptions.new(false)
                     let mode = light_cljs.eval_cli.EvalSourceMode { stdin_eof_only: false, stream_io: false }
                     match light_cljs.eval_cli.eval_cljs_source_mode("<text>.cljs", "(pr-str [(.-name (.-constructor (js/Error. \"x\"))) (pr-str (js/Error. \"x\")) (pr-str (js/Map.))])", opts, mode) {
@@ -175,7 +175,7 @@ test "stage13 P1-3 lone UTF-16 surrogates escaped in eval, session, and REPL pri
     provide { std.sys.Host } {
         provide { std.os.Libc } {
             provide { std.Unsafe } {
-                provide { bbp.host.sys.BbpHostSys } {
+                provide { light_cljs.bbp.host.sys.BbpHostSys } {
                     let opts = light_cljs.eval_cli.EvalCliOptions.new(false)
                     let mode = light_cljs.eval_cli.EvalSourceMode { stdin_eof_only: false, stream_io: false }
                     match light_cljs.eval_cli.eval_cljs_source_mode("<text>.cljs", "(pr-str [(str \"a\" \"\\uDC00\" \"b\") (re-find #\"[\\uD83D\\uDE80]\" \"🚀\")])", opts, mode) {
@@ -335,7 +335,7 @@ test "stage13 CLJS VM intrinsics: defrecord lookup, peek/pop/swap!, atom, hash-s
     provide { std.sys.Host } {
         provide { std.os.Libc } {
             provide { std.Unsafe } {
-                provide { bbp.host.sys.BbpHostSys } {
+                provide { light_cljs.bbp.host.sys.BbpHostSys } {
                     let opts = light_cljs.eval_cli.EvalCliOptions.new(false)
                     let mode = light_cljs.eval_cli.EvalSourceMode { stdin_eof_only: false, stream_io: false }
                     let src = "(do (defrecord Pair [a b]) (defrecord Wide16 [f0 f1 f2 f3 f4 f5 f6 f7 f8 f9 f10 f11 f12 f13 f14 f15]) (let [p (->Pair 10 20) w (->Wide16 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15) f1 (fn [] 1) f2 (fn [] 2) m {:a 1 :b 2} fm {f1 :one f2 :two} s (atom [1 2 3]) hs (conj #{1 2 3 4 5 6 7 8} 9 10 10 nil) c (atom 0)] (swap! s pop) (swap! s conj 99) (swap! c inc) (swap! c inc) (swap! c dec) (pr-str [(:a p) (:b p) (:missing p :fb) (get (assoc p :extra 77) :extra) (:f15 w) (get fm f1) (get fm f2) (not= (hash f1) (hash f2)) (= (hash m) (hash {:b 2 :a 1})) (count hs) (contains? hs 9) (contains? hs nil) (count (conj hs 11)) (peek @s) @s @c (peek (list 7 8)) (pop (list 7 8)) (peek []) (pos? 1) (pos? 0) (zero? 0) (not nil) (not false) (not 0) (identical? :a :a) (counted? [1]) (counted? \"ab\") (sequential? [1]) (sequential? {}) (coll? #{1}) (chunked-seq? (list 1)) (record? p) (record? {})])))"

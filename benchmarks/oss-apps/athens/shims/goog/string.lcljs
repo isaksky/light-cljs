@@ -1,0 +1,25 @@
+(ns goog.string
+  (:refer-clojure :exclude [format]))
+
+(defn isNumeric [s]
+  (boolean (and (string? s) (re-matches #"[0-9]+" s))))
+
+(defn startsWith [s prefix]
+  (.startsWith (str s) (str prefix)))
+
+(defn endsWith [s suffix]
+  (.endsWith (str s) (str suffix)))
+
+(defn format [fmt & args]
+  (let [i (atom 0)]
+    (.replace (str fmt)
+              #"%(?:\.(\d+))?([sdfi])"
+              (fn [_ prec kind]
+                (let [v (nth args @i "")]
+                  (swap! i inc)
+                  (case kind
+                    ("d" "i") (str (js/Math.trunc (js/Number v)))
+                    "f" (if prec
+                          (.toFixed (js/Number v) (js/parseInt prec 10))
+                          (str (js/Number v)))
+                    (str v)))))))

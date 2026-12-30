@@ -1,0 +1,16 @@
+(ns goog.dom)
+
+(defn getElement [el]
+  (if (string? el)
+    (.getElementById js/document el)
+    el))
+
+(defn setProperties [el props]
+  (when (and el props)
+    (doseq [k (js/Object.keys props)]
+      (let [v (aget props k)]
+        (cond
+          (= k "class") (set! (.-className el) v)
+          (= k "for") (set! (.-htmlFor el) v)
+          (= k "style") (set! (.-cssText (.-style el)) v)
+          :else (.setAttribute el k v))))))

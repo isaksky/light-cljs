@@ -12,8 +12,8 @@ namespace light_cljs.parallel_top_level
 // work items run on pooled `light_cljs.compilation_session.EngineWorkerSlot`
 // workers with incremental macro GSP deltas.
 
-pub const LOOKAHEAD: u64 = 256
-pub const MAX_BUFFERED: u64 = 64
+pub const LOOKAHEAD: u64 = 512
+pub const MAX_BUFFERED: u64 = 256
 pub const NEAR_LOOKAHEAD: u64 = 64
 pub const MAX_RETRIES: u8 = 2
 
@@ -49,6 +49,7 @@ pub struct TopLevelFileDesc {
     pub syntax_dep_prefixes: Vec<str>
     pub top_level_hard_deps: Vec<str>
     pub has_tagged: bool
+    pub has_protocol: bool
     pub has_coordinator_form: bool
     pub has_deferred_coordinator_form: bool
     pub top_ops: Vec<str>
@@ -272,6 +273,8 @@ pub struct TopLevelResultMsg {
 }
 
 pub struct ParallelTopLevel {
+    whole: bool = false
+    priority: Vec<u64> = []
     workers: u64
     engine_workers: u64
     max_in_flight: u64
@@ -291,6 +294,8 @@ pub struct ParallelTopLevel {
     class_cache_readers: Vec<u64>
     class_cache_val: Vec<TopLevelClass>
     ready: Map<u64, TopLevelOutcome>
+    pub ready_bytes: u64 = 0
+    pub ready_units: u64 = 0
     pub in_flight: u64
     pub in_flight_engine: u64
     warn_engine_quota: u64
@@ -338,6 +343,21 @@ pub fn ParallelTopLevel.new(workers: u64, engine_workers: u64) -> ParallelTopLev
     }
 }
 
+// Reaching the end of the lookahead window does not imply all work was
+// dispatched. A blocked dependency can still create work for a parked engine.
+pub fn ParallelTopLevel.no_pending_from(p: ParallelTopLevel, index: u64) -> bool {
+    for i in index..p.states.len() {
+        if p.states[i] == .Pending { return false }
+    }
+    true
+}
+
+pub fn ParallelTopLevel.enable_whole_namespaces(mut p: ParallelTopLevel) {
+    assert p.indexed_len == 0
+    p.whole = true
+    p.max_in_flight = p.workers * 3
+}
+
 pub fn ParallelTopLevel.set_pre_registered_barriers(mut p: ParallelTopLevel, indices: [u64]) {
     for i in 0..indices.len() {
         let _ = p.pre_registered_barriers.insert(indices[i])
@@ -350,12 +370,34 @@ pub fn ParallelTopLevel.clear_barrier(mut p: ParallelTopLevel, m_idx: u64) {
         p.ns_is_barrier[m_idx] = false
         for di in 0..p.dependents[m_idx].len() {
             let dep = p.dependents[m_idx][di]
+            if p.whole { p.force_engine[dep] = true }
             if p.unmet_deps[dep] > 0 {
                 p.unmet_deps[dep] -= 1
             }
         }
         p.dependents[m_idx].clear()
     }
+}
+
+// Prefer long-running work within bounded windows. Large namespace
+// bodies near the end of the graph should not start on an empty pool.
+// The coordinator still consumes results in exact source order.
+const DISPATCH_WINDOW: u64 = 128
+
+priv fn compare_cost(a: u64, b: u64) -> Ordering {
+    if a < b { .Less } else if a > b { .Greater } else { .Equal }
+}
+
+pub fn ParallelTopLevel.plan_dispatch(mut p: ParallelTopLevel, sizes: [u64]) {
+    let order: Vec<u64> = Vec.with_capacity(sizes.len())
+    for i in 0..sizes.len() { order.push(i) }
+    order.sort_by({ a, b =>
+        let win = compare_cost(a / DISPATCH_WINDOW, b / DISPATCH_WINDOW)
+        if win != .Equal { win }
+        else if sizes[a] != sizes[b] { compare_cost(sizes[b], sizes[a]) }
+        else { compare_cost(a, b) }
+    })
+    p.priority = move order
 }
 
 pub fn ParallelTopLevel.indexed_len(p: ParallelTopLevel) -> u64 {
@@ -365,7 +407,7 @@ pub fn ParallelTopLevel.indexed_len(p: ParallelTopLevel) -> u64 {
 pub fn ParallelTopLevel.admit_engine_workers(mut p: ParallelTopLevel, admitted: u64) {
     p.engine_workers = admitted
     p.max_in_flight_engine = if admitted > 0 {
-        let cap = admitted * 2
+        let cap = if p.whole { admitted * 3 } else { admitted * 2 }
         if cap < 16 { 16 } else { cap }
     } else {
         0
@@ -395,20 +437,21 @@ pub fn ParallelTopLevel.has_ready_engine_candidate(
     warning_mode: bool
     skip_names: Set<str>
 ) -> bool {
-    let end = if current_index + 1 + LOOKAHEAD < total_len { current_index + 1 + LOOKAHEAD } else { total_len }
+    let window = if p.whole { 2 * LOOKAHEAD } else { LOOKAHEAD }
+    let end = std.num.min(current_index + 1 + window, total_len)
     if current_index + 1 >= end { return false }
     for j in (current_index + 1)..end {
         if p.states[j] != .Pending || p.unmet_deps[j] != 0 { continue }
         let file = files[j]
         if skip_names.contains(file.name) { continue }
-        let cls: TopLevelClass = if p.force_engine[j] {
+        let cls: TopLevelClass = if p.force_engine[j] && !(p.whole && (file.has_coordinator_form || file.has_deferred_coordinator_form)) {
             .Engine
         } else if p.class_cache_valid[j]
             && p.class_cache_macro_ver[j] == macro_version
             && p.class_cache_readers[j] == data_readers_now {
             p.class_cache_val[j]
         } else {
-            let computed = classify_top_level(file, known_macros, data_readers_now, warning_mode)
+            let computed = classify_top_level(file, known_macros, data_readers_now, warning_mode || p.whole)
             p.class_cache_valid[j] = true
             p.class_cache_macro_ver[j] = macro_version
             p.class_cache_readers[j] = data_readers_now
@@ -471,7 +514,7 @@ priv fn add_dep_edge(
 
 priv fn collect_syntax_dep_prefixes(
     source: str
-    syntax: light_cljs.parser.SyntaxTree
+    syntax: katamari.syntax.SyntaxTree
     mut seen_prefixes: Set<str>
     mut out: Vec<str>
 ) {
@@ -546,7 +589,8 @@ priv fn build_hard_deps(
 /// Incrementally index newly loaded namespaces into the strict forward DAG
 /// (`dep < j`). Cycles preserve exact `--jobs 1` DFS postorder automatically.
 /// Non-macro namespaces only wait on dependencies referenced at top-level
-/// (or via `:refer`/`:import`), plus any required macro/coordinator namespace.
+/// (including referred calls and imports), plus each macro provider. Other
+/// :refer declarations are checked against the published prefix at commit.
 pub fn ParallelTopLevel.extend_graph(mut p: ParallelTopLevel, new_files: [TopLevelFileDesc]) {
     if new_files.is_empty() { return }
     let old_len = p.indexed_len
@@ -568,7 +612,7 @@ pub fn ParallelTopLevel.extend_graph(mut p: ParallelTopLevel, new_files: [TopLev
         let j = old_len + off
         let f = new_files[off]
         p.ns_index.insert(f.name.clone(), j)
-        p.ns_is_barrier[j] = f.has_coordinator_form || f.has_deferred_coordinator_form
+        p.ns_is_barrier[j] = f.has_coordinator_form || f.has_deferred_coordinator_form || (p.whole && f.has_protocol)
     }
     p.index_edges(old_len, new_files)
     p.indexed_len = new_len
@@ -588,7 +632,7 @@ pub fn ParallelTopLevel.refresh_unstarted_descs(
         if j < current_index || p.states[j] != .Pending { continue }
         let f = files[j]
         p.ns_is_barrier[j] = !p.pre_registered_barriers.contains(j)
-            && (f.has_coordinator_form || f.has_deferred_coordinator_form)
+            && (f.has_coordinator_form || f.has_deferred_coordinator_form || (p.whole && f.has_protocol))
         p.class_cache_valid[j] = false
         if j < first { first = j }
     }
@@ -630,7 +674,7 @@ priv fn ParallelTopLevel.index_edges(mut p: ParallelTopLevel, start: u64, files:
             for hi in 0..f.top_level_hard_deps.len() {
                 let hns = f.top_level_hard_deps[hi]
                 if p.ns_index.lookup(hns) is .Some(dep) {
-                    if p.pre_registered_barriers.contains(dep) { continue }
+                    if (p.whole && !p.ns_is_barrier[dep]) || p.pre_registered_barriers.contains(dep) { continue }
                 }
                 add_dep_edge(hns, j, published_count, p.ns_index, mut seen, mut p.dependents, mut p.unmet_deps, mut p.max_dep_index)
             }
@@ -654,7 +698,7 @@ priv fn ParallelTopLevel.index_edges(mut p: ParallelTopLevel, start: u64, files:
     }
 }
 
-priv fn unwrap_meta(syntax: light_cljs.parser.SyntaxTree, node_in: light_cljs.parser.NodeId) -> light_cljs.parser.NodeId {
+priv fn unwrap_meta(syntax: katamari.syntax.SyntaxTree, node_in: katamari.syntax.NodeId) -> katamari.syntax.NodeId {
     let node = node_in
     while syntax.nodes[node.index].kind is .Metadata { target, .. } {
         node = target
@@ -662,7 +706,7 @@ priv fn unwrap_meta(syntax: light_cljs.parser.SyntaxTree, node_in: light_cljs.pa
     node
 }
 
-priv fn metadata_has_macro(source: str, syntax: light_cljs.parser.SyntaxTree, node: light_cljs.parser.NodeId) -> bool {
+priv fn metadata_has_macro(source: str, syntax: katamari.syntax.SyntaxTree, node: katamari.syntax.NodeId) -> bool {
     match syntax.nodes[node.index].kind {
         .Keyword { .. } => {
             let sp = syntax.nodes[node.index].span
@@ -670,7 +714,8 @@ priv fn metadata_has_macro(source: str, syntax: light_cljs.parser.SyntaxTree, no
             let txt: view str = source[sp.start..sp.end]
             txt == ":macro"
         }
-        .Collection { kind: .Map, children } => {
+        .Collection { kind: .Map, children: range } => {
+            let children = syntax.child_slice(range)
             let pairs = children.len() / 2
             for pi in 0..pairs {
                 let ksp = syntax.nodes[children[pi * 2].index].span
@@ -714,10 +759,11 @@ priv fn is_deferred_def_op(op: str) -> bool {
         || op == "extend-type" || op == "extend-protocol" || op == "defmulti" || op == "defmethod"
 }
 
-priv fn is_fn_literal(source: str, syntax: light_cljs.parser.SyntaxTree, node_in: light_cljs.parser.NodeId) -> bool {
+priv fn is_fn_literal(source: str, syntax: katamari.syntax.SyntaxTree, node_in: katamari.syntax.NodeId) -> bool {
     let node = unwrap_meta(syntax, node_in)
     match syntax.nodes[node.index].kind {
-        .Collection { kind: .List, children } => {
+        .Collection { kind: .List, children: range } => {
+            let children = syntax.child_slice(range)
             if children.is_empty() { return false }
             let head = unwrap_meta(syntax, children[0])
             if !(syntax.nodes[head.index].kind is .Symbol) { return false }
@@ -739,8 +785,8 @@ priv fn is_fn_literal(source: str, syntax: light_cljs.parser.SyntaxTree, node_in
 
 priv fn scan_form_summary(
     source: str
-    syntax: light_cljs.parser.SyntaxTree
-    node_in: light_cljs.parser.NodeId
+    syntax: katamari.syntax.SyntaxTree
+    node_in: katamari.syntax.NodeId
     in_deferred: bool
     mut has_coord: bool
     mut has_def_coord: bool
@@ -770,7 +816,8 @@ priv fn scan_form_summary(
                 }
             }
         }
-        .Collection { kind: .List, children } => {
+        .Collection { kind: .List, children: range } => {
+            let children = syntax.child_slice(range)
             if children.is_empty() { return }
             let head = unwrap_meta(syntax, children[0])
             if !(syntax.nodes[head.index].kind is .Symbol) {
@@ -866,7 +913,8 @@ priv fn scan_form_summary(
                 scan_form_summary(source, syntax, children[ci], in_deferred, mut has_coord, mut has_def_coord, mut seen_top, mut top_ops, mut seen_def, mut deferred_ops, mut seen_top_pref, mut top_dep_prefixes)
             }
         }
-        .Collection { children, .. } => {
+        .Collection { children: range, .. } => {
+            let children = syntax.child_slice(range)
             for ci in 0..children.len() {
                 scan_form_summary(source, syntax, children[ci], in_deferred, mut has_coord, mut has_def_coord, mut seen_top, mut top_ops, mut seen_def, mut deferred_ops, mut seen_top_pref, mut top_dep_prefixes)
             }
@@ -884,7 +932,7 @@ priv fn scan_form_summary(
 
 priv fn scan_half_summary(
     source: str
-    syntax: light_cljs.parser.SyntaxTree
+    syntax: katamari.syntax.SyntaxTree
     mut seen_prefixes: Set<str>
     mut dep_prefixes: Vec<str>
     mut has_tagged: bool
@@ -914,7 +962,7 @@ priv fn scan_half_summary(
 pub fn TopLevelFileDesc.from_syntax(
     name: str
     source: str
-    syntax: light_cljs.parser.SyntaxTree
+    syntax: katamari.syntax.SyntaxTree
     move aliases: Vec<light_cljs.analyzer.AliasPair>
     move r#requires: Vec<str>
     move namespace_imports: Vec<(str, str)>
@@ -944,6 +992,7 @@ pub fn TopLevelFileDesc.from_syntax(
         syntax_dep_prefixes: move dep_prefixes
         top_level_hard_deps: move top_level_hard_deps
         has_tagged
+        has_protocol: source.contains("defprotocol")
         has_coordinator_form: has_coord
         has_deferred_coordinator_form: has_def_coord
         top_ops: move top_ops
@@ -954,9 +1003,9 @@ pub fn TopLevelFileDesc.from_syntax(
 pub fn TopLevelFileDesc.from_syntax_two_half(
     name: str
     source: str
-    syntax: light_cljs.parser.SyntaxTree
+    syntax: katamari.syntax.SyntaxTree
     ch_source: str
-    ch_syntax: light_cljs.parser.SyntaxTree
+    ch_syntax: katamari.syntax.SyntaxTree
     move aliases: Vec<light_cljs.analyzer.AliasPair>
     move r#requires: Vec<str>
     move namespace_imports: Vec<(str, str)>
@@ -987,6 +1036,7 @@ pub fn TopLevelFileDesc.from_syntax_two_half(
         syntax_dep_prefixes: move dep_prefixes
         top_level_hard_deps: move top_level_hard_deps
         has_tagged
+        has_protocol: source.contains("defprotocol")
         has_coordinator_form: has_coord
         has_deferred_coordinator_form: has_def_coord
         top_ops: move top_ops
@@ -1051,7 +1101,7 @@ pub fn ParallelTopLevel.reap_one(
             }
         }
         .NeedCoordinator { retry } => {
-            if retry && idx > current_index && p.retries[idx] < MAX_RETRIES {
+            if !p.whole && retry && idx > current_index && p.retries[idx] < MAX_RETRIES {
                 p.retries[idx] += 1
                 p.states[idx] = .Pending
             } else {
@@ -1059,6 +1109,10 @@ pub fn ParallelTopLevel.reap_one(
             }
         }
         .Ready(done) => {
+            if p.whole {
+                p.ready_bytes += done.view().publication.completed_bytes
+                p.ready_units += done.view().publication.completed_units
+            }
             p.ready.insert(idx, .Ready(move done))
         }
     }
@@ -1109,7 +1163,8 @@ priv fn select_dispatch_indices_inner(
     }
     let buffered_full = p.ready.len() >= MAX_BUFFERED
     let has_engine_room = p.in_flight_engine < p.max_in_flight_engine
-    let win = if buffered_full && !has_engine_room { NEAR_LOOKAHEAD } else { LOOKAHEAD }
+    let win = if buffered_full && !has_engine_room { NEAR_LOOKAHEAD } else if p.whole { 2 * LOOKAHEAD } else { LOOKAHEAD }
+    let limit = if p.whole { MAX_BUFFERED * 3 } else { MAX_BUFFERED * 2 }
     let start = if include_current { current_index } else { current_index + 1 }
     let end = if current_index + 1 + win < total_len { current_index + 1 + win } else { total_len }
     if start >= end {
@@ -1118,19 +1173,24 @@ priv fn select_dispatch_indices_inner(
     let chosen: Vec<(u64, bool)> = []
     let planned_flight = p.in_flight
     let planned_eng = p.in_flight_engine
-    for j in start..end {
+    let sorted = !p.priority.is_empty()
+    let low = if sorted { start / DISPATCH_WINDOW * DISPATCH_WINDOW } else { start }
+    let high = if sorted { std.num.min(total_len, (end + DISPATCH_WINDOW - 1) / DISPATCH_WINDOW * DISPATCH_WINDOW) } else { end }
+    for k in low..high {
         if planned_flight >= p.max_in_flight { break }
+        let j = if k < p.priority.len() { p.priority[k] } else { k }
+        if j < start || j >= end { continue }
         if p.states[j] != .Pending || p.unmet_deps[j] != 0 { continue }
         let file = files[j]
         if skip_names.contains(file.name) { continue }
-        let cls: TopLevelClass = if p.force_engine[j] {
+        let cls: TopLevelClass = if p.force_engine[j] && !(p.whole && (file.has_coordinator_form || file.has_deferred_coordinator_form)) {
             .Engine
         } else if p.class_cache_valid[j]
             && p.class_cache_macro_ver[j] == macro_version
             && p.class_cache_readers[j] == data_readers_now {
             p.class_cache_val[j]
         } else {
-            let computed = classify_top_level(file, known_macros, data_readers_now, warning_mode)
+            let computed = classify_top_level(file, known_macros, data_readers_now, warning_mode || p.whole)
             p.class_cache_valid[j] = true
             p.class_cache_macro_ver[j] = macro_version
             p.class_cache_readers[j] = data_readers_now
@@ -1147,7 +1207,7 @@ priv fn select_dispatch_indices_inner(
         } else if buffered_full && j >= current_index + 1 + NEAR_LOOKAHEAD {
             continue
         }
-        if p.ready.len() >= MAX_BUFFERED * 2 && j >= current_index + 1 + NEAR_LOOKAHEAD {
+        if p.ready.len() >= limit && j >= current_index + 1 + NEAR_LOOKAHEAD {
             continue
         }
         if warning_mode {
@@ -1196,13 +1256,14 @@ pub fn ParallelTopLevel.is_fresh(
     data_readers_now: u64
 ) -> bool {
     if done.snap_foreign_epoch != p.foreign_mutation_epoch { return false }
+    if !analysis.refers_available(done.publication) { return false }
     if done.snap_data_readers != data_readers_now { return false }
     let _ = macro_version_now
     if done.entered_engine && done.snap_env_bundles != env_bundles_now { return false }
     if done.entered_engine && analysis.uses_classify() && done.snap_globals_len != analysis.globals_len() { return false }
-    if analysis.has_global_in_namespace_since(done.snap_globals_len, ns_name) { return false }
-    if analysis.has_any_global_key_since(done.snap_globals_len, done.publication.added_global_keys.view_of()) {
-        return false
+    if analysis.has_global_in_namespace_since(done.snap_globals_len, ns_name)
+        || analysis.has_any_global_key_since(done.snap_globals_len, done.publication.added_global_keys.view_of()) {
+        if !analysis.only_lazy_reservations(done.snap_globals_len, done.publication) { return false }
     }
     if done.snap_index < index {
         for pi in done.snap_index..index {
@@ -1233,6 +1294,10 @@ pub fn ParallelTopLevel.take_ready(
     match outcome {
         .Ready(done_box) => {
             let done = std.Box.take(mut done_box)
+            if p.whole {
+                p.ready_bytes -= done.publication.completed_bytes
+                p.ready_units -= done.publication.completed_units
+            }
             if p.is_fresh(index, ns_name, done, analysis, macro_version_now, env_bundles_now, data_readers_now) {
                 p.published_parallel_count += 1
                 .Some(move done.publication)

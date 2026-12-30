@@ -1,0 +1,5 @@
+(ns com.cognitect.transit.types
+  (:require [athens-port.transit-host :as th]))
+
+(def UUID th/TransitUUID)
+(def TaggedValue th/TaggedValue)

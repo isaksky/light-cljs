@@ -89,7 +89,7 @@ priv fn assert_node_parity(src: str, expected: str) needs { std.sys.Env, std.sys
     }
 }
 
-priv fn eval_bbp(src: str) -> str needs { std.sys.Host, std.os.Libc, std.Unsafe, bbp.host.sys.BbpHostSys } {
+priv fn eval_bbp(src: str) -> str needs { std.sys.Host, std.os.Libc, std.Unsafe, light_cljs.bbp.host.sys.BbpHostSys } {
     let opts = light_cljs.eval_cli.EvalCliOptions.new(false)
     let mode = light_cljs.eval_cli.EvalSourceMode { stdin_eof_only: false, stream_io: false }
     match light_cljs.eval_cli.eval_cljs_source_mode("<jolt-opt-bbp>.cljs", src, opts, mode) {
@@ -589,6 +589,97 @@ test "stage14 count re-seq lowers to reSeqCount and count name lowers to .length
     }
 }
 
+test "advanced regex sites preserve flags, lastIndex and runtime errors" {
+    let src = """
+    (let [make (fn [] (re-pattern "(?gi)a"))
+          a (make) b (make)]
+      [(.test a "A") (.-lastIndex a) (.-lastIndex b) (identical? a b)
+       (.test #"\\d+" "42") (.test (re-pattern "") "x")
+       (.test (re-pattern "a/b") "a/b")
+       (try (re-pattern "[") false (catch :default _ true))
+       (try (re-pattern "(?ii)a") false (catch :default _ true))])
+    """
+    let js = compile_advanced_js("(js/console.log $src)", true)
+    assert js.contains("/a/gi")
+    assert js.contains("/\\d+/")
+    provide { std.sys.Host } {
+        assert_node_parity(src, "[true 1 0 false true true true true true]")
+    }
+}
+
+test "record marker escape leaves unrelated protocol fast paths available" {
+    let src = """
+    (let [p IRecord
+          was-record (record? 7)]
+      (aset p "number" true)
+      [was-record (record? 7) (record? []) (meta (with-meta [] {:x 1})) (first [42])])
+    """
+    let js = compile_advanced_js("(js/console.log $src)", true)
+    assert js.contains("hostExtRecordEscaped")
+    assert !js.contains("hostExt.p0 = hostExt.p1 = -1")
+    provide { std.sys.Host } {
+        assert_node_parity(src, "[false true false {:x 1} 42]")
+    }
+}
+
+test "record keyword sites dispatch on the actual receiver" {
+    let code = """
+    (defrecord Box [payload])
+    (defn read-value [x] (:payload x))
+    """
+    let js = compile_advanced_js("$code (js/console.log read-value (->Box 5))", true)
+    assert js.contains("?.cljs$$lang$$kind")
+    let src = """
+    $code
+    (let [box (->Box 42)
+          obj (specify! (js-obj) ILookup
+                (-lookup ([_ k] (name k)) ([_ k nf] nf)))]
+      [(read-value box)
+       (read-value {:payload false}) (read-value {:payload 3})
+       (read-value nil) (read-value []) (read-value obj)
+       (:ns/payload box) (:payload (assoc box :payload nil) :missing)])
+    """
+    provide { std.sys.Host } {
+        assert_node_parity(src, "[42 false 3 nil nil \"payload\" nil nil]")
+    }
+}
+
+test "indexed reads and symbol metadata honor extensions and copy semantics" {
+    let src = """
+    (extend-type string IIndexed
+      (-nth ([s i] (str "index" i)) ([s i nf] nf)))
+    (extend-type default IIndexed (-nth ([_ i] :fallback) ([_ i nf] nf)))
+    (let [s (symbol "foo" "bar")
+          stamped (-with-meta s {:where 1})
+          copy (-with-meta stamped (meta stamped))
+          x (specify! (js-obj) IIndexed (-nth ([_ i] (inc i)) ([_ i nf] nf)))]
+      [(-nth [1 2] 1) (-nth "abc" 1) (-nth x 4)
+       (-nth (transient {:a 1}) 0) (-nth (transient #{42}) 0) (-nth (transient [:ok]) 0)
+       (str copy) (meta s) (meta copy) (= (hash copy) (hash s))
+       (identical? copy stamped)])
+    """
+    provide { std.sys.Host } {
+        assert_node_parity(src, "[2 \"index1\" 5 :fallback :fallback :ok \"foo/bar\" nil {:where 1} true false]")
+    }
+}
+
+test "clj->js keeps custom encoders and traverses lists and chunks in order" {
+    let src = """
+    (let [x (specify! (js-obj) IEncodeJS
+              (-clj->js [_] "encoded") (-key->js [_] "key"))
+          v (specify! [42] IEncodeJS
+              (-clj->js [_] "vector") (-key->js [_] "v"))
+          result (clj->js [(list :a 'ns/b x) (vec (range 65)) {:k x} v]
+                         :keyword-fn (fn [k] (str k)))]
+      [(aget result 0 0) (aget result 0 1) (aget result 0 2)
+       (.-length (aget result 1)) (aget result 1 32) (aget result 1 64)
+       (aget result 2 ":k") (aget result 3)])
+    """
+    provide { std.sys.Host } {
+        assert_node_parity(src, "[\":a\" \"ns/b\" \"encoded\" 65 32 64 \"encoded\" \"vector\"]")
+    }
+}
+
 // 6. Parameter-base assoc chain fusion (edit_analysis.blood)
 
 test "stage14 parameter-base assoc chain fuses to assocKeywords with metadata and type safety" {
@@ -731,7 +822,7 @@ test "stage14 jolt opt bbp vs jsc differential parity" {
     provide { std.sys.Host } {
         provide { std.os.Libc } {
             provide { std.Unsafe } {
-                provide { bbp.host.sys.BbpHostSys } {
+                provide { light_cljs.bbp.host.sys.BbpHostSys } {
                     provide { light_cljs.jsc_host.JscFfi } {
                         let bbp_res = eval_bbp(src)
                         let expected = "\"[20 12 10 true 99 :nf {:x 1, nil 7} {:a {:b 6}} [1 4 9] [[1 0] [1 1] [2 0] [2 1]] [] [nil {:a 1} nil \\\"bar\\\" \\\"foo\\\" nil] [3 3 5] {:m true} true [\\\"POST\\\" :def]]\""

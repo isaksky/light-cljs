@@ -1,3 +1,0 @@
-render: application body matches phase29 outside embedded runtime; complete output passes node --check.
-main-none: application body matches phase29 outside embedded runtime; complete output passes node --check.
-main-advanced: application body matches phase29 outside embedded runtime; complete output passes node --check.

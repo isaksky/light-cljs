@@ -1,0 +1,3 @@
+# Cached shadow-cljs artifacts, staging, and local benchmark reports.
+work/
+out/

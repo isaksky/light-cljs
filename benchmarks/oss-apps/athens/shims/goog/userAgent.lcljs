@@ -1,0 +1,16 @@
+(ns goog.userAgent)
+
+(def GECKO false)
+(def WEBKIT false)
+(def IE false)
+(def EDGE false)
+(def MAC false)
+(def WINDOWS false)
+(def LINUX false)
+(def PLATFORM "")
+(def VERSION "0")
+
+(defn getUserAgentString []
+  (if (and (exists? js/navigator) (.-userAgent js/navigator))
+    (.-userAgent js/navigator)
+    ""))

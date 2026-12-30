@@ -27,8 +27,8 @@ third-party standard library is bundled; caller-supplied library sources compile
 through the same language surface. Package resolution and bundling are out of
 scope.
 
-The [compiler cost report](../benchmarks/compiler.md) measures compiler phases,
-emitted bytes and runtime operation costs.
+The [benchmark index](../benchmarks/README.md) covers the main comparison suites
+and runtime micro-benchmarks.
 
 ## Pipeline and ownership
 

@@ -186,6 +186,26 @@
 (defmethod report [::default :end-test-all-vars] [m])
 (defmethod report [::default :end-test-vars] [m])
 
+(defn file-and-line
+  "Extract {:file :line :column} from a JS Error stack frame at depth,
+  falling back to exception properties."
+  [exception depth]
+  (let [stack (when exception (.-stack exception))
+        line (when (string? stack)
+               (some-> stack
+                       (.split "\n")
+                       (aget depth)
+                       (.trim)))]
+    (if-let [m (when (string? line)
+                 (or (re-find #"\((.+):(\d+):(\d+)\)$" line)
+                     (re-find #"at\s+(.+):(\d+):(\d+)$" line)
+                     (re-find #"@(.+):(\d+):(\d+)$" line)))]
+      {:file (nth m 1)
+       :line (js/parseInt (nth m 2) 10)
+       :column (js/parseInt (nth m 3) 10)}
+      {:file (when exception (.-fileName exception))
+       :line (when exception (.-lineNumber exception))})))
+
 (defn do-report
   "Reports event m. Assertions put their source location (:file, :line
   and :column) in m when they expand, so no stack trace is read here."

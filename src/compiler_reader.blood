@@ -5,21 +5,20 @@ namespace light_cljs.compiler_reader
 // =============================================================================
 
 pub struct ParsedWithDiscards {
-    pub tree: light_cljs.parser.SyntaxTree
-    pub discards: Vec<light_cljs.parser.NodeId>
+    pub tree: katamari.syntax.SyntaxTree
+    pub discards: Vec<katamari.syntax.NodeId>
 }
 
 @overflow(wrap)
-pub fn parse_retaining_discards(bytes: [u8]) -> ParsedWithDiscards fails { light_cljs.parser.ParseError } {
-    let p = light_cljs.parser.Parser.with_capacity(bytes.len() / 6 + 8).retaining_discards()
-    let roots: Vec<light_cljs.parser.NodeId> = Vec.with_capacity(bytes.len() / 128 + 4)
+pub fn parse_retaining_discards(bytes: [u8]) -> ParsedWithDiscards fails { katamari.syntax.ParseError } {
+    let p = katamari.syntax.Parser.with_capacity(bytes.len() / 6 + 8, light_cljs.parser.features()).retaining_discards()
+    let roots: Vec<katamari.syntax.NodeId> = Vec.with_capacity(bytes.len() / 128 + 4)
     while p.read_form(bytes)? is .Some(id) {
         roots.push(id)
     }
     let discards = std.mem.take(mut p.discarded)
-    let nodes = p.into_nodes()
     ParsedWithDiscards {
-        tree: light_cljs.parser.SyntaxTree { nodes, roots },
+        tree: p.into_tree(move roots),
         discards
     }
 }
@@ -28,29 +27,29 @@ pub fn parse_retaining_discards(bytes: [u8]) -> ParsedWithDiscards fails { light
 pub struct ReaderWarning {
     pub kind: str
     pub message: str
-    pub span: light_cljs.tokenizer.Span
+    pub span: katamari.tokenizer.Span
 }
 
 @derive(Eq, Show)
 pub struct SelectionError {
-    pub span: light_cljs.tokenizer.Span
+    pub span: katamari.tokenizer.Span
     pub message: str
 }
 
 /// Whether a reader conditional's branch with this feature keyword is selected.
 pub fn selects(feature: str) -> bool {
-    feature == ":lcljs" || feature == ":cljs" || feature == ":default"
+    light_cljs.parser.features().selects(feature)
 }
 
 priv struct SelectionState {
-    suppressed: Vec<light_cljs.tokenizer.Span>
-    discards: Vec<light_cljs.parser.NodeId>
+    suppressed: Vec<katamari.tokenizer.Span>
+    discards: Vec<katamari.syntax.NodeId>
     discard_pos: u64
-    selected_discards: Vec<light_cljs.parser.NodeId>
+    selected_discards: Vec<katamari.syntax.NodeId>
     discard_depth: u64
 }
 
-priv fn span_contains(outer: light_cljs.tokenizer.Span, pos: u64) -> bool {
+priv fn span_contains(outer: katamari.tokenizer.Span, pos: u64) -> bool {
     pos >= outer.start && pos < outer.end
 }
 
@@ -63,12 +62,12 @@ priv fn is_suppressed(st: SelectionState, pos: u64) -> bool {
     false
 }
 
-priv fn sel_error(tree: light_cljs.parser.SyntaxTree, id: light_cljs.parser.NodeId, message: str) -> SelectionError {
+priv fn sel_error(tree: katamari.syntax.SyntaxTree, id: katamari.syntax.NodeId, message: str) -> SelectionError {
     SelectionError { span: tree.nodes[id.index].span, message: message.clone() }
 }
 
-priv fn init_rev_stack(ids: [light_cljs.parser.NodeId]) -> Vec<light_cljs.parser.NodeId> {
-    let out: Vec<light_cljs.parser.NodeId> = Vec.with_capacity(ids.len())
+priv fn init_rev_stack(ids: [katamari.syntax.NodeId]) -> Vec<katamari.syntax.NodeId> {
+    let out: Vec<katamari.syntax.NodeId> = Vec.with_capacity(ids.len())
     let i = ids.len()
     while i > 0 {
         i -= 1
@@ -80,10 +79,10 @@ priv fn init_rev_stack(ids: [light_cljs.parser.NodeId]) -> Vec<light_cljs.parser
 priv fn discard_before(
     mut st: SelectionState,
     source: str,
-    mut tree: light_cljs.parser.SyntaxTree,
+    mut tree: katamari.syntax.SyntaxTree,
     mut warnings: Vec<ReaderWarning>,
     end: u64,
-    mut input: Vec<light_cljs.parser.NodeId>,
+    mut input: Vec<katamari.syntax.NodeId>,
     collection: bool
 ) fails { SelectionError } {
     while st.discard_pos < st.discards.len() {
@@ -96,7 +95,7 @@ priv fn discard_before(
         if is_suppressed(st, span.start) {
             continue
         }
-        let form: light_cljs.parser.NodeId = match tree.nodes[id.index].kind {
+        let form: katamari.syntax.NodeId = match tree.nodes[id.index].kind {
             .Discard { form: f } => f
             _ => fail SelectionError { span, message: "internal: expected discard node" }
         }
@@ -116,11 +115,11 @@ priv fn discard_before(
 priv fn sel_next(
     mut st: SelectionState,
     source: str,
-    mut tree: light_cljs.parser.SyntaxTree,
+    mut tree: katamari.syntax.SyntaxTree,
     mut warnings: Vec<ReaderWarning>,
-    mut input: Vec<light_cljs.parser.NodeId>,
+    mut input: Vec<katamari.syntax.NodeId>,
     collection: bool
-) -> Option<light_cljs.parser.NodeId> fails { SelectionError } {
+) -> Option<katamari.syntax.NodeId> fails { SelectionError } {
     while input.len() > 0 {
         let peek = input[input.len() - 1]
         discard_before(mut st, source, mut tree, mut warnings, tree.nodes[peek.index].span.start, mut input, collection)?
@@ -147,12 +146,12 @@ priv fn sel_next(
 priv fn sel_one(
     mut st: SelectionState,
     source: str,
-    mut tree: light_cljs.parser.SyntaxTree,
+    mut tree: katamari.syntax.SyntaxTree,
     mut warnings: Vec<ReaderWarning>,
-    id: light_cljs.parser.NodeId,
-    mut input: Vec<light_cljs.parser.NodeId>,
+    id: katamari.syntax.NodeId,
+    mut input: Vec<katamari.syntax.NodeId>,
     collection: bool
-) -> light_cljs.parser.NodeId fails { SelectionError } {
+) -> katamari.syntax.NodeId fails { SelectionError } {
     input.push(id)
     match sel_next(mut st, source, mut tree, mut warnings, mut input, collection)? {
         .Some(v) => v
@@ -163,14 +162,14 @@ priv fn sel_one(
 priv fn sel_forms(
     mut st: SelectionState,
     source: str,
-    mut tree: light_cljs.parser.SyntaxTree,
+    mut tree: katamari.syntax.SyntaxTree,
     mut warnings: Vec<ReaderWarning>,
-    ids: [light_cljs.parser.NodeId],
+    ids: [katamari.syntax.NodeId],
     collection: bool,
     end: u64
-) -> Vec<light_cljs.parser.NodeId> fails { SelectionError } {
+) -> Vec<katamari.syntax.NodeId> fails { SelectionError } {
     let input = init_rev_stack(ids)
-    let result: Vec<light_cljs.parser.NodeId> = []
+    let result: Vec<katamari.syntax.NodeId> = []
     while sel_next(mut st, source, mut tree, mut warnings, mut input, collection)? is .Some(id) {
         result.push(id)
     }
@@ -181,8 +180,8 @@ priv fn sel_forms(
     result
 }
 
-priv fn copy_node_ids(src: [light_cljs.parser.NodeId]) -> Vec<light_cljs.parser.NodeId> {
-    let out: Vec<light_cljs.parser.NodeId> = Vec.with_capacity(src.len())
+priv fn copy_node_ids(src: [katamari.syntax.NodeId]) -> Vec<katamari.syntax.NodeId> {
+    let out: Vec<katamari.syntax.NodeId> = Vec.with_capacity(src.len())
     for i in 0..src.len() {
         out.push(src[i])
     }
@@ -192,21 +191,21 @@ priv fn copy_node_ids(src: [light_cljs.parser.NodeId]) -> Vec<light_cljs.parser.
 priv fn sel_form(
     mut st: SelectionState,
     source: str,
-    mut tree: light_cljs.parser.SyntaxTree,
+    mut tree: katamari.syntax.SyntaxTree,
     mut warnings: Vec<ReaderWarning>,
-    id: light_cljs.parser.NodeId,
-    mut input: Vec<light_cljs.parser.NodeId>,
+    id: katamari.syntax.NodeId,
+    mut input: Vec<katamari.syntax.NodeId>,
     collection: bool
-) -> Vec<light_cljs.parser.NodeId> fails { SelectionError } {
+) -> Vec<katamari.syntax.NodeId> fails { SelectionError } {
     let node_span = tree.nodes[id.index].span
     match tree.nodes[id.index].kind {
         .Conditional { splicing, branches } => {
-            let children: Vec<light_cljs.parser.NodeId> = match tree.nodes[branches.index].kind {
-                .Collection { children: cs, .. } => copy_node_ids(cs)
+            let children: Vec<katamari.syntax.NodeId> = match tree.nodes[branches.index].kind {
+                .Collection { children: cs, .. } => copy_node_ids(tree.child_slice(cs))
                 _ => fail SelectionError { span: node_span, message: "internal: conditional branches not collection" }
             }
             let selected_feature: str = ""
-            let selected_id: Option<light_cljs.parser.NodeId> = .None
+            let selected_id: Option<katamari.syntax.NodeId> = .None
             let pair_count = children.len() / 2
             for p in 0..pair_count {
                 let k_id = children[p * 2]
@@ -234,17 +233,17 @@ priv fn sel_form(
                             span: k_span
                         })
                     }
-                    st.suppressed.push(light_cljs.tokenizer.Span { start: k_span.start, end: v_span.end })
+                    st.suppressed.push(katamari.tokenizer.Span { start: k_span.start, end: v_span.end })
                 }
             }
             let .Some(chosen_raw) = selected_id else {
                 return []
             }
-            st.suppressed.push(light_cljs.tokenizer.Span {
+            st.suppressed.push(katamari.tokenizer.Span {
                 start: tree.nodes[chosen_raw.index].span.end,
                 end: tree.nodes[branches.index].span.end
             })
-            let empty_in: Vec<light_cljs.parser.NodeId> = []
+            let empty_in: Vec<katamari.syntax.NodeId> = []
             let chosen = sel_one(mut st, source, mut tree, mut warnings, chosen_raw, mut empty_in, collection)?
             if !splicing {
                 return [chosen]
@@ -254,18 +253,20 @@ priv fn sel_form(
             }
             match tree.nodes[chosen.index].kind {
                 .Collection { kind: .List, children: cs } | .Collection { kind: .Vector, children: cs } => {
-                    return copy_node_ids(cs)
+                    return copy_node_ids(tree.child_slice(cs))
                 }
                 _ => fail sel_error(tree, id, "reader conditional splicing requires a sequential value")
             }
         }
-        .Collection { kind, children } => {
+        .Collection { kind, children: range } => {
+            let children = tree.child_slice(range)
             let saved = copy_node_ids(children)
             let next_children = sel_forms(mut st, source, mut tree, mut warnings, saved, true, node_span.end)?
             if kind == .Map && (next_children.len() % 2) != 0 {
                 fail sel_error(tree, id, "map requires an even number of selected forms")
             }
-            tree.nodes[id.index].kind = .Collection { kind, children: next_children }
+            let updated = tree.replace_children(range, next_children)
+            tree.nodes[id.index].kind = .Collection { kind, children: updated }
             [id]
         }
         .Prefix { kind, form } => {
@@ -275,7 +276,7 @@ priv fn sel_form(
             [id]
         }
         .Metadata { metadata, target } => {
-            let empty_in: Vec<light_cljs.parser.NodeId> = []
+            let empty_in: Vec<katamari.syntax.NodeId> = []
             let next_meta = sel_one(mut st, source, mut tree, mut warnings, metadata, mut empty_in, collection)?
             let next_target = sel_one(mut st, source, mut tree, mut warnings, target, mut input, collection)?
             tree.nodes[id.index].span.end = tree.nodes[next_target.index].span.end
@@ -288,10 +289,10 @@ priv fn sel_form(
             tree.nodes[id.index].kind = .Tagged { tag, form: next_form }
             [id]
         }
-        .NamespacedMap { auto_resolve, namespace_span, map } => {
-            let empty_in: Vec<light_cljs.parser.NodeId> = []
+        .NamespacedMap { auto_resolve, namespace_end, map } => {
+            let empty_in: Vec<katamari.syntax.NodeId> = []
             let next_map = sel_one(mut st, source, mut tree, mut warnings, map, mut empty_in, collection)?
-            tree.nodes[id.index].kind = .NamespacedMap { auto_resolve, namespace_span, map: next_map }
+            tree.nodes[id.index].kind = .NamespacedMap { auto_resolve, namespace_end, map: next_map }
             [id]
         }
         .ReadEval { form } => {
@@ -304,7 +305,7 @@ priv fn sel_form(
     }
 }
 
-priv fn sort_discards_by_start(tree: light_cljs.parser.SyntaxTree, mut discards: Vec<light_cljs.parser.NodeId>) {
+priv fn sort_discards_by_start(tree: katamari.syntax.SyntaxTree, mut discards: Vec<katamari.syntax.NodeId>) {
     discards.sort_by { a, b =>
         let sa = tree.nodes[a.index].span.start
         let sb = tree.nodes[b.index].span.start
@@ -337,8 +338,8 @@ priv fn sort_warnings_range(mut warnings: Vec<ReaderWarning>, start: u64) {
 
 pub fn select_cljs(
     source: str,
-    mut tree: light_cljs.parser.SyntaxTree,
-    mut discards: Vec<light_cljs.parser.NodeId>
+    mut tree: katamari.syntax.SyntaxTree,
+    mut discards: Vec<katamari.syntax.NodeId>
 ) fails { SelectionError } {
     let warnings: Vec<ReaderWarning> = []
     select_cljs_with_warnings(source, mut tree, mut discards, mut warnings)?
@@ -346,8 +347,8 @@ pub fn select_cljs(
 
 pub fn select_cljs_with_warnings(
     source: str,
-    mut tree: light_cljs.parser.SyntaxTree,
-    mut discards: Vec<light_cljs.parser.NodeId>,
+    mut tree: katamari.syntax.SyntaxTree,
+    mut discards: Vec<katamari.syntax.NodeId>,
     mut warnings: Vec<ReaderWarning>
 ) fails { SelectionError } {
     if discards.len() == 0 {
@@ -726,7 +727,7 @@ priv struct AnonState {
 priv struct LowererState {
     arena: light_cljs.compiler_data.DatumArena
     splices: Set<u64>
-    discarded: Vec<light_cljs.parser.NodeId>
+    discarded: Vec<katamari.syntax.NodeId>
     next_discard: u64
     discard_depth: u64
     suppress_arguments: u64
@@ -756,7 +757,7 @@ priv fn read_eval_supported() -> str {
     "only +, -, *, inc and dec (unqualified or cljs.core-qualified) over safe integer literals and nested #= integer forms in [-9007199254740991, 9007199254740991] are supported; write the value as a literal or compute it in a macro or def"
 }
 
-priv fn read_eval_err(source: light_cljs.compiler_data.Source, span: light_cljs.tokenizer.Span, reason: str) -> light_cljs.compiler_data.ReadError {
+priv fn read_eval_err(source: light_cljs.compiler_data.Source, span: katamari.tokenizer.Span, reason: str) -> light_cljs.compiler_data.ReadError {
     lower_err(source, span.start, span.end, "unsupported reader evaluation (#=): $reason; ${read_eval_supported()}")
 }
 
@@ -774,7 +775,7 @@ priv fn slice_eq_range(text: str, start: u64, end: u64) -> Option<str> {
 priv fn non_integral_ratio_text(
     st: LowererState,
     source: light_cljs.compiler_data.Source,
-    syntax: light_cljs.parser.SyntaxTree,
+    syntax: katamari.syntax.SyntaxTree,
     fid: light_cljs.compiler_data.FormId
 ) -> Option<str> {
     if st.discard_depth == 0 {
@@ -803,7 +804,7 @@ priv fn non_integral_ratio_text(
 priv fn number_key_for_form(
     st: LowererState,
     source: light_cljs.compiler_data.Source,
-    syntax: light_cljs.parser.SyntaxTree,
+    syntax: katamari.syntax.SyntaxTree,
     fid: light_cljs.compiler_data.FormId
 ) -> Option<light_cljs.reader_literals.NumberKey> {
     if st.nodes[fid.index].origin == .ReadEval {
@@ -839,7 +840,7 @@ priv fn number_key_for_form(
 priv fn reader_equal(
     st: LowererState,
     source: light_cljs.compiler_data.Source,
-    syntax: light_cljs.parser.SyntaxTree,
+    syntax: katamari.syntax.SyntaxTree,
     a: light_cljs.compiler_data.FormId,
     b: light_cljs.compiler_data.FormId
 ) -> bool {
@@ -931,7 +932,7 @@ priv fn add_form_node(
     datum: light_cljs.compiler_data.DatumId,
     move kind: light_cljs.compiler_data.FormKind,
     metadata: Option<light_cljs.compiler_data.FormId>,
-    span: light_cljs.tokenizer.Span,
+    span: katamari.tokenizer.Span,
     origin: light_cljs.compiler_data.Origin
 ) -> light_cljs.compiler_data.FormId {
     let id = light_cljs.compiler_data.FormId { index: st.nodes.len() }
@@ -950,7 +951,7 @@ priv fn add_scalar(
     mut st: LowererState,
     source: light_cljs.compiler_data.Source,
     datum: light_cljs.compiler_data.DatumId,
-    span: light_cljs.tokenizer.Span,
+    span: katamari.tokenizer.Span,
     origin: light_cljs.compiler_data.Origin
 ) -> light_cljs.compiler_data.FormId {
     add_form_node(mut st, source, datum, .Scalar, .None, span, origin)
@@ -960,7 +961,7 @@ priv fn add_symbol(
     mut st: LowererState,
     source: light_cljs.compiler_data.Source,
     text: str,
-    span: light_cljs.tokenizer.Span,
+    span: katamari.tokenizer.Span,
     origin: light_cljs.compiler_data.Origin
 ) -> light_cljs.compiler_data.FormId {
     let datum = st.arena.symbol(split_name(text))
@@ -970,10 +971,10 @@ priv fn add_symbol(
 priv fn add_collection(
     mut st: LowererState,
     source: light_cljs.compiler_data.Source,
-    syntax: light_cljs.parser.SyntaxTree,
-    kind: light_cljs.parser.CollectionKind,
+    syntax: katamari.syntax.SyntaxTree,
+    kind: katamari.syntax.CollectionKind,
     move children: Vec<light_cljs.compiler_data.FormId>,
-    span: light_cljs.tokenizer.Span,
+    span: katamari.tokenizer.Span,
     origin: light_cljs.compiler_data.Origin
 ) -> light_cljs.compiler_data.FormId fails { light_cljs.compiler_data.ReadError } {
     if kind == .Map {
@@ -1065,8 +1066,8 @@ priv fn lower_number(
     mut st: LowererState,
     source: light_cljs.compiler_data.Source,
     text: str,
-    kind: light_cljs.literals.NumberKind,
-    span: light_cljs.tokenizer.Span
+    kind: katamari.literals.NumberKind,
+    span: katamari.tokenizer.Span
 ) -> light_cljs.compiler_data.DatumId fails { light_cljs.compiler_data.ReadError } {
     if kind == .Ratio {
         let bytes: [u8] = text
@@ -1123,7 +1124,8 @@ priv fn source_scalar(
     mut st: LowererState,
     source: light_cljs.compiler_data.Source,
     view_ns: NamespaceView,
-    node: light_cljs.parser.Node
+    node: katamari.syntax.Node,
+    strings: [u16]
 ) -> Option<light_cljs.compiler_data.DatumId> fails { light_cljs.compiler_data.ReadError } {
     let span = node.span
     let .Some(text) = slice_eq_range(source.text, span.start, span.end) else {
@@ -1182,7 +1184,7 @@ priv fn source_scalar(
                 _ => ()
             }
             let bytes: [u8] = source.text
-            let units = sv.to_utf16(bytes)
+            let units = sv.to_utf16(bytes, strings)
             .Some(st.arena.string(move units))
         }
         .Character(cp) => .Some(st.arena.character(cp.to_u16()))
@@ -1221,13 +1223,13 @@ pub layer TagReader.None: TagReader {
 priv fn discard_before_input(
     mut st: LowererState,
     source: light_cljs.compiler_data.Source,
-    syntax: light_cljs.parser.SyntaxTree,
+    syntax: katamari.syntax.SyntaxTree,
     view_ns: NamespaceView,
     core: CoreBindings,
     mut name_gen: NameGen,
     end: u64,
     depth: u64,
-    mut input: Vec<light_cljs.parser.NodeId>
+    mut input: Vec<katamari.syntax.NodeId>
 ) needs { TagReader } fails { light_cljs.compiler_data.ReadError } {
     while st.next_discard < st.discarded.len() {
         let id = st.discarded[st.next_discard]
@@ -1262,11 +1264,11 @@ priv fn discard_before_input(
 priv fn lower_read_next(
     mut st: LowererState,
     source: light_cljs.compiler_data.Source,
-    syntax: light_cljs.parser.SyntaxTree,
+    syntax: katamari.syntax.SyntaxTree,
     view_ns: NamespaceView,
     core: CoreBindings,
     mut name_gen: NameGen,
-    mut input: Vec<light_cljs.parser.NodeId>,
+    mut input: Vec<katamari.syntax.NodeId>,
     depth: u64
 ) -> Option<light_cljs.compiler_data.FormId> needs { TagReader } fails { light_cljs.compiler_data.ReadError } {
     loop {
@@ -1298,13 +1300,13 @@ priv fn lower_read_next(
 priv fn lower_required(
     mut st: LowererState,
     source: light_cljs.compiler_data.Source,
-    syntax: light_cljs.parser.SyntaxTree,
+    syntax: katamari.syntax.SyntaxTree,
     view_ns: NamespaceView,
     core: CoreBindings,
     mut name_gen: NameGen,
-    mut input: Vec<light_cljs.parser.NodeId>,
+    mut input: Vec<katamari.syntax.NodeId>,
     depth: u64,
-    span: light_cljs.tokenizer.Span
+    span: katamari.tokenizer.Span
 ) -> light_cljs.compiler_data.FormId needs { TagReader } fails { light_cljs.compiler_data.ReadError } {
     match lower_read_next(mut st, source, syntax, view_ns, core, mut name_gen, mut input, depth)? {
         .Some(fid) => fid
@@ -1315,11 +1317,11 @@ priv fn lower_required(
 priv fn lower_children(
     mut st: LowererState,
     source: light_cljs.compiler_data.Source,
-    syntax: light_cljs.parser.SyntaxTree,
+    syntax: katamari.syntax.SyntaxTree,
     view_ns: NamespaceView,
     core: CoreBindings,
     mut name_gen: NameGen,
-    children: [light_cljs.parser.NodeId],
+    children: [katamari.syntax.NodeId],
     depth: u64
 ) -> Vec<light_cljs.compiler_data.FormId> needs { TagReader } fails { light_cljs.compiler_data.ReadError } {
     let input = init_rev_stack(children)
@@ -1338,8 +1340,8 @@ priv fn check_safe_int(v: i64) -> Option<i64> {
 
 priv fn fold_read_eval(
     source: light_cljs.compiler_data.Source,
-    syntax: light_cljs.parser.SyntaxTree,
-    id: light_cljs.parser.NodeId,
+    syntax: katamari.syntax.SyntaxTree,
+    id: katamari.syntax.NodeId,
     depth: u64
 ) -> i64 fails { light_cljs.compiler_data.ReadError } {
     if id.index >= syntax.nodes.len() {
@@ -1349,7 +1351,7 @@ priv fn fold_read_eval(
     if depth >= 128 || slice_eq_range(source.text, span.start, span.end).is_none() {
         fail lower_err(source, span.start, span.end, "Lower(InvalidSyntax)")
     }
-    let form_id: light_cljs.parser.NodeId = match syntax.nodes[id.index].kind {
+    let form_id: katamari.syntax.NodeId = match syntax.nodes[id.index].kind {
         .ReadEval { form } => form
         _ => fail lower_err(source, span.start, span.end, "Lower(InvalidSyntax)")
     }
@@ -1357,8 +1359,8 @@ priv fn fold_read_eval(
         fail lower_err(source, span.start, span.end, "Lower(InvalidSyntax)")
     }
     let fnode = syntax.nodes[form_id.index]
-    let args: Vec<light_cljs.parser.NodeId> = match fnode.kind {
-        .Collection { kind: .List, children } => copy_node_ids(children)
+    let args: Vec<katamari.syntax.NodeId> = match fnode.kind {
+        .Collection { kind: .List, children } => copy_node_ids(syntax.child_slice(children))
         _ => {
             let text = slice_eq_range(source.text, fnode.span.start, fnode.span.end) ?? "form"
             fail read_eval_err(source, span, "expected a list call, got `$text`")
@@ -1477,10 +1479,10 @@ priv fn fold_read_eval(
 priv fn quote_call(
     mut st: LowererState,
     source: light_cljs.compiler_data.Source,
-    syntax: light_cljs.parser.SyntaxTree,
+    syntax: katamari.syntax.SyntaxTree,
     nm: str,
     move args: Vec<light_cljs.compiler_data.FormId>,
-    span: light_cljs.tokenizer.Span
+    span: katamari.tokenizer.Span
 ) -> light_cljs.compiler_data.FormId fails { light_cljs.compiler_data.ReadError } {
     let head = add_symbol(mut st, source, nm, span, .SyntaxQuote)
     let children: Vec<light_cljs.compiler_data.FormId> = Vec.with_capacity(args.len() + 1)
@@ -1540,7 +1542,7 @@ priv fn is_pos_meta_key(st: LowererState, datum: light_cljs.compiler_data.DatumI
 priv fn lower_syntax_quote(
     mut st: LowererState,
     source: light_cljs.compiler_data.Source,
-    syntax: light_cljs.parser.SyntaxTree,
+    syntax: katamari.syntax.SyntaxTree,
     view_ns: NamespaceView,
     core: CoreBindings,
     mut name_gen: NameGen,
@@ -1548,7 +1550,7 @@ priv fn lower_syntax_quote(
     depth: u64
 ) -> light_cljs.compiler_data.FormId fails { light_cljs.compiler_data.ReadError } {
     let sp_ref = st.spans[fid.index]
-    let span = light_cljs.tokenizer.Span { start: sp_ref.start, end: sp_ref.end }
+    let span = katamari.tokenizer.Span { start: sp_ref.start, end: sp_ref.end }
     if depth >= 128 {
         fail lower_err(source, span.start, span.end, "Lower(FormNestingLimit)")
     }
@@ -1613,7 +1615,7 @@ priv fn lower_syntax_quote(
                         for i in 0..saved_cs.len() {
                             let child = saved_cs[i]
                             let csp_ref = st.spans[child.index]
-                            let cspan = light_cljs.tokenizer.Span { start: csp_ref.start, end: csp_ref.end }
+                            let cspan = katamari.tokenizer.Span { start: csp_ref.start, end: csp_ref.end }
                             if unquote_operand(st, child, true) is .Some(op) {
                                 let piece = match op {
                                     .Some(inner) => inner
@@ -1728,13 +1730,13 @@ priv fn lower_syntax_quote(
 priv fn lower_metadata(
     mut st: LowererState,
     source: light_cljs.compiler_data.Source,
-    syntax: light_cljs.parser.SyntaxTree,
+    syntax: katamari.syntax.SyntaxTree,
     meta_id: light_cljs.compiler_data.FormId,
     target_id: light_cljs.compiler_data.FormId,
-    span: light_cljs.tokenizer.Span
+    span: katamari.tokenizer.Span
 ) -> light_cljs.compiler_data.FormId fails { light_cljs.compiler_data.ReadError } {
     let msp = st.spans[meta_id.index]
-    let mspan = light_cljs.tokenizer.Span { start: msp.start, end: msp.end }
+    let mspan = katamari.tokenizer.Span { start: msp.start, end: msp.end }
     let meta_map_id: light_cljs.compiler_data.FormId = match st.arena.entries[st.values[meta_id.index].index].kind {
         .Keyword(_) => {
             let td = st.arena.boolean(true)
@@ -1820,14 +1822,14 @@ priv fn clone_form_ids(cs: [light_cljs.compiler_data.FormId]) -> Vec<light_cljs.
 priv fn lower_namespaced_map(
     mut st: LowererState,
     source: light_cljs.compiler_data.Source,
-    syntax: light_cljs.parser.SyntaxTree,
+    syntax: katamari.syntax.SyntaxTree,
     view_ns: NamespaceView,
     core: CoreBindings,
     mut name_gen: NameGen,
     auto_resolve: bool,
-    ns_span: light_cljs.tokenizer.Span,
-    map_id: light_cljs.parser.NodeId,
-    span: light_cljs.tokenizer.Span,
+    ns_span: katamari.tokenizer.Span,
+    map_id: katamari.syntax.NodeId,
+    span: katamari.tokenizer.Span,
     depth: u64
 ) -> light_cljs.compiler_data.FormId needs { TagReader } fails { light_cljs.compiler_data.ReadError } {
     let .Some(spelling) = slice_eq_range(source.text, ns_span.start, ns_span.end) else {
@@ -1851,12 +1853,12 @@ priv fn lower_namespaced_map(
     } else {
         light_cljs.compiler_data.Name.new(.None, spelling)
     }
-    let raw_children: Vec<light_cljs.parser.NodeId> = match syntax.nodes[map_id.index].kind {
-        .Collection { kind: .Map, children } => copy_node_ids(children)
+    let raw_children: Vec<katamari.syntax.NodeId> = match syntax.nodes[map_id.index].kind {
+        .Collection { kind: .Map, children } => copy_node_ids(syntax.child_slice(children))
         _ => fail lower_err(source, span.start, span.end, "Lower(InvalidSyntax)")
     }
     let lowered = lower_children(mut st, source, syntax, view_ns, core, mut name_gen, raw_children, depth + 1)?
-    let empty_d: Vec<light_cljs.parser.NodeId> = []
+    let empty_d: Vec<katamari.syntax.NodeId> = []
     discard_before_input(mut st, source, syntax, view_ns, core, mut name_gen, span.end, depth + 1, mut empty_d)?
     // Reject raw duplicates first, before qualification.
     let _ = add_collection(mut st, source, syntax, .Map, clone_form_ids(lowered), span, .Source)?
@@ -1886,7 +1888,7 @@ priv fn lower_namespaced_map(
                     .None => d0
                 }
                 let ksp = st.spans[key_fid.index]
-                add_form_node(mut st, source, d, .Scalar, st.nodes[key_fid.index].metadata, light_cljs.tokenizer.Span { start: ksp.start, end: ksp.end }, .Source)
+                add_form_node(mut st, source, d, .Scalar, st.nodes[key_fid.index].metadata, katamari.tokenizer.Span { start: ksp.start, end: ksp.end }, .Source)
             }
             _ => key_fid
         }
@@ -1911,15 +1913,15 @@ priv fn lower_namespaced_map(
 priv fn lower_tagged(
     mut st: LowererState,
     source: light_cljs.compiler_data.Source,
-    syntax: light_cljs.parser.SyntaxTree,
+    syntax: katamari.syntax.SyntaxTree,
     view_ns: NamespaceView,
     core: CoreBindings,
     mut name_gen: NameGen,
-    tag_id: light_cljs.parser.NodeId,
-    form_id: light_cljs.parser.NodeId,
-    span_in: light_cljs.tokenizer.Span,
+    tag_id: katamari.syntax.NodeId,
+    form_id: katamari.syntax.NodeId,
+    span_in: katamari.tokenizer.Span,
     depth: u64,
-    mut input: Vec<light_cljs.parser.NodeId>
+    mut input: Vec<katamari.syntax.NodeId>
 ) -> light_cljs.compiler_data.FormId needs { TagReader } fails { light_cljs.compiler_data.ReadError } {
     let tag_sp = syntax.nodes[tag_id.index].span
     let .Some(tag_text) = slice_eq_range(source.text, tag_sp.start, tag_sp.end) else {
@@ -1929,7 +1931,7 @@ priv fn lower_tagged(
     input.push(form_id)
     let data = lower_required(mut st, source, syntax, view_ns, core, mut name_gen, mut input, depth + 1, span_in)?
     let d_end = st.spans[data.index].end
-    let span = light_cljs.tokenizer.Span {
+    let span = katamari.tokenizer.Span {
         start: span_in.start,
         end: if span_in.end > d_end { span_in.end } else { d_end }
     }
@@ -2019,12 +2021,12 @@ priv fn lower_tagged(
 priv fn lower_anonymous(
     mut st: LowererState,
     source: light_cljs.compiler_data.Source,
-    syntax: light_cljs.parser.SyntaxTree,
+    syntax: katamari.syntax.SyntaxTree,
     view_ns: NamespaceView,
     core: CoreBindings,
     mut name_gen: NameGen,
-    children: [light_cljs.parser.NodeId],
-    span: light_cljs.tokenizer.Span,
+    children: [katamari.syntax.NodeId],
+    span: katamari.tokenizer.Span,
     depth: u64
 ) -> light_cljs.compiler_data.FormId needs { TagReader } fails { light_cljs.compiler_data.ReadError } {
     if st.anonymous.is_some() {
@@ -2036,7 +2038,7 @@ priv fn lower_anonymous(
     st.suppress_arguments = 0
     let body_res = try {
         let b = lower_children(mut st, source, syntax, view_ns, core, mut name_gen, children, depth + 1)?
-        let empty_d: Vec<light_cljs.parser.NodeId> = []
+        let empty_d: Vec<katamari.syntax.NodeId> = []
     discard_before_input(mut st, source, syntax, view_ns, core, mut name_gen, span.end, depth + 1, mut empty_d)?
         b
     }
@@ -2073,8 +2075,8 @@ priv fn lower_argument(
     mut st: LowererState,
     source: light_cljs.compiler_data.Source,
     rest: bool,
-    index: Option<light_cljs.parser.NodeId>,
-    span: light_cljs.tokenizer.Span
+    index: Option<katamari.syntax.NodeId>,
+    span: katamari.tokenizer.Span
 ) -> light_cljs.compiler_data.FormId fails { light_cljs.compiler_data.ReadError } {
     let .Some(text) = slice_eq_range(source.text, span.start, span.end) else {
         fail lower_err(source, span.start, span.end, "Lower(InvalidSyntax)")
@@ -2158,13 +2160,13 @@ priv fn lower_argument(
 priv fn lower_node(
     mut st: LowererState,
     source: light_cljs.compiler_data.Source,
-    syntax: light_cljs.parser.SyntaxTree,
+    syntax: katamari.syntax.SyntaxTree,
     view_ns: NamespaceView,
     core: CoreBindings,
     mut name_gen: NameGen,
-    id: light_cljs.parser.NodeId,
+    id: katamari.syntax.NodeId,
     depth: u64,
-    mut input: Vec<light_cljs.parser.NodeId>
+    mut input: Vec<katamari.syntax.NodeId>
 ) -> light_cljs.compiler_data.FormId needs { TagReader } fails { light_cljs.compiler_data.ReadError } {
     if id.index >= syntax.nodes.len() {
         fail lower_err(source, 0, 0, "Lower(InvalidSyntax)")
@@ -2174,20 +2176,22 @@ priv fn lower_node(
     if depth >= 128 || slice_eq_range(source.text, span.start, span.end).is_none() {
         fail lower_err(source, span.start, span.end, "Lower(InvalidSyntax)")
     }
-    let empty_d0: Vec<light_cljs.parser.NodeId> = []
+    let empty_d0: Vec<katamari.syntax.NodeId> = []
     discard_before_input(mut st, source, syntax, view_ns, core, mut name_gen, span.start, depth, mut empty_d0)?
-    if source_scalar(mut st, source, view_ns, node)? is .Some(d) {
-        let empty_d: Vec<light_cljs.parser.NodeId> = []
+    if source_scalar(mut st, source, view_ns, node, syntax.strings)? is .Some(d) {
+        let empty_d: Vec<katamari.syntax.NodeId> = []
     discard_before_input(mut st, source, syntax, view_ns, core, mut name_gen, span.end, depth + 1, mut empty_d)?
         return add_scalar(mut st, source, d, span, .Source)
     }
     match node.kind {
-        .Collection { kind: .AnonymousFn, children } => {
+        .Collection { kind: .AnonymousFn, children: range } => {
+            let children = syntax.child_slice(range)
             lower_anonymous(mut st, source, syntax, view_ns, core, mut name_gen, children, span, depth)?
         }
-        .Collection { kind, children } => {
+        .Collection { kind, children: range } => {
+            let children = syntax.child_slice(range)
             let lowered = lower_children(mut st, source, syntax, view_ns, core, mut name_gen, children, depth + 1)?
-            let empty_d: Vec<light_cljs.parser.NodeId> = []
+            let empty_d: Vec<katamari.syntax.NodeId> = []
     discard_before_input(mut st, source, syntax, view_ns, core, mut name_gen, span.end, depth + 1, mut empty_d)?
             add_collection(mut st, source, syntax, kind, move lowered, span, .Source)?
         }
@@ -2214,7 +2218,7 @@ priv fn lower_node(
             input.push(form)
             let body = lower_required(mut st, source, syntax, view_ns, core, mut name_gen, mut input, depth + 1, span)?
             let b_end = st.spans[body.index].end
-            let out_span = light_cljs.tokenizer.Span {
+            let out_span = katamari.tokenizer.Span {
                 start: span.start,
                 end: if span.end > b_end { span.end } else { b_end }
             }
@@ -2226,7 +2230,7 @@ priv fn lower_node(
             let meta_fid = lower_required(mut st, source, syntax, view_ns, core, mut name_gen, mut input, depth + 1, span)?
             let target_fid = lower_required(mut st, source, syntax, view_ns, core, mut name_gen, mut input, depth + 1, span)?
             let t_end = st.spans[target_fid.index].end
-            let out_span = light_cljs.tokenizer.Span {
+            let out_span = katamari.tokenizer.Span {
                 start: span.start,
                 end: if span.end > t_end { span.end } else { t_end }
             }
@@ -2236,8 +2240,9 @@ priv fn lower_node(
             }
             res
         }
-        .NamespacedMap { auto_resolve, namespace_span, map } => {
-            lower_namespaced_map(mut st, source, syntax, view_ns, core, mut name_gen, auto_resolve, namespace_span, map, span, depth)?
+        .NamespacedMap { auto_resolve, namespace_end, map } => {
+            let ns_span = katamari.syntax.namespace_span(span, auto_resolve, namespace_end)
+            lower_namespaced_map(mut st, source, syntax, view_ns, core, mut name_gen, auto_resolve, ns_span, map, span, depth)?
         }
         .Discard { form } => {
             st.discard_depth += 1
@@ -2255,7 +2260,7 @@ priv fn lower_node(
                 lower_required(mut st, source, syntax, view_ns, core, mut name_gen, mut input, depth + 1, span)?
             } else {
                 let val = fold_read_eval(source, syntax, id, depth)?
-                let empty_d: Vec<light_cljs.parser.NodeId> = []
+                let empty_d: Vec<katamari.syntax.NodeId> = []
                 discard_before_input(mut st, source, syntax, view_ns, core, mut name_gen, span.end, depth + 1, mut empty_d)?
                 let d = st.arena.integer(val)
                 add_scalar(mut st, source, d, span, .ReadEval)
@@ -2273,11 +2278,11 @@ priv fn lower_node(
 
 pub fn lower_form(
     source: light_cljs.compiler_data.Source,
-    syntax: light_cljs.parser.SyntaxTree,
-    root: light_cljs.parser.NodeId,
+    syntax: katamari.syntax.SyntaxTree,
+    root: katamari.syntax.NodeId,
     view_ns: NamespaceView,
     core: CoreBindings,
-    discards: [light_cljs.parser.NodeId],
+    discards: [katamari.syntax.NodeId],
     mut name_gen: NameGen
 ) -> light_cljs.compiler_data.Form fails { light_cljs.compiler_data.ReadError } {
     provide { TagReader.None } {
@@ -2287,15 +2292,15 @@ pub fn lower_form(
 
 pub fn lower_form_with_tag_reader(
     source: light_cljs.compiler_data.Source,
-    syntax: light_cljs.parser.SyntaxTree,
-    root: light_cljs.parser.NodeId,
+    syntax: katamari.syntax.SyntaxTree,
+    root: katamari.syntax.NodeId,
     view_ns: NamespaceView,
     core: CoreBindings,
-    discards: [light_cljs.parser.NodeId],
+    discards: [katamari.syntax.NodeId],
     mut name_gen: NameGen
 ) -> light_cljs.compiler_data.Form needs { TagReader } fails { light_cljs.compiler_data.ReadError } {
     let rspan = syntax.nodes[root.index].span
-    let filtered: Vec<light_cljs.parser.NodeId> = []
+    let filtered: Vec<katamari.syntax.NodeId> = []
     for i in 0..discards.len() {
         let did = discards[i]
         if did.index != root.index && span_contains(rspan, syntax.nodes[did.index].span.start) {
@@ -2317,9 +2322,9 @@ pub fn lower_form_with_tag_reader(
         values: [],
         spans: []
     }
-    let root_in: Vec<light_cljs.parser.NodeId> = [root]
+    let root_in: Vec<katamari.syntax.NodeId> = [root]
     let root_fid = lower_required(mut st, source, syntax, view_ns, core, mut name_gen, mut root_in, 0, rspan)?
-    let empty_end: Vec<light_cljs.parser.NodeId> = []
+    let empty_end: Vec<katamari.syntax.NodeId> = []
     discard_before_input(mut st, source, syntax, view_ns, core, mut name_gen, rspan.end, 0, mut empty_end)?
     light_cljs.compiler_data.Form {
         arena: st.arena,
@@ -2338,7 +2343,7 @@ pub fn read_form(
     mut name_gen: NameGen
 ) -> Option<light_cljs.compiler_data.Form> fails { light_cljs.compiler_data.ReadError } {
     let bytes: [u8] = source.text
-    let p = light_cljs.parser.Parser.new().retaining_discards()
+    let p = katamari.syntax.Parser.new(light_cljs.parser.features()).retaining_discards()
     let root_opt = match try p.read_form(bytes) {
         .Ok(r) => r
         .Err(e) => fail light_cljs.compiler_data.ReadError {
@@ -2354,7 +2359,7 @@ pub fn read_form(
         return .None
     }
     let discards = std.mem.take(mut p.discarded)
-    let tree = light_cljs.parser.SyntaxTree { nodes: p.into_nodes(), roots: [root] }
+    let tree = p.into_tree([root])
     .Some(lower_form(source, tree, root, view_ns, core, discards, mut name_gen)?)
 }
 

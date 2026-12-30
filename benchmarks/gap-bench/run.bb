@@ -19,7 +19,7 @@
 ;;   4. runtime : re-frame-200k startup phase breakdown (startup-probe.mjs),
 ;;                re-frame-200k Node throughput & peak RSS (1 & 10 iters),
 ;;                TodoMVC Chromium 9/9 behavior checks + 1,000-todo runtime &
-;;                CDP JS heap, core-ops (76 ops), extend-ops (16 ops).
+;;                CDP JS heap, core-ops (80 ops), extend-ops (16 ops).
 ;;
 ;; Usage:
 ;;   bb benchmarks/gap-bench/run.bb [options]
@@ -1503,7 +1503,7 @@
           (add-row :rt-todomvc-heap "Runtime" "TodoMVC Chromium JS heap (after add)"
                    (some-> (get-in rt [:todomvc :light :heap-after-add-bytes :median]) (/ 1e6))
                    (some-> (get-in rt [:todomvc :shadow :heap-after-add-bytes :median]) (/ 1e6)) :mb1))
-      rt (-> (add-row :rt-core-ops "Runtime" "core-ops geomean (76 ops)"
+      rt (-> (add-row :rt-core-ops "Runtime" "core-ops geomean (80 ops)"
                       (get-in rt [:core-ops :geomean]) 1.0 :ratio-only)
              (add-row :rt-extend-ops "Runtime" "extend-ops geomean (16 ops)"
                       (get-in rt [:extend-ops :geomean]) 1.0 :ratio-only)))))

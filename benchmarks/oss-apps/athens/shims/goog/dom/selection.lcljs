@@ -1,0 +1,28 @@
+(ns goog.dom.selection)
+
+(defn setCursorPosition [el pos]
+  (when el
+    (set! (.-selectionStart el) pos)
+    (set! (.-selectionEnd el) pos)))
+
+(defn setStart [el pos]
+  (when el (set! (.-selectionStart el) pos)))
+
+(defn setEnd [el pos]
+  (when el (set! (.-selectionEnd el) pos)))
+
+(defn getStart [el]
+  (if el (.-selectionStart el) 0))
+
+(defn getEnd [el]
+  (if el (.-selectionEnd el) 0))
+
+(defn getText [el]
+  (if el
+    (.slice (.-value el) (.-selectionStart el) (.-selectionEnd el))
+    ""))
+
+(defn getEndPoints [el]
+  (if el
+    #js [(.-selectionStart el) (.-selectionEnd el)]
+    #js [0 0]))

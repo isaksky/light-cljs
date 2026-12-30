@@ -8,7 +8,7 @@ blood pkg fetch
 blood check
 blood test --all-reaching
 blood lint
-blood build -o target/light-cljs
+blood build light_cljs.cli.main -o target/light-cljs
 ```
 
 These commands run the verification tests, including the two defined

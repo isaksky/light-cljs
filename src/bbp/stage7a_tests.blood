@@ -3,17 +3,17 @@ namespace bbp.stage7a_tests
 test "bbp tables basic integrity" {
     assert bbp.tables.unicode_data.UPPER_CODES.len() == 1580
     assert bbp.tables.unicode_data.NFKD_RUN.len() == 9193
-    assert bbp.tables.regexp_folds.SIMPLE_FOLD.len() == 3024
-    assert bbp.tables.regexp_emoji.EMOJI_NAME_COUNT == 7
-    assert bbp.tables.regexp_emoji.emoji_name(0) == "Basic_Emoji"
-    assert bbp.tables.regexp_properties.PROPERTY_COUNT == 443
-    assert bbp.tables.regexp_properties.property_group(0) is .Binary
+    assert katamari.tables.regexp_folds.SIMPLE_FOLD.len() == 3024
+    assert katamari.tables.regexp_emoji.EMOJI_NAME_COUNT == 7
+    assert katamari.tables.regexp_emoji.emoji_name(0) == "Basic_Emoji"
+    assert katamari.tables.regexp_properties.PROPERTY_COUNT == 443
+    assert katamari.tables.regexp_properties.property_group(0) is .Binary
     let key: [u8] = "AHex"
-    assert bbp.tables.regexp_properties.property_aliases_eq_at(0, key)
+    assert katamari.tables.regexp_properties.property_aliases_eq_at(0, key)
     let key2: [u8] = "ASCII_Hex_Digit"
-    assert bbp.tables.regexp_properties.property_aliases_eq_at(0, key2)
+    assert katamari.tables.regexp_properties.property_aliases_eq_at(0, key2)
     let bad: [u8] = "Nope"
-    assert !bbp.tables.regexp_properties.property_aliases_eq_at(0, bad)
+    assert !katamari.tables.regexp_properties.property_aliases_eq_at(0, bad)
     assert bbp.tables.export_schema.export_opcode_name(1) == "const"
     assert bbp.tables.export_schema.all_schema_constants_hash() != 0
 }
@@ -46,13 +46,13 @@ test "bbp rt ops and pod roundtrips" {
 
 test "bbp rt fmt and math edge cases" {
     let out = std.bytes.Bytes.new()
-    bbp.rt.fmt.fmt_f64(mut out, 0.0)
+    katamari.fmt.fmt_f64(mut out, 0.0)
     assert (out.to_str() ?? "") == "0.0"
     let out2 = std.bytes.Bytes.new()
-    bbp.rt.fmt.fmt_f64(mut out2, -0.0)
+    katamari.fmt.fmt_f64(mut out2, -0.0)
     assert (out2.to_str() ?? "") == "-0.0"
     let out3 = std.bytes.Bytes.new()
-    bbp.rt.fmt.fmt_f64(mut out3, 0.1 + 0.2)
+    katamari.fmt.fmt_f64(mut out3, 0.1 + 0.2)
     assert (out3.to_str() ?? "") == "0.30000000000000004"
     let (m, e) = bbp.rt.math.frexp(1.5)
     assert m == 0.75
@@ -64,7 +64,7 @@ test "bbp rt fmt and math edge cases" {
 
 test "bbp host arena and jit" {
     provide { std.Unsafe } {
-        provide { bbp.host.sys.BbpHostSys } {
+        provide { light_cljs.bbp.host.sys.BbpHostSys } {
             let .Some(arena) = bbp.host.arena.IsolateArena.open(4 * 1024 * 1024) else {
                 assert false
                 return
@@ -89,7 +89,7 @@ test "bbp host arena and jit" {
             small.destroy()
 
             assert bbp.host.jit.thread_stack_limit() > 0
-            assert bbp.host.jit.is_arm64() == (bbp.host.sys.BbpHostSys.is_arm64() != 0)
+            assert bbp.host.jit.is_arm64() == (light_cljs.bbp.host.sys.BbpHostSys.is_arm64() != 0)
             let ps = bbp.host.jit.page_size()
             assert ps >= 4096
             if bbp.host.jit.is_arm64() {
@@ -170,9 +170,9 @@ test "bbp vm value integer and regexp_case" {
     let txt = std.bytes.Bytes.new()
     bbp.vm.integer.format_digits(mut prod, 10, mut txt)
     assert (txt.to_str() ?? "") == "-121932631112635269"
-    assert bbp.vm.regexp_case.canonical(65, true) == 97
-    assert bbp.vm.regexp_case.canonical(97, false) == 65
-    assert bbp.vm.regexp_case.in_range(107, 0x212a, 0x212a, true)
+    assert katamari.regex.case_fold.canonical(65, true) == 97
+    assert katamari.regex.case_fold.canonical(97, false) == 65
+    assert katamari.regex.case_fold.in_range(107, 0x212a, 0x212a, true)
 }
 
 test "bbp host jit checked_align_up, pinned code, and pool reclamation" {
@@ -188,7 +188,7 @@ test "bbp host jit checked_align_up, pinned code, and pool reclamation" {
     assert bbp.host.jit.SHARED_CODE_BUDGET == 32 * 1024 * 1024
 
     provide { std.Unsafe } {
-        provide { bbp.host.sys.BbpHostSys } {
+        provide { light_cljs.bbp.host.sys.BbpHostSys } {
             let stub: Vec<u8> = if bbp.host.jit.is_arm64() {
                 [0x00, 0x04, 0x01, 0x9b, 0xc0, 0x03, 0x5f, 0xd6] // madd x0,x0,x1,x1; ret
             } else if std.os.target() is .Windows {

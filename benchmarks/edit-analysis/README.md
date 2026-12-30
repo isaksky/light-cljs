@@ -20,20 +20,15 @@ Every shape is generated at doubling sizes (`N`, `2N`, `4N`, `8N`) as a three-na
 - **`warm`**: `light-cljs release --cache-dir ... --stats` after warming the cache, asserting `cache.output.reused = 1` and `cache.misses = 0`.
 - **`incremental`**: `light-cljs release --cache-dir ... --stats` after editing only the leaf namespace `bench.workload`, asserting `cache.hits >= 2`, `cache.misses = 1`, and `cache.output.reused = 0` (cached `bench.common` and `bench.stable`, re-analyzed `bench.workload`, full `prepare_application`).
 
-## Deterministic work accounting (zero-noise Rust tests)
+## Deterministic edit-analysis tests
 
-`src/edit_analysis_work.rs` provides test-only thread-local accounting (compiled out to empty inline no-ops in normal release builds; enabled under `#[cfg(test)]` or `--features edit-analysis-accounting`) for:
-
-- `visits` (AST/IR expression node visits)
-- `use_lookups` (local/global use-table lookups and def-use queries)
-- `copied_or_traversed` (copied or traversed collection, binding, argument, key, or path elements)
-
-Separate `preparation` and `edit_analysis` counters are recorded. As `light-cljs-1269`–`1275` add collection-edit analysis and fusion passes, calling `record_edit_visit`, `record_edit_use_lookup`, and `record_edit_copied_or_traversed` automatically activates near-linear bound assertions across all seven doubling-size shapes (both successes and late failures).
+`src/edit_analysis.blood` implements collection-edit analysis and its unit
+tests in the Blood compiler (verified alongside the rest of the compiler suite
+via `blood test --all-reaching`).
 
 ```sh
-# Run deterministic work-accounting tests (debug or release):
-cargo test --locked --lib edit_analysis_work
-cargo test --locked --release --features scheduling-stress --lib edit_analysis_work
+# Run compiler tests (including edit-analysis tests):
+blood test --all-reaching
 
 # Self-test the Babashka harness and statistical classifiers:
 bb benchmarks/edit-analysis/test.bb
@@ -42,8 +37,8 @@ bb benchmarks/edit-analysis/test.bb
 ## Reproducing compile-time measurements
 
 ```sh
-# Build an uninstrumented release binary:
-cargo build --locked --release --bin light-cljs
+# Build the light-cljs binary:
+blood build light_cljs.cli.main -o target/light-cljs
 
 # Record or refresh baseline.edn and baseline.md:
 bb benchmarks/edit-analysis/run.bb --out benchmarks/edit-analysis/baseline
@@ -54,7 +49,7 @@ bb benchmarks/edit-analysis/run.bb --compare benchmarks/edit-analysis/baseline.e
 # Interleaved A/B comparison on the same host (A,B,B,A,... rounds):
 bb benchmarks/edit-analysis/run.bb \
   --baseline-bin /path/to/light-cljs-baseline \
-  --light target/release/light-cljs \
+  --light target/light-cljs \
   --out /tmp/edit-analysis-ab
 ```
 
@@ -62,7 +57,7 @@ bb benchmarks/edit-analysis/run.bb \
 
 Single-run wall times on small fixtures are sensitive to OS scheduling, background load, and process startup jitter. Use three independent signals together:
 
-1. **Deterministic work counts (`cargo test --lib edit_analysis_work`)**: 0% timing noise. Any doubling ratio above `2.45x`, consecutive delta ratio above `2.55x`, or log-log slope above `1.20` is a deterministic algorithmic regression.
+1. **Deterministic compiler unit tests (`blood test --all-reaching`)**: 0% timing noise covering origin tracking, use indexing, and keyword-assoc fusion invariants in `src/edit_analysis.blood`.
 2. **Distribution separation and noise floor (`benchmarks/edit-analysis/run.bb --compare`)**:
    - Each metric records `median`, `min`, `max`, `IQR` (`Q3 - Q1`), `MAD`, and the 1-minute host load range.
    - `noise_band = max(abs_floor, 2 * max(baseline_IQR, candidate_IQR))` (`abs_floor` = `3.0 ms` wall, `2.0 ms` analysis/prepare, `2.0 MiB` peak RSS).
