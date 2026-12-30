@@ -1547,9 +1547,18 @@ priv fn DevSession.load_requests(
             (.None, .Some(b_src)) => light_cljs.source_provider.SourceInput.new("<builtin>/$name.cljs", b_src.clone())
             (.None, .None) => {
                 if s.provider.is_none() && !s.has_mem_provider {
-                    return .Err(light_cljs.eval_compiler.EvalDiagnostic.at("no source provider for $name", file_name, source_text, sp0, sp1))
+                    let msg = if lazy {
+                        "no source provider for $name"
+                    } else {
+                        "no source provider for $name; if $name is a JavaScript package, require it as a string: [\"$name\" :as ...]"
+                    }
+                    return .Err(light_cljs.eval_compiler.EvalDiagnostic.at(msg, file_name, source_text, sp0, sp1))
                 }
-                let msg = if lazy { "lazy target namespace $name not found" } else { "missing namespace $name" }
+                let msg = if lazy {
+                    "lazy target namespace $name not found"
+                } else {
+                    "missing namespace $name; if $name is a JavaScript package, require it as a string: [\"$name\" :as ...]"
+                }
                 return .Err(light_cljs.eval_compiler.EvalDiagnostic.at(msg, file_name, source_text, sp0, sp1))
             }
         }
